@@ -25,6 +25,10 @@
 # something above told you exactly what and where.
 
 set -uo pipefail
+
+# A git hook run from a linked worktree exports GIT_DIR; a fixture `git init` would then
+# reinitialize the real repository (it left core.bare=true). Never inherit it.
+unset $(git rev-parse --local-env-vars)
 cd "$(dirname "$0")/.."
 
 RUN_RUST=1

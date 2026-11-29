@@ -27,6 +27,9 @@
 # Usage: check_build_inputs.sh [--repo-root P] [--dockerfile P] [--dockerignore P]
 # Exit 0 = all inputs consistent; exit 1 with one red line per violation.
 set -uo pipefail
+# A git hook run from a linked worktree exports GIT_DIR; a fixture `git init` would then
+# reinitialize the real repository (it left core.bare=true). Never inherit it.
+unset $(git rev-parse --local-env-vars)
 
 REPO="${BASH_SOURCE[0]%/*}"; REPO="$(cd "$REPO/.." && pwd)"
 DOCKERFILE=""
