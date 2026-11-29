@@ -6,6 +6,11 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+**Security**
+- `POST /api/v1/config` ya no puede cambiar las claves que abren acceso o sacan datos de la máquina: `dev_mode`, host,
+  puerto, permisos y tokens, cifrado, filtros de seguridad, nube, túnel y descubrimiento de pares. Solo se editan a mano
+  en `tylluan.toml`.
+
 **Added**
 - Alta de agentes con aprobación del operador (API, solo desde la propia máquina): el cliente la pide, el operador la
   aprueba o la rechaza y el cliente recoge su token una sola vez. Todavía no hay botón en el panel ni comando en el CLI.

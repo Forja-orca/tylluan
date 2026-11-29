@@ -780,32 +780,54 @@ pub async fn delete_session_sandbox_override_handler(
     (StatusCode::OK, Json(serde_json::json!({ "agent_id": agent_id }))).into_response()
 }
 
-/// D-87/B1: secciones que pueden sembrar procesos. B1 las deja solo para
-/// edición manual del fichero; la API de config no puede cambiarlas.
+/// Keys the HTTP config API can never change: only a hand edit of `tylluan.toml`.
+/// They can seed processes (D-87/B1, D-96), open access (identity, bind
+/// address, ACL, encryption, safety filters), or send data off the machine
+/// (cloud, tunnel, peer discovery and sync). S03: this POST
+/// takes the whole file, so anything missing here is writable through it.
+const PROTECTED_CONFIG_KEYS: &[&str] = &[
+    "external_mcp",
+    "services",
+    "wake.command",
+    "nexus.dev_mode",
+    "nexus.host",
+    "nexus.port",
+    "nexus.allow_hf_download",
+    "security.acl",
+    "security.external_acl",
+    "security.encrypt_at_rest",
+    "silva.decay_enabled",
+    "inference.primary_model",
+    "inference.points.chat.cloud_enabled",
+    "inference.points.chat.model",
+    "inference.points.chat.api_key_env",
+    "inference.points.decision.cloud_enabled",
+    "inference.points.grammar_judge.cloud_enabled",
+    "inference.points.sentinel.cloud_enabled",
+    "security.intent_filter",
+    "security.coherence_gate_hybrid_enabled",
+    "security.capabilities_enforce",
+    "nexus.expose_guild_tools",
+    "federation.auto_sync_mode",
+    "p2p.enabled",
+    "mesh.bootstrap_enabled",
+    "mdns.advertise",
+    "mdns.discover",
+    "tunnel.enabled",
+];
+
 fn protected_config_changes(
     old: &toml::Value,
     new: &toml::Value,
 ) -> Vec<&'static str> {
-    let mut changed = Vec::new();
-    if old.get("external_mcp") != new.get("external_mcp") {
-        changed.push("external_mcp");
-    }
-    if old.get("services") != new.get("services") {
-        changed.push("services");
-    }
-    // D-96 (ADR-023 P-4): the agent × external-server allow-list is an operator
-    // decision; the config API must not be able to widen it.
-    let old_ext_acl = old.get("security").and_then(|s| s.get("external_acl"));
-    let new_ext_acl = new.get("security").and_then(|s| s.get("external_acl"));
-    if old_ext_acl != new_ext_acl {
-        changed.push("security.external_acl");
-    }
-    let old_wake = old.get("wake").and_then(|w| w.get("command"));
-    let new_wake = new.get("wake").and_then(|w| w.get("command"));
-    if old_wake != new_wake {
-        changed.push("wake.command");
-    }
-    changed
+    let at = |root: &toml::Value, path: &str| {
+        path.split('.').try_fold(root, |node, key| node.get(key)).cloned()
+    };
+    PROTECTED_CONFIG_KEYS
+        .iter()
+        .copied()
+        .filter(|path| at(old, path) != at(new, path))
+        .collect()
 }
 
 /// D5018 (b): lo que se sigue de que NO hubiera `tylluan.toml`, separado del handler para poder
@@ -950,7 +972,7 @@ pub async fn save_config_handler(State(state): State<Arc<HttpState>>, Json(req):
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
             "error": "protected_config_keys",
             "changed": blocked,
-            "reason": "B1: [[external_mcp]], [services] and [wake].command can only be edited directly in tylluan.toml; the HTTP config API cannot seed processes."
+            "reason": "These keys can only be edited directly in tylluan.toml: the HTTP config API cannot seed processes, change who gets in, or open a way out of this machine."
         }))).into_response();
     }
     let old_embedding = old_config.memory.embedding_model.clone();
@@ -3198,21 +3220,65 @@ mod tests {
         assert_eq!(registro["backup"].as_str(), Some("tylluan.toml.bak-1795625887394"));
     }
 
-    /// Estado actual, no un aval: la guarda B1 de este POST solo vigila `external_mcp`,
-    /// `services`, `security.external_acl` y `wake.command`. `dev_mode` y `nexus.host` SÍ cambian
-    /// por aquí (medido en vivo 2026-11-25), mientras `/config/edit` los rechaza por `editable:
-    /// false` en el esquema. Hueco pre-existente: si el TL decide cerrarlo, este test se invierte.
+    /// S03: every protected key, changed on its own, is reported.
     #[test]
-    fn d5018_hueco_conocido_la_guarda_b1_no_cubre_dev_mode_ni_nexus_host() {
-        let old: toml::Value =
-            toml::from_str("[nexus]\ndev_mode = false\nhost = \"127.0.0.1\"\n").unwrap();
-        let new: toml::Value =
-            toml::from_str("[nexus]\ndev_mode = true\nhost = \"0.0.0.0\"\n").unwrap();
+    fn s03_each_protected_key_is_blocked() {
+        for path in [
+            "external_mcp", "services", "wake.command", "nexus.dev_mode", "nexus.host", "nexus.port",
+            "nexus.allow_hf_download", "security.acl.default_role", "security.acl.tokens.x",
+            "security.acl.token_agent_bindings.x", "security.acl.roles.writer",
+            "security.external_acl", "security.encrypt_at_rest", "silva.decay_enabled",
+            "inference.primary_model", "inference.points.chat.cloud_enabled",
+            "inference.points.chat.model", "inference.points.chat.api_key_env",
+            "inference.points.decision.cloud_enabled",
+            "inference.points.grammar_judge.cloud_enabled",
+            "inference.points.sentinel.cloud_enabled",
+        ] {
+            let build = |value: &str| -> toml::Value {
+                toml::from_str(&format!("{path} = \"{value}\"
+")).unwrap()
+            };
+            let blocked = protected_config_changes(&build("a"), &build("b"));
+            assert_eq!(blocked.len(), 1, "{path} must be blocked: {blocked:?}");
+            assert!(path.starts_with(blocked[0]), "{path} reported as {}", blocked[0]);
+            assert!(protected_config_changes(&build("a"), &build("a")).is_empty(), "{path} unchanged");
+        }
+    }
 
-        assert!(
-            protected_config_changes(&old, &new).is_empty(),
-            "si se cierra el hueco, actualizar este test a la lista de claves bloqueadas"
-        );
+    /// The two config APIs cannot disagree: what the schema marks as sensitive and
+    /// not editable, this POST must refuse too.
+    #[test]
+    fn s03_guard_covers_every_locked_sensitive_schema_key() {
+        for field in super::super::config_safe::SCHEMA.iter().filter(|f| f.sensitive && !f.editable) {
+            let path = if field.key == "dev_mode" { "nexus.dev_mode" } else { field.key };
+            assert!(
+                PROTECTED_CONFIG_KEYS.iter().any(|p| path == *p || path.starts_with(&format!("{p}."))),
+                "schema locks {path} but POST /api/v1/config would write it"
+            );
+        }
+    }
+
+    /// Through the real parsed config: turning dev_mode on or widening a role is refused.
+    #[test]
+    fn s03_real_config_cannot_open_access() {
+        let value = |text: &str| {
+            let cfg: crate::config::TylluanConfig = toml::from_str(text).unwrap();
+            toml::Value::try_from(&cfg).unwrap()
+        };
+        let closed = value("[nexus]
+dev_mode = false
+host = \"127.0.0.1\"
+");
+        let open = value("[nexus]
+dev_mode = true
+host = \"0.0.0.0\"
+[security.acl]
+default_role = \"admin\"
+");
+        let blocked = protected_config_changes(&closed, &open);
+        for key in ["nexus.dev_mode", "nexus.host", "security.acl"] {
+            assert!(blocked.contains(&key), "{key} not blocked: {blocked:?}");
+        }
     }
 
     // ── D-157: la clave no puede salir por ninguna superficie serializada ────
