@@ -27,6 +27,9 @@
 # Exit 0 if all fixtures pass; exit 1 with a summary otherwise.
 
 set -uo pipefail
+# A git hook run from a linked worktree exports GIT_DIR; a fixture `git init` would then
+# reinitialize the real repository (it left core.bare=true). Never inherit it.
+unset $(git rev-parse --local-env-vars)
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 GATE_SRC="$REPO_ROOT/scripts/check_no_predation.sh"
 
