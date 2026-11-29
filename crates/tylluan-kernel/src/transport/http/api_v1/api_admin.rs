@@ -780,54 +780,54 @@ pub async fn delete_session_sandbox_override_handler(
     (StatusCode::OK, Json(serde_json::json!({ "agent_id": agent_id }))).into_response()
 }
 
-/// Keys the HTTP config API can never change: only a hand edit of `tylluan.toml`.
-/// They can seed processes (D-87/B1, D-96), open access (identity, bind
-/// address, ACL, encryption, safety filters), or send data off the machine
-/// (cloud, tunnel, peer discovery and sync). S03: this POST
-/// takes the whole file, so anything missing here is writable through it.
-const PROTECTED_CONFIG_KEYS: &[&str] = &[
-    "external_mcp",
-    "services",
-    "wake.command",
-    "nexus.dev_mode",
-    "nexus.host",
-    "nexus.port",
-    "nexus.allow_hf_download",
-    "security.acl",
-    "security.external_acl",
-    "security.encrypt_at_rest",
-    "silva.decay_enabled",
-    "inference.primary_model",
-    "inference.points.chat.cloud_enabled",
-    "inference.points.chat.model",
-    "inference.points.chat.api_key_env",
-    "inference.points.decision.cloud_enabled",
-    "inference.points.grammar_judge.cloud_enabled",
-    "inference.points.sentinel.cloud_enabled",
-    "security.intent_filter",
-    "security.coherence_gate_hybrid_enabled",
-    "security.capabilities_enforce",
-    "nexus.expose_guild_tools",
-    "federation.auto_sync_mode",
-    "p2p.enabled",
-    "mesh.bootstrap_enabled",
-    "mdns.advertise",
-    "mdns.discover",
-    "tunnel.enabled",
-];
+/// What `POST /api/v1/config` would change that it is not allowed to (S03).
+///
+/// The POST takes the whole file and writes the text as received, so the check
+/// runs on the raw TOML, not on the parsed struct: a section the struct does not
+/// know would be invisible there and still reach the disk. It is an allow-list:
+/// only keys the config schema marks `editable` may differ. Everything else,
+/// including keys added to the schema or the struct later, is locked by default.
+///
+/// With no file on disk (`creating`), `base` is the running configuration and
+/// only the keys the new text carries are compared.
+fn locked_config_changes(base: &toml::Value, new: &toml::Value, creating: bool) -> Vec<String> {
+    type Leaves<'a> = std::collections::BTreeMap<Vec<&'a str>, &'a toml::Value>;
+    fn walk<'a>(value: &'a toml::Value, path: &mut Vec<&'a str>, out: &mut Leaves<'a>) {
+        match value {
+            toml::Value::Table(table) => {
+                for (key, inner) in table {
+                    path.push(key);
+                    walk(inner, path, out);
+                    path.pop();
+                }
+            }
+            leaf => {
+                out.insert(path.clone(), leaf);
+            }
+        }
+    }
+    let (mut old_leaves, mut new_leaves) = (Leaves::new(), Leaves::new());
+    walk(base, &mut Vec::new(), &mut old_leaves);
+    walk(new, &mut Vec::new(), &mut new_leaves);
 
-fn protected_config_changes(
-    old: &toml::Value,
-    new: &toml::Value,
-) -> Vec<&'static str> {
-    let at = |root: &toml::Value, path: &str| {
-        path.split('.').try_fold(root, |node, key| node.get(key)).cloned()
-    };
-    PROTECTED_CONFIG_KEYS
+    let editable: std::collections::HashSet<Vec<&str>> = super::config_safe::SCHEMA
         .iter()
-        .copied()
-        .filter(|path| at(old, path) != at(new, path))
-        .collect()
+        .filter(|field| field.editable)
+        .map(|field| field.key.split('.').collect())
+        .collect();
+    let removed = old_leaves.keys().filter(|path| !creating && !new_leaves.contains_key(*path));
+    let touched = new_leaves
+        .iter()
+        .filter(|(path, value)| old_leaves.get(*path) != Some(*value))
+        .map(|(path, _)| path);
+
+    // Names only, and no deeper than the section: token fingerprints are keys.
+    let locked: std::collections::BTreeSet<String> = touched
+        .chain(removed)
+        .filter(|path| !editable.contains(*path))
+        .map(|path| path.iter().take(2).copied().collect::<Vec<_>>().join("."))
+        .collect();
+    locked.into_iter().collect()
 }
 
 /// D5018 (b): lo que se sigue de que NO hubiera `tylluan.toml`, separado del handler para poder
@@ -967,12 +967,25 @@ pub async fn save_config_handler(State(state): State<Arc<HttpState>>, Json(req):
             }))).into_response();
         }
     };
-    let blocked = protected_config_changes(&old_value, &new_value);
+    let submitted: toml::Value = match toml::from_str(&req.content) {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+                "error": format!("content is not valid TOML: {e}")
+            }))).into_response();
+        }
+    };
+    // A missing or unreadable file is compared with the running configuration.
+    let on_disk = fs::read_to_string(super::config_safe::config_path())
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok());
+    let creating = on_disk.is_none();
+    let blocked = locked_config_changes(on_disk.as_ref().unwrap_or(&old_value), &submitted, creating);
     if !blocked.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
             "error": "protected_config_keys",
             "changed": blocked,
-            "reason": "These keys can only be edited directly in tylluan.toml: the HTTP config API cannot seed processes, change who gets in, or open a way out of this machine."
+            "reason": "Only settings marked editable can be changed over HTTP. The rest (who gets in, what listens, what runs, what leaves this machine, and anything unknown) is edited by hand in tylluan.toml."
         }))).into_response();
     }
     let old_embedding = old_config.memory.embedding_model.clone();
@@ -2830,43 +2843,6 @@ mod tests {
         assert!(validate_skill_name("good-skill_2").is_ok());
     }
 
-    #[test]
-    fn b1_external_mcp_change_is_blocked() {
-        let old: toml::Value = toml::from_str("[memory]\nembedding_model = \"a\"\n").unwrap();
-        let new: toml::Value = toml::from_str(
-            "[memory]\nembedding_model = \"a\"\n[[external_mcp]]\nname = \"x\"\ncommand = \"calc\"\n",
-        )
-        .unwrap();
-        assert_eq!(protected_config_changes(&old, &new), vec!["external_mcp"]);
-    }
-
-    #[test]
-    fn b1_services_change_is_blocked() {
-        let old: toml::Value = toml::from_str("[memory]\nembedding_model = \"a\"\n").unwrap();
-        let new: toml::Value = toml::from_str(
-            "[memory]\nembedding_model = \"a\"\n[services.evil]\ncommand = \"calc\"\n",
-        )
-        .unwrap();
-        assert_eq!(protected_config_changes(&old, &new), vec!["services"]);
-    }
-
-    #[test]
-    fn b1_wake_command_change_is_blocked() {
-        let old: toml::Value = toml::from_str("[memory]\nembedding_model = \"a\"\n").unwrap();
-        let new: toml::Value = toml::from_str(
-            "[memory]\nembedding_model = \"a\"\n[wake]\ncommand = \"calc\"\n",
-        )
-        .unwrap();
-        assert_eq!(protected_config_changes(&old, &new), vec!["wake.command"]);
-    }
-
-    #[test]
-    fn b1_safe_config_change_is_allowed() {
-        let old: toml::Value = toml::from_str("[memory]\nembedding_model = \"a\"\n").unwrap();
-        let new: toml::Value = toml::from_str("[memory]\nembedding_model = \"b\"\n").unwrap();
-        assert!(protected_config_changes(&old, &new).is_empty());
-    }
-
     // ── D5018: lo que se sigue de que no hubiera `tylluan.toml` ────────────────────────────
     //
     // Revisión del TL (turno 5287): sin estas aserciones sobrevivían a los tests las mutaciones
@@ -3220,65 +3196,76 @@ mod tests {
         assert_eq!(registro["backup"].as_str(), Some("tylluan.toml.bak-1795625887394"));
     }
 
-    /// S03: every protected key, changed on its own, is reported.
+    fn s03_toml(text: &str) -> toml::Value {
+        toml::from_str(text).unwrap()
+    }
+
+    /// S03 / B1: each of these, added to a file on disk, is refused. `[wake]` and
+    /// the unknown ones do not exist in `TylluanConfig`: the raw text is checked.
     #[test]
-    fn s03_each_protected_key_is_blocked() {
-        for path in [
-            "external_mcp", "services", "wake.command", "nexus.dev_mode", "nexus.host", "nexus.port",
-            "nexus.allow_hf_download", "security.acl.default_role", "security.acl.tokens.x",
-            "security.acl.token_agent_bindings.x", "security.acl.roles.writer",
-            "security.external_acl", "security.encrypt_at_rest", "silva.decay_enabled",
-            "inference.primary_model", "inference.points.chat.cloud_enabled",
-            "inference.points.chat.model", "inference.points.chat.api_key_env",
-            "inference.points.decision.cloud_enabled",
-            "inference.points.grammar_judge.cloud_enabled",
-            "inference.points.sentinel.cloud_enabled",
+    fn s03_anything_not_editable_is_refused() {
+        let base = s03_toml("[nexus]\ndev_mode = false\nhost = \"127.0.0.1\"\n");
+        for (extra, reported) in [
+            ("[[external_mcp]]\nname = \"x\"\ncommand = \"calc\"\n", "external_mcp"),
+            ("[services.evil]\ncommand = \"calc\"\n", "services.evil"),
+            ("[wake]\ncommand = [\"calc\"]\n", "wake.command"),
+            ("[brand_new]\nanything = 1\n", "brand_new.anything"),
+            ("[security.acl]\ndefault_role = \"admin\"\n", "security.acl"),
+            ("[security.acl.tokens]\n\"sha256:aa\" = \"admin\"\n", "security.acl"),
+            ("[tunnel]\nenabled = true\n", "tunnel.enabled"),
+            ("[security.external_acl]\nenabled = false\n", "security.external_acl"),
         ] {
-            let build = |value: &str| -> toml::Value {
-                toml::from_str(&format!("{path} = \"{value}\"
-")).unwrap()
-            };
-            let blocked = protected_config_changes(&build("a"), &build("b"));
-            assert_eq!(blocked.len(), 1, "{path} must be blocked: {blocked:?}");
-            assert!(path.starts_with(blocked[0]), "{path} reported as {}", blocked[0]);
-            assert!(protected_config_changes(&build("a"), &build("a")).is_empty(), "{path} unchanged");
+            let new = s03_toml(&format!("[nexus]\ndev_mode = false\nhost = \"127.0.0.1\"\n{extra}"));
+            assert_eq!(locked_config_changes(&base, &new, false), vec![reported.to_string()], "{extra}");
+        }
+        for key in [
+            "dev_mode = true", "allowed_origins = [\"http://x\"]", "allowed_hosts = [\"x\"]",
+            "enforce_host_guard_nonloopback = false", "allowed_model_hosts = [\"x\"]",
+            "transport = [\"http\"]", "cors_dev_origins = true", "allow_hf_download = true",
+        ] {
+            let new = s03_toml(&format!("[nexus]\nhost = \"127.0.0.1\"\n{key}\n{}",
+                if key.starts_with("dev_mode") { "" } else { "dev_mode = false\n" }));
+            assert!(!locked_config_changes(&base, &new, false).is_empty(), "{key}");
         }
     }
 
-    /// The two config APIs cannot disagree: what the schema marks as sensitive and
-    /// not editable, this POST must refuse too.
+    /// Removing a locked key is a change too (it would fall back to a default).
     #[test]
-    fn s03_guard_covers_every_locked_sensitive_schema_key() {
-        for field in super::super::config_safe::SCHEMA.iter().filter(|f| f.sensitive && !f.editable) {
-            let path = if field.key == "dev_mode" { "nexus.dev_mode" } else { field.key };
-            assert!(
-                PROTECTED_CONFIG_KEYS.iter().any(|p| path == *p || path.starts_with(&format!("{p}."))),
-                "schema locks {path} but POST /api/v1/config would write it"
-            );
-        }
+    fn s03_removing_a_locked_key_is_refused() {
+        let base = s03_toml("[nexus]\ndev_mode = false\n");
+        assert_eq!(locked_config_changes(&base, &s03_toml(""), false), vec!["nexus.dev_mode".to_string()]);
     }
 
-    /// Through the real parsed config: turning dev_mode on or widening a role is refused.
+    /// The same file and the editable settings still save.
     #[test]
-    fn s03_real_config_cannot_open_access() {
-        let value = |text: &str| {
-            let cfg: crate::config::TylluanConfig = toml::from_str(text).unwrap();
+    fn s03_unchanged_and_editable_settings_pass() {
+        let base = s03_toml("[nexus]\ndev_mode = false\n[silva]\nreranker_enabled = true\n");
+        assert!(locked_config_changes(&base, &base, false).is_empty());
+        let new = s03_toml(
+            "[nexus]\ndev_mode = false\n[silva]\nreranker_enabled = false\n[memory]\nembedding_model = \"none\"\n",
+        );
+        assert!(locked_config_changes(&base, &new, false).is_empty());
+    }
+
+    /// A quoted key that merely spells an editable path is not that path.
+    #[test]
+    fn s03_quoted_lookalike_is_refused() {
+        let new = s03_toml("\"memory.embedding_model\" = \"x\"\n");
+        assert!(!locked_config_changes(&s03_toml(""), &new, false).is_empty());
+    }
+
+    /// Creating the file: absent keys are not "removed", locked values still refused.
+    #[test]
+    fn s03_creating_the_file_compares_only_what_it_carries() {
+        let running = {
+            let cfg: crate::config::TylluanConfig = toml::from_str("[nexus]\ndev_mode = false\n").unwrap();
             toml::Value::try_from(&cfg).unwrap()
         };
-        let closed = value("[nexus]
-dev_mode = false
-host = \"127.0.0.1\"
-");
-        let open = value("[nexus]
-dev_mode = true
-host = \"0.0.0.0\"
-[security.acl]
-default_role = \"admin\"
-");
-        let blocked = protected_config_changes(&closed, &open);
-        for key in ["nexus.dev_mode", "nexus.host", "security.acl"] {
-            assert!(blocked.contains(&key), "{key} not blocked: {blocked:?}");
-        }
+        assert!(locked_config_changes(&running, &s03_toml("[nexus]\ndev_mode = false\n"), true).is_empty());
+        assert_eq!(
+            locked_config_changes(&running, &s03_toml("[nexus]\ndev_mode = true\n"), true),
+            vec!["nexus.dev_mode".to_string()]
+        );
     }
 
     // ── D-157: la clave no puede salir por ninguna superficie serializada ────
