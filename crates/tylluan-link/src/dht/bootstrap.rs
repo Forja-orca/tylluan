@@ -133,14 +133,17 @@ impl BootstrapConfig {
     /// Written against mainline 2.x's low-level synchronous API (`Dht::client`,
     /// `announce_peer`, `get_peers`) — the 0.x `ClientBuilder` with
     /// `on_announce`/`on_query` callbacks this code originally used no longer
-    /// exists. mainline 2.x iteration is blocking, so the whole exchange runs
+    /// exists. The blocking mainline API is used, so the whole exchange runs
     /// in `spawn_blocking`: peers are drained within a 5 s window (the query's
-    /// channel disconnects when the DHT actor completes it, and `shutdown()`
-    /// forces that disconnect if the window closes first), and the whole call
+    /// channel disconnects when the DHT actor completes it; dropping the `Dht`
+    /// handle stops the actor if the window closes first), and the whole call
     /// is hard-capped at 10 s in case the actor stalls on an unreachable
     /// network — then bootstrap degrades to the manual seed layer instead of
     /// hanging.
     #[cfg(feature = "mainline-dht")]
+    // mainline 8 deprecates the blocking calls in favour of `Dht::as_async()`; this
+    // function already runs them inside `spawn_blocking`, so it keeps them for now.
+    #[allow(deprecated)]
     async fn bootstrap_mainline(local_node_id: &str, listen_port: u16) -> anyhow::Result<Vec<DiscoveredPeer>> {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
@@ -151,7 +154,7 @@ impl BootstrapConfig {
             tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<std::net::SocketAddr>> {
                 // Client mode starts bootstrapped from the crate's default
                 // mainline nodes on its own.
-                let mut dht = mainline::Dht::client()
+                let dht = mainline::Dht::client()
                     .map_err(|e| anyhow::anyhow!("mainline DHT client: {e}"))?;
 
                 let hash = sha256_of(&node_id);
@@ -168,35 +171,31 @@ impl BootstrapConfig {
                 // dropped either when the query completes or when our window
                 // ends and `rx` goes out of scope below.
                 let mut peers: Vec<std::net::SocketAddr> = Vec::new();
-                match dht.get_peers(info_hash) {
-                    Ok(pending) => {
-                        let (tx, rx) = mpsc::channel();
-                        std::thread::spawn(move || {
-                            for batch in pending {
-                                if tx.send(batch).is_err() {
-                                    break;
-                                }
-                            }
-                        });
-                        let deadline = Instant::now() + Duration::from_secs(5);
-                        loop {
-                            let remaining = deadline.saturating_duration_since(Instant::now());
-                            if remaining.is_zero() {
-                                break;
-                            }
-                            match rx.recv_timeout(remaining) {
-                                Ok(batch) => peers.extend(batch),
-                                Err(mpsc::RecvTimeoutError::Timeout) => break,
-                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            }
+                let pending = dht.get_peers(info_hash);
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    for batch in pending {
+                        if tx.send(batch).is_err() {
+                            break;
                         }
                     }
-                    Err(e) => tracing::warn!("DHT: mainline get_peers failed: {e}"),
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match rx.recv_timeout(remaining) {
+                        Ok(batch) => peers.extend(batch.into_iter().map(std::net::SocketAddr::from)),
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
 
-                // Stops the DHT actor; also disconnects the query channel so
-                // the drain thread above always terminates.
-                let _ = dht.shutdown();
+                // Dropping the last handle stops the DHT actor, which also
+                // disconnects the query channel so the drain thread terminates.
+                drop(dht);
                 Ok(peers)
             }),
         )

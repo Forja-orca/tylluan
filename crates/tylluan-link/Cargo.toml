@@ -26,7 +26,7 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 snow = "0.10"
 
 # Optional: Mainline DHT for WAN bootstrap (used in dht::bootstrap)
-mainline = { version = "2", optional = true }
+mainline = { version = "8", optional = true }
 
 [dev-dependencies]
 
