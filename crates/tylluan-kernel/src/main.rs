@@ -4,7 +4,7 @@
 
 mod setup;
 
-use tylluan_kernel::config::{TylluanConfig, load_guild_config, models_dir_absolute};
+use tylluan_kernel::config::{TylluanConfig, load_guild_config};
 use tylluan_kernel::transport::server::TylluanServer;
 use tylluan_kernel::transport;
 use tylluan_kernel::transport::http::instance::{parse_pid_file, pid_file_body};
@@ -12,7 +12,7 @@ use tylluan_kernel::registry::{guild_process::GuildRegistry, guild_list::LAZY_GU
 use tylluan_kernel::memory::{hybrid::HybridMemory, silva::SilvaDB, mailbox::Mailbox, coloquio::ColoquioDb, consensus::ConsensusEngine, agent_profile::AgentProfileStore, agent_memory::AgentMemoryManager};
 use tylluan_kernel::memory::agent_nodes::AgentNodeRouter;
 use tylluan_kernel::memory::silva::nodes::build_contextual_text;
-use tylluan_kernel::router::{matcher::GuildMatcher, catalog::builtin_catalog, embeddings::{EmbeddingEngine, RerankEngine, SparseEngine, EngineLoadOutcome, await_engine_load, apply_onnx_thread_cap}};
+use tylluan_kernel::router::{matcher::GuildMatcher, catalog::builtin_catalog, embeddings::{EmbeddingEngine, RerankEngine, SparseEngine, EngineLoadOutcome, await_engine_load, apply_onnx_thread_cap, dense_model_cached}};
 use tylluan_kernel::doctor::Doctor;
 use tylluan_kernel::guard::GuardedTask;
 use tylluan_kernel::curriculum::CurriculumLearner;
@@ -812,12 +812,14 @@ async fn main() -> anyhow::Result<()> {
     let dense_model_path = EmbeddingEngine::model_path_from_config(&dense_model_name);
     let dense_cached = dense_model_path
         .as_ref()
-        .is_some_and(|_| fastembed_model_cached(&dense_model_name));
+        .is_some_and(|_| dense_model_cached(&dense_model_name));
     let needs_bg_download = dense_model_path.is_some() && !dense_cached && config.nexus.allow_hf_download;
     if dense_model_path.is_none() {
         info!("🧠 Embedding model disabled — using BM25-only retrieval");
-    } else if !dense_cached {
+    } else if !dense_cached && needs_bg_download {
         info!("📥 Model '{}' not cached — fast start with BM25, background download pending", dense_model_name);
+    } else if !dense_cached {
+        warn!("📥 Model '{}' is not complete on disk and allow_hf_download=false — BM25-only retrieval", dense_model_name);
     } else {
         info!("🧠 Pre-loading embedding model: {}", dense_model_name);
     }
@@ -2567,95 +2569,6 @@ async fn run_night_consolidation_loop(
     ).await;
 }
 
-/// Check if a fastembed model is already cached locally (avoids blocking startup on download).
-fn fastembed_model_cached(model_name: &str) -> bool {
-    if model_name.is_empty() || model_name == "none" {
-        return true;
-    }
-    // D-166b (T3853): a cache hit requires REAL content (a snapshot with an
-    // .onnx file), not just the `models--*` directory existing half-empty.
-    fn has_onnx_content(dir: &std::path::Path) -> bool {
-        if !dir.is_dir() {
-            return dir.is_file() && dir.extension().map(|e| e == "onnx").unwrap_or(false);
-        }
-        // Walk one level of snapshots/ then check for any .onnx recursively
-        // (bounded depth to avoid scanning huge trees).
-        fn walk(dir: &std::path::Path, depth: usize) -> bool {
-            if depth == 0 {
-                return false;
-            }
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return false;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() && path.extension().map(|e| e == "onnx").unwrap_or(false) {
-                    return true;
-                }
-                if path.is_dir() && walk(&path, depth - 1) {
-                    return true;
-                }
-            }
-            false
-        }
-        walk(dir, 6)
-    }
-
-    let repo_id = match model_name {
-        m if m.contains("bge-m3") => "BAAI/bge-m3",
-        m if m.contains("bge-small") => "BAAI/bge-small-en-v1.5",
-        m if m.contains("minilm") => "Xenova/all-MiniLM-L6-v2",
-        _ => "BAAI/bge-m3",
-    };
-    // HF hub cache dir: $HF_HOME/hub/models--REPO--NAME/  or ~/.cache/huggingface/hub/
-    let cache_dir = std::env::var("HF_HOME")
-        .map(|h| std::path::PathBuf::from(h).join("hub"))
-        .unwrap_or_else(|_| {
-            let home = std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .unwrap_or_else(|_| ".".into());
-            std::path::PathBuf::from(home).join(".cache").join("huggingface").join("hub")
-        });
-    let model_dir_name = format!("models--{}", repo_id.replace('/', "--"));
-    let model_dir = cache_dir.join(&model_dir_name);
-    let cached = has_onnx_content(&model_dir);
-    if !cached {
-        // Also check the local models/ directory
-        let local_path = std::path::PathBuf::from("models").join(model_name);
-        if has_onnx_content(&local_path) {
-            return true;
-        }
-        // D-166b: check the acoplado cache (<models>/fastembed/) that D-166
-        // added so the kernel finds ONNX even with HF_HOME pointing at an
-        // empty folder.
-        let acoplado = models_dir_absolute()
-            .join("fastembed")
-            .join(&model_dir_name);
-        return has_onnx_content(&acoplado);
-    }
-    cached
-}
-
-
-#[cfg(test)]
-/// D5028 (`TEST-ENV-LOCK-SISTEMICO`): UNA cerradura para los tests de este binario que
-/// mutan entorno. `d166b_fastembed_model_cached_sees_acoplado_models_dir` y
-/// `t3853_empty_models_dir_does_not_count_as_cached` guardaban el valor previo de
-/// `TYLLUAN_MODELS_DIR` y `HF_HOME`, lo sobrescribian y lo restauraban sin
-/// excluyente alguno, dentro del mismo `mod anti_orphan_tests` y del mismo
-/// binario de test (que corre en paralelo): cada uno podia ver el `models/` del
-/// otro. La cerradura privada de `onnx_probe_tests` (`ENV_LOCK`, main.rs:2856)
-/// es de ese modulo y no alcanza desde aqui, y la del lib
-/// (`crate::test_env::serial`) es de otro crate y de otro proceso de test.
-mod env_lock {
-    use std::sync::{Mutex, MutexGuard, OnceLock};
-
-    pub(crate) fn serial() -> MutexGuard<'static, ()> {
-        static L: OnceLock<Mutex<()>> = OnceLock::new();
-        L.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|p| p.into_inner())
-    }
-}
-
 #[cfg(test)]
 mod anti_orphan_tests {
     use super::*;
@@ -2792,82 +2705,6 @@ mod anti_orphan_tests {
             None,
         );
         assert_eq!(parse_listen_port_from_listing(netstat_out, 99999), None);
-    }
-
-    #[test]
-    fn d166b_fastembed_model_cached_sees_acoplado_models_dir() {
-        // D5028: la seccion que muta TYLLUAN_MODELS_DIR/HF_HOME va bajo la cerradura
-        // del binario; sin ella este test y `t3853_...` se pisan el valor del entorno.
-        let _guard_env = crate::env_lock::serial();
-        use std::env;
-        let tmp = tempfile::tempdir().unwrap();
-        let models_dir = tmp.path().join("models");
-        let fastembed_dir = models_dir.join("fastembed");
-        let model_dir = fastembed_dir.join("models--BAAI--bge-m3");
-        std::fs::create_dir_all(&model_dir).unwrap();
-        // T3853: need real content (an .onnx file) for the cache hit
-        let snapshot_dir = model_dir.join("snapshots").join("abc123");
-        let onnx_dir = snapshot_dir.join("onnx");
-        std::fs::create_dir_all(&onnx_dir).unwrap();
-        std::fs::write(onnx_dir.join("model.onnx"), b"fake-onnx").unwrap();
-
-        let prev_models = env::var("TYLLUAN_MODELS_DIR").ok();
-        let prev_hf = env::var("HF_HOME").ok();
-        unsafe { env::set_var("TYLLUAN_MODELS_DIR", models_dir.to_str().unwrap()); }
-        unsafe { env::set_var("HF_HOME", tmp.path().join("nonexistent-hf-home").to_str().unwrap()); }
-
-        let result = fastembed_model_cached("bge-m3");
-
-        match prev_models {
-            Some(v) => unsafe { env::set_var("TYLLUAN_MODELS_DIR", v); },
-            None => unsafe { env::remove_var("TYLLUAN_MODELS_DIR"); },
-        }
-        match prev_hf {
-            Some(v) => unsafe { env::set_var("HF_HOME", v); },
-            None => unsafe { env::remove_var("HF_HOME"); },
-        }
-
-        assert!(
-            result,
-            "fastembed_model_cached('bge-m3') should find the model in <models>/fastembed/ but returned false"
-        );
-    }
-
-    #[test]
-    fn t3853_empty_models_dir_does_not_count_as_cached() {
-        // T3853: an empty `models--*` directory (no snapshot/onnx) must NOT
-        // report as cached. Mutation: revert has_onnx_content to .exists()
-        // -> this test fails.
-        // D5028: misma cerradura que `d166b_...` (comparten TYLLUAN_MODELS_DIR y HF_HOME).
-        let _guard_env = crate::env_lock::serial();
-        use std::env;
-        let tmp = tempfile::tempdir().unwrap();
-        let models_dir = tmp.path().join("models");
-        let fastembed_dir = models_dir.join("fastembed");
-        let model_dir = fastembed_dir.join("models--BAAI--bge-m3");
-        // Create the directory but NO content
-        std::fs::create_dir_all(&model_dir).unwrap();
-
-        let prev_models = env::var("TYLLUAN_MODELS_DIR").ok();
-        let prev_hf = env::var("HF_HOME").ok();
-        unsafe { env::set_var("TYLLUAN_MODELS_DIR", models_dir.to_str().unwrap()); }
-        unsafe { env::set_var("HF_HOME", tmp.path().join("nonexistent-hf-home").to_str().unwrap()); }
-
-        let result = fastembed_model_cached("bge-m3");
-
-        match prev_models {
-            Some(v) => unsafe { env::set_var("TYLLUAN_MODELS_DIR", v); },
-            None => unsafe { env::remove_var("TYLLUAN_MODELS_DIR"); },
-        }
-        match prev_hf {
-            Some(v) => unsafe { env::set_var("HF_HOME", v); },
-            None => unsafe { env::remove_var("HF_HOME"); },
-        }
-
-        assert!(
-            !result,
-            "fastembed_model_cached('bge-m3') returned true for an empty models--* dir (should be false)"
-        );
     }
 }
 #[cfg(test)]

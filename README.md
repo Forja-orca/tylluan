@@ -145,7 +145,7 @@ One kernel binary, three configurations that trade retrieval quality for footpri
 | Profile | Embeddings | Extra model download | Measured |
 |---------|-----------|----------|----------|
 | `portable` (default install profile) | none, BM25 keyword search only | 0 MB | Windows start time and memory, below |
-| `clinic` | BGE-Small, 384 dimensions | about 67 MB (vendor figure; not measured in this repo) | not measured |
+| `clinic` | BGE-Small, 384 dimensions | about 134 MB (file size of the `model.onnx` that is loaded, measured 2026-11-29) | not measured |
 | `server` | mxbai-embed-large, 1024 dimensions | 1.34 GB (`onnx/model.onnx` = 1,336,854,282 B in `mixedbread-ai/mxbai-embed-large-v1`) | not measured |
 
 `portable` was measured on 2026-10-26 with the published v0.17.1 Windows x86_64 release (a 15.4 MB download), four cold starts with an empty database: healthy after 12.8 to 16.8 s, 38.7 to 40 MB resident, and no outbound network connection or non-local UDP socket in the 10 seconds after it became healthy. That machine was not idle (a production kernel and development tools were running), so read the start time as an upper bound. The script is [scripts/measure_portable_start.ps1](scripts/measure_portable_start.ps1); the machine and the raw runs are in [portable_start_2026-10-26.json](docs/reference/measurements/portable_start_2026-10-26.json). Linux (including WSL) has **not** been measured with this script: the numbers above are Windows x86_64 only.
@@ -192,7 +192,7 @@ Two or more Tylluan instances can sync memories with peers you approve one by on
 
 ## Status
 
-2025 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
+2029 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
 
 - **Latest release:** v0.17.4 (2026-11-23). Work since then lives on `main`; see [CHANGELOG.md](CHANGELOG.md).
 - **What is planned and what is not:** [ROADMAP.md](ROADMAP.md). Current state of every claim: [STATUS.md](STATUS.md).

@@ -73,7 +73,7 @@ Select a profile tailored to your hardware and deployment target:
 | Profile | Semantic Embeddings | Memory Footprint | Recommended Use Case |
 |---|---|---|---|
 | **`portable`** | None (BM25 lexical search only) | ~34 MB resident idle | Zero-dependency, lightweight containers |
-| **`clinic`** | BGE-Small (384-dim, 67 MB) | Low RAM footprint | Edge devices, offline clinic workstations (~200k docs on 8 GB RAM) |
+| **`clinic`** | BGE-Small (384-dim, 134 MB) | Low RAM footprint | Edge devices, offline clinic workstations (~200k docs on 8 GB RAM) |
 | **`server`** | `mxbai-embed-large` (1024-dim) | Standard production | Full hybrid semantic search (BM25 + vector RRF + Silva graph) |
 
 Initialize a specific profile using `tylluan-cli`:

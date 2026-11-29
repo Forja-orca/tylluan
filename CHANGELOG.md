@@ -6,6 +6,12 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+**Fixed**
+- El modelo de búsqueda por defecto (`mxbai-embed-large`) solo se cargaba si además existían los pesos de BGE-M3, y el
+  perfil `clinic` (`bge-small`) no se cargaba nunca sin una segunda copia: el arranque miraba un repositorio distinto
+  del que lee el cargador. Ahora ambos usan el mismo. Sin el modelo y sin permiso de descarga, el registro lo dice.
+- El tamaño del modelo de `clinic` es de unos 134 MB, no 67 MB.
+
 **Changed**
 - `tylluan-cli start` pasa al kernel el `tylluan.toml` que `install` escribe **junto al binario**
   cuando el directorio de trabajo del operador no tiene config: antes el kernel arrancaba en

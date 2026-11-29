@@ -9,7 +9,7 @@
 //! | `mxbai-embed-large` (built-in default)    | mxbai-embed-large-v1             | 1024 |
 //! | `mxbai-q` / `mxbai-quantized`             | mxbai-embed-large-v1, quantized  | 1024 |
 //! | `bge-m3`                                  | BAAI/bge-m3                      | 1024 |
-//! | `bge-small` (profile `clinic`)            | BAAI/bge-small-en-v1.5           | 384  |
+//! | `bge-small` (profile `clinic`)            | Xenova/bge-small-en-v1.5         | 384  |
 //! | `minilm`                                  | all-MiniLM-L6-v2                 | 384  |
 //! | `nomic-embed-text`                        | nomic-embed-text-v1.5            | 768  |
 //! | `snowflake-arctic-embed-l` (`arctic`)     | Snowflake Arctic Embed L         | 1024 |
@@ -362,21 +362,37 @@ fn fastembed_cache_dirs() -> Vec<std::path::PathBuf> {
     out
 }
 
-/// HF repo id for every model type `resolve_model_type` can produce — must
-/// match the `models--<org>--<name>` layout fastembed actually downloads.
-fn hf_repo_for(model_type: &str) -> Option<&'static str> {
-    match model_type {
-        "bge-m3" => Some("BAAI/bge-m3"),
-        "bge-small" => Some("BAAI/bge-small-en-v1.5"),
-        "mxbai-embed-large" | "mxbai-embed-large-q" => Some("mixedbread-ai/mxbai-embed-large-v1"),
-        "nomic" => Some("nomic-ai/nomic-embed-text-v1.5"),
-        "minilm" => Some("sentence-transformers/all-MiniLM-L6-v2"),
-        "snowflake-arctic-embed-l" => Some("snowflake/snowflake-arctic-embed-l"),
-        // fastembed 5.8 downloads the ONNX export from Qdrant for e5-large
-        // (ModelInfo.model_code), NOT the intfloat original.
-        "multilingual-e5-large" => Some("Qdrant/multilingual-e5-large-onnx"),
-        _ => None,
-    }
+/// HF repo of each model type `resolve_model_type` can produce, taken from the
+/// same fastembed `ModelInfo` the loader uses, so the two cannot drift.
+/// Unknown types never guess a repo.
+fn hf_repo_for(model_type: &str) -> Option<String> {
+    let name = match model_type {
+        // "mxbai-embed-large-q" does not contain the "mxbai-q" spelling.
+        "mxbai-embed-large-q" => "mxbai-q",
+        "bge-m3" | "bge-small" | "mxbai-embed-large" | "nomic" | "minilm"
+        | "snowflake-arctic-embed-l" | "multilingual-e5-large" => model_type,
+        _ => return None,
+    };
+    let model = resolve_model(name).ok()?;
+    TextEmbedding::get_model_info(&model).ok().map(|info| info.model_code.clone())
+}
+
+/// Is every file the dense loader reads for this model already on disk? Same
+/// repository, file list and cache folder as `load_with_device`. A name that is
+/// not recognised is never "cached".
+pub fn dense_model_cached(embedding_model: &str) -> bool {
+    dense_model_cached_in(&fastembed_hf_cache_dir(), embedding_model)
+}
+
+fn dense_model_cached_in(cache: &std::path::Path, embedding_model: &str) -> bool {
+    let Ok(model) = resolve_model(embedding_model) else {
+        return false;
+    };
+    let Ok(info) = TextEmbedding::get_model_info(&model) else {
+        return false;
+    };
+    let required = fastembed_required_files(&info.model_file, &info.additional_files);
+    local_complete_snapshot(cache, &info.model_code, &required).is_some()
 }
 
 /// Latest (lexicographically max — deterministic across boots) HF revision
@@ -1915,6 +1931,78 @@ impl RerankEngine {
 
 #[cfg(test)]
 mod tests {
+
+    /// Writes a complete snapshot of `repo` the way hf-hub lays it out.
+    fn k01_put_model(cache: &std::path::Path, repo: &str, files: &[String]) {
+        let hub = cache.join(format!("models--{}", repo.replace('/', "--")));
+        let snapshot = hub.join("snapshots").join("abc123");
+        for file in files {
+            let path = snapshot.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        std::fs::create_dir_all(hub.join("refs")).unwrap();
+        std::fs::write(hub.join("refs").join("main"), "abc123").unwrap();
+    }
+
+    // Repositories written out by hand on purpose: this is the independent
+    // statement of what each configured name must find on disk.
+    const K01_MODELS: [(&str, &str); 6] = [
+        ("mxbai-embed-large", "mixedbread-ai/mxbai-embed-large-v1"),
+        ("bge-small", "Xenova/bge-small-en-v1.5"),
+        ("bge-m3", "BAAI/bge-m3"),
+        ("nomic-embed-text", "nomic-ai/nomic-embed-text-v1.5"),
+        ("snowflake-arctic-embed-l", "snowflake/snowflake-arctic-embed-l"),
+        ("multilingual-e5-large", "Qdrant/multilingual-e5-large-onnx"),
+    ];
+
+    #[test]
+    fn k01_each_model_is_cached_with_only_its_own_repository() {
+        for (name, repo) in K01_MODELS {
+            let cache = tempfile::tempdir().unwrap();
+            assert!(!super::dense_model_cached_in(cache.path(), name), "{name}: empty cache");
+            let model = super::resolve_model(name).unwrap();
+            let info = fastembed::TextEmbedding::get_model_info(&model).unwrap();
+            assert_eq!(info.model_code, repo, "{name}");
+            let files = super::fastembed_required_files(&info.model_file, &info.additional_files);
+            k01_put_model(cache.path(), repo, &files);
+            assert!(super::dense_model_cached_in(cache.path(), name), "{name}: only {repo}");
+        }
+    }
+
+    #[test]
+    fn k01_another_models_files_do_not_count() {
+        let cache = tempfile::tempdir().unwrap();
+        let model = super::resolve_model("bge-m3").unwrap();
+        let info = fastembed::TextEmbedding::get_model_info(&model).unwrap();
+        let files = super::fastembed_required_files(&info.model_file, &info.additional_files);
+        k01_put_model(cache.path(), &info.model_code, &files);
+        for name in ["mxbai-embed-large", "bge-small", "minilm", "not-a-model"] {
+            assert!(!super::dense_model_cached_in(cache.path(), name), "{name} must not use BGE-M3");
+        }
+    }
+
+    #[test]
+    fn k01_half_downloaded_model_is_not_cached() {
+        let cache = tempfile::tempdir().unwrap();
+        let model = super::resolve_model("bge-m3").unwrap();
+        let info = fastembed::TextEmbedding::get_model_info(&model).unwrap();
+        std::fs::create_dir_all(cache.path().join("models--BAAI--bge-m3")).unwrap();
+        assert!(!super::dense_model_cached_in(cache.path(), "bge-m3"), "empty directory");
+        k01_put_model(cache.path(), &info.model_code, std::slice::from_ref(&info.model_file));
+        assert!(!super::dense_model_cached_in(cache.path(), "bge-m3"), "graph without tokenizer");
+    }
+
+    #[test]
+    fn k02_fingerprint_repo_matches_the_loader() {
+        for name in ["mxbai-embed-large", "mxbai-q", "bge-small", "bge-m3", "minilm",
+                     "nomic-embed-text", "snowflake-arctic-embed-l", "multilingual-e5-large"] {
+            let model = super::resolve_model(name).unwrap();
+            let info = fastembed::TextEmbedding::get_model_info(&model).unwrap();
+            let repo = super::hf_repo_for(&super::resolve_model_type(name));
+            assert_eq!(repo.as_deref(), Some(info.model_code.as_str()), "{name}");
+        }
+    }
     use super::*;
 
     #[test]

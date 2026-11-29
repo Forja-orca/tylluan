@@ -19,7 +19,7 @@ use stop::StopAction;
 enum InstallProfile {
     /// BM25-only, no model downloads. Zero dependencies, runs on a potato.
     Portable,
-    /// BGE-Small embedding (67MB, 384-dim). Good for ~200K docs on 8GB RAM.
+    /// BGE-Small embedding (134MB, 384-dim). Good for ~200K docs on 8GB RAM.
     Clinic,
     /// mxbai-embed-large embedding (1024-dim native). Full semantic search, production grade.
     Server,
@@ -942,7 +942,7 @@ async fn main() -> Result<()> {
 
             if profile != InstallProfile::Portable {
                 let model_name = match profile {
-                    InstallProfile::Clinic => "BGE-Small (67MB)",
+                    InstallProfile::Clinic => "BGE-Small (134MB)",
                     _ => "mxbai-embed-large (1024d)",
                 };
                 println!("📥 Downloading {model_name} embedding model...");
@@ -1361,7 +1361,7 @@ def test_{snake}_tool_registered():
 /// platform, this defaults to "no GPU assumed" rather than guessing yes.
 ///
 /// Mapping (deliberately not "≤8GB->clinic" as an early draft of the roadmap
-/// item phrased it -- that would recommend a 67MB model download for a
+/// item phrased it -- that would recommend a 134MB model download for a
 /// machine that can't spare the RAM; Portable/BM25-only is the correct
 /// bottom tier, matching its own doc comment "runs on a potato"):
 ///   RAM < 8GB            -> Portable (BM25-only, zero downloads)
@@ -1493,7 +1493,7 @@ db_path = "./data/tylluan.db"
 # | profile  | model             | dim  | use case                  |
 # |----------|-------------------|------|---------------------------|
 # | portable | none              | 0    | BM25-only, offline-first  |
-# | clinic   | bge-small         | 384  | light semantic (~67MB)    |
+# | clinic   | bge-small         | 384  | light semantic (~134MB)   |
 # | server   | mxbai-embed-large | 1024 | full semantic (1024d)     |
 embedding_model = "{embedding_model}"
 vector_dimensions = {vector_dimensions}

@@ -145,7 +145,7 @@ Un binario de kernel, tres configuraciones que cambian calidad de recuperación 
 | Perfil | Embeddings | Descarga extra de modelo | Medido |
 |--------|-----------|----------|--------|
 | `portable` (perfil de instalación por defecto) | ninguno, solo búsqueda por palabras clave BM25 | 0 MB | tiempo de arranque en Windows y memoria, abajo |
-| `clinic` | BGE-Small, 384 dimensiones | unos 67 MB (cifra de proveedor; sin medir en este repo) | sin medir |
+| `clinic` | BGE-Small, 384 dimensiones | unos 134 MB (tamaño del `model.onnx` que se carga, medido el 2026-11-29) | sin medir |
 | `server` | mxbai-embed-large, 1024 dimensiones | 1,34 GB (`onnx/model.onnx` = 1.336.854.282 B en `mixedbread-ai/mxbai-embed-large-v1`) | sin medir |
 
 `portable` se midió el 2026-10-26 con la release publicada v0.17.1 de Windows x86_64 (una descarga de 15,4 MB), en cuatro arranques en frío con la base de datos vacía: operativo a los 12,8 a 16,8 s, de 38,7 a 40 MB residentes, y ninguna conexión de red saliente ni socket UDP no local en los 10 segundos posteriores a estar operativo. Esa máquina no estaba en reposo (había un kernel de producción y herramientas de desarrollo en marcha), así que lee el tiempo de arranque como un máximo. El script es [scripts/measure_portable_start.ps1](scripts/measure_portable_start.ps1); la máquina y las ejecuciones en bruto están en [portable_start_2026-10-26.json](docs/reference/measurements/portable_start_2026-10-26.json). Linux (incluido WSL) **no** se ha medido con este script: los datos de arriba son solo de Windows x86_64.
@@ -193,7 +193,7 @@ Dos o más instancias de Tylluan pueden sincronizar memorias con pares que aprue
 ## Estado
 
 - **Última release:** v0.17.4 (2026-11-23). El trabajo posterior vive en `main`; consulta [CHANGELOG.md](CHANGELOG.md).
-- **Tests:** 2025 tests entre el kernel de Rust (lib), `tylluan-link` y `tylluan-fsrs`, que CI ejecuta en cada push junto con clippy, `cargo-deny`, el lint de Python y la suite de auditoría de seguridad.
+- **Tests:** 2029 tests entre el kernel de Rust (lib), `tylluan-link` y `tylluan-fsrs`, que CI ejecuta en cada push junto con clippy, `cargo-deny`, el lint de Python y la suite de auditoría de seguridad.
 - **Qué está planificado y qué no:** [ROADMAP.md](ROADMAP.md). Estado actual de cada afirmación: [STATUS.md](STATUS.md).
 - **Plataformas:** Windows x86_64 y Linux x86_64 (WSL incluido) — las dos únicas que probamos y soportamos. CI ejecuta los tests en Linux x86_64 y el workflow de release sigue construyendo también los destinos antiguos de macOS y Linux ARM64, hasta que se limpien los workflows. La medición de arranque de arriba se tomó en Windows x86_64.
 

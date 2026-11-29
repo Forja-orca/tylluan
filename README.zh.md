@@ -256,7 +256,7 @@ curl -s http://127.0.0.1:47004/health
 > **升级到语义搜索（向量嵌入）：**
 > * **自动检测硬件：** `tylluan start --setup`（探测内存/GPU 并把最优 profile 写入 `tylluan.toml`）
 > * **完整语义（1024d）：** `tylluan-cli install --profile server`（下载 `mxbai-embed-large`，约 670 MB）
-> * **轻量语义（384d）：** `tylluan-cli install --profile clinic`（下载 `bge-small`，约 67 MB）
+> * **轻量语义（384d）：** `tylluan-cli install --profile clinic`（下载 `bge-small`，约 134 MB）
 
 > **认证：** 首次启动时会自动在 `.tylluan-token` 生成 bearer token。开发模式（`--dev`）完全跳过认证 —— 只在你完全掌控的网络上使用它。
 
