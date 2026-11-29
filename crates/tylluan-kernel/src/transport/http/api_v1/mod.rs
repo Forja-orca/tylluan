@@ -21,6 +21,7 @@ pub mod api_admin;
 pub mod config_safe;
 pub mod setup;
 pub mod api_approvals;
+pub mod api_enroll;
 pub mod api_coloquio;
 pub mod api_federation;
 pub mod api_ingest;

@@ -367,5 +367,10 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         // mismo. El valor en claro sale UNA vez en la respuesta; al config solo
         // va su hash (`sha256:<hex>`).
         .route("/api/v1/acl/tokens", post(issue_acl_token_handler))
+        // S01: enrolment with operator approval. `enroll` and `claim` are loopback only.
+        .route("/api/v1/acl/enroll", post(super::api_enroll::enroll_request_handler))
+        .route("/api/v1/acl/enroll/claim", post(super::api_enroll::enroll_claim_handler))
+        .route("/api/v1/acl/enroll/pending", get(super::api_enroll::enroll_pending_handler))
+        .route("/api/v1/acl/enroll/decide", post(super::api_enroll::enroll_decide_handler))
 }
 

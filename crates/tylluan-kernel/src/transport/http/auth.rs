@@ -297,7 +297,11 @@ pub fn is_public_bypass_path(uri: &str) -> bool {
         return uri == "/api/v1/federation/sync/receive"
             || uri == "/api/v1/federation/sync/export"
             || uri == "/api/v1/federation/ping"
-            || uri == "/api/v1/mcp/probe";
+            || uri == "/api/v1/mcp/probe"
+            // S01: asking to join and collecting an approved token. Both handlers refuse any
+            // non-loopback peer, and neither grants anything without operator approval.
+            || uri == "/api/v1/acl/enroll"
+            || uri == "/api/v1/acl/enroll/claim";
     }
 
     uri == "/health"
@@ -362,6 +366,9 @@ pub fn operator_class_required(method: &str, path: &str) -> bool {
         // esto faltara, cualquier token de agente podria mintirse otro a si mismo
         // y escalar de rol con el paso siguiente.
         || path == "/api/v1/acl/tokens"
+        // S01: seeing and deciding enrolment requests hands out credentials.
+        || path == "/api/v1/acl/enroll/pending"
+        || path == "/api/v1/acl/enroll/decide"
     {
         return true;
     }
@@ -1682,6 +1689,10 @@ mod fase1_operator_tests {
         // Agente / Par / a-decidir — NON-operator mutating surfaces.
         // "a-decidir" marks the few the design (v2 §4) deferred to the TL.
         const AGENT_OR_PEER_CLASS: &[&str] = &[
+            // S01: public on purpose (a client has no credential yet). Loopback only, grants
+            // nothing without operator approval; covered by tests/s01_enrollment.rs.
+            "/api/v1/acl/enroll",
+            "/api/v1/acl/enroll/claim",
             "/api/v1/do",
             "/api/v1/decide",
             "/api/v1/guilds/{guild_name}/tools/{tool_name}",

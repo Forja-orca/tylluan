@@ -540,7 +540,7 @@ jobs:
             --test layer1_corpus_acceptance \
             --test asi06_layer1_ingest_memory_write \
             --test d163_external_providers_hot_refresh \
-            --test d5032_agent_token_issuance
+            --test d5032_agent_token_issuance \n            --test s01_enrollment
 
   desktop-tauri-check:
     name: Desktop — Tauri shell check

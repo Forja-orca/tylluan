@@ -814,7 +814,7 @@ fn protected_config_changes(
 /// del TL (turno 5287): sin aquí, las mutaciones `created: true` fijo y quitar el endurecido del
 /// fichero nuevo **sobrevivían** a los tests.
 #[derive(Debug, PartialEq, Eq)]
-struct ConfigWriteOutcome {
+pub(super) struct ConfigWriteOutcome {
     creado: bool,
     endurecer: bool,
 }
@@ -878,7 +878,7 @@ fn config_abierto_antes(_path: &std::path::Path) -> Option<bool> {
 /// (Unix) y la ACL (Windows) del origen, así que endurecer después dejaría una ventana con el
 /// fichero definitivo abierto — y endurecer siempre cambiaría la política de Y-01/AH-01 sobre un
 /// config preexistente que el operador dejó abierto a propósito.
-fn commit_config_write(
+pub(super) fn commit_config_write(
     config_path: &std::path::Path,
     habia_config: bool,
     contenido: &str,
