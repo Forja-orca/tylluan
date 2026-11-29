@@ -1,11 +1,14 @@
 //! Agent enrolment with explicit operator approval (S01).
 //!
 //! A client asks to join, the request waits, the operator approves or rejects it, and the client
-//! collects its token exactly once. Nobody types or pastes a token.
+//! collects its token exactly once. Nobody types or pastes a token. Approving only records the
+//! decision: the token is created and written when the client collects it, so an unclaimed approval
+//! leaves no credential and no taken identity behind.
 //!
 //! Safeguards:
 //! * `request` and `claim` only answer to a loopback TCP peer (no `ConnectInfo`, no answer);
 //! * `pending` and `decide` are operator class (`auth::operator_class_required`);
+//! * they refuse any request carrying `Origin`: a web page cannot fill the queue;
 //! * claiming needs the secret returned to whoever made the request (only its hash is kept);
 //! * only non-wildcard roles can be granted, reserved and already-bound identities are refused;
 //! * pending requests expire and are capped; tokens never reach logs or the audit trail.
@@ -13,7 +16,10 @@
 //! What it does not protect against: a program already running as the same OS user can read the
 //! client configuration files where tokens are stored.
 
-use axum::{extract::ConnectInfo, extract::State, http::StatusCode, response::IntoResponse, Extension};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -23,7 +29,7 @@ use super::api_admin::{commit_config_write, new_agent_token, upsert_acl_token_to
 use crate::transport::http::auth::acl_token_sha256;
 use crate::transport::http::{HttpState, Utf8Json};
 
-/// How long a request (or an approved, unclaimed token) stays alive.
+/// How long a request (or an unclaimed approval) stays alive.
 const TTL: Duration = Duration::from_secs(600);
 /// Maximum number of requests waiting for the operator at the same time.
 const MAX_PENDING: usize = 5;
@@ -34,7 +40,7 @@ const GRANTABLE_ROLES: [&str; 2] = ["reader", "writer"];
 
 enum Outcome {
     Waiting,
-    Approved { token: String, agent_id: String, role: String },
+    Approved { agent_id: String, role: String },
     Rejected,
 }
 
@@ -48,8 +54,8 @@ struct Pending {
 
 static PENDING: LazyLock<Mutex<HashMap<String, Pending>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-/// Serialises the read-modify-write of `tylluan.toml` between two approvals.
-static DECIDE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// Serialises the read-modify-write of `tylluan.toml` between two claims.
+static ISSUE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 type Reply = (StatusCode, Utf8Json<serde_json::Value>);
 type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
@@ -80,8 +86,18 @@ fn is_loopback_peer(peer: &Peer) -> bool {
     matches!(peer, Some(Extension(ConnectInfo(addr))) if addr.ip().is_loopback())
 }
 
-fn not_loopback() -> Reply {
-    error(StatusCode::FORBIDDEN, "loopback_only", "enrolment is only available from this machine")
+/// The two routes without credential are for local programs, never for web pages.
+fn refuse_caller(peer: &Peer, headers: &HeaderMap) -> Option<Reply> {
+    if !is_loopback_peer(peer) {
+        return Some(error(
+            StatusCode::FORBIDDEN,
+            "loopback_only",
+            "enrolment is only available from this machine",
+        ));
+    }
+    headers
+        .contains_key(header::ORIGIN)
+        .then(|| error(StatusCode::FORBIDDEN, "browser_refused", "web pages cannot enrol"))
 }
 
 fn clean_client_name(name: &str) -> Option<String> {
@@ -108,10 +124,11 @@ pub struct EnrollRequestBody {
 /// `POST /api/v1/acl/enroll` — ask to join. Grants nothing by itself.
 pub async fn enroll_request_handler(
     peer: Peer,
+    headers: HeaderMap,
     axum::Json(body): axum::Json<EnrollRequestBody>,
 ) -> impl IntoResponse {
-    if !is_loopback_peer(&peer) {
-        return not_loopback();
+    if let Some(refusal) = refuse_caller(&peer, &headers) {
+        return refusal;
     }
     let Some(client_name) = clean_client_name(&body.client_name) else {
         return error(
@@ -163,36 +180,101 @@ pub struct EnrollClaimBody {
     pub claim_secret: String,
 }
 
-/// `POST /api/v1/acl/enroll/claim` — collect the token, once.
+/// `POST /api/v1/acl/enroll/claim` — collect the token, once. This is where it is born.
 pub async fn enroll_claim_handler(
+    State(state): State<Arc<HttpState>>,
     peer: Peer,
+    headers: HeaderMap,
     axum::Json(body): axum::Json<EnrollClaimBody>,
-) -> impl IntoResponse {
-    if !is_loopback_peer(&peer) {
-        return not_loopback();
+) -> Response {
+    if let Some(refusal) = refuse_caller(&peer, &headers) {
+        return refusal.into_response();
     }
-    let mut map = pending();
+    let _serial = ISSUE.lock().await;
     let hash = acl_token_sha256(&body.claim_secret);
-    let waiting = match map.get(&body.request_id) {
-        Some(p) if p.claim_hash == hash => matches!(p.outcome, Outcome::Waiting),
-        _ => return error(StatusCode::NOT_FOUND, "unknown_request", "unknown or expired request"),
+    // `None` unknown, `Some(None)` still waiting, else the operator's decision.
+    let found = pending()
+        .get(&body.request_id)
+        .filter(|p| p.claim_hash == hash)
+        .map(|p| match &p.outcome {
+            Outcome::Waiting => None,
+            Outcome::Approved { agent_id, role } => Some(Some((agent_id.clone(), role.clone()))),
+            Outcome::Rejected => Some(None),
+        });
+    let (agent_id, role) = match found {
+        None => {
+            return error(StatusCode::NOT_FOUND, "unknown_request", "unknown or expired request")
+                .into_response();
+        }
+        Some(None) => {
+            return reply(StatusCode::ACCEPTED, serde_json::json!({ "ok": true, "status": "pending" }))
+                .into_response();
+        }
+        Some(Some(None)) => {
+            pending().remove(&body.request_id);
+            return error(StatusCode::FORBIDDEN, "rejected", "the operator rejected this request")
+                .into_response();
+        }
+        Some(Some(Some(granted))) => granted,
     };
-    if waiting {
-        return reply(StatusCode::ACCEPTED, serde_json::json!({ "ok": true, "status": "pending" }));
+    let (token, fingerprint) = match issue(&state, &agent_id, &role).await {
+        Ok(issued) => issued,
+        Err(refusal) => return refusal.into_response(),
+    };
+    pending().remove(&body.request_id);
+    let body = serde_json::json!({
+        "ok": true,
+        "status": "approved",
+        "agent_id": agent_id,
+        "role": role,
+        "fingerprint": fingerprint,
+        "token": token,
+    });
+    ([(header::CACHE_CONTROL, "no-store")], reply(StatusCode::OK, body)).into_response()
+}
+
+/// Writes the new credential (hash only) and reloads. Returns the clear token and its fingerprint.
+async fn issue(state: &HttpState, agent_id: &str, role: &str) -> Result<(String, String), Reply> {
+    let fail = |code: &str, message: &str| error(StatusCode::INTERNAL_SERVER_ERROR, code, message);
+    if identity_taken(state, agent_id).await {
+        return Err(taken());
     }
-    match map.remove(&body.request_id).map(|p| p.outcome) {
-        Some(Outcome::Approved { token, agent_id, role }) => reply(
-            StatusCode::OK,
-            serde_json::json!({
-                "ok": true,
-                "status": "approved",
-                "agent_id": agent_id,
-                "role": role,
-                "token": token,
-            }),
-        ),
-        _ => error(StatusCode::FORBIDDEN, "rejected", "the operator rejected this request"),
-    }
+    let path = super::config_safe::config_path();
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|_| fail("config_read_failed", "cannot read config"))?;
+    let token = new_agent_token();
+    let (new_raw, diff, fingerprint) = upsert_acl_token_toml(&raw, &token, agent_id, role, None)
+        .map_err(|(status, message)| error(status, "acl_update_failed", &message))?;
+    let backup = super::config_safe::backup_and_prune_if_exists(&path)
+        .map_err(|_| fail("backup_failed", "cannot back up config"))?;
+    commit_config_write(&path, true, &new_raw)
+        .map_err(|_| fail("write_failed", "cannot write config"))?;
+    let keys = super::config_safe::file_change_keys(Some(&raw), &new_raw).unwrap_or_default();
+    super::config_safe::audit_change_with_backup(
+        &diff,
+        backup.as_deref(),
+        &keys,
+        "POST /api/v1/acl/enroll/claim",
+        "acl_enroll",
+    );
+    crate::config::TylluanConfig::reload()
+        .await
+        .map_err(|_| fail("saved_reload_failed", "saved, reload failed"))?;
+    Ok((token, fingerprint))
+}
+
+async fn identity_taken(state: &HttpState, agent_id: &str) -> bool {
+    let config = state.config.read().await;
+    config
+        .security
+        .acl
+        .token_agent_bindings
+        .values()
+        .any(|bound| bound.eq_ignore_ascii_case(agent_id))
+}
+
+fn taken() -> Reply {
+    error(StatusCode::CONFLICT, "agent_id_taken", "that identity already has a token; revoke it first")
 }
 
 /// `GET /api/v1/acl/enroll/pending` — operator class.
@@ -236,12 +318,11 @@ fn set_outcome(request_id: &str, outcome: Outcome) {
     }
 }
 
-/// `POST /api/v1/acl/enroll/decide` — operator class. Approving issues the token.
+/// `POST /api/v1/acl/enroll/decide` — operator class. Records the decision, writes nothing.
 pub async fn enroll_decide_handler(
     State(state): State<Arc<HttpState>>,
     axum::Json(body): axum::Json<EnrollDecideBody>,
 ) -> impl IntoResponse {
-    let _serial = DECIDE.lock().await;
     if !is_waiting(&body.request_id) {
         return error(StatusCode::NOT_FOUND, "unknown_request", "no such request waiting");
     }
@@ -257,8 +338,15 @@ pub async fn enroll_decide_handler(
         );
     };
     let role = body.role.as_deref().unwrap_or("reader").trim().to_string();
-    let acl = state.config.read().await.security.acl.clone();
-    let narrow = acl.roles.get(&role).is_some_and(|tools| !tools.iter().any(|t| t == "*"));
+    let narrow = state
+        .config
+        .read()
+        .await
+        .security
+        .acl
+        .roles
+        .get(&role)
+        .is_some_and(|tools| !tools.iter().any(|t| t == "*"));
     if !GRANTABLE_ROLES.contains(&role.as_str()) || !narrow {
         return error(
             StatusCode::BAD_REQUEST,
@@ -266,53 +354,18 @@ pub async fn enroll_decide_handler(
             "enrolment grants only the 'reader' or 'writer' role",
         );
     }
-    if acl.token_agent_bindings.values().any(|bound| bound.eq_ignore_ascii_case(&agent_id)) {
-        return error(
-            StatusCode::CONFLICT,
-            "agent_id_taken",
-            "that identity already has a token; revoke it first",
-        );
-    }
-
-    let path = super::config_safe::config_path();
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "config_read_failed", "cannot read config");
-    };
-    let token = new_agent_token();
-    let (new_raw, diff, fingerprint) =
-        match upsert_acl_token_toml(&raw, &token, &agent_id, &role, None) {
-            Ok(result) => result,
-            Err((status, message)) => return error(status, "acl_update_failed", &message),
-        };
-    let Ok(backup) = super::config_safe::backup_and_prune_if_exists(&path) else {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed", "cannot back up config");
-    };
-    if commit_config_write(&path, true, &new_raw).is_err() {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "write_failed", "cannot write config");
-    }
-    let keys = super::config_safe::file_change_keys(Some(&raw), &new_raw).unwrap_or_default();
-    super::config_safe::audit_change_with_backup(
-        &diff,
-        backup.as_deref(),
-        &keys,
-        "POST /api/v1/acl/enroll/decide",
-        "acl_enroll",
-    );
-    if crate::config::TylluanConfig::reload().await.is_err() {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "saved_reload_failed", "saved, reload failed");
+    let reserved_by_approval = pending()
+        .values()
+        .any(|p| matches!(&p.outcome, Outcome::Approved { agent_id: a, .. } if *a == agent_id));
+    if reserved_by_approval || identity_taken(&state, &agent_id).await {
+        return taken();
     }
     set_outcome(
         &body.request_id,
-        Outcome::Approved { token, agent_id: agent_id.clone(), role: role.clone() },
+        Outcome::Approved { agent_id: agent_id.clone(), role: role.clone() },
     );
     reply(
         StatusCode::OK,
-        serde_json::json!({
-            "ok": true,
-            "status": "approved",
-            "agent_id": agent_id,
-            "role": role,
-            "fingerprint": fingerprint,
-        }),
+        serde_json::json!({ "ok": true, "status": "approved", "agent_id": agent_id, "role": role }),
     )
 }

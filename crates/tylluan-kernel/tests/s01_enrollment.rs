@@ -49,7 +49,7 @@ default_role = "admin"
 [security.acl.roles]
 admin = ["*"]
 reader = ["knowledge"]
-writer = ["knowledge", "coloquio"]
+writer = ["*"]
 "#,
     )
     .expect("temp config");
@@ -81,6 +81,20 @@ async fn call(
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap_or_default();
     (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+}
+
+fn from_peer(path: &str, origin: Option<&str>, body: &str) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("host", HOST)
+        .header("content-type", "application/json");
+    if let Some(origin) = origin {
+        builder = builder.header("origin", origin);
+    }
+    let mut request = builder.body(Body::from(body.to_string())).unwrap();
+    request.extensions_mut().insert(ConnectInfo(LOCAL.parse::<SocketAddr>().unwrap()));
+    request
 }
 
 fn text(v: &serde_json::Value, key: &str) -> String {
@@ -120,7 +134,7 @@ async fn s01_enrolment_needs_operator_approval_and_delivers_the_token_once() {
     };
     let (s, _) = call(&state, Method::GET, list, None, Some(LOCAL), "").await;
     assert!(s == StatusCode::UNAUTHORIZED || s == StatusCode::FORBIDDEN, "list without credential: {s}");
-    let (s, _) = call(&state, Method::POST, decide, None, Some(LOCAL), &approve("claude-code", "writer")).await;
+    let (s, _) = call(&state, Method::POST, decide, None, Some(LOCAL), &approve("claude-code", "reader")).await;
     assert!(s == StatusCode::UNAUTHORIZED || s == StatusCode::FORBIDDEN, "self approval: {s}");
     let (s, listed) = call(&state, Method::GET, list, Some(MASTER), Some(LOCAL), "").await;
     assert_eq!(s, StatusCode::OK);
@@ -128,14 +142,24 @@ async fn s01_enrolment_needs_operator_approval_and_delivers_the_token_once() {
     assert!(!listed.to_string().contains(&secret), "the claim secret is never listed");
 
     // Never admin, never a reserved or malformed identity.
-    for (agent, role) in [("claude-code", "admin"), ("operator", "writer"), ("  ", "writer"), ("a/b", "writer")] {
+    // "writer" is configured here with a wildcard: a grantable name is not enough.
+    for (agent, role) in [("claude-code", "admin"), ("claude-code", "writer"), ("operator", "reader"), ("  ", "reader"), ("a/b", "reader")] {
         let (s, r) = call(&state, Method::POST, decide, Some(MASTER), Some(LOCAL), &approve(agent, role)).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{agent}/{role} must be refused: {r}");
     }
 
-    let (s, done) = call(&state, Method::POST, decide, Some(MASTER), Some(LOCAL), &approve("claude-code", "writer")).await;
+    let before = std::fs::read_to_string(&config).expect("config");
+    let (s, done) = call(&state, Method::POST, decide, Some(MASTER), Some(LOCAL), &approve("claude-code", "reader")).await;
     assert_eq!(s, StatusCode::OK, "{done}");
     assert!(done.get("token").is_none(), "the operator never sees the token");
+    assert_eq!(std::fs::read_to_string(&config).expect("config"), before, "approving writes nothing");
+
+    // A web page (it always sends Origin) can neither ask nor collect.
+    for (path, body) in [(enroll, ask.to_string()), (claim, claim_body.clone())] {
+        let request = from_peer(path, Some("http://127.0.0.1:5173"), &body);
+        let response = build_router(state.clone()).oneshot(request).await.expect("router");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "browser on {path}");
+    }
 
     // Only the requester can collect it, from this machine, once.
     let wrong = format!(r#"{{"request_id":"{id}","claim_secret":"00"}}"#);
@@ -143,8 +167,13 @@ async fn s01_enrolment_needs_operator_approval_and_delivers_the_token_once() {
     assert_eq!(s, StatusCode::NOT_FOUND, "wrong secret");
     let (s, _) = call(&state, Method::POST, claim, None, Some(REMOTE), &claim_body).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "remote claim");
-    let (s, got) = call(&state, Method::POST, claim, None, Some(LOCAL), &claim_body).await;
-    assert_eq!(s, StatusCode::OK, "{got}");
+    let request = from_peer(claim, None, &claim_body);
+    let response = build_router(state.clone()).oneshot(request).await.expect("router");
+    assert_eq!(response.status(), StatusCode::OK);
+    let cache = response.headers().get("cache-control").and_then(|v| v.to_str().ok());
+    assert_eq!(cache, Some("no-store"));
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.expect("body");
+    let got: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
     let token = text(&got, "token");
     assert!(token.starts_with("tyll-agent-"));
     let (s, _) = call(&state, Method::POST, claim, None, Some(LOCAL), &claim_body).await;
@@ -153,7 +182,7 @@ async fn s01_enrolment_needs_operator_approval_and_delivers_the_token_once() {
     // It authenticates at once, with the granted identity and role.
     let acl = state.config.read().await.security.acl.clone();
     assert_eq!(resolve_agent_id_for_token(&token, &acl), "claude-code");
-    assert_eq!(resolve_role_for_token(&token, &acl), "writer");
+    assert_eq!(resolve_role_for_token(&token, &acl), "reader");
     // ...and an agent token cannot approve others.
     let (s, _) = call(&state, Method::GET, list, Some(&token), Some(LOCAL), "").await;
     assert_eq!(s, StatusCode::FORBIDDEN, "agent tokens are not operators");
@@ -171,7 +200,7 @@ async fn s01_enrolment_needs_operator_approval_and_delivers_the_token_once() {
     let (_, second) = call(&state, Method::POST, enroll, None, Some(LOCAL), ask).await;
     let id2 = text(&second, "request_id");
     // An enrolled agent must not approve (or reject) anyone: that would let one token mint more.
-    let by_agent = format!(r#"{{"request_id":"{id2}","approve":true,"agent_id":"intruder","role":"writer"}}"#);
+    let by_agent = format!(r#"{{"request_id":"{id2}","approve":true,"agent_id":"intruder","role":"reader"}}"#);
     let (s, r) = call(&state, Method::POST, decide, Some(&token), Some(LOCAL), &by_agent).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "an agent token must not decide: {r}");
     let again = format!(r#"{{"request_id":"{id2}","approve":true,"agent_id":"Claude-Code","role":"reader"}}"#);
