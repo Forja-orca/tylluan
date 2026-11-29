@@ -123,7 +123,7 @@
       "sources": [
         {
           "path": "crates/tylluan-kernel/src/transport/http/auth.rs",
-          "line": 327,
+          "line": 331,
           "symbol": "operator_class_required",
           "label": "operator vs agent class"
         }

@@ -6,6 +6,10 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+**Added**
+- Alta de agentes con aprobación del operador (API, solo desde la propia máquina): el cliente la pide, el operador la
+  aprueba o la rechaza y el cliente recoge su token una sola vez. Todavía no hay botón en el panel ni comando en el CLI.
+
 **Fixed**
 - El modelo de búsqueda por defecto (`mxbai-embed-large`) solo se cargaba si además existían los pesos de BGE-M3, y el
   perfil `clinic` (`bge-small`) no se cargaba nunca sin una segunda copia: el arranque miraba un repositorio distinto
