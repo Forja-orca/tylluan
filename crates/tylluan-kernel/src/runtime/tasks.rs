@@ -21,6 +21,15 @@ pub struct TaskSnapshot {
     pub last_run_unix: Option<u64>,
     pub runs: u64,
     pub errors: u64,
+    /// U25: cadencia nominal declarada con set_interval; None = tarea de una
+    /// sola vez o sin cadencia conocida.
+    pub interval_secs: Option<u64>,
+    /// U25: ultimo latido correcto (beat); None si nunca latio.
+    pub last_ok_unix: Option<u64>,
+    /// U25: si el latido entra dentro de 2x su intervalo. Sale de la MISMA
+    /// funcion que stale_loops (pulse_at) para que la vista de operador y el
+    /// aviso de /health no puedan contradecirse.
+    pub beating: bool,
 }
 
 struct TaskEntry {
@@ -59,6 +68,21 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// U25: la UNICA regla de latido del registro. Devuelve
+/// (segundos_sin_latido, beating). Con interval_secs = None no hay cadencia
+/// conocida y, por el contrato de TaskEntry, esa tarea nunca es stale:
+/// beating = true y quien consuma la vista decide con interval_secs null.
+/// De aqui salen tanto stale_loops_at como snapshot_at: no existen dos reglas
+/// que puedan desincronizarse entre si.
+fn pulse_at(t: &TaskEntry, now: u64) -> (u64, bool) {
+    let last_ok = t.last_ok_unix.unwrap_or(t.registered_unix);
+    let sin_latido = now.saturating_sub(last_ok);
+    match t.interval_secs {
+        Some(interval) => (sin_latido, sin_latido < interval.saturating_mul(2)),
+        None => (sin_latido, true),
+    }
 }
 
 impl TaskRegistry {
@@ -170,10 +194,8 @@ impl TaskRegistry {
             .iter()
             .filter_map(|(name, t)| {
                 let interval = t.interval_secs?;
-                let last_ok = t.last_ok_unix.unwrap_or(t.registered_unix);
-                let threshold = interval.saturating_mul(2);
-                let stale_for = now.saturating_sub(last_ok);
-                (stale_for >= threshold).then_some(StaleLoop {
+                let (stale_for, beating) = pulse_at(t, now);
+                (!beating).then_some(StaleLoop {
                     name,
                     subruntime: t.subruntime,
                     interval_secs: interval,
@@ -188,19 +210,31 @@ impl TaskRegistry {
 
     /// Instantánea ordenada por nombre para la vista REST.
     pub fn snapshot(&self) -> Vec<TaskSnapshot> {
+        self.snapshot_at(now_unix())
+    }
+
+    /// Igual que snapshot() con now explicito (tests), y con la cadencia y el
+    /// ultimo latido ya resueltos por pulse_at.
+    pub fn snapshot_at(&self, now: u64) -> Vec<TaskSnapshot> {
         let guard = match self.tasks.read() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         let mut out: Vec<TaskSnapshot> = guard
             .iter()
-            .map(|(name, t)| TaskSnapshot {
-                name,
-                subruntime: t.subruntime,
-                state: t.state,
-                last_run_unix: t.last_run_unix,
-                runs: t.runs,
-                errors: t.errors,
+            .map(|(name, t)| {
+                let (_, beating) = pulse_at(t, now);
+                TaskSnapshot {
+                    name,
+                    subruntime: t.subruntime,
+                    state: t.state,
+                    last_run_unix: t.last_run_unix,
+                    runs: t.runs,
+                    errors: t.errors,
+                    interval_secs: t.interval_secs,
+                    last_ok_unix: t.last_ok_unix,
+                    beating,
+                }
             })
             .collect();
         out.sort_by_key(|t| t.name);
@@ -255,6 +289,46 @@ mod tests {
         let s = reg.snapshot();
         assert_eq!(s[0].errors, 1);
         assert_eq!(s[0].state, "idle");
+    }
+
+    #[test]
+    fn snapshot_lleva_cadencia_y_ultimo_latido() {
+        let reg = TaskRegistry::new();
+        reg.register("u25", "Memoria");
+        reg.set_interval("u25", 60);
+        reg.beat_at("u25", 1_000);
+        let s = reg.snapshot_at(1_010);
+        assert_eq!(s[0].interval_secs, Some(60), "la cadencia no puede perderse");
+        assert_eq!(s[0].last_ok_unix, Some(1_000), "el ultimo latido no puede perderse");
+        assert!(s[0].beating, "recien latido: beating");
+    }
+
+    #[test]
+    fn beating_y_stale_loops_salen_de_la_misma_regla() {
+        let reg = TaskRegistry::new();
+        reg.register("u25", "Memoria");
+        reg.set_interval("u25", 60);
+        reg.beat_at("u25", 1_000);
+        for now in [1_060_u64, 1_120, 1_121, 99_999] {
+            let snap = reg.snapshot_at(now);
+            let stale = reg.stale_loops_at(now);
+            assert_eq!(
+                snap[0].beating,
+                stale.is_empty(),
+                "now={now}: la vista de operador y stale_loops no pueden contradecirse"
+            );
+        }
+    }
+
+    #[test]
+    fn sin_cadencia_conocida_no_hay_staleness_inventada() {
+        let reg = TaskRegistry::new();
+        reg.register("one-shot", "Memoria");
+        let s = reg.snapshot_at(9_999);
+        assert_eq!(s[0].interval_secs, None);
+        assert_eq!(s[0].last_ok_unix, None);
+        assert!(s[0].beating, "sin cadencia la tarea nunca es stale (ver TaskEntry)");
+        assert!(reg.stale_loops_at(9_999).is_empty());
     }
 
     #[test]

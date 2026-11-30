@@ -128,6 +128,35 @@ impl TylluanServer {
                 for s in statuses {
                     report.push_str(&format!("- {}: {}\n", s.name, if s.running { "OK" } else { "STOPPED" }));
                 }
+                // U25: el supervisor de guilds no cubre los bucles de fondo del
+                // propio kernel (TaskRegistry), asi que un flywheel / coloquio-loop
+                // / hormones muerto era invisible por MCP aunque /health ya
+                // avisara de stale_loops. Cadencia + ultimo latido + la misma
+                // regla 2x que usa la vista de operador.
+                let loops = crate::runtime::tasks::global().snapshot();
+                report.push_str("\nBackground loops (TaskRegistry):\n");
+                if loops.is_empty() {
+                    report.push_str("- (ninguna tarea de fondo registrada)\n");
+                }
+                for t in loops {
+                    let cadencia = t
+                        .interval_secs
+                        .map(|i| format!("interval={i}s"))
+                        .unwrap_or_else(|| "interval=none".to_string());
+                    let latido = t
+                        .last_ok_unix
+                        .map(|u| format!("last_ok={u}"))
+                        .unwrap_or_else(|| "last_ok=never".to_string());
+                    report.push_str(&format!(
+                        "- {}: {} {} {} runs={} errors={}\n",
+                        t.name,
+                        if t.beating { "beating" } else { "STALE" },
+                        cadencia,
+                        latido,
+                        t.runs,
+                        t.errors
+                    ));
+                }
                 Ok(CallToolResult { content: vec![Content::text(report)], is_error: Some(false) })
             }
             "list_available_guilds" => {
@@ -827,6 +856,43 @@ mod tests {
         assert!(text.contains("status"), "should contain 'status' field");
         assert!(text.contains("guilds"), "should contain 'guilds' field");
         assert!(text.contains("storage"), "should contain 'storage' field");
+    }
+
+    /// U25: el `health` del kernel solo recorría el supervisor de guilds, así
+    /// que un bucle de fondo del propio kernel (flywheel, coloquio-loop,
+    /// hormones…) muerto era **invisible por MCP**, aunque `/health` ya avisara
+    /// de `stale_loops`. Rojo antes del arreglo: el informe no nombra el bucle
+    /// ni su cadencia.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn health_reporta_los_latidos_de_los_bucles_de_fondo() {
+        crate::runtime::tasks::global().register("u25-mcp-loop", "Memoria");
+        crate::runtime::tasks::global().set_interval("u25-mcp-loop", 60);
+        crate::runtime::tasks::global().beat("u25-mcp-loop");
+
+        let server = test_server().await;
+        let result = server
+            .handle_kernel_tool("health", None)
+            .await
+            .expect("health no debe fallar");
+        assert_eq!(result.is_error, Some(false));
+        let text = result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .collect::<String>();
+        assert!(
+            text.contains("u25-mcp-loop"),
+            "health debe nombrar los bucles de fondo registrados:\n{text}"
+        );
+        assert!(
+            text.contains("interval=60s"),
+            "health debe dar la cadencia nominal del bucle:\n{text}"
+        );
+        assert!(
+            text.contains("beating"),
+            "health debe decir si el bucle sigue latiendo:\n{text}"
+        );
     }
 
     // ── D-13: approve_action must not let an agent approve its own plan ──────

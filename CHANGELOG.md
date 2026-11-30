@@ -6,6 +6,10 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+**Added**
+- Los bucles de fondo se ven latir: `GET /api/v1/runtime/tasks` (operador) y la herramienta `health` por MCP
+  muestran cadencia, último latido y si siguen vivos. `/health` público no cambia.
+
 **Policy**
 - Nuevo `GOVERNANCE.md`. `AI_POLICY.md` y el código de conducta dicen ahora cómo se trabaja: el equipo del proyecto
   son agentes dirigidos por una persona, sin revisión humana de cada cambio; las contribuciones de fuera siguen
