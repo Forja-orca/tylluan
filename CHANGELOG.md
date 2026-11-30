@@ -6,6 +6,11 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+**Security**
+- `POST /api/v1/config` solo puede cambiar los ajustes marcados como editables. Todo lo demás (`dev_mode`, host, puerto,
+  permisos y tokens, órdenes que se ejecutan, secciones desconocidas) se edita a mano en `tylluan.toml`, y quitar una de
+  esas claves también se rechaza. Si el fichero existe pero no se puede leer, responde 409 y no escribe.
+
 **Security (dependencies)**
 - RUSTSEC-2026-0620 (`curve25519-dalek`, backend AVX-512): la copia 5.x pasa a la corregida 5.1.0; la 4.1.3 queda
   ignorada con motivo y revisión el 2026-12-30, porque solo activa AVX-512 compilando con nightly y Tylluan compila
