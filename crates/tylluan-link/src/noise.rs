@@ -419,6 +419,7 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
     use ed25519_dalek::SigningKey;
+    use rand_core::OsRng;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NOISE_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -432,15 +433,9 @@ mod tests {
         (identity, dir)
     }
 
-    fn test_key() -> SigningKey {
-        let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
-        SigningKey::from_bytes(&seed)
-    }
-
     #[test]
     fn test_key_conversion_clamping() {
-        let sk = test_key();
+        let sk = SigningKey::generate(&mut OsRng);
         let pk = sk.verifying_key();
         let x_pub = ed25519_pub_to_x25519(&pk);
         let x_sec = ed25519_secret_to_x25519(&sk);
@@ -454,7 +449,7 @@ mod tests {
 
     #[test]
     fn test_node_id_from_ed25519_bytes_is_32_hex_chars() {
-        let sk = test_key();
+        let sk = SigningKey::generate(&mut OsRng);
         let arr = sk.verifying_key().to_bytes();
         let node_id = node_id_from_ed25519_bytes(&arr);
         assert_eq!(node_id.len(), 32, "node_id must be 32 hex chars (16 bytes)");
@@ -463,7 +458,7 @@ mod tests {
 
     #[test]
     fn test_x25519_from_ed25519_hex_matches_direct_conversion() {
-        let sk = test_key();
+        let sk = SigningKey::generate(&mut OsRng);
         let pk = sk.verifying_key();
         let ed_hex = hex::encode(pk.to_bytes());
         let x = x25519_from_ed25519_hex(&ed_hex).expect("valid hex");
