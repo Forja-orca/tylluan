@@ -8,6 +8,7 @@
 - [ ] Human-written
 - [ ] AI-assisted (agent: ___, reviewer: @___)
 - [ ] AI-generated (agent: ___, reviewer: @___)
+- [ ] Project team only (a branch of this repository, never a fork): AI-generated, reviewed by an agent other than the author, no human review
 
 ## Checklist
 

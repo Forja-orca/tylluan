@@ -6,6 +6,11 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+**Policy**
+- Nuevo `GOVERNANCE.md`. `AI_POLICY.md` y el código de conducta dicen ahora cómo se trabaja: el equipo del proyecto
+  son agentes dirigidos por una persona, sin revisión humana de cada cambio; las contribuciones de fuera siguen
+  exigiendo que una persona las revise y las envíe.
+
 **Fixed**
 - Las dos fases nocturnas que aprenden de la auditoría de herramientas (Ouroboros y la señal de recuerdo útil)
   leían la base antigua desde que la cadena pasó a `guild_audit.db`: no aprendían nada y una de ellas decía que
