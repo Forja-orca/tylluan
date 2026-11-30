@@ -4,7 +4,7 @@ use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use ed25519_dalek::{SigningKey, VerifyingKey, Signature, Signer};
-use rand::{rngs::OsRng, RngCore};
+use rand_core::OsRng;
 use sha2::{Sha256, Digest};
 
 const MAGIC: &[u8; 4] = b"TLID";
@@ -83,10 +83,7 @@ impl NodeIdentity {
     }
 
     fn generate(path: &Path) -> anyhow::Result<Self> {
-        // Una clave ed25519 es una semilla de 32 bytes del generador del sistema.
-        let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
-        let signing_key = SigningKey::from_bytes(&seed);
+        let signing_key = SigningKey::generate(&mut OsRng);
         let verifying_key = signing_key.verifying_key();
         let public = verifying_key.to_bytes();
         let keypair = signing_key.to_keypair_bytes();

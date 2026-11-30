@@ -165,7 +165,7 @@ bundled-dashboard = ["rust-embed", "mime_guess"]
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"
-ed25519-dalek = "3"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
 # Variants C and B of the ADR-018 spike (examples/decision_fabric_spike.rs):
 # C loads the bundle tokenizer/tokenizer.json — the same file the reference
 # runtime (@huggingface/tokenizers in receptron/laya) consumes. B (SystemOne
