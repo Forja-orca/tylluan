@@ -391,13 +391,179 @@ mod tests {
 
     // ── OuroborosPhase ──────────────────────────────────────────────
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ouroboros_phase_no_audit_db_is_graceful() {
-        // Point to a non-existent audit.db
-        let ctx = test_phase_context().await;
-        let report = OuroborosPhase.run(&ctx).await;
+    /// Runtime Tokio para los tests que tocan la cerradura de entorno. Van como
+    /// `#[test]` normales y ejecutan la fase con `block_on` a proposito: la cerradura
+    /// global de entorno del crate es un `std::sync::Mutex` y CI niega
+    /// `clippy::await_holding_lock`, asi que NO se puede sostener a traves de un
+    /// `.await`. Sosteniendola en contexto sync si se puede serializar el seam, que es
+    /// lo que hace falta: `TYLLUAN_GUILD_AUDIT_DB` es global al proceso.
+    fn night_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime tokio para la fase nocturna")
+    }
+
+    /// Cerradura compartida del seam de la cadena (U32): `guild_audit_db_path()` resuelve
+    /// por entorno y es global al proceso, asi que todo test que la mueve toma la
+    /// cerradura global de entorno (D5029) y la del modulo de audit, igual que los tests
+    /// del seam en `transport/server/handler_do/audit.rs`. Sin seam, la fase apuntaria a
+    /// `./data/guild_audit.db` (el arbol del repo): contaminaria el checkout y el test
+    /// seria intermitente segun lo que hubiera en la maquina.
+    /// SAFETY (set_var/remove_var): edition-2024; se restaura ANTES de afirmar.
+    #[test]
+    fn ouroboros_phase_no_audit_db_is_graceful() {
+        let _cerradura_global = crate::test_env::serial();
+        let _cerradura_audit = crate::transport::server::handler_do::audit::AUDIT_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rt = night_runtime();
+        let ctx = rt.block_on(test_phase_context());
+        // Point to a non-existent guild_audit.db inside the test's own tmp dir.
+        let seam = ctx.data_dir.join("no-existe.guild_audit.db");
+        let previo = std::env::var("TYLLUAN_GUILD_AUDIT_DB").ok();
+        // SAFETY: seccion con cerradura global; restaurada mas abajo.
+        unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", &seam) };
+        let report = rt.block_on(OuroborosPhase.run(&ctx));
+        match previo {
+            Some(v) => unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", v) },
+            None => unsafe { std::env::remove_var("TYLLUAN_GUILD_AUDIT_DB") },
+        }
+        drop(rt);
         assert!(report.ok, "OuroborosPhase should handle missing audit.db: {}", report.detail);
         assert!(report.detail.contains("no failure patterns"));
+    }
+
+    /// U32 (test que iba ROJO): la fase tiene que ver los fallos que escribe el
+    /// ESCRITOR REAL. `log_audit_entry` es la ruta por la que pasa `tylluan_do` desde
+    /// f7fc19ab; su destino es `guild_audit.db`. Con la fase leyendo `audit.db` esto
+    /// devolvia "no failure patterns": el Ouroboros no aprendia nada desde el 1-nov.
+    #[test]
+    fn ouroboros_phase_harvests_failures_written_by_the_real_writer() {
+        let _cerradura_global = crate::test_env::serial();
+        let _cerradura_audit = crate::transport::server::handler_do::audit::AUDIT_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rt = night_runtime();
+        let ctx = rt.block_on(test_phase_context());
+        let seam = ctx.data_dir.join("guild_audit.db");
+        let previo = std::env::var("TYLLUAN_GUILD_AUDIT_DB").ok();
+        // SAFETY: seccion con cerradura global; restaurada antes de afirmar.
+        unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", &seam) };
+
+        // Tres fallos identicos de agente+herramienta+intent, escritos por el escritor
+        // de produccion (cadena v2 incluida), no por un CREATE TABLE del test.
+        for _ in 0..3 {
+            crate::transport::server::handler_do::audit::log_audit_entry(
+                "commit to main branch", "git", "commit", "agent-r", false, "", 42, false,
+            ).expect("el escritor real debe aceptar la fila de auditoria");
+        }
+
+        let report = rt.block_on(OuroborosPhase.run(&ctx));
+        match previo {
+            Some(v) => unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", v) },
+            None => unsafe { std::env::remove_var("TYLLUAN_GUILD_AUDIT_DB") },
+        }
+
+        assert!(report.ok, "OuroborosPhase must succeed: {}", report.detail);
+        assert!(
+            report.detail.contains("1 repeated-failure"),
+            "debe cosechar el patron que escribio el escritor real: {}",
+            report.detail,
+        );
+    }
+
+    /// U32 (segunda pata, tambien ROJO antes del arreglo): `audit.db` es el almacen
+    /// GENERICO (audit_log, friction_*, ejemplos). La fase ya no debe leerlo. El test
+    /// antiguo estaba verde justo porque imitaba este error: creaba la cadena en
+    /// `audit.db` y la fase la encontraba ahi.
+    #[test]
+    fn ouroboros_phase_does_not_harvest_from_the_generic_audit_db() {
+        let _cerradura_global = crate::test_env::serial();
+        let _cerradura_audit = crate::transport::server::handler_do::audit::AUDIT_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rt = night_runtime();
+        let ctx = rt.block_on(test_phase_context());
+        // La cadena apunta a un fichero vacio del tmp; los fallos van SOLO a audit.db.
+        let seam = ctx.data_dir.join("guild_audit.db");
+        let previo = std::env::var("TYLLUAN_GUILD_AUDIT_DB").ok();
+        // SAFETY: seccion con cerradura global; restaurada antes de afirmar.
+        unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", &seam) };
+        let audit_path = ctx.data_dir.join("audit.db");
+        {
+            let conn = crate::config::open_db(&audit_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE guild_audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, guild TEXT, tool_name TEXT, agent_id TEXT, intent TEXT, status TEXT);",
+            ).unwrap();
+            let now = chrono::Utc::now().to_rfc3339();
+            for _ in 0..3 {
+                conn.execute(
+                    "INSERT INTO guild_audit_log (timestamp,guild,tool_name,agent_id,intent,status) VALUES (?1,'git','commit','agent-r','commit to main branch','error')",
+                    rusqlite::params![now],
+                ).unwrap();
+            }
+        }
+        let report = rt.block_on(OuroborosPhase.run(&ctx));
+        match previo {
+            Some(v) => unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", v) },
+            None => unsafe { std::env::remove_var("TYLLUAN_GUILD_AUDIT_DB") },
+        }
+        assert!(report.ok, "OuroborosPhase must succeed: {}", report.detail);
+        assert!(
+            report.detail.contains("no failure patterns"),
+            "audit.db ya no es la fuente de la cadena: {}",
+            report.detail,
+        );
+    }
+
+    // ── FeedbackSignalPhase (ADR-011 Signal Loop) ───────────────────
+
+    /// U32: la fase lee la MISMA tabla (`guild_audit_log`) para resolver los
+    /// `recall_feedback` pendientes. Con `audit.db` no resolvia nada y el contador
+    /// ADR-011 (/5000) quedaba congelado. Se escribe por el escritor real.
+    #[test]
+    fn feedback_signal_phase_resolves_against_the_real_audit_chain() {
+        let _cerradura_global = crate::test_env::serial();
+        let _cerradura_audit = crate::transport::server::handler_do::audit::AUDIT_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rt = night_runtime();
+        let ctx = rt.block_on(test_phase_context());
+        let seam = ctx.data_dir.join("guild_audit.db");
+        let previo = std::env::var("TYLLUAN_GUILD_AUDIT_DB").ok();
+        // SAFETY: seccion con cerradura global; restaurada antes de afirmar.
+        unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", &seam) };
+
+        // Fila pendiente con la ventana ya cerrada + la memoria a la que apunta.
+        rt.block_on(ctx.silva.upsert_node("mem-u32", "concept", "how to configure the deployment pipeline", "{}")).unwrap();
+        let viejo = (chrono::Utc::now() - chrono::Duration::seconds(600)).to_rfc3339();
+        tokio::task::block_in_place(|| {
+            let conn = ctx.silva.conn.blocking_lock();
+            conn.execute(
+                "INSERT INTO recall_feedback (memory_id, agent_id, task_hash, query_text, rank_position, accessed_at) VALUES ('mem-u32','agent-a','task-u32','configure deployment',0,?1)",
+                rusqlite::params![viejo],
+            ).unwrap();
+        });
+
+        // Y el uso real, por la ruta de escritura de produccion.
+        crate::transport::server::handler_do::audit::log_audit_entry(
+            "configure the deployment pipeline now", "bash", "run", "agent-a", true, "", 42, false,
+        ).expect("el escritor real debe aceptar la fila de auditoria");
+
+        let report = rt.block_on(FeedbackSignalPhase.run(&ctx));
+        match previo {
+            Some(v) => unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", v) },
+            None => unsafe { std::env::remove_var("TYLLUAN_GUILD_AUDIT_DB") },
+        }
+
+        assert!(report.ok, "FeedbackSignalPhase must succeed: {}", report.detail);
+        assert!(
+            report.detail.starts_with("resolved 1 useful"),
+            "debe resolver 1 fila contra la cadena real: {}",
+            report.detail,
+        );
     }
 
     // ── AutoLinkPhase ───────────────────────────────────────────────
@@ -496,11 +662,25 @@ mod tests {
 
     // ── Con datos reales ─────────────────────────────────────────────
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ouroboros_phase_harvests_real_failures() {
-        let ctx = test_phase_context().await;
-        // Create a real audit.db with repeated failures
-        let audit_path = ctx.data_dir.join("audit.db");
+    /// U32: este test estaba VERDE PORQUE IMITABA EL ERROR: creaba la cadena en
+    /// `audit.db`, que es justo el sitio del que la fase leía. Ahora se escribe en el
+    /// sitio real (`guild_audit.db`, fijado con el seam de la cadena). Diferencia con
+    /// `..._by_the_real_writer`: aqui las filas las pone un proceso externo con SQL
+    /// directo (formato heredado, sin cadena de hashes), que tambien debe cosecharse.
+    #[test]
+    fn ouroboros_phase_harvests_real_failures() {
+        let _cerradura_global = crate::test_env::serial();
+        let _cerradura_audit = crate::transport::server::handler_do::audit::AUDIT_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rt = night_runtime();
+        let ctx = rt.block_on(test_phase_context());
+        // Create a real guild_audit.db with repeated failures.
+        let seam = ctx.data_dir.join("guild_audit.db");
+        let audit_path = seam.clone();
+        let previo = std::env::var("TYLLUAN_GUILD_AUDIT_DB").ok();
+        // SAFETY: seccion con cerradura global; restaurada antes de afirmar.
+        unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", &seam) };
         {
             let conn = crate::config::open_db(&audit_path).unwrap();
             conn.execute_batch(
@@ -515,7 +695,11 @@ mod tests {
             }
         }
 
-        let report = OuroborosPhase.run(&ctx).await;
+        let report = rt.block_on(OuroborosPhase.run(&ctx));
+        match previo {
+            Some(v) => unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", v) },
+            None => unsafe { std::env::remove_var("TYLLUAN_GUILD_AUDIT_DB") },
+        }
         assert!(report.ok, "OuroborosPhase must succeed: {}", report.detail);
         assert!(
             report.detail.contains("1 repeated-failure"),

@@ -18,7 +18,15 @@ impl Phase for FeedbackSignalPhase {
     }
 
     async fn run(&self, ctx: &PhaseContext) -> PhaseReport {
-        let audit_path = ctx.data_dir.join("audit.db");
+        // U32: `resolve_pending_feedback` consulta la MISMA tabla (`guild_audit_log`)
+        // que alimenta Ouroboros, y desde f7fc19ab esa tabla vive en `guild_audit.db`.
+        // Con `audit.db` el Signal Loop no resolvia NINGUNA fila: si habia pendientes,
+        // el `prepare` fallaba y la fase cerraba con ok=false ("resolve failed: no such
+        // table: guild_audit_log"); si no las habia, salia antes con (0,0) y parecia
+        // sana. En los dos casos el contador ADR-011 (/5000) quedaba congelado. Mismo
+        // resolutor que el escritor, para no poder desincronizarse otra vez.
+        let audit_path =
+            crate::transport::server::handler_do::audit::guild_audit_db_path();
         let audit_str = audit_path.to_string_lossy().to_string();
 
         match ctx.silva.resolve_pending_feedback(&audit_str, MIN_AGE_SECS).await {
