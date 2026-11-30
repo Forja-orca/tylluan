@@ -6,6 +6,10 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+**Security (dependencies)**
+- RUSTSEC-2026-0620 (`curve25519-dalek`, backend AVX-512): `ed25519-dalek` 3 y la copia corregida 5.1.0. Queda la 4.1.3
+  que exige `snow`, ignorada con motivo y revisión el 2026-12-30: esa copia solo activa AVX-512 compilando con nightly.
+
 **Added**
 - Alta de agentes con aprobación del operador (API, solo desde la propia máquina): el cliente la pide, el operador la
   aprueba o la rechaza y el cliente recoge su token una sola vez. Todavía no hay botón en el panel ni comando en el CLI.

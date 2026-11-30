@@ -4,7 +4,7 @@ use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use ed25519_dalek::{SigningKey, VerifyingKey, Signature, Signer};
-use rand_core::OsRng;
+use rand::{rngs::OsRng, RngCore};
 use sha2::{Sha256, Digest};
 
 const MAGIC: &[u8; 4] = b"TLID";
@@ -83,7 +83,10 @@ impl NodeIdentity {
     }
 
     fn generate(path: &Path) -> anyhow::Result<Self> {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        // Una clave ed25519 es una semilla de 32 bytes del generador del sistema.
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let signing_key = SigningKey::from_bytes(&seed);
         let verifying_key = signing_key.verifying_key();
         let public = verifying_key.to_bytes();
         let keypair = signing_key.to_keypair_bytes();
@@ -418,5 +421,30 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rfc8032_tests {
+    use ed25519_dalek::{Signer, SigningKey, Verifier};
+
+    /// RFC 8032 7.1, TEST 1: la libreria deriva la misma clave publica y la misma firma que el
+    /// estandar. Si una actualizacion lo cambiara, las identidades ya guardadas dejarian de valer.
+    #[test]
+    fn ed25519_matches_rfc8032_test_1() {
+        let seed: [u8; 32] = hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+            .unwrap().try_into().unwrap();
+        let sk = SigningKey::from_bytes(&seed);
+        assert_eq!(
+            hex::encode(sk.verifying_key().to_bytes()),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        );
+        let sig = sk.sign(b"");
+        assert_eq!(
+            hex::encode(sig.to_bytes()),
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+             5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        );
+        assert!(sk.verifying_key().verify(b"", &sig).is_ok());
     }
 }
