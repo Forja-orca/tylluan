@@ -6,6 +6,11 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+**Fixed**
+- Las dos fases nocturnas que aprenden de la auditoría de herramientas (Ouroboros y la señal de recuerdo útil)
+  leían la base antigua desde que la cadena pasó a `guild_audit.db`: no aprendían nada y una de ellas decía que
+  todo iba bien. Ahora lectura y escritura usan la misma resolución de ruta.
+
 **Security**
 - `POST /api/v1/config` solo puede cambiar los ajustes marcados como editables. Todo lo demás (`dev_mode`, host, puerto,
   permisos y tokens, órdenes que se ejecutan, secciones desconocidas) se edita a mano en `tylluan.toml`, y quitar una de
