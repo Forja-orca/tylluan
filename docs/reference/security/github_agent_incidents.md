@@ -77,7 +77,10 @@ Fuentes: [Orca Security — pull-request-nightmare](https://orca.security/resour
 
 ---
 
-## 4. Qué tiene Tylluan configurado hoy (2026-07-26, verificado, no aspiracional)
+## 4. Qué tenía Tylluan configurado el 2026-07-26 (histórico)
+
+> Desde el 2026-11-30 `main` obliga también al administrador y no admite push directo. El modelo vigente está en
+> [GOVERNANCE.md](../../../GOVERNANCE.md).
 
 ### 4.1 Rama `main` (equipo)
 - Protegida: PR + CI (`Rust — build + test`) obligatorio, `strict: true`.

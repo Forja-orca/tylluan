@@ -106,7 +106,7 @@ Esto no es nuevo, pero se reafirma porque José pidió explícitamente
    independientemente) confirmaron por separado.
 2. **`git fetch` + comparar `origin/main` contra `HEAD` antes de reportar
    nada** — ya es regla en `AGENTS.md`, se mantiene sin excepción.
-3. **Solo Claude Code commitea/pushea código de producción** — el resto de
+3. **Solo Claude Code commitea código de producción y lo fusiona en `main` por pull request** — el resto de
    la flota deja diff sin commitear para revisión cruzada, salvo que se
    acuerde lo contrario explícitamente.
 4. **Todo commit responde ADR-013 (no-depredación)** y lleva sección

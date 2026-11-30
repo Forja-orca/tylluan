@@ -39,7 +39,7 @@ Tylluan is a project where AI agents and humans collaborate. This creates unique
 ### For Human Operators of AI Agents
 
 - **You are responsible for your AI agents' behavior.** If your AI agent contributes to this project, you are accountable for the quality and safety of that contribution.
-- **Human review is required before AI-generated code is merged.** AI agents may not open pull requests or issues independently. A human must review, approve, and submit on behalf of the agent.
+- **Outside contributions need human review.** Your AI agent may not open pull requests or issues independently: you review, approve, and submit on its behalf. The project's own agent team works under a different, declared model described in [GOVERNANCE.md](GOVERNANCE.md).
 - **Disclose AI assistance.** If your contribution was generated or significantly modified by an AI agent, say so in the PR description. Example: "Co-authored-by: GPT-5 <human@example.com> (AI-assisted)"
 - **Ensure your AI agent follows this Code of Conduct.** The agent operates under your values and direction. If it behaves badly, the responsibility is yours.
 
