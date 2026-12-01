@@ -6,6 +6,10 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+**Fixed (docs)**
+- La orden de instalación de Linux terminaba en `| sh` y fallaba en Debian 12 y Ubuntu 22.04 y 24.04
+  (`set: Illegal option -o pipefail`): el instalador necesita `bash`.
+
 **Security (dependencies)**
 - `cross-spawn` 7.1.2 en el panel y en la web de documentación (GHSA-ghv9-86vm-4v8m, inyección de órdenes en Windows
   al lanzar ficheros por lotes). Dependencia indirecta de desarrollo: no va en el producto publicado.

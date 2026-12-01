@@ -221,7 +221,7 @@ tylluan_decide    Ask a bounded typed question (choice / score / boolean): close
 
 ```bash
 # Linux（含 WSL）
-curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.sh | bash
 
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.ps1 | iex

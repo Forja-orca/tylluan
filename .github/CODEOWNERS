@@ -5,11 +5,15 @@
 # protection's "require code owner reviews". A PR touching any of these
 # paths cannot merge without a review from the team account, regardless of
 # how many other approvals it has. `required_approving_review_count` stays
-# at 0 on `main` deliberately — this repo's real day-to-day model is a
-# single human maintainer verifying and pushing diffs handed off by an AI
-# fleet directly, not a PR-per-change workflow; this rule exists to gate
-# EXTERNAL PRs (forks, unknown agents) on these specific high-risk paths,
-# not to force the internal fleet's own workflow through PRs it doesn't use.
+# at 0 on `main`: review by an agent other than the author is a team rule,
+# not something the platform enforces (see GOVERNANCE.md, section 3).
+#
+# Actualizado 2026-11-30 (PR #24, GOVERNANCE.md público): el modelo del día
+# a día ya es PR-por-cambio. Todo lo que entra en `main` entra por pull
+# request fusionado con rebase y con las comprobaciones obligatorias en
+# verde, y eso aplica también a la cuenta del mantenedor. Lo que añade este
+# fichero encima es la revisión obligatoria del equipo para las rutas de
+# alto riesgo de abajo, para PR internos y externos por igual.
 #
 # Rationale (2026-07-26): this repo now accepts external community
 # contributions via fork+PR into `tylluan-montaraz`. CI workflows and
