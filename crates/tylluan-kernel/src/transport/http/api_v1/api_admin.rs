@@ -417,6 +417,8 @@ pub async fn set_inference_device_handler(Json(req): Json<SetDeviceRequest>) -> 
     }
     let config_path = crate::config::TylluanConfig::find_config_file()
         .unwrap_or_else(|| std::path::PathBuf::from("tylluan.toml"));
+    // S02 (H-DEEP-AP-12): el candado cubre leer + modificar + escribir.
+    let _candado_config = crate::config::begin_config_write(&config_path);
     let raw = match fs::read_to_string(&config_path) {
         Ok(s) => s,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
@@ -439,13 +441,12 @@ pub async fn set_inference_device_handler(Json(req): Json<SetDeviceRequest>) -> 
             "error": format!("refusing to write invalid TOML: {}", e)
         }))).into_response();
     }
-    let tmp_path = config_path.with_extension("toml.tmp");
-    if let Err(e) = fs::write(&tmp_path, &new_raw) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    // S02 (H-DEEP-AP-12): un solo camino para escribir el config. El candado se
+    // cojo antes de leer y se suelta aqui, ANTES de cualquier `.await`.
+    if let Err(e) = crate::config::write_config_atomic(&config_path, &new_raw) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response();
     }
-    if let Err(e) = fs::rename(&tmp_path, &config_path) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
-    }
+    drop(_candado_config);
     (StatusCode::OK, Json(serde_json::json!({
         "device": device, "restart_required": true
     }))).into_response()
@@ -517,6 +518,8 @@ pub async fn set_sandbox_profile_handler(Json(req): Json<SetSandboxProfileReques
     }
     let config_path = crate::config::TylluanConfig::find_config_file()
         .unwrap_or_else(|| std::path::PathBuf::from("tylluan.toml"));
+    // S02 (H-DEEP-AP-12): el candado cubre leer + modificar + escribir.
+    let _candado_config = crate::config::begin_config_write(&config_path);
     let raw = match fs::read_to_string(&config_path) {
         Ok(s) => s,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
@@ -561,13 +564,12 @@ pub async fn set_sandbox_profile_handler(Json(req): Json<SetSandboxProfileReques
             "error": format!("refusing to write invalid TOML: {}", e)
         }))).into_response();
     }
-    let tmp_path = config_path.with_extension("toml.tmp");
-    if let Err(e) = fs::write(&tmp_path, &new_raw) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    // S02 (H-DEEP-AP-12): un solo camino para escribir el config. El candado se
+    // cojo antes de leer y se suelta aqui, ANTES de cualquier `.await`.
+    if let Err(e) = crate::config::write_config_atomic(&config_path, &new_raw) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response();
     }
-    if let Err(e) = fs::rename(&tmp_path, &config_path) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
-    }
+    drop(_candado_config);
     if let Err(e) = crate::config::TylluanConfig::reload().await {
         return (StatusCode::OK, Json(serde_json::json!({
             "profile": profile, "restart_required": true,
@@ -599,6 +601,8 @@ pub async fn set_guild_sandbox_override_handler(
 
     let config_path = crate::config::TylluanConfig::find_config_file()
         .unwrap_or_else(|| std::path::PathBuf::from("tylluan.toml"));
+    // S02 (H-DEEP-AP-12): el candado cubre leer + modificar + escribir.
+    let _candado_config = crate::config::begin_config_write(&config_path);
     let raw = match fs::read_to_string(&config_path) {
         Ok(s) => s,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
@@ -670,13 +674,12 @@ pub async fn set_guild_sandbox_override_handler(
             "error": format!("refusing to write invalid TOML: {}", e)
         }))).into_response();
     }
-    let tmp_path = config_path.with_extension("toml.tmp");
-    if let Err(e) = fs::write(&tmp_path, &new_raw) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    // S02 (H-DEEP-AP-12): un solo camino para escribir el config. El candado se
+    // cojo antes de leer y se suelta aqui, ANTES de cualquier `.await`.
+    if let Err(e) = crate::config::write_config_atomic(&config_path, &new_raw) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response();
     }
-    if let Err(e) = fs::rename(&tmp_path, &config_path) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
-    }
+    drop(_candado_config);
     if let Err(e) = crate::config::TylluanConfig::reload().await {
         return (StatusCode::OK, Json(serde_json::json!({
             "guild": req.guild.trim(), "profile": profile, "restart_required": true,
@@ -722,6 +725,8 @@ pub async fn delete_guild_sandbox_override_handler(
 ) -> impl IntoResponse {
     let config_path = crate::config::TylluanConfig::find_config_file()
         .unwrap_or_else(|| std::path::PathBuf::from("tylluan.toml"));
+    // S02 (H-DEEP-AP-12): el candado cubre leer + modificar + escribir.
+    let _candado_config = crate::config::begin_config_write(&config_path);
     let raw = match fs::read_to_string(&config_path) {
         Ok(s) => s,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
@@ -754,13 +759,12 @@ pub async fn delete_guild_sandbox_override_handler(
             "error": format!("refusing to write invalid TOML: {}", e)
         }))).into_response();
     }
-    let tmp_path = config_path.with_extension("toml.tmp");
-    if let Err(e) = fs::write(&tmp_path, &new_raw) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    // S02 (H-DEEP-AP-12): un solo camino para escribir el config. El candado se
+    // cojo antes de leer y se suelta aqui, ANTES de cualquier `.await`.
+    if let Err(e) = crate::config::write_config_atomic(&config_path, &new_raw) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response();
     }
-    if let Err(e) = fs::rename(&tmp_path, &config_path) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
-    }
+    drop(_candado_config);
     if let Err(e) = crate::config::TylluanConfig::reload().await {
         return (StatusCode::OK, Json(serde_json::json!({
             "guild": guild, "restart_required": true,
@@ -921,30 +925,22 @@ pub(super) fn commit_config_write(
     // carpeta, así que guardar el config REABRÍA un `tylluan.toml` que estaba cerrado — medido:
     // de `D:PAI(A;;FA;;;SY)(A;;FA;;;<usuario>)` a `...(A;ID;0x1301bf;;;AU)...`, o sea
     // «Usuarios autenticados» en MODIFY, el patrón que Y-01 encontró en el token maestro.
-    // Política: nunca dejar el config MÁS abierto de lo que estaba. Solo endurecemos el temporal
-    // cuando LEÍMOS su estado y el preexistente estaba CERRADO. Si estaba abierto, o no pude leer
-    // la ACL, no tocamos nada: sigue el comportamiento de `main`, que es lo que respeta Y-01/AH-01
-    // (un secreto que el operador dejó abierto no se cierra sin orden de José).
+    //
+    // S02 (H-DEEP-AP-12): ese endurecido manual del temporal ya no hace falta. El reemplazo va
+    // por `write_config_atomic`, que en Windows usa `ReplaceFileW` (conserva la DACL del destino
+    // tal cual) y en Unix copia el modo del destino al temporal antes del rename; si el destino
+    // no existe, nace cerrado (0600 / ACL cortada). La política de Y-01/AH-01 se respeta sola:
+    // un config que el operador dejó abierto no se cierra, y uno cerrado no se reabre.
+    // El predicado de D5026 se sigue midiendo aquí para que el cambio sea visible en el log.
     let endurecer = outcome.endurecer
         || (habia_config && matches!(config_abierto_antes(config_path), Some(false)));
-    let tmp_path = config_path.with_extension("toml.tmp");
-    fs::write(&tmp_path, contenido)?;
-    // D5018 (a): en Unix el fichero nuevo nace con el umask del proceso (tipicamente 0644: legible
-    // por cualquier usuario de la máquina) y ahí es donde `harden_new_secret` no llega, porque su
-    // endurecido es la ACL de Windows. Se fija 0600 sobre el temporal ANTES del rename: así no hay
-    // ventana en la que el `tylluan.toml` definitivo esté abierto, y el rename conserva el modo.
-    // Best-effort: avisa y no descarta un cambio ya escrito en disco.
-    if endurecer {
-        super::config_safe::set_private_mode(&tmp_path);
+    let _candado_config = crate::config::begin_config_write(config_path);
+    if let Err(e) = crate::config::write_config_atomic(config_path, contenido) {
+        tracing::error!("S02: no se pudo escribir {} de forma atomica: {e}", config_path.display());
+        return Err(std::io::Error::other(e));
     }
-    // D5026: el endurecido de Windows va sobre el TEMPORAL, antes del rename. Endurecer después
-    // dejaría una ventana con el destino abierto (el rename se trajo la ACL abierta del origen);
-    // así el nombre definitivo nace ya cerrado, y medido (2026-11-26) que el rename conserva el
-    // SDDL del origen. Best-effort igual que AH-01: `harden_new_secret` avisa y no falla la petición.
-    if endurecer {
-        crate::config::harden_new_secret(&tmp_path);
-    }
-    fs::rename(&tmp_path, config_path)?;
+    drop(_candado_config);
+    tracing::debug!("commit_config_write: reemplazo atomico de {} (D5026 endurecer={endurecer}, lo aplica write_config_atomic)", config_path.display());
     Ok(outcome)
 }
 
@@ -2535,6 +2531,8 @@ pub async fn set_inference_llama_config_handler(
 ) -> impl IntoResponse {
     let config_path = crate::config::TylluanConfig::find_config_file()
         .unwrap_or_else(|| std::path::PathBuf::from("tylluan.toml"));
+    // S02 (H-DEEP-AP-12): el candado cubre leer + modificar + escribir.
+    let _candado_config = crate::config::begin_config_write(&config_path);
     let raw = match fs::read_to_string(&config_path) {
         Ok(s) => s,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
@@ -2622,13 +2620,12 @@ pub async fn set_inference_llama_config_handler(
         }))).into_response();
     }
 
-    let tmp_path = config_path.with_extension("toml.tmp");
-    if let Err(e) = fs::write(&tmp_path, &new_raw) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    // S02 (H-DEEP-AP-12): un solo camino para escribir el config. El candado se
+    // cojo antes de leer y se suelta aqui, ANTES de cualquier `.await`.
+    if let Err(e) = crate::config::write_config_atomic(&config_path, &new_raw) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response();
     }
-    if let Err(e) = fs::rename(&tmp_path, &config_path) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
-    }
+    drop(_candado_config);
 
     (StatusCode::OK, Json(serde_json::json!({
         "status": "saved",
@@ -2964,8 +2961,11 @@ mod tests {
                 contenido
             );
             assert!(
-                !config.with_extension("toml.tmp").exists(),
-                "no debe quedar el temporal despues del rename"
+                fs::read_dir(config.parent().unwrap())
+                    .expect("el directorio del config existe")
+                    .flatten()
+                    .all(|e| !e.file_name().to_string_lossy().starts_with(".tylluan.toml.tmp.")),
+                "no debe quedar ningun temporal del config tras el reemplazo (S02)"
             );
             let sddl = d5018c_sddl_of(&config).expect("Get-Acl funciona en esta máquina");
             assert!(
@@ -3098,8 +3098,11 @@ mod tests {
                 "guardar reabrió un config que estaba cerrado: el rename se trajo la ACL del                  temporal. Antes: {cerrado} | Despues: {despues}"
             );
             assert!(
-                !config.with_extension("toml.tmp").exists(),
-                "no debe quedar el temporal despues del rename"
+                fs::read_dir(config.parent().unwrap())
+                    .expect("el directorio del config existe")
+                    .flatten()
+                    .all(|e| !e.file_name().to_string_lossy().starts_with(".tylluan.toml.tmp.")),
+                "no debe quedar ningun temporal del config tras el reemplazo (S02)"
             );
             let _ = fs::remove_dir_all(&dir);
         }
