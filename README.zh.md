@@ -262,16 +262,14 @@ curl -s http://127.0.0.1:47004/health
 
 ### 3 — 连接你的智能体
 
-```json
-{ "mcpServers": { "tylluan": { "type": "sse", "url": "http://127.0.0.1:47004/sse" } } }
+Claude Code（Streamable HTTP，需要 token；在内核的启动目录中运行）：
+
+```bash
+claude mcp add --transport http tylluan http://127.0.0.1:47004/mcp --header "Authorization: Bearer $(cat .tylluan-token)"
 ```
 
-| 客户端 | 位置 |
-|--------|-------|
-| **Claude Code** | `claude mcp add --transport sse tylluan http://127.0.0.1:47004/sse` |
-| **Claude Desktop** | `claude_desktop_config.json` |
-| **Cursor** | `~/.cursor/mcp.json` |
-| **VS Code** | 工作区中的 `.vscode/mcp.json` |
+其他 MCP 客户端：添加一个 Streamable HTTP 服务器（不要用 SSE），地址 `http://127.0.0.1:47004/mcp`，请求头
+`Authorization: Bearer <token>`。各客户端的写法不同，请查阅其文档；目前只实测过 Claude Code。
 
 > **用 `127.0.0.1`，不要用 `localhost`。** 在 Windows 上，`localhost` 会先解析到 IPv6，可能悄悄连不上内核。
 
