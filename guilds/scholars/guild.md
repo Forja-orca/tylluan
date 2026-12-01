@@ -49,7 +49,7 @@ scholars/
 
 | Plugin | Descripción |
 |--------|-------------|
-| `search` | Búsqueda DuckDuckGo + Wikipedia |
+| `search` | Búsqueda en fuentes abiertas (Wikipedia, OpenAlex, arXiv, Crossref, StackExchange) |
 | `browser` | Navegación web automatizada (CDP) — en `guilds/core/browser.py` |
 | `pdf` | Extracción y parsing de PDFs |
 | `vision` | Análisis de imágenes y OCR — en `guilds/core/vision.py` |

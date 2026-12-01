@@ -1,10 +1,12 @@
 """
-TylluanNexus Deep Web Research Guild — Multi-source web research without API keys.
+TylluanNexus Deep Web Research Guild — research over open sources without API keys.
 
 Uses:
-    - DuckDuckGo Search (duckduckgo_search library, no API key required)
+    - guilds.core.websearch (Wikipedia, OpenAlex, arXiv, Crossref, StackExchange; own SearXNG)
     - httpx for page fetching with HTML parsing
     - Research synthesis: search + fetch top results + structured summary
+
+It does not read the result pages of any search engine.
 
 Status: operational
 """
@@ -20,6 +22,7 @@ from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 
+from guilds.core import websearch as open_search
 from guilds.core.utils import flag_untrusted_content
 
 mcp = FastMCP("tylluan-deep-web-research")
@@ -81,90 +84,33 @@ async def web_search(
     time_filter: str = "",
     intent: str = "",
 ) -> str:
-    """Deep web search without API key using DuckDuckGo.
+    """Search open sources without API key (not the whole web).
     Use for: search web, buscar en internet, web search, find online,
-    research topic, buscar noticias, find articles, google alternative,
-    search news, investigar tema, buscar información web, ddg search.
+    research topic, buscar noticias, find articles,
+    investigar tema, buscar información web.
 
     Args:
         query: Search query.
         max_results: Maximum results to return (max 20).
-        region: Region code (wt-wt = worldwide, es-es = Spain, etc.).
-        safesearch: Safe search level (on, moderate, off).
-        time_filter: Time filter (d=day, w=week, m=month, y=year).
+        region: Region code; its first part picks the Wikipedia language (es-es = Spanish).
+        safesearch: Accepted for compatibility; not used.
+        time_filter: Accepted for compatibility; not used.
         intent: Natural language search intent.
     """
-    try:
-        try:
-            from ddgs import DDGS
-        except ImportError:
-            from duckduckgo_search import DDGS
-
-        ddgs = DDGS()
-        results = list(
-            ddgs.text(
-                query,
-                region=region,
-                safesearch=safesearch,
-                timelimit=time_filter or None,
-                max_results=min(max_results, _MAX_RESULTS),
-            )
-        )
-
-        if not results:
-            return f"📭 No results found for '{query}'."
-
-        lines: list[str] = []
-        for i, r in enumerate(results, 1):
-            title = r.get("title", "").strip()
-            url = r.get("href", r.get("url", "")).strip()
-            snippet = r.get("body", r.get("snippet", "")).strip()
-            lines.append(f"{i}. [{title}]({url})")
-            if snippet:
-                lines.append(f"   {snippet[:200]}")
-                lines.append("")
-
-        return flag_untrusted_content(
-            "\n".join(lines).strip(), source="deep_web_research/web_search"
-        )
-
-    except ImportError:
-        return "❌ duckduckgo_search not installed. Run: pip install duckduckgo_search"
-    except Exception as e:
-        logging.warning("DDGS search failed: %s", e)
-        # Fallback: try DuckDuckGo Lite via httpx
-        return await _ddg_lite_fallback(query, max_results)
+    wanted = (query or intent or "").strip()
+    if not wanted:
+        return "❌ Specify what to search."
+    return await asyncio.to_thread(
+        open_search.web_search,
+        wanted,
+        min(max_results, _MAX_RESULTS),
+        lang=_wiki_lang(region),
+    )
 
 
-async def _ddg_lite_fallback(query: str, max_results: int = 8) -> str:
-    """Fallback search using DuckDuckGo Lite HTML endpoint."""
-    try:
-        import httpx
-
-        async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.post(
-                "https://lite.duckduckgo.com/lite/",
-                data={"q": query},
-                headers={"User-Agent": "Mozilla/5.0"},
-            )
-            resp.raise_for_status()
-            # Parse href attributes from <a> tags in results
-            urls: list[str] = re.findall(
-                r'href="//duckduckgo\.com/l/\?uddg=([^&"]+)', resp.text
-            )
-            import urllib.parse
-
-            decoded = [urllib.parse.unquote(u) for u in urls]
-            if not decoded:
-                return "📭 No results found via fallback."
-            lines = [f"1. [{decoded[0]}]({decoded[0]})"]
-            for u in decoded[1:max_results]:
-                lines.append(f"   • {u}")
-            return "\n".join(lines[:max_results * 2])
-    except ImportError:
-        return "❌ httpx not available for fallback search."
-    except Exception as e2:
-        return f"❌ Search failed (DDGS + fallback): {e2}"
+def _wiki_lang(region: str) -> str:
+    code = (region or "").split("-")[0].lower()
+    return code if len(code) == 2 and code != "wt" else "es"
 
 
 @mcp.tool()
@@ -193,11 +139,7 @@ async def fetch_page(
             timeout=20,
             follow_redirects=True,
             headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/124.0.0.0 Safari/537.36"
-                ),
+                "User-Agent": open_search.W.USER_AGENT,
                 "Accept": "text/html,application/xhtml+xml",
             },
         ) as client:
@@ -262,22 +204,15 @@ async def research_topic(
 
     try:
         # Phase 1: search
-        from duckduckgo_search import DDGS
-
-        ddgs = DDGS()
-        results = list(
-            ddgs.text(
-                effective_topic,
-                region="wt-wt",
-                safesearch="moderate",
-                max_results=depth * 2,
-            )
+        data = await asyncio.to_thread(
+            open_search.multi_search, effective_topic, depth * 2, open_search.default_engines()
         )
+        results = data["sources"]
 
         if not results:
             return json.dumps({
                 "topic": effective_topic,
-                "error": "No search results found",
+                "error": "No search results found. " + open_search.SCOPE_NOTE,
                 "sources": [],
                 "combined_text": "",
             }, ensure_ascii=False, indent=2)
@@ -321,18 +256,12 @@ async def research_topic(
 
         result = {
             "topic": topic,
+            "scope": open_search.SCOPE_NOTE,
             "sources": sources,
             "combined_text": "\n\n".join(texts) if texts else "",
         }
         return json.dumps(result, ensure_ascii=False, indent=2)
 
-    except ImportError:
-        return json.dumps({
-            "topic": topic,
-            "error": "duckduckgo_search not installed. Run: pip install duckduckgo_search",
-            "sources": [],
-            "combined_text": "",
-        }, ensure_ascii=False)
     except Exception as e:
         return json.dumps({
             "topic": topic,

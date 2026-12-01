@@ -343,34 +343,15 @@ async def search_code_structure(
 
 @mcp.tool()
 async def web_search(query: str, max_results: int = 5) -> str:
-    try:
-        import httpx, re as re_, urllib.parse
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
-            resp = await client.get(
-                "https://lite.duckduckgo.com/lite/",
-                params={"q": query},
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-            )
-        if resp.status_code not in (200, 202):
-            return f"DDG returned HTTP {resp.status_code}"
-        raw_urls = re_.findall(r'href="//duckduckgo\.com/l/\?uddg=([^&"]+)', resp.text)
-        urls = [urllib.parse.unquote(u) for u in raw_urls[:max_results]]
-        titles = re_.findall(r'<b>([^<]+)</b>', resp.text)[:max_results]
-        tds = re_.findall(r'<td[^>]*>\s*([^<\s][^<]{15,}?)\s*</td>', resp.text)
-        snippets = [re_.sub(r'<[^>]+>', '', t).strip() for t in tds if len(t.strip()) > 20][:max_results]
-        if not urls and not titles:
-            return f"No results for: {query}"
-        parts = []
-        for i in range(min(max_results, max(len(urls), len(titles), 1))):
-            t = titles[i] if i < len(titles) else "-"
-            u = urls[i] if i < len(urls) else ""
-            s = snippets[i] if i < len(snippets) else ""
-            parts.append(f"**{t}**\n{u}\n{s[:200]}")
-        return f"Web results for '{query}':\n\n" + "\n\n---\n\n".join(parts)
-    except ImportError:
-        return "Install httpx: pip install httpx"
-    except Exception as e:
-        return f"Search error: {type(e).__name__}: {e}"
+    """Search open sources (Wikipedia, OpenAlex, arXiv, Crossref, StackExchange), not the whole web.
+
+    Args:
+        query: What to search for.
+        max_results: Maximum results (1-20).
+    """
+    from guilds.core import websearch as open_search
+
+    return await asyncio.to_thread(open_search.web_search, query, max_results)
 
 
 @mcp.tool()
@@ -394,7 +375,7 @@ async def search_and_remember(
     import time
     from datetime import datetime as _dt
     result_text = await web_search(query, max_results)
-    if not result_text or result_text.startswith("No results") or result_text.startswith("Search error") or result_text.startswith("DDG returned"):
+    if not result_text or result_text.startswith(("No results", "❌")):
         return json.dumps({"status": "no_results", "query": query})
     first_line = f"[WEB] {query}"
     parts = [first_line]
