@@ -140,6 +140,8 @@ fn guild_inherited_env(key: &str) -> bool {
         // (`rg environ guilds/`), todos con valor por defecto y ninguno es secreto.
         "FFMPEG_PATH", "FFPROBE_PATH", "SCREENSHOTS_DIR", "CRON_DIR",
         "DEEPEVAL_TIMEOUT_SECS", "COMFYUI_URL", "FORJA_URL",
+        // U35: el SearXNG propio de la persona (busqueda web general, opt-in).
+        "TYLLUAN_SEARX_URLS",
         "LOCAL_LLM_URL", "LOCAL_LLM_PROVIDER", "LM_STUDIO_URL", "LM_STUDIO_MODEL",
         "WATCHER_LLM_URL", "WATCHER_LLM_MODEL", "WATCHER_AGENT_ID",
     ];
