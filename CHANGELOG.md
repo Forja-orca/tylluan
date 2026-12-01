@@ -6,6 +6,11 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+**Fixed (security)**
+- Las escrituras de `tylluan.toml` pasan por un único camino: temporal propio, candado entre hebras y procesos y
+  reemplazo que conserva los permisos del fichero. Si no se puede tomar el candado o cerrar los permisos de un fichero
+  nuevo, no se escribe.
+
 **Fixed (docs)**
 - La orden de instalación de Linux terminaba en `| sh` y fallaba en Debian 12 y Ubuntu 22.04 y 24.04
   (`set: Illegal option -o pipefail`): el instalador necesita `bash`.

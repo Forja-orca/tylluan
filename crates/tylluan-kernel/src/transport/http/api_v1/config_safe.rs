@@ -920,6 +920,8 @@ pub async fn edit_config_handler(
         return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "errors": ["no hay ediciones"]}))).into_response();
     }
     let path = config_path();
+    // S02 (H-DEEP-AP-12): el candado cubre leer + modificar + escribir.
+    let _candado_config = crate::config::begin_config_write(&path);
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(e) => {
@@ -941,19 +943,18 @@ pub async fn edit_config_handler(
         Ok(p) => p,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "errors": [e]}))).into_response(),
     };
-    let tmp = path.with_extension("toml.tmp");
     let serialized = match toml::to_string(&new_value) {
         Ok(text) => text,
         Err(e) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "errors": [format!("no se pudo serializar: {e}")], "backup": backup.display().to_string()}))).into_response()
         }
     };
-    if let Err(e) = std::fs::write(&tmp, serialized) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "errors": [format!("no se pudo escribir temporal: {e}")], "backup": backup.display().to_string()}))).into_response();
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
+    // S02 (H-DEEP-AP-12): un solo camino para escribir el config. El candado se
+    // suelta aqui, antes del `reload().await`.
+    if let Err(e) = crate::config::write_config_atomic(&path, &serialized) {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "errors": [format!("no se pudo reemplazar tylluan.toml: {e}")], "backup": backup.display().to_string()}))).into_response();
     }
+    drop(_candado_config);
     audit_change(&diff, &backup, "POST /api/v1/config/edit", "config_api");
     let restart = requires_restart(&diff);
     if let Err(e) = crate::config::TylluanConfig::reload().await {
@@ -1127,15 +1128,12 @@ pub fn persist_config_raw(
 ) -> Result<PathBuf, ApiError> {
     let backup = backup_and_prune(path)
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed", e))?;
-    let tmp = path.with_extension("toml.tmp");
-    if let Err(e) = std::fs::write(&tmp, raw) {
-        return Err(api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "write_failed",
-            format!("no se pudo escribir temporal: {e}"),
-        ));
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    // S02 (H-DEEP-AP-12): el unico camino para escribir el config: temporal unico,
+    // candado y el modo/ACL del destino conservados.
+    let _candado_config = crate::config::begin_config_write(path);
+    let escrito = crate::config::write_config_atomic(path, raw);
+    drop(_candado_config);
+    if let Err(e) = escrito {
         return Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "write_failed",

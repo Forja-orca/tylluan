@@ -30,6 +30,9 @@ models-cache/
 
 # Runtime config (contains local paths, tokens — use tylluan.example.toml as template)
 tylluan.toml
+# Candado y temporales que crea el kernel al escribir el config (S02)
+tylluan.toml.lock
+.tylluan.toml.tmp.*
 
 # Environment
 .env

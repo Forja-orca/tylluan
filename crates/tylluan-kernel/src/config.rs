@@ -2845,6 +2845,8 @@ pub async fn resolve_docker_profile(guild_name: &str) -> (SandboxProfile, &'stat
 pub async fn persist_guild_override(guild_name: &str) -> Result<(), String> {
     let config_path = TylluanConfig::find_config_file()
         .unwrap_or_else(|| std::path::PathBuf::from("tylluan.toml"));
+    // S02: el candado cubre leer + modificar + escribir (H-DEEP-AP-12).
+    let candado = begin_config_write(&config_path);
     let raw = std::fs::read_to_string(&config_path)
         .map_err(|e| format!("cannot read config: {e}"))?;
 
@@ -2904,13 +2906,331 @@ pub async fn persist_guild_override(guild_name: &str) -> Result<(), String> {
     if let Err(e) = toml::from_str::<TylluanConfig>(&new_raw) {
         return Err(format!("refusing to write invalid TOML: {e}"));
     }
-    let tmp_path = config_path.with_extension("toml.tmp");
-    std::fs::write(&tmp_path, &new_raw)
-        .map_err(|e| format!("cannot write temp file: {e}"))?;
-    std::fs::rename(&tmp_path, &config_path)
-        .map_err(|e| format!("cannot rename temp file: {e}"))?;
+    write_config_atomic(&config_path, &new_raw)
+        .map_err(|e| format!("cannot write config: {e}"))?;
+    drop(candado);
     TylluanConfig::reload().await.map_err(|e| format!("reload failed: {e}"))?;
     Ok(())
+}
+
+// ── S02: el unico camino para escribir `tylluan.toml` (H-DEEP-AP-12) ──────────
+//
+// Medido sobre `origin/main e4f85df0`: los 10 sitios que escribian el config
+// compartian el MISMO nombre de temporal (`tylluan.toml.tmp`) y ningun candado
+// cubria leer-modificar-escribir (`git grep write_lock` = 0 hits; el `config_lock`
+// de los handlers es un `RwLock` EN MEMORIA y no protege el fichero). Dos
+// escritores concurrentes: A renombra el temporal con el contenido de B creyendo
+// que es el suyo (lost update) y el rename de B falla. Ademas, en Windows
+// `fs::rename` sobre un destino que ya existe se lleva la DACL del temporal, asi
+// que un config que el operador dejo abierto a proposito se cerraba solo (o al
+// reves: uno cerrado pasaba a heredar la ACL del temporal).
+//
+// Reglas de este camino, en el orden exacto:
+//   1. candado de proceso (mutex) + fichero `.toml.lock` para cubrir DOS procesos;
+//   2. temporal UNICO por escritura (pid + contador), nunca un nombre fijo;
+//   3. el destino conserva su seguridad: en Unix se le copia el modo al temporal
+//      ANTES del rename; en Windows, si el destino existe, `ReplaceFileW` SIN
+//      `REPLACEFILE_IGNORE_ACL_ERRORS` (un error de ACL es un error, no un aviso);
+//   4. si el destino no existe, el temporal nace cerrado (0600 / ACL cortada).
+//
+// La puerta `crates/tylluan-kernel/tests/s02_static_gate_config_write.rs` no deja
+// volver atras: ningun codigo de produccion puede volver a escribir
+// `with_extension("toml.tmp")`.
+
+static CONFIG_WRITE_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CONFIG_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// Candados de escritura que lleva esta hebra: anidar no deadlockea.
+    static CONFIG_WRITE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Error del ultimo intento de candado de FICHERO de la hebra (solo lo anota la
+    /// llamada externa cuando falla): write_config_atomic lo consulta y devuelve
+    /// error en vez de escribir solo con el mutex de proceso (fail-closed, T5596).
+    static CONFIG_WRITE_LOCK_ERR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Nombre del temporal de una escritura: prefijo fijo (para poder barrer
+/// huespedes) y sufijo unico por proceso y contador.
+pub fn config_temp_path(dest: &Path, pid: u32, seq: u64) -> PathBuf {
+    let nombre = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tylluan.toml".to_string());
+    dest.with_file_name(format!(".{nombre}.tmp.{pid}.{seq}"))
+}
+
+/// Ruta del candado entre procesos para un config dado.
+pub fn config_lock_path(dest: &Path) -> PathBuf {
+    dest.with_extension("toml.lock")
+}
+
+/// Candado de escritura del config. Se coge ANTES de leer el fichero y se suelta
+/// (Drop) al terminar de reemplazarlo. Reentrante por hebra: un sitio que ya lo
+/// tiene no se bloquea a si mismo.
+#[derive(Debug)]
+pub struct ConfigWriteGuard {
+    _ficha: Option<std::sync::MutexGuard<'static, ()>>,
+    /// El fichero `.toml.lock` CON su candado puesto. No se borra: `File::lock` es
+    /// un candado del sistema operativo ligado al descriptor, y el SO lo suelta
+    /// solo si el proceso muere (decision del TL en T5462: nada de `create_new`
+    /// + antiguedad, que deja un candado huesped que hay que robar).
+    _candado: Option<std::fs::File>,
+}
+
+impl Drop for ConfigWriteGuard {
+    fn drop(&mut self) {
+        // Soltar el candado del fichero = cerrar el descriptor.
+        drop(self._candado.take());
+        let queda = CONFIG_WRITE_DEPTH.with(|d| {
+            let n = d.get().saturating_sub(1);
+            d.set(n);
+            n
+        });
+        if queda == 0 {
+            // Termina la llamada externa: el fallo de candado (si lo hubo) ya no
+            // debe bloquear la siguiente escritura de esta hebra.
+            CONFIG_WRITE_LOCK_ERR.with(|c| c.borrow_mut().take());
+        }
+        // El mutex de proceso se suelta al final, y de forma explicita: asi el orden
+        // es siempre candado-de-fichero -> profundidad -> mutex, y no depende del
+        // orden de caida de los campos.
+        drop(self._ficha.take());
+    }
+}
+
+/// Toma el candado. Ojo en codigo `async`: el `MutexGuard` no es `Send`, asi que
+/// el guard tiene que MORIR antes de cualquier `.await` (los handlers de axum
+/// tienen que seguir siendo `Send`). Los 10 sitios lo cumplen: leen, modifican y
+/// escriben en codigo sincrónico y despues hacen `reload().await`.
+pub fn begin_config_write(dest: &Path) -> ConfigWriteGuard {
+    let anidado = CONFIG_WRITE_DEPTH.with(|d| {
+        let n = d.get();
+        d.set(n + 1);
+        n
+    }) > 0;
+    let ficha = if anidado {
+        None
+    } else {
+        // Un panico en mitad de una escritura no tiene que dejar el config
+        // bloqueado para siempre: se recupera la guard envenenada.
+        Some(CONFIG_WRITE_MUTEX.lock().unwrap_or_else(|e| e.into_inner()))
+    };
+    let candado = if anidado {
+        None
+    } else {
+        match tomar_lock_fichero(dest) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                // Importante 2 de la revision de deep2 (T5596): fallo del candado
+                // entre procesos = fail-closed. Se anota en la hebra y
+                // write_config_atomic devuelve el error en vez de escribir solo con
+                // el mutex de proceso (ultimo escritor gana = cambio perdido).
+                CONFIG_WRITE_LOCK_ERR.with(|c| *c.borrow_mut() = Some(e));
+                None
+            }
+        }
+    };
+    ConfigWriteGuard { _ficha: ficha, _candado: candado }
+}
+
+/// Candado de fichero para el caso que el mutex de proceso no cubre: dos procesos
+/// (kernel + `tylluan-cli`, o dos kernels) escribiendo el mismo `tylluan.toml`.
+///
+/// `std::fs::File::lock` (estable desde 1.74; aqui `try_lock` con espera acotada):
+/// el candado lo lleva el sistema operativo y se suelta solo si el proceso muere,
+/// asi que no hay candado huesped que robar y el fichero `.toml.lock` NO se borra.
+fn tomar_lock_fichero(dest: &Path) -> Result<std::fs::File, String> {
+    let lock = config_lock_path(dest);
+    let abierto = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            return Err(format!("no pude abrir el candado {}: {e}", lock.display()));
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = abierto.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    for _intento in 0..200u32 {
+        match abierto.try_lock() {
+            Ok(()) => return Ok(abierto),
+            Err(e) => {
+                // `std::fs::TryLockError` es un opaco que se convierte en `io::Error`;
+                // `WouldBlock` es «otro lo tiene», lo demas es un fallo real (permisos,
+                // sistema de ficheros sin soporte de candados) y se reporta una sola vez.
+                let e: std::io::Error = e.into();
+                if e.kind() == std::io::ErrorKind::WouldBlock {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                return Err(format!(
+                    "el candado {} no se pudo tomar: {e}",
+                    lock.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "otro proceso sigue con el candado {} tras 10 s",
+        lock.display()
+    ))
+}
+
+/// Escribe `dest` de forma atomica, con temporal unico y conservando la
+/// seguridad del destino. Toma el candado el solo si nadie lo tiene ya.
+pub fn write_config_atomic(dest: &Path, contenido: &str) -> Result<(), String> {
+    let propio = CONFIG_WRITE_DEPTH.with(|d| d.get() == 0);
+    let _guard = propio.then(|| begin_config_write(dest));
+    // Fail-closed (Importante 2, T5596): si la llamada externa de esta hebra no pudo
+    // tomar el candado del SO, ningun write (ni anidado) escribe con el mutex solo.
+    // El check va DESPUES de tomar el guard: en la llamada propia el fallo lo anota
+    // justo ahora begin_config_write (la prueba roja lo cazó: check antes = escribe).
+    if let Some(e) = CONFIG_WRITE_LOCK_ERR.with(|c| c.borrow().clone()) {
+        return Err(format!(
+            "no se pudo tomar el candado de {}: {e}",
+            config_lock_path(dest).display()
+        ));
+    }
+    let seq = CONFIG_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = config_temp_path(dest, std::process::id(), seq);
+    let permisos = dest.metadata().ok().map(|m| m.permissions());
+    let destino_existe = permisos.is_some();
+    let intento = escribir_y_reemplazar(dest, &tmp, contenido, permisos);
+    if intento.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    if destino_existe {
+        // Barre temporales huespedes de escrituras que reventaron a medias. Solo si
+        // el destino existe, para no crear ficheros de mas en un directorio nuevo.
+        barrer_temporales_huespedes(dest);
+    }
+    intento
+}
+
+fn escribir_y_reemplazar(
+    dest: &Path,
+    tmp: &Path,
+    contenido: &str,
+    permisos: Option<std::fs::Permissions>,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let modo = permisos.as_ref().map(|p| p.mode() & 0o7777).unwrap_or(0o600);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(modo)
+            .open(tmp)
+            .map_err(|e| format!("no se pudo crear el temporal {}: {e}", tmp.display()))?;
+        use std::io::Write;
+        f.write_all(contenido.as_bytes())
+            .map_err(|e| format!("no se pudo escribir el temporal {}: {e}", tmp.display()))?;
+        // `mode()` en la creacion pasa por la umask del proceso: con umask 0002 un
+        // destino 0644 se creaba 0644, pero con umask 0077 un destino 0640 se creaba
+        // 0600 y el rename CAMBIABA el modo del config. El `set_permissions` deja el
+        // modo EXACTO del destino, sin pasar por la umask (hallazgo del TL en T5494,
+        // verificado por el en el banco Linux con umask 0002).
+        f.set_permissions(std::fs::Permissions::from_mode(modo))
+            .map_err(|e| format!("no se pudo poner el modo {modo:o} de {}: {e}", tmp.display()))?;
+        f.sync_all().map_err(|e| format!("no se pudo sincronizar {}: {e}", tmp.display()))?;
+        drop(f);
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(tmp, contenido)
+            .map_err(|e| format!("no se pudo escribir el temporal {}: {e}", tmp.display()))?;
+        #[cfg(windows)]
+        if permisos.is_none() {
+            // Destino inexistente: el fichero nuevo nace con la ACL cortada (AH-01).
+            // Si el destino existe, la DACL la conserva el propio ReplaceFileW.
+            // Importante 1 de la revision de deep2 (T5596): un fallo de ACL
+            // PROPAGA antes de reemplazar (fail-closed, igual que ReplaceFileW);
+            // el temporal se borra en write_config_atomic cuando falla el intento.
+            harden_secret_windows(tmp).map_err(|e| {
+                format!("no pude cerrar la ACL del temporal {}: {e}", tmp.display())
+            })?;
+        }
+    }
+    reemplazar_en_destino(dest, tmp, permisos.is_some())
+}
+
+fn reemplazar_en_destino(dest: &Path, tmp: &Path, _destino_existe: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    if _destino_existe {
+        return reemplazar_con_replace_file_w(dest, tmp);
+    }
+    std::fs::rename(tmp, dest)
+        .map_err(|e| format!("no se pudo reemplazar {}: {e}", dest.display()))
+}
+
+/// Windows: con el destino puesto, `ReplaceFileW` es el unico reemplazo atomico que
+/// **conserva la seguridad del destino**. Unica bandera: `REPLACEFILE_WRITE_THROUGH`.
+/// NO se pasa `REPLACEFILE_IGNORE_ACL_ERRORS` (4u32) ni `REPLACEFILE_IGNORE_MERGE_ERRORS`
+/// (2u32): un error de ACL tiene que llegar arriba, no convertirse en un aviso
+/// (condicion del TL en T5452/T5462). Y no hay `rename` de respaldo cuando el destino
+/// existe: eso se llevaria la DACL del temporal.
+#[cfg(windows)]
+fn reemplazar_con_replace_file_w(dest: &Path, tmp: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_WRITE_THROUGH};
+
+    let ancho = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(std::iter::once(0)).collect() };
+    let (d, t) = (ancho(dest), ancho(tmp));
+    // SAFETY: `d` y `t` son cadenas UTF-16 terminadas en NUL, construidas arriba con
+    // `encode_wide().chain(once(0))` y vivas hasta el final de la llamada; el tercer
+    // argumento (backup) y los dos punteros de reserva son NULL, que `ReplaceFileW`
+    // admite; el flag es solo REPLACEFILE_WRITE_THROUGH. No se lee memoria mas alla
+    // del terminador y el resultado se comprueba antes de seguir (H-HER-AU-02).
+    let ok = unsafe {
+        ReplaceFileW(
+            d.as_ptr(),
+            t.as_ptr(),
+            std::ptr::null(), // sin copia de seguridad: la pone backup_and_prune
+            REPLACEFILE_WRITE_THROUGH,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "ReplaceFileW fallo sobre {}: {} (no caigo a `rename`: perderia la ACL del destino)",
+            dest.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Quita temporales `.tylluan.toml.tmp.*` que dejo una escritura reventada.
+fn barrer_temporales_huespedes(dest: &Path) {
+    let Some(dir) = dest.parent() else { return };
+    let Some(nombre) = dest.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+    let prefijo = format!(".{nombre}.tmp.");
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        let Some(archivo) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        if !archivo.starts_with(&prefijo) {
+            continue;
+        }
+        let viejos = std::fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed().map(|d| d.as_secs() > 120).unwrap_or(false))
+            .unwrap_or(false);
+        if viejos {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
 }
 
 // Invariant: localhost-only by default (README / ARCHITECTURE.md / Security Claims).

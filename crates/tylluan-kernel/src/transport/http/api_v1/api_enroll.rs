@@ -54,8 +54,6 @@ struct Pending {
 
 static PENDING: LazyLock<Mutex<HashMap<String, Pending>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-/// Serialises the read-modify-write of `tylluan.toml` between two claims.
-static ISSUE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 type Reply = (StatusCode, Utf8Json<serde_json::Value>);
 type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
@@ -190,7 +188,6 @@ pub async fn enroll_claim_handler(
     if let Some(refusal) = refuse_caller(&peer, &headers) {
         return refusal.into_response();
     }
-    let _serial = ISSUE.lock().await;
     let hash = acl_token_sha256(&body.claim_secret);
     // `None` unknown, `Some(None)` still waiting, else the operator's decision.
     let found = pending()
@@ -240,6 +237,12 @@ async fn issue(state: &HttpState, agent_id: &str, role: &str) -> Result<(String,
         return Err(taken());
     }
     let path = super::config_safe::config_path();
+    // S02 (H-DEEP-AP-12): el candado del config sustituye al mutex `ISSUE` que se
+    // creo para el enrolamiento: es el MISMO que usan las demas escrituras del
+    // `tylluan.toml` (proceso y, via `.toml.lock`, dos procesos) y cubre de verdad
+    // leer + modificar + escribir. Muere antes del `reload().await` de abajo, porque
+    // un `MutexGuard` no es `Send` y el handler de axum tiene que seguir siendolo.
+    let _candado_config = crate::config::begin_config_write(&path);
     let raw = std::fs::read_to_string(&path)
         .map_err(|_| fail("config_read_failed", "cannot read config"))?;
     let token = new_agent_token();
@@ -257,6 +260,7 @@ async fn issue(state: &HttpState, agent_id: &str, role: &str) -> Result<(String,
         "POST /api/v1/acl/enroll/claim",
         "acl_enroll",
     );
+    drop(_candado_config);
     crate::config::TylluanConfig::reload()
         .await
         .map_err(|_| fail("saved_reload_failed", "saved, reload failed"))?;

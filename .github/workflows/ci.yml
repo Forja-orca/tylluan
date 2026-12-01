@@ -542,7 +542,9 @@ jobs:
             --test d163_external_providers_hot_refresh \
             --test d5032_agent_token_issuance \
             --test s01_enrollment \
-            --test s04_dev_bypass_peer
+            --test s04_dev_bypass_peer \
+            --test s02_static_gate_config_write \
+            --test s02_config_write_atomic
 
   desktop-tauri-check:
     name: Desktop — Tauri shell check

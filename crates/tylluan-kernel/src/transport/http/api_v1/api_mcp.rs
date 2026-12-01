@@ -1229,10 +1229,13 @@ pub async fn persist_external_mcp_config(config_lock: &Arc<tokio::sync::RwLock<c
     };
     let config_path = crate::config::TylluanConfig::find_config_file()
         .unwrap_or_else(|| std::path::PathBuf::from("tylluan.toml"));
-    let tmp_path = config_path.with_extension("toml.tmp");
-    std::fs::write(&tmp_path, &content).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp_path, &config_path).map_err(|e| e.to_string())?;
-    Ok(())
+    // S02 (H-DEEP-AP-12): el mismo camino atomico y el mismo candado que el resto de
+    // escrituras del config; `content` sale del config EN MEMORIA, pero el fichero es
+    // el mismo y antes pisaba el temporal fijo `tylluan.toml.tmp`.
+    let _candado_config = crate::config::begin_config_write(&config_path);
+    let escrito = crate::config::write_config_atomic(&config_path, &content);
+    drop(_candado_config);
+    escrito.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
