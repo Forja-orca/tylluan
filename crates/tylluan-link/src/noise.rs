@@ -109,9 +109,7 @@ pub fn noise_encrypt_payload(
 
     let mut initiator: HandshakeState = Builder::new(params)
         .local_private_key(&my_sk)
-        .map_err(|e| anyhow::anyhow!("Noise local key: {e}"))?
         .remote_public_key(&peer_x_pub)
-        .map_err(|e| anyhow::anyhow!("Noise remote key: {e}"))?
         .build_initiator()
         .map_err(|e| anyhow::anyhow!("Noise NK initiator: {e}"))?;
 
@@ -173,7 +171,6 @@ pub fn noise_decrypt_payload(
 
     let mut responder: HandshakeState = Builder::new(params)
         .local_private_key(&my_sk)
-        .map_err(|e| anyhow::anyhow!("Noise local key: {e}"))?
         .build_responder()
         .map_err(|e| anyhow::anyhow!("Noise NK responder: {e}"))?;
 
@@ -286,7 +283,6 @@ pub async fn noise_accept(
 
     let mut responder: HandshakeState = Builder::new(params)
         .local_private_key(&sk_bytes)
-        .map_err(|e| anyhow::anyhow!("Noise local key: {e}"))?
         .build_responder()
         .map_err(|e| anyhow::anyhow!("Noise responder: {e}"))?;
 
@@ -365,9 +361,7 @@ pub async fn noise_connect(
 
     let mut initiator: HandshakeState = Builder::new(params)
         .local_private_key(&sk_bytes)
-        .map_err(|e| anyhow::anyhow!("Noise local key: {e}"))?
         .remote_public_key(&remote_x_pub)
-        .map_err(|e| anyhow::anyhow!("Noise remote key: {e}"))?
         .build_initiator()
         .map_err(|e| anyhow::anyhow!("Noise initiator: {e}"))?;
 
