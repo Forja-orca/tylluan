@@ -2,6 +2,7 @@
 //! Validates @pending / @context / @completed prefix workflows end-to-end.
 //! Uses same test_state() / build_test_app() pattern as pipeline_tests.rs.
 
+mod support;
 use tylluan_kernel::transport::http::api_v1::api_v1_routes;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -121,10 +122,12 @@ async fn mcp_call(app: axum::Router, tool: &str, args: serde_json::Value) -> ser
         "method": "tools/call",
         "params": {"name": tool, "arguments": args}
     });
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST").uri("/mcp")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     serde_json::from_slice(&bytes).unwrap_or(json!({}))
@@ -250,10 +253,12 @@ async fn test_blackboard_api_endpoint() {
     let state = test_state().await;
     let app = build_test_app(state);
 
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("GET").uri("/api/v1/blackboard")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::empty()).unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     let status = resp.status().as_u16();
     // 200 if endpoint exists, 404 if not yet implemented â€” both are non-crash
@@ -278,7 +283,7 @@ async fn test_context_endpoints_404_for_nonexistent_contract() {
     let state = test_state().await;
     let app = build_test_app(state);
 
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri("/api/v1/work-contracts/bwc-noexiste-0000/context/decision")
         .header(header::CONTENT_TYPE, "application/json")
@@ -287,6 +292,8 @@ async fn test_context_endpoints_404_for_nonexistent_contract() {
             "what": "esto no deberia crear una capsula huerfana"
         })).unwrap()))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(
         resp.status().as_u16(),
@@ -305,7 +312,7 @@ async fn test_coloquio_reminder_appears_on_every_post_not_just_the_first() {
     let app = build_test_app(state);
 
     async fn post(app: axum::Router, turn_text: &str) -> serde_json::Value {
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method("POST")
             .uri("/api/v1/coloquio/channels/general/post")
             .header(header::CONTENT_TYPE, "application/json")
@@ -316,6 +323,8 @@ async fn test_coloquio_reminder_appears_on_every_post_not_just_the_first() {
                 "metadata": "{}"
             })).unwrap()))
             .unwrap();
+        req.extensions_mut()
+            .insert(support::loopback_connect_info());
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status().as_u16(), 201);
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();

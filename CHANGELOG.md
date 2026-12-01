@@ -6,6 +6,11 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+**Security**
+- Con `dev_mode = true`, el atajo sin credencial solo se concede a conexiones de este mismo equipo; desde fuera
+  responde 401. Límite: si un proxy en el propio equipo reenvía hacia el kernel, la conexión se ve local y el atajo
+  sigue valiendo; no exponer un kernel en `dev_mode` detrás de un proxy.
+
 **Added**
 - Los bucles de fondo se ven latir: `GET /api/v1/runtime/tasks` (operador) y la herramienta `health` por MCP
   muestran cadencia, último latido y si siguen vivos. `/health` público no cambia.

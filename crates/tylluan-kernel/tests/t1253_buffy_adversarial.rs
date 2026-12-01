@@ -24,28 +24,36 @@ fn authed_app(state: Arc<HttpState>) -> axum::Router {
     build_router(state)
 }
 
-async fn status_of(app: &axum::Router, method: &str, uri: &str, bearer: Option<&str>) -> StatusCode {
-    let mut req = Request::builder().method(method).uri(uri);
+/// `peer` es el par remoto que el transporte real pondria en ConnectInfo.
+/// S04: sin par, axum no lo inventa y el bypass de dev_mode no aplica.
+async fn status_of_peer(app: &axum::Router, method: &str, uri: &str, bearer: Option<&str>, peer: &str) -> StatusCode {
+    let mut builder = Request::builder().method(method).uri(uri);
     if let Some(t) = bearer {
-        req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
     }
-    let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    let mut req = builder.body(Body::empty()).unwrap();
+    let addr: std::net::SocketAddr = peer.parse().expect("literal de address valida");
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(addr));
+    let resp = app.clone().oneshot(req).await.unwrap();
     resp.status()
 }
 
+async fn status_of(app: &axum::Router, method: &str, uri: &str, bearer: Option<&str>) -> StatusCode {
+    status_of_peer(app, method, uri, bearer, "127.0.0.1:50217").await
+}
+
 async fn get_json(app: &axum::Router, uri: &str, bearer: &str) -> serde_json::Value {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri(uri)
-                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
+    let mut req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .body(Body::empty())
         .unwrap();
+    // S04: sin par loopback el gate ya no deja pasar ni con este bearer (medido: 401).
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
+    let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK, "GET {uri}");
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     serde_json::from_slice(&bytes).expect("valid JSON body")
@@ -75,15 +83,18 @@ async fn query_string_master_token_is_rejected_on_operator_reads() {
 
 /// dev_mode=true instala DevBypass — el gate operador lo acepta POR DISEÑO
 /// (mismo trato que el resto de rutas operador). Fijado aquí para que un
-/// cambio futuro de política lo note.
+/// cambio futuro de política lo note. S04: el bypass solo vale para un par
+/// loopback; con un par remoto el gate responde 401.
 #[tokio::test(flavor = "multi_thread")]
-async fn dev_mode_bypass_is_accepted_by_design() {
+async fn dev_mode_bypass_is_loopback_only() {
     let state = support::test_state("buffy_rev_devmode").await; // dev_mode=true, sin token
     let app = authed_app(state);
 
     for path in ["/api/v1/decide/shadow", "/api/v1/silva/conflicted"] {
-        let status = status_of(&app, "GET", path, None).await;
-        assert_eq!(status, StatusCode::OK, "dev_mode DevBypass opens {path}");
+        let loopback = status_of_peer(&app, "GET", path, None, "127.0.0.1:50217").await;
+        assert_eq!(loopback, StatusCode::OK, "dev_mode abre con par loopback: {path}");
+        let remoto = status_of_peer(&app, "GET", path, None, "192.0.2.12:50217").await;
+        assert_eq!(remoto, StatusCode::UNAUTHORIZED, "dev_mode NO abre con par remoto: {path}");
     }
 }
 

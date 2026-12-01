@@ -90,12 +90,14 @@ async fn call_tool(
         "method": "tools/call",
         "params": { "name": name, "arguments": arguments }
     });
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri("/mcp")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 4 << 20).await.unwrap_or_default();
@@ -105,12 +107,14 @@ async fn call_tool(
 /// `POST /api/v1/coloquio/channels/{id}/post`.
 async fn post_coloquio(app: &axum::Router, channel: &str, author: &str, content: &str) -> StatusCode {
     let body = serde_json::json!({ "author_id": author, "role": "agent", "content": content });
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri(format!("/api/v1/coloquio/channels/{channel}/post"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     // D180b: el handler de Coloquio exige contexto de autenticacion (fail-closed).
     // `build_test_app` no monta el middleware de auth, asi que se instala aqui el
     // que `test_state` (dev_mode) produciria en produccion: DevBypass.
@@ -149,12 +153,14 @@ async fn via3_silva_node_escribe_veneno_sin_marcado() {
         "node_type": "document",
         "metadata": serde_json::json!({ "agent_id": marker }).to_string(),
     });
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri("/api/v1/silva/node")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(payload.to_string()))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();

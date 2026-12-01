@@ -25,16 +25,14 @@ use tylluan_kernel::transport::http::build_router;
 static SLO_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn get_json(app: axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri(uri)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
+    let mut req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
+    let resp = app.oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 4 << 20)
         .await

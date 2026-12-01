@@ -1,6 +1,7 @@
 //! Pipeline Integration Tests â€” cross-tool flows and invariant checks
 //! Tests the full HTTP â†’ MCP â†’ handler chain in-memory
 
+mod support;
 use tylluan_kernel::transport::http::api_v1::api_v1_routes;
 use tylluan_kernel::transport::http::api_v1::mcp_handler;
 use tylluan_kernel::transport::http::sse::sse_routes;
@@ -138,12 +139,14 @@ async fn mcp_call(
             "arguments": args
         }
     });
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri("/mcp")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}))
@@ -154,12 +157,14 @@ async fn raw_mcp_call(
     body: serde_json::Value,
     uri: &str,
 ) -> (axum::http::StatusCode, serde_json::Value) {
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri(uri)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -205,9 +210,11 @@ async fn stateless_mcp_call(
     if let Some(tool_name) = tool_name {
         builder = builder.header("Mcp-Name", tool_name);
     }
-    let req = builder
+    let mut req = builder
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -324,12 +331,14 @@ async fn test_sovereign_tools_exactly_6() {
         "method": "tools/list",
         "params": {}
     });
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri("/mcp")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let res: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -491,13 +500,15 @@ async fn test_post_sse_with_event_stream_accept_gets_sse_content_type() {
         .with_state(state);
 
     let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri("/sse")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "text/event-stream")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     let content_type = resp.headers().get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok()).unwrap_or("").to_string();

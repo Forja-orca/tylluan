@@ -75,12 +75,14 @@ async fn post_json(
     uri: &str,
     body: serde_json::Value,
 ) -> (StatusCode, String) {
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri(uri)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 4 << 20)
@@ -101,12 +103,14 @@ async fn call_tool(
         "method": "tools/call",
         "params": { "name": name, "arguments": arguments }
     });
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri("/mcp")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 4 << 20)
