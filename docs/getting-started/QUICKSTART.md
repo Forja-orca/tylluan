@@ -21,7 +21,7 @@ Run the automated installer for your platform:
 
 ```bash
 # Linux (WSL included)
-curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.sh | bash
 
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.ps1 | iex

@@ -51,7 +51,7 @@ Estas son las dos únicas plataformas que Tylluan prueba y soporta: **Windows x8
 
 ```bash
 # Linux (WSL incluido)
-curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.sh | bash
 
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.ps1 | iex
