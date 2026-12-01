@@ -784,19 +784,13 @@ if ($NoStart) {
 Write-Host ""
 Write-Host "Connect your MCP client:" -ForegroundColor White
 Write-Host ""
-Write-Host "  Claude Desktop (~/.claude/claude_desktop_config.json):" -ForegroundColor White
-Write-Host '  {'
-Write-Host '    "mcpServers": {'
-Write-Host '      "tylluan": { "type": "sse",'
-Write-Host ("        `"url`": `"http://127.0.0.1:$Port/sse`" }")
-Write-Host '    }'
-Write-Host '  }'
+Write-Host "  Claude Code (run this in PowerShell):" -ForegroundColor White
+Write-Host ("    claude mcp add --transport http tylluan http://127.0.0.1:$Port/mcp --header `"Authorization: Bearer `$(Get-Content '$DataDir\.tylluan-token')`"")
 Write-Host ""
-Write-Host "  Claude Code:" -ForegroundColor White
-Write-Host "    /mcp add tylluan sse http://127.0.0.1:$Port/sse"
-Write-Host ""
-Write-Host "  Cursor:" -ForegroundColor White
-Write-Host "    Add MCP server: http://127.0.0.1:$Port/sse"
+Write-Host "  Other MCP clients: add a Streamable HTTP server (not SSE) with" -ForegroundColor White
+Write-Host "    URL:    http://127.0.0.1:$Port/mcp"
+Write-Host "    Header: Authorization: Bearer <contents of $DataDir\.tylluan-token>"
+Write-Host "  Keep that file private: anyone who has it can use your Tylluan." -ForegroundColor White
 Write-Host ""
 Write-Host "  curl (verify):" -ForegroundColor White
 Write-Host "    curl http://127.0.0.1:$Port/health"

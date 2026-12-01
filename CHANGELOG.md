@@ -6,6 +6,13 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+### Fixed — connection instructions that did not connect (U67)
+- The Linux and Windows installers printed an SSE configuration with no token, which fails now that authentication is
+  on by default (checked with Claude Code on a clean v0.17.4 install). They now print a Streamable HTTP command for
+  `/mcp` that reads the token from its file without printing it. `QUICKSTART.md`, `README.zh.md` and
+  `integrations/claude_code.json` follow. Still using SSE: the dashboard's copy-paste snippets, the message printed by
+  `tylluan-cli start` and the other files in `integrations/`.
+
 **Fixed (security)**
 - Las escrituras de `tylluan.toml` pasan por un único camino: temporal propio, candado entre hebras y procesos y
   reemplazo que conserva los permisos del fichero. Si no se puede tomar el candado o cerrar los permisos de un fichero
