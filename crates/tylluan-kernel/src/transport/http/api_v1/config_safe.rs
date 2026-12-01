@@ -1890,6 +1890,14 @@ token_agent_bindings = { "TOKEN_SECRETO_123" = "a1" }
         use crate::config::{sddl_is_too_open, sddl_of};
 
         let dir = tempfile::tempdir().unwrap();
+        // La carpeta temporal de la maquina puede nacer ya cerrada: la condicion que se prueba
+        // (un padre abierto a otros usuarios) la pone el test, no se da por supuesta.
+        let concedido = std::process::Command::new(r"C:\Windows\System32\icacls.exe")
+            .arg(dir.path())
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"])
+            .output()
+            .expect("ejecutar icacls");
+        assert!(concedido.status.success(), "no pude abrir la carpeta de prueba");
         let cfg = dir.path().join("tylluan.toml");
         std::fs::write(
             &cfg,
