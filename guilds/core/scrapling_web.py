@@ -125,39 +125,18 @@ def scrape_url(url: str = "", dynamic: bool = False, intent: str = "",
 
 
 @mcp.tool()
-def scrape_search(query: str = "", engine: str = "google",
+def scrape_search(query: str = "", engine: str = "",
                  intent: str = "", command: str = "") -> str:
-    """Search and scrape results from a search engine.
-    Use for: search scrape, buscar y raspar, search and extract,
-    google scrape, search results, scrapling search.
+    """Search open sources. It no longer scrapes search engine result pages.
+    Use for: search scrape, buscar y extraer, search results.
+
+    Args:
+        query: What to search for.
+        engine: Accepted for compatibility; ignored.
     """
-    q = query or intent or command or ""
-    if not q.strip():
-        return "❌ Specify what to search: 'search scrape: <query>'"
-    if not HAS_SCRAPLING and not HAS_FALLBACK:
-        return ("[falta externo] motor de scraping. Falta: pip scrapling (fallback: requests+beautifulsoup4). "
-                "Como ponerlo: pip install scrapling requests beautifulsoup4; en instalacion base, con hash en guilds/requirements-hashes.txt")
+    from guilds.core import websearch as open_search
 
-    search_urls = {
-        "google": f"https://www.google.com/search?q={q.replace(' ', '+')}",
-        "bing": f"https://www.bing.com/search?q={q.replace(' ', '+')}",
-        "duckduckgo": f"https://html.duckduckgo.com/html/?q={q.replace(' ', '+')}",
-    }
-    url = search_urls.get(engine, search_urls["google"])
-
-    if not HAS_SCRAPLING and not HAS_FALLBACK:
-        return ("❌ No scraping engine available. "
-                "Install: pip install scrapling requests beautifulsoup4")
-
-    html = _fetch(url, dynamic=False)
-    if not html:
-        return f"❌ Could not search on {engine}"
-
-    text = _extract_text(html)
-    lines = [f"=== Resultados de búsqueda: {q} ({engine}) ==="]
-    lines.append("")
-    lines.append(text[:5000])
-    return "\n".join(lines)
+    return open_search.web_search(query, intent=intent, command=command)
 
 
 @mcp.tool()
