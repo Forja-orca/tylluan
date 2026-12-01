@@ -421,6 +421,41 @@ if [ -f AGENTS.md ]; then
     fi
 fi
 
+# ── 5b. CLAUDE.md test-count: arithmetic + agreement with AGENTS.md ─────
+# CLAUDE.md claims the same three suites (kernel lib + link lib + fsrs) in
+# prose, and NOTHING gated its number: on 2026-11-30 it published 1813 while
+# AGENTS.md, README.md and STATUS.md all said 2038, and it is the file Claude
+# Code loads first — every new Claude session inherited the wrong figure for
+# days. check_test_count.sh validates README.md and AGENTS.md against real
+# cargo runs and does not read this file, so this stays the grep-only layer
+# (dsh, GO del TL turno 5593; same pattern as check 5).
+if [ -f CLAUDE.md ]; then
+    claude_tline=$(grep -m1 -E '^\*\*Tests:\*\* [0-9]+ kernel lib' CLAUDE.md || true)
+    if [ -n "$claude_tline" ]; then
+        c_kernel=$(echo "$claude_tline" | grep -oE '[0-9]+ kernel lib' | grep -oE '[0-9]+' | head -1)
+        c_link=$(echo "$claude_tline" | grep -oE '\+ [0-9]+ link lib' | grep -oE '[0-9]+' | head -1)
+        c_fsrs=$(echo "$claude_tline" | grep -oE '\+ [0-9]+ fsrs =' | grep -oE '[0-9]+' | head -1)
+        c_total=$(echo "$claude_tline" | grep -oE '= [0-9]+ en verde' | grep -oE '[0-9]+' | head -1)
+        if [ -n "$c_kernel" ] && [ -n "$c_link" ] && [ -n "$c_fsrs" ] && [ -n "$c_total" ]; then
+            claude_sum=$((c_kernel + c_link + c_fsrs))
+            if [ "$claude_sum" != "$c_total" ]; then
+                echo "❌ CLAUDE.md: la línea **Tests:** dice '$c_total' pero $c_kernel kernel lib + $c_link link lib + $c_fsrs fsrs = $claude_sum — inconsistencia aritmética en la propia cita"
+                problems=1
+            fi
+            if [ -n "${a_total:-}" ] && [ "$c_total" != "$a_total" ]; then
+                echo "❌ CLAUDE.md: reclama $c_total tests en verde pero AGENTS.md reclama $a_total — son los mismos 3 suites (kernel+link+fsrs) y publican cifras distintas; la de CLAUDE.md no la vigila check_test_count.sh"
+                problems=1
+            fi
+        else
+            echo "⚠️  low-confidence: no se pudieron extraer los 4 números (kernel/link/fsrs/total) de la línea **Tests:** de CLAUDE.md — formato cambió, revisar a mano"
+            low_conf=$((low_conf+1))
+        fi
+    else
+        echo "⚠️  low-confidence: CLAUDE.md ya no tiene una línea **Tests:** con el patrón esperado (\"**Tests:** N kernel lib + N link lib + N fsrs = N en verde\") — formato cambió o desapareció"
+        low_conf=$((low_conf+1))
+    fi
+fi
+
 # ── 6. Guild-count claims (2026-10-14) ───────────────────────────────────
 # Public docs claimed "46 guilds" while the default routable catalog has 45
 # (46 FastMCP modules minus the EXCLUDED_GUILDS spikes in router/catalog.rs);
