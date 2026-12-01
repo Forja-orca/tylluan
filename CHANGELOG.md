@@ -6,6 +6,10 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+**Security (dependencies)**
+- `cross-spawn` 7.1.2 en el panel y en la web de documentación (GHSA-ghv9-86vm-4v8m, inyección de órdenes en Windows
+  al lanzar ficheros por lotes). Dependencia indirecta de desarrollo: no va en el producto publicado.
+
 **Security**
 - Con `dev_mode = true`, el atajo sin credencial solo se concede a conexiones de este mismo equipo; desde fuera
   responde 401. Límite: si un proxy en el propio equipo reenvía hacia el kernel, la conexión se ve local y el atajo
