@@ -27,4 +27,3 @@ Pillow>=10.0.0
 # playwright>=1.40.0    # after install run: playwright install chromium
 
 # ── Web search guild ──────────────────────────────────────────────────────────
-# duckduckgo_search>=6.0.0

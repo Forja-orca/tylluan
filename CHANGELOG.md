@@ -6,6 +6,12 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+### Changed — web search uses open sources only (U35)
+- No guild reads the result pages of DuckDuckGo, Google, Bing or Mojeek any more, and none relies on third-party
+  SearXNG instances. By default search covers Wikipedia, OpenAlex, arXiv, Crossref and StackExchange through their
+  published APIs, **not the whole web**, and the answer says so. Your own SearXNG: `TYLLUAN_SEARX_URLS` (needs a
+  kernel built with this change, which lets that variable reach the guild).
+
 ### Security
 - `snow` (the Noise handshake used by federation) moves to the patched 0.9.7 line: RUSTSEC-2026-0626, a failed
   handshake message could leave the cipher state changed. 0.10.3 also fixes it but pulls a whole new crypto stack.
