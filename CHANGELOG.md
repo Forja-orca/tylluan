@@ -6,6 +6,10 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+### Security
+- `snow` (the Noise handshake used by federation) moves to the patched 0.9.7 line: RUSTSEC-2026-0626, a failed
+  handshake message could leave the cipher state changed. 0.10.3 also fixes it but pulls a whole new crypto stack.
+
 **Fixed (security)**
 - Las escrituras de `tylluan.toml` pasan por un único camino: temporal propio, candado entre hebras y procesos y
   reemplazo que conserva los permisos del fichero. Si no se puede tomar el candado o cerrar los permisos de un fichero

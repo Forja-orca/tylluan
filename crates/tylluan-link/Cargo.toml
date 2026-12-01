@@ -23,7 +23,7 @@ hex = "0.4"
 async-trait = "0.1"
 thiserror = "2"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
-snow = "0.10"
+snow = "0.9.7"
 
 # Optional: Mainline DHT for WAN bootstrap (used in dht::bootstrap)
 mainline = { version = "8", optional = true }
