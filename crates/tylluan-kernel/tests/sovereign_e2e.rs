@@ -1,6 +1,7 @@
 //! E2E Sovereign Tool Tests â€” tylluan_do, tylluan_remember, tylluan_recall
 //! Tests the full HTTP â†’ MCP â†’ handler chain in-memory
 
+mod support;
 use tylluan_kernel::transport::http::api_v1::api_v1_routes;
 use tylluan_kernel::transport::http::api_v1::mcp_handler;
 use tylluan_kernel::transport::http::auth;
@@ -141,12 +142,14 @@ async fn mcp_call(
             "arguments": args
         }
     });
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri("/mcp") // We'll route this to mcp_handler for the test
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({}))
@@ -276,12 +279,14 @@ async fn test_sovereign_tools_only() {
         "method": "tools/list",
         "params": {}
     });
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri("/mcp")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let res: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

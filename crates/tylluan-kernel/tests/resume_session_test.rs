@@ -1,3 +1,4 @@
+mod support;
 use tylluan_kernel::transport::http::api_v1::api_v1_routes;
 use tylluan_kernel::transport::http::auth;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -137,11 +138,13 @@ async fn test_resume_endpoint_returns_found_true_for_existing_agent() {
     ).await.unwrap();
     let _ = state.silva.set_weight("session_digest:test-agent-42:test", 10.0).await;
 
-    let req = Request::builder()
+    let mut req = Request::builder()
         .uri("/api/v1/sessions/resume?agent_id=test-agent-42")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::empty())
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK, "resume endpoint should return 200");
 
@@ -158,11 +161,13 @@ async fn test_resume_endpoint_returns_found_false_for_nonexistent_agent() {
     let state = test_state().await;
     let app = build_test_app(state);
 
-    let req = Request::builder()
+    let mut req = Request::builder()
         .uri("/api/v1/sessions/resume?agent_id=nobody-ever")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::empty())
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK, "resume endpoint should return 200 even when not found");
 
@@ -177,11 +182,13 @@ async fn test_resume_endpoint_returns_400_for_missing_agent_id() {
     let state = test_state().await;
     let app = build_test_app(state);
 
-    let req = Request::builder()
+    let mut req = Request::builder()
         .uri("/api/v1/sessions/resume")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::empty())
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "missing agent_id should return 400");
 

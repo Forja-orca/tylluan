@@ -27,11 +27,13 @@ async fn r13_authorize_refuses_without_dev_mode() {
     )
     .await;
     let app = build_router(state);
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("GET")
         .uri("/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&code_challenge=abc&code_challenge_method=S256")
         .body(Body::empty())
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(
         resp.status(),
@@ -54,13 +56,15 @@ async fn r14_operator_class_requires_master_token() {
     let app = build_router(state);
 
     // 1) OAuth JWT on an operator-class endpoint → 403 by the operator gate.
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("PUT")
         .uri("/api/v1/federation/peers/nonexistent/permissions")
         .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(PERMS_BODY))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(
         resp.status(),
@@ -69,13 +73,15 @@ async fn r14_operator_class_requires_master_token() {
     );
 
     // 2) Master token → gate passes; the handler reports the missing peer (404).
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("PUT")
         .uri("/api/v1/federation/peers/nonexistent/permissions")
         .header(header::AUTHORIZATION, "Bearer master-test-token")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(PERMS_BODY))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(
         resp.status(),
@@ -84,12 +90,14 @@ async fn r14_operator_class_requires_master_token() {
     );
 
     // 3) No credentials at all → 401 by the bearer middleware (RCE chain dead).
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("PUT")
         .uri("/api/v1/federation/peers/nonexistent/permissions")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(PERMS_BODY))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
@@ -154,12 +162,14 @@ async fn e1_query_token_does_not_satisfy_operator_class() {
     let app = build_router(state);
 
     // (a) Token por query-string en una ruta de operador → 403 del gate.
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("PUT")
         .uri("/api/v1/federation/peers/nonexistent/permissions?token=master-test-token")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(PERMS_BODY))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(
         resp.status(),
@@ -168,12 +178,14 @@ async fn e1_query_token_does_not_satisfy_operator_class() {
     );
 
     // (b) El ejemplo citado por el TL: /api/v1/bash?token=… también se rechaza.
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("POST")
         .uri("/api/v1/bash?token=master-test-token")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from("{}"))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(
         resp.status(),
@@ -182,13 +194,15 @@ async fn e1_query_token_does_not_satisfy_operator_class() {
     );
 
     // (c) El MISMO token por cabecera sigue pasando el gate (handler 404).
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("PUT")
         .uri("/api/v1/federation/peers/nonexistent/permissions")
         .header(header::AUTHORIZATION, "Bearer master-test-token")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(PERMS_BODY))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(
         resp.status(),
@@ -248,18 +262,38 @@ async fn e1_sse_query_token_still_authenticates() {
 #[tokio::test(flavor = "multi_thread")]
 async fn e1_dev_mode_operator_gate_unchanged() {
     let state = support::test_state("e1_dev_mode").await; // dev_mode=true, sin token
-    let app = build_router(state);
-    let req = Request::builder()
+    let app = build_router(state.clone());
+    let mut req = Request::builder()
         .method("PUT")
         .uri("/api/v1/federation/peers/nonexistent/permissions")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(PERMS_BODY))
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(
         resp.status(),
         StatusCode::NOT_FOUND,
-        "dev_mode sigue pasando el gate igual que antes (DevBypass)"
+        "dev_mode sigue pasando el gate con par loopback (DevBypass)"
+    );
+
+    // S04: el mismo pedido desde un par remoto ya no pasa el gate.
+    let app = build_router(state);
+    let mut remoto = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/federation/peers/nonexistent/permissions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(PERMS_BODY))
+        .unwrap();
+    let remoto_addr: std::net::SocketAddr = "192.0.2.12:50217".parse().expect("literal de address valida");
+    remoto.extensions_mut()
+        .insert(axum::extract::ConnectInfo(remoto_addr));
+    let resp = app.oneshot(remoto).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "dev_mode con par remoto debe denegar, no pasar el gate"
     );
 }
 

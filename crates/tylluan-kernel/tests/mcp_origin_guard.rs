@@ -41,12 +41,14 @@ async fn call(
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json");
     }
-    let req = builder
+    let mut req = builder
         .body(match body {
             Some(text) => Body::from(text.to_string()),
             None => Body::empty(),
         })
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     app.clone()
         .oneshot(req)
         .await
@@ -306,11 +308,13 @@ async fn d147_nonloopback_binding_observes_by_default_and_enforces_on_demand() {
 }
 
 async fn body_of(app: &axum::Router, method: &str, uri: &str) -> Vec<u8> {
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method(method)
         .uri(uri)
         .body(Body::empty())
         .unwrap();
+    req.extensions_mut()
+        .insert(support::loopback_connect_info());
     let resp = app.clone().oneshot(req).await.expect("router must answer");
     axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await

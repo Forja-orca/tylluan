@@ -179,3 +179,9 @@ pub fn build_test_app(state: Arc<HttpState>) -> axum::Router {
     use tylluan_kernel::transport::http::api_v1::api_v1_routes;
     axum::Router::new().merge(api_v1_routes()).with_state(state)
 }
+
+/// Par loopback para los tests que ejercitan el router sin transporte real.
+/// S04: el bypass de dev_mode solo cubre un par loopback; sin ConnectInfo se deniega.
+pub fn loopback_connect_info() -> axum::extract::ConnectInfo<std::net::SocketAddr> {
+    axum::extract::ConnectInfo("127.0.0.1:50217".parse().expect("literal valida"))
+}

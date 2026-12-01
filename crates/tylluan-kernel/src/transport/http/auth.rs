@@ -614,6 +614,24 @@ pub async fn operator_gate_middleware(
     next.run(request).await
 }
 
+/// S04 (P-1): does the actual TCP peer of this request live on loopback?
+///
+/// `ConnectInfo` is filled by `into_make_service_with_connect_info` in
+/// production (`transport/http/mod.rs:510`) and injected directly by the
+/// middleware tests. A missing extension means the peer is unknown, and
+/// unknown is treated as **not** loopback: the same fail-closed rule
+/// `/api/v1/acl/enroll` applies in `api_enroll.rs:85-91`.
+///
+/// This is the socket, not the `Host` or `Origin` header. A container bridge
+/// or a reverse proxy changes what the kernel sees as the peer, which is
+/// exactly why a header can never stand in for it.
+pub fn peer_is_loopback(request: &Request) -> bool {
+    request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .is_some_and(|peer| peer.0.ip().is_loopback())
+}
+
 /// Bearer token authentication middleware.
 pub async fn bearer_auth_middleware(
     State(state): State<Arc<HttpState>>,
@@ -664,8 +682,10 @@ pub async fn bearer_auth_middleware(
         if is_public_bypass_path(uri) {
             (true, AclAuthKind::PublicBypass)
         }
-        // 2. Dev Mode Bypass (localhost development only)
-        else if state.dev_mode.unwrap_or(false) {
+        // 2. Dev Mode Bypass (S04 P-1): only for a loopback TCP peer. A remote peer
+        // still authenticates through the token branches below, so this scopes the
+        // bypass instead of turning it into an IP allow-list.
+        else if state.dev_mode.unwrap_or(false) && peer_is_loopback(&request) {
             (true, AclAuthKind::DevBypass)
         }
         // 3. Token Authentication (Header or Query)
@@ -735,7 +755,9 @@ pub async fn bearer_auth_middleware(
             }
         }
         else {
-            warn!("🚫 AUTH_FAILURE: No Master Token configured and dev_mode is false.");
+            warn!(
+                "🚫 AUTH_FAILURE: no Master Token configured, and the dev_mode bypass only covers a loopback peer."
+            );
             (false, AclAuthKind::MasterToken)
         }
     };
@@ -1128,6 +1150,41 @@ pub fn extract_token(headers: &HeaderMap, query: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s04_peer_is_loopback_fails_closed_without_the_socket() {
+        // S04 P-1: the dev bypass is scoped by the real TCP peer. No ConnectInfo
+        // means the peer is unknown, and unknown must never be trusted.
+        let unknown = axum::extract::Request::new(axum::body::Body::empty());
+        assert!(
+            !peer_is_loopback(&unknown),
+            "no ConnectInfo must not read as loopback"
+        );
+
+        let peer = |addr: &str| {
+            let mut request = axum::extract::Request::new(axum::body::Body::empty());
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                addr.parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            request
+        };
+        assert!(
+            !peer_is_loopback(&peer("192.0.2.12:50505")),
+            "a remote peer is not loopback"
+        );
+        assert!(
+            !peer_is_loopback(&peer("10.0.0.7:50505")),
+            "a LAN peer is not loopback"
+        );
+        assert!(
+            peer_is_loopback(&peer("127.0.0.1:50505")),
+            "IPv4 loopback is loopback"
+        );
+        assert!(
+            peer_is_loopback(&peer("[::1]:50505")),
+            "IPv6 loopback is loopback"
+        );
+    }
 
     #[test]
     fn test_gossip_endpoint_never_bypasses_auth() {
