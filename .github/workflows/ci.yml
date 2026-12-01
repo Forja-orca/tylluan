@@ -541,7 +541,8 @@ jobs:
             --test asi06_layer1_ingest_memory_write \
             --test d163_external_providers_hot_refresh \
             --test d5032_agent_token_issuance \
-            --test s01_enrollment
+            --test s01_enrollment \
+            --test s04_dev_bypass_peer
 
   desktop-tauri-check:
     name: Desktop — Tauri shell check
