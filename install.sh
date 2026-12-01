@@ -535,19 +535,13 @@ say ""
 
 say "Connect your MCP client:"
 say ""
-say "  Claude Desktop (~/.claude/claude_desktop_config.json):"
-echo '  {'
-echo '    "mcpServers": {'
-printf '      "tylluan": { "type": "sse",\n'
-printf '        "url": "http://127.0.0.1:%s/sse" }\n' "$PORT"
-echo '    }'
-echo '  }'
+say "  Claude Code (run this in your terminal):"
+echo "    claude mcp add --transport http tylluan http://127.0.0.1:${PORT}/mcp --header \"Authorization: Bearer \$(cat '${DATA_DIR}/.tylluan-token')\""
 say ""
-say "  Claude Code:"
-say "    /mcp add tylluan sse http://127.0.0.1:${PORT}/sse"
-say ""
-say "  Cursor:"
-say "    Add MCP server: http://127.0.0.1:${PORT}/sse"
+say "  Other MCP clients: add a Streamable HTTP server (not SSE) with"
+echo "    URL:    http://127.0.0.1:${PORT}/mcp"
+echo "    Header: Authorization: Bearer <contents of ${DATA_DIR}/.tylluan-token>"
+say "  Keep that file private: anyone who has it can use your Tylluan."
 say ""
 say "  curl (verify):"
 say "    curl http://127.0.0.1:${PORT}/health"

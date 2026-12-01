@@ -88,31 +88,31 @@ tylluan-cli install --profile server
 
 ## 5. Connecting via MCP (Model Context Protocol)
 
-Tylluan natively speaks MCP over HTTP Server-Sent Events (`/sse`) and Streamable HTTP (`/messages`).
+Tylluan speaks MCP over Streamable HTTP at `/mcp`. Use that: the older SSE transport is deprecated in the MCP
+specification.
 
 ### Authentication
-With `dev_mode = false` (the default), the kernel generates a random bearer token on first boot if none is set and writes it to `.tylluan-token` in the **current working directory of the kernel process** (the directory you started it from):
+With `dev_mode = false` (the default), the kernel generates a random bearer token on first boot if none is set and writes it to `.tylluan-token` in the **current working directory of the kernel process** (the directory you started it from). The installer starts it in `~/.tylluan`, so the file is `~/.tylluan/.tylluan-token`. Keep that file private.
+
+### Claude Code
 
 ```bash
-cat .tylluan-token
+claude mcp add --transport http tylluan http://127.0.0.1:47004/mcp --header "Authorization: Bearer $(cat ~/.tylluan/.tylluan-token)"
+claude mcp list
 ```
 
-If you started the kernel from `~/.tylluan`, the file is `~/.tylluan/.tylluan-token`.
+On Windows (PowerShell):
 
-### Client Configuration (Claude Desktop, OpenCode, Cursor)
-
-Add the following entry to your `claude_desktop_config.json` or agent MCP configuration:
-
-```json
-{
-  "mcpServers": {
-    "tylluan": {
-      "type": "sse",
-      "url": "http://127.0.0.1:47004/sse?token=YOUR_BEARER_TOKEN"
-    }
-  }
-}
+```powershell
+claude mcp add --transport http tylluan http://127.0.0.1:47004/mcp --header "Authorization: Bearer $(Get-Content $env:USERPROFILE\.tylluan\.tylluan-token)"
+claude mcp list
 ```
+
+### Other MCP clients
+
+Add a **Streamable HTTP** server with URL `http://127.0.0.1:47004/mcp` and the header
+`Authorization: Bearer <your token>`. Each client writes this in its own way: check its documentation. Only Claude
+Code has been tested end to end with these instructions.
 
 ---
 
