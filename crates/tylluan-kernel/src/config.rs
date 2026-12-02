@@ -3262,7 +3262,7 @@ fn default_background_max_wait_secs() -> u64 { 60 }
 /// que `vision.py` resolviera contra la cache de HF del usuario. La ruta es relativa a la raiz
 /// del repo (el kernel la usa tambien en `/api/v1/models` para pintar lo que hay en disco).
 fn default_vision_model_path() -> String { "models/smolvlm2-256m".into() }
-fn default_always_on() -> Vec<String> { vec!["bash".into(), "memory".into(), "filesystem".into()] }
+pub(crate) fn default_always_on() -> Vec<String> { vec!["bash".into(), "memory".into(), "filesystem".into()] }
 fn default_lazy_timeout() -> u64 { 300 }
 fn default_handshake_secs() -> u64 { 120 }     // 2 mins default
 fn default_tool_call_secs() -> u64 { 3600 }   // 1 hour default (for slow models)

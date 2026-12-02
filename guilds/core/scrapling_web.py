@@ -134,6 +134,9 @@ def scrape_search(query: str = "", engine: str = "google",
     q = query or intent or command or ""
     if not q.strip():
         return "❌ Specify what to search: 'search scrape: <query>'"
+    if not HAS_SCRAPLING and not HAS_FALLBACK:
+        return ("[falta externo] motor de scraping. Falta: pip scrapling (fallback: requests+beautifulsoup4). "
+                "Como ponerlo: pip install scrapling requests beautifulsoup4; en instalacion base, con hash en guilds/requirements-hashes.txt")
 
     search_urls = {
         "google": f"https://www.google.com/search?q={q.replace(' ', '+')}",

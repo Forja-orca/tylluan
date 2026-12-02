@@ -46,6 +46,7 @@ warnings.showwarning = warn_with_log
 # the names actually defined here.
 __all__ = [
     "detect_language",
+    "falta_externo",
     "find_executable",
     "flag_untrusted_content",
     "format_table",
@@ -275,6 +276,11 @@ def find_executable(name: str) -> Optional[str]:
         Full path to executable or None if not found
     """
     return shutil.which(name)
+
+
+def falta_externo(nombre: str, como: str) -> str:
+    """U16: mensaje claro cuando falta un binario/servicio/paquete externo. Nunca fallar mudo."""
+    return f"[falta externo] {nombre}. Como ponerlo: {como}"
 
 
 def truncate_output(text: str, max_chars: int = 50000) -> str:
