@@ -16,8 +16,7 @@ Not critical path — Python is acceptable for non-blocking async guilds.
 """
 import json, os, time, sqlite3, sys, re
 from pathlib import Path
-from mcp.server.fastmcp import FastMCP
-import numpy as np
+from mcp.server.fastmcp import FastMCP  # numpy pasa a import diferido (U16): sin el no arrancaba en instalacion limpia
 
 mcp = FastMCP("night_reasoner")
 
@@ -159,6 +158,10 @@ def _load_smol():
     return _smol_session
 
 def _tokenize_smol(text, max_len=200):
+    try:
+        import numpy as np
+    except ImportError:
+        raise RuntimeError("night_reasoner: falta numpy, solo necesario para el modelo local SmolLM2 (ruta onnxruntime). Instalar: pip install numpy, o fijarlo con hash en guilds/requirements-hashes.txt para la instalacion base.")
     tok = _get_tokenizer()
     if tok is not None:
         enc = tok.encode(text)
@@ -174,6 +177,10 @@ def _decode_smol(token_ids):
     return f"[{len(token_ids)} tokens]"
 
 def _generate_smol(prompt, max_tokens=None):
+    try:
+        import numpy as np
+    except ImportError:
+        raise RuntimeError("night_reasoner: falta numpy, solo necesario para el modelo local SmolLM2 (ruta onnxruntime). Instalar: pip install numpy, o fijarlo con hash en guilds/requirements-hashes.txt para la instalacion base.")
     sess = _load_smol()
     max_tokens = max_tokens or _MAX_NEW_TOKENS
     input_ids = _tokenize_smol(prompt, max_len=200)

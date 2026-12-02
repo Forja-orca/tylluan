@@ -277,6 +277,11 @@ def find_executable(name: str) -> Optional[str]:
     return shutil.which(name)
 
 
+def falta_externo(nombre: str, como: str) -> str:
+    """U16: mensaje claro cuando falta un binario/servicio/paquete externo. Nunca fallar mudo."""
+    return f"[falta externo] {nombre}. Como ponerlo: {como}"
+
+
 def truncate_output(text: str, max_chars: int = 50000) -> str:
     """Truncate output to prevent context overflow.
     
