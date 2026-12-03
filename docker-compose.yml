@@ -18,7 +18,7 @@ services:
     container_name: tylluan-searxng
     restart: unless-stopped
     ports:
-      - '127.0.0.1:32800:8080'
+      - '127.0.0.1:32700:8080'
     volumes:
       - ./docker-research/searxng:/etc/searxng:rw
     environment:
@@ -86,7 +86,7 @@ services:
       RUST_LOG: info
       RUST_BACKTRACE: 1
       TYLLUAN_DEVICE: ${TYLLUAN_DEVICE:-cpu}
-      SEARXNG_URL: http://searxng:8080
+      TYLLUAN_SEARX_URLS: http://searxng:8080
       CRAWL4AI_URL: http://crawl4ai:11235
       TYLLUAN_TOKEN: ${TYLLUAN_TOKEN}
     depends_on:

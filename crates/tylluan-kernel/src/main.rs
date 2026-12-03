@@ -681,6 +681,18 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("DATA_DIR {}: {e}", data_dir.display());
     }
 
+    // U71 (deep2, 2026-12-02): las 15 bases canonicas de CLI DATA_DBS deben existir
+    // en un data dir limpio para que backup/drill no fallen por ausencia. audit.db y
+    // workspace.db eran las unicas creadas perezosamente; abrirlas aqui las crea con
+    // esquema, sin cambiar semantica (ambas ya se abren on-demand en runtime).
+    if let Err(e) = tylluan_kernel::workspace::WorkspaceStore::open_default() {
+        tracing::warn!("U71: workspace.db init: {e}");
+    }
+    let audit_db = tylluan_kernel::config::data_file("audit.db");
+    if let Err(e) = tylluan_kernel::security::friction_log::FrictionStore::open(&audit_db) {
+        tracing::warn!("U71: audit.db init: {e}");
+    }
+
     // T-DSH-169: si la cadena de auditoria quedo en una ubicacion heredada
     // (./data/audit.db o crates/tylluan-kernel/data/audit.db), copiarla a
     // <DATA_DIR>/guild_audit.db. Nunca borra ni mueve el origen.
