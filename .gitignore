@@ -235,7 +235,10 @@ tylluan.docker.toml
 
 # Build artifacts from alternative targets
 target_antigravity/
-docker-research/
+docker-research/*
+!docker-research/searxng/
+docker-research/searxng/*
+!docker-research/searxng/settings.yml
 
 # Team local notes & error protocol
 /team/

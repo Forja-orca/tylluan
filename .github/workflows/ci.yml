@@ -308,6 +308,23 @@ jobs:
       - name: Run dead-code/stale-test heuristic (G3, report-only)
         run: bash scripts/check_dead_code_tests.sh
 
+
+  dead-code-gate-hermeticity:
+    name: Docs — dead-code gate cannot certify an empty scan (blocking)
+    runs-on: ubuntu-latest
+    # A-034: deliberately NOT report-only. The gate itself stays report-only (its
+    # suspect list is still untriaged), but these hermetic fixtures prove the gate
+    # exits 2 when a scan examined nothing instead of printing a clean verdict.
+    # Remove any one of the three guards in check_dead_code_tests.sh and the matching
+    # fixture fails right here -- that is the point of the job.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install ripgrep
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y ripgrep
+      - name: Hermeticity fixtures for check_dead_code_tests.sh (A-034)
+        run: bash scripts/test_check_dead_code_tests.sh
   # NOTE (fifth external audit round, 2026-09-27): check_live_kernel_drift.sh
   # is deliberately NOT wired here. Its own header explains why: it compares
   # a LIVE running kernel's embedded commit against HEAD, and a fresh CI
