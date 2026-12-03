@@ -1802,7 +1802,8 @@ async fn main() -> anyhow::Result<()> {
         let _ = host.clone(); // used by mDNS and sharing policy below
 
         info!("🌐 UNIVERSAL GATEWAY: Initializing HTTP/SSE transport...");
-        info!("   📍 Standard Endpoints: /health, /sse, /sse/download, /messages, /discovery");
+        info!("   📍 Standard Endpoints: /health, /mcp (Streamable HTTP), /api/v1, /discovery");
+        info!("   ⚠️  El transporte SSE heredado no se recomienda a clientes nuevos: usa /mcp y manda la credencial por la cabecera Authorization, nunca por la URL");
         
         if host == "0.0.0.0" {
             info!("   💡 WSL/External Access: Enabled. Connect from WSL using your Windows Host IP.");

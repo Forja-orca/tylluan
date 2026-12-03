@@ -24,6 +24,7 @@ pub mod encoding;
 pub mod grammar_judge;
 pub mod judge_telemetry;
 pub mod trust;
+pub mod path_confine;
 pub mod guild_credential;
 pub mod secret_vault;
 pub mod provider_secrets;

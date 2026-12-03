@@ -393,7 +393,6 @@ pub async fn skill_handler(State(state): State<Arc<HttpState>>) -> impl IntoResp
             "description": "Sovereign cognitive memory kernel. Local CPU-only. No cloud. No OpenAI. BGE-M3 embeddings + Jina Reranker. 90% Recall@5 on LongMemEval-S (frontier tier).",
             "endpoint": format!("http://{}:{}", host, port),
             "mcp_transports": {
-                "sse": format!("http://{}:{}/sse", host, port),
                 "http_streamable": format!("http://{}:{}/messages", host, port)
             },
             "protocol": "MCP 2024-11-05 / 2025-06-18 (auto-negotiated)"

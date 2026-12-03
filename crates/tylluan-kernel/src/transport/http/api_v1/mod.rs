@@ -1404,6 +1404,58 @@ fn default_client_name() -> String {
     "claude_desktop".to_string()
 }
 
+/// U67e (CLASE A, T5892): the only URL the apply may write. It NEVER carries
+/// the bearer token - a token in a URL leaks into proxy logs, shell history
+/// and error pages. Auth, when required, must travel out-of-band.
+fn apply_sse_url(base_url: &str) -> String {
+    format!("{base_url}/sse")
+}
+
+/// U67e: outcome of rewriting the mcpServers.tylan entry of a client config.
+struct ApplyMigration {
+    changed: bool,
+    already_clean: bool,
+    old_url_had_token: bool,
+    warnings: Vec<String>,
+}
+
+/// U67e: idempotent rewrite of mcpServers.tylan to the token-free SSE entry.
+/// Pure function so tests never touch a real client config on disk.
+fn migrate_tylluan_entry(config: &mut serde_json::Value, base_url: &str) -> ApplyMigration {
+    if !config.is_object() {
+        *config = serde_json::json!({});
+    }
+    if config.get("mcpServers").is_none() || !config["mcpServers"].is_object() {
+        config["mcpServers"] = serde_json::json!({});
+    }
+    let clean_url = apply_sse_url(base_url);
+    let entry = &config["mcpServers"]["tylluan"];
+    let old_url = entry.get("url").and_then(|u| u.as_str()).unwrap_or("");
+    let old_url_had_token = old_url.contains("token=");
+    let already_clean = entry.get("type").and_then(|t| t.as_str()) == Some("sse")
+        && old_url == clean_url
+        && entry.get("headers").is_none();
+    let mut warnings = Vec::new();
+    if old_url_had_token {
+        warnings.push(
+            "previous tylluan entry embedded the bearer token in its URL (?token=...); the new entry is token-free".to_string(),
+        );
+    }
+    let changed = !already_clean;
+    if changed {
+        config["mcpServers"]["tylluan"] = serde_json::json!({
+            "type": "sse",
+            "url": clean_url
+        });
+    }
+    ApplyMigration {
+        changed,
+        already_clean,
+        old_url_had_token,
+        warnings,
+    }
+}
+
 /// M40-P8: Explicit auto-config helper with backup and diff preview.
 /// Guardrail 1 (José): Must be an explicit invocation with 'confirm': true;
 /// default (confirm=false) returns proposed diff and target path without writing to disk.
@@ -1417,12 +1469,10 @@ async fn setup_hint_apply_handler(
         .unwrap_or("127.0.0.1:47004");
     let base_url = format!("http://{host}");
     let dev_mode = state.dev_mode.unwrap_or(false);
-    let token_query = if !dev_mode {
-        state.auth_token.as_deref().map(|t| format!("?token={t}")).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let sse_url = format!("{base_url}/sse{token_query}");
+    // U67e (CLASE A, T5892): the apply NEVER writes the token into the URL,
+    // regardless of dev_mode or whether a token is configured.
+    let sse_url = apply_sse_url(&base_url);
+    let auth_required = !dev_mode && state.auth_token.is_some();
 
     let home_dir = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
@@ -1469,14 +1519,8 @@ async fn setup_hint_apply_handler(
         config_json = serde_json::json!({});
     }
 
-    if config_json.get("mcpServers").is_none() || !config_json["mcpServers"].is_object() {
-        config_json["mcpServers"] = serde_json::json!({});
-    }
-
-    config_json["mcpServers"]["tylluan"] = serde_json::json!({
-        "type": "sse",
-        "url": sse_url
-    });
+    // U67e: idempotent, token-free rewrite of the tylluan entry.
+    let migration = migrate_tylluan_entry(&mut config_json, &base_url);
 
     let updated_content = match serde_json::to_string_pretty(&config_json) {
         Ok(s) => s,
@@ -1484,6 +1528,21 @@ async fn setup_hint_apply_handler(
     };
 
     let backup_path = target_file.with_extension("json.bak");
+
+    // U67e: warnings the operator must see, in both dry-run and applied mode.
+    let mut warnings = migration.warnings.clone();
+    if migration.old_url_had_token {
+        warnings.push(format!(
+            "the current config (and the .bak this apply creates at {}) still contains the old token in cleartext; it is NOT deleted - operator decision. Redact it with: tylluan-cli setup-hint repair",
+            backup_path.display()
+        ));
+    }
+    if auth_required {
+        warnings.push(
+            "kernel requires auth but the written URL is token-free by design; clients that cannot send 'Authorization: Bearer <token>' will be rejected (Claude Desktop SSE header support unverified)".to_string(),
+        );
+    }
+    let header_note = "headers form refused: not verified that Claude Desktop sends Authorization headers for SSE servers, so this apply never writes a headers block into the config";
 
     if !payload.confirm {
         return Json(serde_json::json!({
@@ -1493,6 +1552,11 @@ async fn setup_hint_apply_handler(
             "backup_path": backup_path.to_string_lossy(),
             "proposed_diff": format!("+ \"tylluan\": {{ \"type\": \"sse\", \"url\": \"{sse_url}\" }}"),
             "proposed_config": config_json,
+            "token_written_to_url": false,
+            "changed": migration.changed,
+            "already_clean": migration.already_clean,
+            "warnings": warnings,
+            "header_form": header_note,
             "instruction": "Set 'confirm': true in your POST body to create backup (.bak) and write changes to disk."
         })).into_response();
     }
@@ -1519,7 +1583,12 @@ async fn setup_hint_apply_handler(
         "applied": true,
         "target_path": target_file.to_string_lossy(),
         "backup_path": if file_exists { Some(backup_path.to_string_lossy()) } else { None },
-        "message": "MCP server 'tylluan' successfully merged into config."
+        "message": "MCP server 'tylluan' successfully merged into config (token-free URL).",
+        "token_written_to_url": false,
+        "changed": migration.changed,
+        "already_clean": migration.already_clean,
+        "warnings": warnings,
+        "header_form": header_note
     })).into_response()
 }
 
@@ -2149,6 +2218,62 @@ mod protocol_negotiation_tests {
             confirm: false,
         };
         assert!(!req.confirm, "Guardrail 1: default invocation must be dry-run without writing to disk");
+    }
+
+    #[test]
+    fn test_u67e_apply_url_never_contains_token() {
+        // U67e: even with a token configured and dev_mode=false, the written URL is clean.
+        let url = apply_sse_url("http://127.0.0.1:47004");
+        assert_eq!(url, "http://127.0.0.1:47004/sse");
+        assert!(!url.contains("token="));
+    }
+
+    #[test]
+    fn test_u67e_old_entry_with_token_is_rewritten_token_free() {
+        let mut config = serde_json::json!({
+            "mcpServers": {
+                "tylluan": { "type": "sse", "url": "http://127.0.0.1:47004/sse?token=SECRET123" },
+                "other": { "type": "sse", "url": "http://other.example/sse" }
+            }
+        });
+        let m = migrate_tylluan_entry(&mut config, "http://127.0.0.1:47004");
+        assert!(m.changed);
+        assert!(m.old_url_had_token);
+        assert!(!m.warnings.is_empty());
+        let url = config["mcpServers"]["tylluan"]["url"].as_str().unwrap();
+        assert_eq!(url, "http://127.0.0.1:47004/sse");
+        assert!(!url.contains("SECRET123"));
+        assert_eq!(config["mcpServers"]["other"]["url"], "http://other.example/sse");
+    }
+
+    #[test]
+    fn test_u67e_apply_is_idempotent() {
+        let mut config = serde_json::json!({});
+        let first = migrate_tylluan_entry(&mut config, "http://127.0.0.1:47004");
+        assert!(first.changed);
+        assert!(!first.old_url_had_token);
+        let second = migrate_tylluan_entry(&mut config, "http://127.0.0.1:47004");
+        assert!(!second.changed);
+        assert!(second.already_clean);
+        assert_eq!(config["mcpServers"]["tylluan"]["url"], "http://127.0.0.1:47004/sse");
+    }
+
+    #[test]
+    fn test_u67e_entry_with_headers_is_rewritten_without_headers() {
+        // An entry carrying a headers block is NOT already_clean: the apply
+        // refuses the headers form (Claude Desktop SSE header support unverified)
+        // and rewrites to the plain token-free SSE entry.
+        let mut config = serde_json::json!({
+            "mcpServers": {
+                "tylluan": { "type": "http", "url": "http://127.0.0.1:47004/mcp", "headers": { "Authorization": "Bearer x" } }
+            }
+        });
+        let m = migrate_tylluan_entry(&mut config, "http://127.0.0.1:47004");
+        assert!(m.changed);
+        assert!(!m.already_clean);
+        assert!(config["mcpServers"]["tylluan"].get("headers").is_none());
+        assert_eq!(config["mcpServers"]["tylluan"]["type"], "sse");
+        assert_eq!(config["mcpServers"]["tylluan"]["url"], "http://127.0.0.1:47004/sse");
     }
 }
 
