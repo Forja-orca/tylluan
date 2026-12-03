@@ -48,7 +48,7 @@ def test_cli_first_run_block_uses_streamable_http_with_the_header():
 
 
 def test_kernel_boot_banner_lists_mcp_not_sse():
-    lines = [l for l in _text(KERNEL_MAIN).splitlines() if 'Standard Endpoints:' in l]
+    lines = [linea for linea in _text(KERNEL_MAIN).splitlines() if 'Standard Endpoints:' in linea]
     assert len(lines) == 1, _safe('\n'.join(lines))
     assert '/mcp' in lines[0], _safe(lines[0])
     assert '/sse' not in lines[0], _safe(lines[0])
@@ -75,7 +75,7 @@ def test_mensajes_de_fallo_son_ascii_seguros():
     global _safe_guardado
     _safe_guardado = _safe
     original = next(
-        l for l in _text(KERNEL_MAIN).splitlines() if 'Standard Endpoints:' in l
+        linea for linea in _text(KERNEL_MAIN).splitlines() if 'Standard Endpoints:' in linea
     )
     escalado = _safe(original)
     assert escalado.isascii(), escalado

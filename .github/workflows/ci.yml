@@ -40,6 +40,7 @@ jobs:
       # observe availability. Pairs with the same gate in scripts/verify.sh.
       - run: cargo test -p tylluan-kernel --test contracts_test
       - run: cargo test -p tylluan-kernel --test workspace_overlap_guard
+      - run: cargo test -p tylluan-kernel --test ingest_path_confinement
       - run: cargo test -p tylluan-cli
       # Optional features get no --features anywhere else in CI, so tylluan-link's
       # mainline-dht code never compiled: it was written against the mainline 0.x
@@ -305,6 +306,10 @@ jobs:
                              # stable -- do not add --strict here yet.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install ripgrep
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y ripgrep
       - name: Run dead-code/stale-test heuristic (G3, report-only)
         run: bash scripts/check_dead_code_tests.sh
 

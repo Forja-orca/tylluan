@@ -131,6 +131,11 @@ if [ "$RUN_RUST" = "1" ]; then
         fail "cargo test -p tylluan-kernel --test workspace_overlap_guard -- the F9 overlap guard no longer rejects overlapping claims"
     fi
 
+    if $RUST_CARGO test -p tylluan-kernel --test ingest_path_confinement; then
+        ok "cargo test -p tylluan-kernel --test ingest_path_confinement"
+    else
+        fail "cargo test -p tylluan-kernel --test ingest_path_confinement -- tylluan_ingest ya no confina las lecturas de ficheros (U03a)"
+    fi
     if $RUST_CARGO test -p tylluan-kernel --test contracts_test; then
         ok "cargo test -p tylluan-kernel --test contracts_test"
     else
