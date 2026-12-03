@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 mod backup;
 mod repair_fts;
+mod setup_hint;
 mod stop;
 
 use stop::StopAction;
@@ -205,6 +206,12 @@ enum Commands {
         #[arg(long)]
         yes: bool,
     },
+    /// Inspect/repair MCP client configs written by setup-hint (U67e: token
+    /// must never sit in a URL; the .bak is never deleted, only redacted)
+    SetupHint {
+        #[command(subcommand)]
+        action: SetupHintAction,
+    },
     /// Inference points registry (T-DSH-116): read or change a point (operator)
     Inference {
         #[command(subcommand)]
@@ -269,6 +276,20 @@ enum SentinelAction {
 /// T-DSH-114: valida el modo del centinela (mismo criterio que kernel/REST).
 fn valid_sentinel_mode(mode: &str) -> bool {
     matches!(mode.trim().to_ascii_lowercase().as_str(), "off" | "observe" | "enforce")
+}
+
+#[derive(Subcommand)]
+enum SetupHintAction {
+    /// Redact ?token=... from the URLs of the client config and its .bak.
+    /// Dry-run report by default; --confirm writes the redacted files.
+    Repair {
+        /// Client config to repair (only 'claude_desktop' for now)
+        #[arg(long, default_value = "claude_desktop")]
+        client: String,
+        /// Actually write the redacted files (default: dry-run only)
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -525,7 +546,7 @@ async fn main() -> Result<()> {
 
             if wait_for_health(&client, &url, STARTUP_WAIT_SECS).await {
                 println!("✅ Kernel is ready at http://127.0.0.1:{port}");
-                println!("🌐 Connect your MCP client to http://127.0.0.1:{port}/sse");
+                println!("🌐 Connect your MCP client to http://127.0.0.1:{port}/mcp");
             } else {
                 println!(
                     "⚠️ Kernel started but not ready within {STARTUP_WAIT_SECS}s. Check logs \
@@ -988,8 +1009,8 @@ async fn main() -> Result<()> {
                         println!("🎉 Tylluan is running at http://127.0.0.1:{inst_port}");
                         println!();
                         println!("   Connect your MCP client:");
-                        println!("     Claude Desktop -> http://127.0.0.1:{inst_port}/sse");
-                        println!("     Claude Code   -> /mcp add tylluan sse http://127.0.0.1:{inst_port}/sse");
+                        println!("     Claude Desktop -> http://127.0.0.1:{inst_port}/mcp  (Streamable HTTP; ver docs/getting-started/QUICKSTART.md)");
+                        println!("     Claude Code   -> /mcp add tylluan --transport http http://127.0.0.1:{inst_port}/mcp --header \"Authorization: Bearer <token>\"");
                         println!("     curl          -> curl http://127.0.0.1:{inst_port}/health");
                         break;
                     }
@@ -1349,6 +1370,26 @@ def test_{snake}_tool_registered():
         Commands::RepairFts { db, backup_dir, yes } => {
             repair_fts::run_repair_fts(&db, backup_dir.as_deref(), yes)?;
         }
+        Commands::SetupHint { action } => match action {
+            SetupHintAction::Repair { client, confirm } => {
+                let reports = setup_hint::repair_client(&client, confirm)
+                    .context("setup-hint repair")?;
+                for r in &reports {
+                    if !r.existed {
+                        println!("  {} : no existe, nada que reparar", r.path.display());
+                    } else if r.redactions == 0 {
+                        println!("  {} : limpio (0 token en URLs)", r.path.display());
+                    } else if r.written {
+                        println!("  {} : REDACTADOS {} token(s) de URLs (fichero escrito)", r.path.display(), r.redactions);
+                    } else {
+                        println!("  {} : {} token(s) en URLs - dry-run, usa --confirm para redactar", r.path.display(), r.redactions);
+                    }
+                }
+                if !confirm && reports.iter().any(|r| r.redactions > 0) {
+                    println!("dry-run: ningun fichero fue modificado; repite con --confirm para redactar (nunca se borra nada)");
+                }
+            }
+        },
     }
 
     Ok(())

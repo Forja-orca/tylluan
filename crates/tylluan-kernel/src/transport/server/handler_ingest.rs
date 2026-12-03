@@ -45,11 +45,30 @@ pub async fn handle_tylluan_ingest(
             (content.clone(), format!("text:{name}"))
         }
         "file" => {
-            let path = std::path::Path::new(&source);
-            if !path.exists() {
-                return Ok(error_result(&format!("File does not exist: {source}")));
-            }
-            match tokio::fs::read_to_string(&source).await {
+            // U02a: hasta `8e4cbdb4` esto leia CUALQUIER ruta del disco que existiera,
+            // con el token del kernel y las claves al alcance de quien supiera el nombre
+            // de la herramienta. Ahora solo se lee bajo una raiz de ingesta:
+            // `<DATA_DIR>/ingest` mas `[security] ingest_allowed_roots`. `canonicalize()`
+            // falla cerrado si la ruta no existe, y un enlace que saca de la raiz cae
+            // fuera por la misma comprobacion.
+            let extra: Vec<String> = match crate::config::TylluanConfig::load_cached() {
+                Ok(lock) => lock.read().await.security.ingest_allowed_roots.clone(),
+                Err(_) => Vec::new(),
+            };
+            let roots = crate::security::path_confine::ingest_roots(&extra);
+            let path = match crate::security::path_confine::confine_existing(&source, &roots) {
+                Ok(p) => p,
+                Err(reject) => {
+                    let allowed: Vec<String> =
+                        roots.iter().map(|r| r.display().to_string()).collect();
+                    return Ok(error_result(&format!(
+                        "ingest_type=file only reads files under an allowed ingest root ({}); rejected {source}: {}",
+                        allowed.join(", "),
+                        reject.reason()
+                    )));
+                }
+            };
+            match tokio::fs::read_to_string(&path).await {
                 Ok(text) => (text, format!("file:{name}")),
                 Err(e) => return Ok(error_result(&format!("Failed to read file: {e}"))),
             }

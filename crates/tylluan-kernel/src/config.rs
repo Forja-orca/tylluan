@@ -1925,6 +1925,12 @@ pub struct SecurityConfig {
     /// (CoherenceGate capa 2) y añade banner en bootstrap/`@inbox`. Encender esto
     /// degrada la recuperación de todo lo que el usuario sube. La decisión de
     /// producto es de José/TL (D-32); el kernel solo deja la palanca.
+    /// U02a: raices adicionales de las que tylluan_ingest (ingest_type = "file") puede
+    /// leer un fichero. `<DATA_DIR>/ingest` esta siempre permitida; esto es acumulativo y
+    /// solo surte efecto si el directorio existe. Vacio por defecto: sin config explicita
+    /// no se lee nada fuera de `<DATA_DIR>/ingest`.
+    #[serde(default)]
+    pub ingest_allowed_roots: Vec<String>,
     #[serde(default = "default_mark_uploads_untrusted")]
     pub mark_uploads_untrusted: bool,
     /// D-33: modelo que se manda al juez (capa 2 de escritura y capa 4) cuando
@@ -2026,6 +2032,7 @@ impl Default for SecurityConfig {
             coherence_gate_hybrid_enabled: default_coherence_gate_hybrid_enabled(),
             coherence_semantic_scope: default_coherence_semantic_scope(),
             mark_uploads_untrusted: default_mark_uploads_untrusted(),
+            ingest_allowed_roots: Vec::new(),
             judge_model: None,
             judge_dedup_window_secs: default_judge_dedup_window_secs(),
             judge_dedup_max_entries: default_judge_dedup_max_entries(),
