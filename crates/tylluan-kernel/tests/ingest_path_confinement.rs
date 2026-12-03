@@ -89,16 +89,19 @@ fn empty_source_is_rejected() {
     assert_eq!(confine_existing("   ", &roots), Err(ConfineReject::Empty));
 }
 
-#[cfg(unix)]
 #[test]
 fn symlink_pointing_outside_the_root_is_rejected() {
-    use std::os::unix::fs::symlink;
-    let (base, roots) = fixture("symlink");
-    let enlace = roots[0].join("sub").join("enlace.txt");
-    symlink(base.join("secreto.txt"), &enlace).expect("crear el enlace simbolico");
-    let err = confine_existing(enlace.to_str().unwrap(), &roots)
-        .expect_err("un enlace que saca de la raiz no debe leerse");
-    assert_eq!(err, ConfineReject::OutsideRoots, "canonicalize sigue el enlace y cae fuera");
+    // REGLA 13: el #[test] compila en todos los SO; solo el cuerpo es de Unix (crear enlaces en Windows pide privilegios).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let (base, roots) = fixture("symlink");
+        let enlace = roots[0].join("sub").join("enlace.txt");
+        symlink(base.join("secreto.txt"), &enlace).expect("crear el enlace simbolico");
+        let err = confine_existing(enlace.to_str().unwrap(), &roots)
+            .expect_err("un enlace que saca de la raiz no debe leerse");
+        assert_eq!(err, ConfineReject::OutsideRoots, "canonicalize sigue el enlace y cae fuera");
+    }
 }
 
 #[test]
