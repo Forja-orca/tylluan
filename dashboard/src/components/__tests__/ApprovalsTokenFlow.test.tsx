@@ -5,6 +5,19 @@ import { ApprovalsAndSecurityTab } from '../ApprovalsAndSecurityTab';
 import { AuthModal } from '../ui/AuthModal';
 import type { NexusBridge } from '../../lib/nexus-bridge';
 
+// Contrato real de fetchRaw (T4540): devuelve el cuerpo JSON ya parseado y lanza
+// "Unauthorized" en 401 y "HTTP Error: N" en otro no-ok. Los mocks de abajo
+// describen la respuesta HTTP; este adaptador la convierte a ese contrato.
+type FakeHttp = { ok: boolean; status: number; json: () => Promise<unknown> };
+const asContract = (impl: (url: string, init?: RequestInit) => Promise<FakeHttp>) =>
+  async (url: string, init?: RequestInit) => {
+    const r = await impl(url, init);
+    if (r.status === 401) throw new Error('Unauthorized');
+    if (!r.ok) throw new Error(`HTTP Error: ${r.status}`);
+    return r.json();
+  };
+
+
 vi.mock('../TrustConsoleTab', () => ({ TrustConsoleTab: () => <div /> }));
 vi.mock('../QuarantinePanel', () => ({ QuarantinePanel: () => <div /> }));
 vi.mock('../AuditTrailPanel', () => ({ default: () => <div /> }));
@@ -61,7 +74,7 @@ describe('Flujo completo Aprobaciones + Token + Hold (T4368)', () => {
     function FlowHarness() {
       const [authOpen, setAuthOpen] = useState(false);
       const [refreshKey, setRefreshKey] = useState(0);
-      const bridge = { fetchRaw } as unknown as NexusBridge;
+      const bridge = { fetchRaw: asContract(fetchRaw) } as unknown as NexusBridge;
 
       return (
         <div>
