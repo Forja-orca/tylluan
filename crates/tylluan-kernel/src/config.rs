@@ -2638,6 +2638,21 @@ pub struct SandboxConfig {
     pub network: bool,
     #[serde(default = "default_sandbox_timeout_secs")]
     pub timeout_secs: u64,
+    /// Motor de contenedores y sus argumentos fijos.
+    /// Por defecto `["docker"]`. Ejemplo Windows (Docker Engine sobre WSL,
+    /// sin Docker Desktop): `["wsl.exe", "--distribution", "tylluan-sandbox",
+    /// "--user", "root", "--exec", "docker"]`.
+    #[serde(default = "default_sandbox_docker_command")]
+    pub docker_command: Vec<String>,
+    /// Usuario dentro del contenedor. Vacío = sin `--user`.
+    #[serde(default = "default_sandbox_user")]
+    pub user: String,
+    /// CPUs asignadas al contenedor.
+    #[serde(default = "default_sandbox_cpus")]
+    pub cpus: String,
+    /// Límite de procesos (PIDs) dentro del contenedor.
+    #[serde(default = "default_sandbox_pids_limit")]
+    pub pids_limit: u64,
 }
 
 impl Default for SandboxConfig {
@@ -2650,6 +2665,10 @@ impl Default for SandboxConfig {
             memory: default_sandbox_memory(),
             network: false,
             timeout_secs: default_sandbox_timeout_secs(),
+            docker_command: default_sandbox_docker_command(),
+            user: default_sandbox_user(),
+            cpus: default_sandbox_cpus(),
+            pids_limit: default_sandbox_pids_limit(),
         }
     }
 }
@@ -2749,13 +2768,33 @@ fn default_agent_scope() -> String {
     "read-write".to_string()
 }
 
+/// NOD-A: true when `[security.sandbox] enabled = true` in the cached config.
+/// Lets callers tell "sandbox off" (guilds run on the host, as before) from
+/// "sandbox on but invalid" (fail-closed: the guild does not start).
+pub fn sandbox_enabled() -> bool {
+    TylluanConfig::load_cached()
+        .ok()
+        .and_then(|c| c.try_read().ok().map(|cfg| cfg.security.sandbox.enabled))
+        .unwrap_or(false)
+}
+
 /// Load sandbox config from global cache if enabled.
+///
+/// Si el sandbox está habilitado pero `docker_command` no valida
+/// (ver `crate::registry::sandbox_args::validate_docker_command`), se
+/// registra un error claro y se devuelve `None`: el guild **no** se arranca
+/// en sandbox ni cae en silencio al host.
 pub fn load_sandbox_config() -> Option<SandboxConfig> {
     if let Ok(cached) = TylluanConfig::load_cached()
         && let Ok(cfg) = cached.try_read()
-            && cfg.security.sandbox.enabled {
-                return Some(cfg.security.sandbox.clone());
+        && cfg.security.sandbox.enabled {
+            if let Err(e) = crate::registry::sandbox_args::validate_docker_command(&cfg.security.sandbox.docker_command)
+            {
+                error!("❌ Sandbox habilitado pero docker_command no es válido: {e}; el guild no se arranca en sandbox ni se ejecuta en el host en silencio");
+                return None;
             }
+            return Some(cfg.security.sandbox.clone());
+        }
     None
 }
 
@@ -3299,6 +3338,10 @@ fn default_mcp_heartbeat_ms() -> u64 { 8_000 }
 fn default_sandbox_image() -> String { "python:3.12-slim".to_string() }
 fn default_sandbox_memory() -> String { "512m".to_string() }
 fn default_sandbox_timeout_secs() -> u64 { 30 }
+fn default_sandbox_docker_command() -> Vec<String> { vec!["docker".to_string()] }
+fn default_sandbox_user() -> String { "1000:1000".to_string() }
+fn default_sandbox_cpus() -> String { "2".to_string() }
+fn default_sandbox_pids_limit() -> u64 { 256 }
 fn default_acl_default_role() -> String { "guest".to_string() }
 
 /// Guild category for timeout assignment.
@@ -5956,5 +5999,107 @@ mod d5013_tests {
             "el error debe explicar que icacls fallo y el fichero queda heredado: {txt}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+// ─── NOD-A: tests de SandboxConfig (docker_command, user, cpus, pids_limit) ──
+#[cfg(test)]
+mod sandbox_nod_a_tests {
+    use super::*;
+    use crate::registry::sandbox_args::validate_docker_command;
+
+    #[test]
+    fn sandbox_docker_command_por_defecto_es_docker() {
+        assert_eq!(
+            SandboxConfig::default().docker_command,
+            vec!["docker".to_string()]
+        );
+    }
+
+    #[test]
+    fn sandbox_defaults_por_defecto() {
+        let sb = SandboxConfig::default();
+        assert_eq!(sb.user, "1000:1000");
+        assert_eq!(sb.cpus, "2");
+        assert_eq!(sb.pids_limit, 256);
+        assert_eq!(sb.image, "python:3.12-slim");
+        assert_eq!(sb.memory, "512m");
+    }
+
+    #[test]
+    fn sandbox_toml_sin_campos_nuevos_tiene_defaults() {
+        let toml_str = r#"
+[security.sandbox]
+enabled = true
+profile = "strict"
+image = "python:3.12-slim"
+memory = "512m"
+network = false
+timeout_secs = 30
+"#;
+        let cfg: TylluanConfig = toml::from_str(toml_str).expect("TOML debe parsear");
+        let sb = cfg.security.sandbox;
+        assert_eq!(sb.docker_command, vec!["docker".to_string()]);
+        assert_eq!(sb.user, "1000:1000");
+        assert_eq!(sb.cpus, "2");
+        assert_eq!(sb.pids_limit, 256);
+        assert!(sb.enabled);
+        assert!(sb.profile.is_strict());
+    }
+
+    #[test]
+    fn sandbox_wsl_con_distro_valida_pasa() {
+        let cmd = vec![
+            "wsl.exe".to_string(),
+            "--distribution".to_string(),
+            "tylluan-sandbox".to_string(),
+            "--user".to_string(),
+            "root".to_string(),
+            "--exec".to_string(),
+            "docker".to_string(),
+        ];
+        assert!(validate_docker_command(&cmd).is_ok(), "{cmd:?}");
+    }
+
+    #[test]
+    fn sandbox_wsl_con_distro_tylluan_sandbox_punto_y_coma_no_valida() {
+        let cmd = vec![
+            "wsl.exe".to_string(),
+            "--distribution".to_string(),
+            "tylluan-sandbox;rm".to_string(),
+        ];
+        assert!(validate_docker_command(&cmd).is_err(), "{cmd:?}");
+    }
+
+    #[test]
+    fn sandbox_wsl_con_distro_otra_no_valida() {
+        let cmd = vec![
+            "wsl.exe".to_string(),
+            "--distribution".to_string(),
+            "otra-distro".to_string(),
+        ];
+        assert!(validate_docker_command(&cmd).is_err(), "{cmd:?}");
+    }
+
+    #[test]
+    fn sandbox_wsl_con_argumento_dollar_paren_no_valida() {
+        let cmd = vec![
+            "wsl.exe".to_string(),
+            "--distribution".to_string(),
+            "tylluan-sandbox".to_string(),
+            "$(rm -rf /)".to_string(),
+        ];
+        assert!(validate_docker_command(&cmd).is_err(), "{cmd:?}");
+    }
+
+    #[test]
+    fn sandbox_docker_comando_con_punto_y_coma_no_valida() {
+        let cmd = vec!["docker".to_string(), "run;rm".to_string()];
+        assert!(validate_docker_command(&cmd).is_err(), "{cmd:?}");
+    }
+
+    #[test]
+    fn sandbox_docker_plano_valida() {
+        assert!(validate_docker_command(&["docker".to_string()]).is_ok());
     }
 }
