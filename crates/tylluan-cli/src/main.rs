@@ -98,9 +98,9 @@ enum Commands {
     },
     /// Download missing models
     DownloadModels,
-    /// Connect to a remote Tylluan instance via SSE endpoint
+    /// Connect to a remote Tylluan instance (federation identity probe)
     Connect {
-        /// Remote SSE URL (e.g. https://tylluan.example.com/sse)
+        /// Remote base URL (e.g. https://tylluan.example.com)
         #[arg(value_hint = ValueHint::Url)]
         url: Option<String>,
         /// Host (alternative to full URL, e.g. 192.168.1.42:47004)
@@ -3911,6 +3911,48 @@ mod d5017_config_discovery_tests {
         assert!(
             !args.iter().any(|arg| arg == "--config"),
             "el config del cwd no debe pisarse con --config: {args:?}"
+        );
+    }
+}
+
+/// U67b: el binario no debe recomendar /sse como endpoint de cliente.
+/// Este test falla si el texto de ayuda (connect o raíz) vuelve a recomendar /sse.
+/// Los dos imports se usan (Cli y el trait CommandFactory para `command()`), pero
+/// `unused_imports` no los detecta al resolver `command()` por trait; se permite
+/// explícitamente para no romper `clippy -D warnings`.
+#[allow(unused_imports)]
+mod u67b_no_sse_advice {
+    use crate::Cli;
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn help_connect_no_recomienda_sse() {
+        let mut cmd = Cli::command();
+        let connect = cmd
+            .find_subcommand_mut("connect")
+            .expect("el subcomando `connect` debe existir");
+        let help = connect.render_help().to_string();
+        assert!(
+            !help.contains("/sse"),
+            "el help de `connect` todavía menciona /sse: {help}"
+        );
+        assert!(
+            !help.contains("SSE URL"),
+            "el help de `connect` todavía recomienda 'SSE URL': {help}"
+        );
+        assert!(
+            help.contains("Remote base URL"),
+            "el help de `connect` perdió la nueva descripción 'Remote base URL': {help}"
+        );
+    }
+
+    #[test]
+    fn help_root_no_recomienda_sse() {
+        let mut cmd = Cli::command();
+        let help = cmd.render_help().to_string();
+        assert!(
+            !help.contains("/sse"),
+            "el help raíz todavía menciona /sse: {help}"
         );
     }
 }

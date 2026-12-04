@@ -182,7 +182,11 @@ fn description_override(name: &str) -> Option<&'static str> {
         "bash" => "Shell command execution: build, test, compile, run scripts",
         "filesystem" => "List files, find files, listar archivos, read and write files, find and list directories, search files, show directory contents",
         "memory" => "Store and retrieve knowledge from long-term memory",
-        "git" => "Git source control: status, diff, log, commits, checkout, branches",
+        // U64: «repo» entra en la desc porque el ejemplo del README
+        // («...the last 10 commits in this repo») solo comparte con git los
+        // tokens «commits» y «repo»; sin «repo» empata con filesystem
+        // (que captura «show») y el orden alfabetico del catalogo gana.
+        "git" => "Git source control: status, diff, log, commits, checkout, branches, repo history",
         "docker" => "Docker container management and database services",
         "system_metrics" => "System health metrics: CPU, memory, disk usage",
         "monitor" => "Real-time system monitoring: CPU, memory, disk, network, top processes",

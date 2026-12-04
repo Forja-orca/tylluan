@@ -167,16 +167,7 @@ pub(super) async fn resolve_and_prepare_tool_call(
     let mut tool_name = {
         let reg = server.registry.read().await;
         if let Some(guild) = reg.guilds.get(&guild_name) {
-            use crate::router::matcher::{tokenize, keyword_score};
-            let tokens = tokenize(effective_intent);
-            guild.tools.iter()
-                .max_by(|a, b| {
-                    let sa = keyword_score(&tokens, a.description.as_ref(), a.name.as_ref());
-                    let sb = keyword_score(&tokens, b.description.as_ref(), b.name.as_ref());
-                    sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|t| t.name.to_string())
-                .unwrap_or_default()
+            pick_tool_by_keywords(&guild.tools, effective_intent)
         } else { String::new() }
     };
 
@@ -437,6 +428,29 @@ pub(super) async fn resolve_and_prepare_tool_call(
     info!("🔀 tylluan_do: intent={} → guild='{}' → tool='{}'", crate::logging::redacted("do_prepare", intent), guild_name, tool_name);
 
     Ok(ResolvedToolCall { guild_name, tool_name, tool_args, routing_trace, call_params })
+}
+
+/// U64 (2026-12-04): eleccion de tool dentro del guild elegido, extraida tal
+/// cual del flujo de `resolve_and_prepare_tool_call` (mismo comportamiento) a
+/// una funcion pura para poder testearla sin servidor ni guilds en marcha.
+///
+/// El caso que la pinó: el ejemplo del README «show me the last 10 commits in
+/// this repo» elegia `git_diff` en vez de `git_log` porque `keyword_score`
+/// compara TOKENS EXACTOS — «show», «in» y «the» estan en la descripcion de
+/// `git_diff` y «commits» (plural) no casa con «commit» (singular) de la de
+/// `git_log`. Con una descripcion de la tool que traiga las palabras del caso
+/// de uso (U64, `guilds/builders/plugins/git.py`) `git_log` gana.
+pub(crate) fn pick_tool_by_keywords(tools: &[rmcp::model::Tool], intent: &str) -> String {
+    use crate::router::matcher::{tokenize, keyword_score};
+    let tokens = tokenize(intent);
+    tools.iter()
+        .max_by(|a, b| {
+            let sa = keyword_score(&tokens, a.description.as_ref(), a.name.as_ref());
+            let sb = keyword_score(&tokens, b.description.as_ref(), b.name.as_ref());
+            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|t| t.name.to_string())
+        .unwrap_or_default()
 }
 
 /// D199 (ADR-033 R1, medido en D198): campos del borrador que salen de la pista
@@ -807,5 +821,99 @@ mod d4975_esquema_de_la_tool_que_se_llama {
     fn una_tool_que_no_existe_no_da_esquema() {
         assert!(pick_tool_schema(&tools_del_coloquio(), "no_existe").is_none());
         assert!(pick_tool_schema(&[], "post_to_channel").is_none());
+    }
+}
+#[cfg(test)]
+mod u64_git_log_tests {
+    //! U64 (2026-12-04): segunda capa del fallo del ejemplo del README.
+    //!
+    //! Aunque el guild elegido fuera git, `pick_tool_by_keywords` (antes inline
+    //! en `resolve_and_prepare_tool_call`) elegía `git_diff`, no `git_log`:
+    //! `keyword_score` compara tokens EXACTOS y «show», «in», «the» están en la
+    //! descripción de `git_diff` («Show changes in the working tree or index.»),
+    //! mientras «commits» (plural) no casa con «commit» (singular) en la
+    //! descripción corta de `git_log` («Show the commit history.»).
+    //!
+    //! El test lee las tools REALES del guild (`guilds/builders/plugins/git.py`,
+    //! las mismas docstrings que FastMCP expone en runtime) y comprueba que la
+    //! petición del README elige `git_log`.
+
+    use super::pick_tool_by_keywords;
+    use rmcp::model::Tool;
+    use serde_json::json;
+
+    /// Parsea `guilds/builders/plugins/git.py` y devuelve las tools declaradas
+    /// con `@mcp.tool()` en orden de aparición (el mismo orden que verá el
+    /// router en runtime). Los docstrings de las tools de este guild son de
+    /// una línea: si alguien introduce uno multilínea, el test falla con un
+    /// error claro en vez de medir con una descripción vacía.
+    fn tools_reales_del_guild_git() -> Vec<Tool> {
+        let raiz = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let ruta = raiz.join("guilds").join("builders").join("plugins").join("git.py");
+        let contenido = std::fs::read_to_string(&ruta)
+            .unwrap_or_else(|e| panic!("no se pudo leer {}: {e}", ruta.display()));
+        let mut tools = Vec::new();
+        let mut pendiente: Option<String> = None;
+        for linea in contenido.lines() {
+            let t = linea.trim();
+            if t == "@mcp.tool()" {
+                pendiente = Some(String::new());
+                continue;
+            }
+            let Some(nombre) = pendiente.as_mut() else { continue };
+            if nombre.is_empty() {
+                if let Some(rest) = t.strip_prefix("async def ") {
+                    let def = rest.split('(').next().unwrap_or("").trim();
+                    assert!(!def.is_empty(), "tool sin nombre en {}", ruta.display());
+                    *nombre = def.to_string();
+                }
+                continue;
+            }
+            if let Some(doc) = t.strip_prefix("\"\"\"") {
+                let una_linea = doc.strip_suffix("\"\"\"")
+                    .unwrap_or_else(|| panic!("docstring multilínea en `{nombre}` de {}: este parser solo soporta docstrings de una línea (como todas las de git.py hoy)", ruta.display()));
+                tools.push(Tool::new(
+                    nombre.clone(),
+                    una_linea.trim().to_string(),
+                    json!({}).as_object().cloned().unwrap(),
+                ));
+                pendiente = None;
+            }
+        }
+        assert!(
+            tools.iter().any(|t| t.name == "git_log"),
+            "el parser no encontró git_log en {}: el guild cambió de forma", ruta.display()
+        );
+        tools
+    }
+
+    /// La petición del README elige la herramienta de log de git.
+    /// Mutación: restaurar la descripción corta «Show the commit history.» en
+    /// `guilds/builders/plugins/git.py` pone este test en rojo (elegiría
+    /// `git_diff`).
+    #[test]
+    fn u64_readme_intent_elige_git_log() {
+        let tools = tools_reales_del_guild_git();
+        let elegida = pick_tool_by_keywords(&tools, "show me the last 10 commits in this repo");
+        assert_eq!(elegida, "git_log",
+            "«show me the last 10 commits» debe elegir la tool de log de git, no '{elegida}'");
+    }
+
+    /// Control: un diff pedido explícitamente sigue eligiendo git_diff.
+    #[test]
+    fn u64_control_diff_sigue_eligiendo_git_diff() {
+        let tools = tools_reales_del_guild_git();
+        let elegida = pick_tool_by_keywords(&tools, "show the uncommitted changes of the working tree");
+        assert_eq!(elegida, "git_diff", "el caso diff no debe romperse: '{elegida}'");
+    }
+
+    /// El intent del README no debe resolver a una tool de status.
+    #[test]
+    fn u64_readme_intent_no_elige_status_ni_diff() {
+        let tools = tools_reales_del_guild_git();
+        let elegida = pick_tool_by_keywords(&tools, "show me the last 10 commits in this repo");
+        assert_ne!(elegida, "git_status");
+        assert_ne!(elegida, "git_diff");
+        assert_ne!(elegida, "git_status_quick");
     }
 }
