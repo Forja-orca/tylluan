@@ -1200,6 +1200,9 @@ impl SseMcpProxy {
 
         // notifications/initialized (no response expected)
         let notif_url = format!("{}?sessionId={}", self.post_url, self.session_id);
+        // U19: same cleartext guard as jsonrpc(); defense in depth for the
+        // fire-and-forget notification (today it shares jsonrpc's URL).
+        Self::guard_cleartext_transmission(&notif_url)?;
         let _ = self.client.post(&notif_url)
             .json(&serde_json::json!({
                 "jsonrpc": "2.0",

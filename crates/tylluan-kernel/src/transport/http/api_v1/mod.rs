@@ -1411,7 +1411,14 @@ fn apply_sse_url(base_url: &str) -> String {
     format!("{base_url}/sse")
 }
 
-/// U67e: outcome of rewriting the mcpServers.tylan entry of a client config.
+/// Checks if a URL contains credentials in query parameters.
+/// Detects both `token=` and `Authorization=`, case-insensitive.
+fn url_has_credentials(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("token=") || lower.contains("authorization=")
+}
+
+/// U67e: outcome of rewriting the mcpServers.tylluan entry of a client config.
 struct ApplyMigration {
     changed: bool,
     already_clean: bool,
@@ -1419,7 +1426,7 @@ struct ApplyMigration {
     warnings: Vec<String>,
 }
 
-/// U67e: idempotent rewrite of mcpServers.tylan to the token-free SSE entry.
+/// U67e: idempotent rewrite of mcpServers.tylluan to the token-free SSE entry.
 /// Pure function so tests never touch a real client config on disk.
 fn migrate_tylluan_entry(config: &mut serde_json::Value, base_url: &str) -> ApplyMigration {
     if !config.is_object() {
@@ -1431,14 +1438,14 @@ fn migrate_tylluan_entry(config: &mut serde_json::Value, base_url: &str) -> Appl
     let clean_url = apply_sse_url(base_url);
     let entry = &config["mcpServers"]["tylluan"];
     let old_url = entry.get("url").and_then(|u| u.as_str()).unwrap_or("");
-    let old_url_had_token = old_url.contains("token=");
+    let old_url_had_token = url_has_credentials(old_url);
     let already_clean = entry.get("type").and_then(|t| t.as_str()) == Some("sse")
         && old_url == clean_url
         && entry.get("headers").is_none();
     let mut warnings = Vec::new();
     if old_url_had_token {
         warnings.push(
-            "previous tylluan entry embedded the bearer token in its URL (?token=...); the new entry is token-free".to_string(),
+            "previous tylluan entry embedded credentials in its URL (?token=... or ?Authorization=...); the new entry is token-free".to_string(),
         );
     }
     let changed = !already_clean;
@@ -2274,6 +2281,49 @@ mod protocol_negotiation_tests {
         assert!(config["mcpServers"]["tylluan"].get("headers").is_none());
         assert_eq!(config["mcpServers"]["tylluan"]["type"], "sse");
         assert_eq!(config["mcpServers"]["tylluan"]["url"], "http://127.0.0.1:47004/sse");
+    }
+
+    #[test]
+    fn test_url_has_credentials_detects_token() {
+        assert!(url_has_credentials("http://example.com/sse?token=SECRET123"));
+        assert!(url_has_credentials("http://example.com/sse?TOKEN=SECRET123"));
+        assert!(url_has_credentials("http://example.com/sse?Token=SECRET123"));
+    }
+
+    #[test]
+    fn test_url_has_credentials_detects_authorization() {
+        // Case-insensitive Authorization= detection
+        assert!(url_has_credentials("http://example.com/sse?Authorization=Bearer%20SECRET"));
+        assert!(url_has_credentials("http://example.com/sse?authorization=Bearer%20SECRET"));
+        assert!(url_has_credentials("http://example.com/sse?AUTHORIZATION=Bearer%20SECRET"));
+        assert!(url_has_credentials("http://example.com/sse?AuThOrIzAtIoN=Bearer%20SECRET"));
+    }
+
+    #[test]
+    fn test_url_has_credentials_negative() {
+        // URLs without credentials should return false
+        assert!(!url_has_credentials("http://example.com/sse"));
+        assert!(!url_has_credentials("http://example.com/sse?foo=bar"));
+        assert!(!url_has_credentials("http://example.com/sse?auth=something")); // "auth" not "authorization"
+        assert!(!url_has_credentials(""));
+    }
+
+    #[test]
+    fn test_u67e_old_entry_with_authorization_is_rewritten_token_free() {
+        let mut config = serde_json::json!({
+            "mcpServers": {
+                "tylluan": { "type": "sse", "url": "http://127.0.0.1:47004/sse?Authorization=Bearer%20SECRET123" },
+                "other": { "type": "sse", "url": "http://other.example/sse" }
+            }
+        });
+        let m = migrate_tylluan_entry(&mut config, "http://127.0.0.1:47004");
+        assert!(m.changed);
+        assert!(m.old_url_had_token);
+        assert!(!m.warnings.is_empty());
+        let url = config["mcpServers"]["tylluan"]["url"].as_str().unwrap();
+        assert_eq!(url, "http://127.0.0.1:47004/sse");
+        assert!(!url.contains("SECRET123"));
+        assert_eq!(config["mcpServers"]["other"]["url"], "http://other.example/sse");
     }
 }
 

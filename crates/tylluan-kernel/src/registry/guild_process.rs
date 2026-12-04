@@ -808,28 +808,29 @@ GuildLauncher::Python { module_path } => {
                 let (profile, _origin) = crate::config::resolve_docker_profile(&self.name).await;
                 let should_docker = profile.is_strict()
                     || (profile.is_balanced() && (self.name == "bash" || self.name == "code"));
-                if should_docker && let Some(sb) = crate::config::load_sandbox_config()
+                // NOD-A: sandbox off -> host as before; sandbox on but invalid -> refuse (fail-closed).
+                let sb = crate::config::load_sandbox_config();
+                if crate::registry::sandbox_args::decidir_lanzamiento(
+                    should_docker,
+                    crate::config::sandbox_enabled(),
+                    sb.is_some(),
+                ) != crate::registry::sandbox_args::Lanzamiento::Host
                 {
+                    let Some(sb) = sb else {
+                        error!("❌ Sandbox para guild '{}' exige Docker pero la configuración no es válida o no está cargada; el guild no se arranca en sandbox ni se ejecuta en el host en silencio", self.name);
+                        anyhow::bail!("sandbox configuration invalid for guild '{}'; refusing to run on host", self.name);
+                    };
                     info!("🐳 Sandbox: guild '{}' running in Docker container '{}' (profile={:?})",
                         self.name, sb.image, profile);
                     // Strip Windows UNC prefix (\\?\) that canonicalize() adds — Docker doesn't understand it
                     let ws_path = workspace_root.display().to_string();
                     let ws_clean = ws_path.strip_prefix(r"\\?\").unwrap_or(&ws_path);
-                    let volume_bind = format!("{ws_clean}:/workspace:ro");
-                    let mut docker_cmd = Command::new("docker");
-                    docker_cmd.args([
-                        "run", "--rm",
-                        "--network", if sb.network { "bridge" } else { "none" },
-                        "--memory", sb.memory.as_str(),
-                        "--pids-limit", "100",
-                        "-v", volume_bind.as_str(),
-                        "-w", "/workspace",
-                        "-e", "PYTHONPATH=/workspace",
-                        "-e", "PYTHONUNBUFFERED=1",
-                        "-e", "TYLLUAN_ROOT=/workspace",
-                        sb.image.as_str(),
-                        "python", "-m", module_path.as_str(),
-                    ]);
+                    let args = crate::registry::sandbox_args::docker_run_args(&sb, ws_clean, module_path.as_str());
+                    let mut docker_cmd = Command::new(sb.docker_command.first().map(|s| s.as_str()).unwrap_or("docker"));
+                    if let Some(rest) = sb.docker_command.get(1..) {
+                        docker_cmd.args(rest);
+                    }
+                    docker_cmd.args(args);
                     docker_cmd
                 } else {
                     let mut cmd = Command::new(&python);
