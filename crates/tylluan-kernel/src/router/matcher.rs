@@ -59,7 +59,15 @@ const VERB_TRIGGERS: &[(&str, &str)] = &[
     ("ejecuta", "bash"), ("analiza", "code"),
     ("monitoriza", "monitor"),
     ("search", "search"), ("find", "filesystem"),
-    ("show", "filesystem"), ("display", "filesystem"),
+    // U64 (2026-12-04): "show" ya NO es trigger de filesystem. Es un verbo de
+    // presentación genérico, no una señal de dominio: el ejemplo del README
+    // («show me the last 10 commits in this repo») entraba por aqui, el verb
+    // trigger ponia 0.85 y el fast-path de routing.rs cortocircuitaba el
+    // intent hacia filesystem (listado de ficheros) sin llegar a comparar
+    // con git. Los intents de ficheros siguen cubiertos: la descripcion del
+    // catalogo de filesystem («show directory contents», «list files»...) y
+    // los triggers de find_files («find all .py files», «locate files by
+    // name»...) puntuan en el matcher hibrido.
     ("echo", "bash"), ("run", "bash"), ("pwd", "bash"),
     ("ls", "bash"), ("cat", "bash"), ("grep", "bash"),
     ("rm", "bash"), ("npm", "bash"), ("pip", "bash"),
@@ -1704,4 +1712,78 @@ mod tests {
         assert!(!matcher.has_engine());
     }
 
+}
+
+#[cfg(test)]
+mod u64_readme_git_tests {
+    //! U64 (2026-12-04): el ejemplo del README «show me the last 10 commits in
+    //! this repo» (README.md:122) acababa en un listado de ficheros.
+    //!
+    //! Cadena del fallo (todos los ficheros:línea del parche):
+    //! 1. `VERB_TRIGGERS` tenia («show», «filesystem»): matcher.rs:62.
+    //! 2. `trigger_phrases_and_verbs` ponía 0.85 al verbo: matcher.rs:985-988.
+    //! 3. El fast-path de routing.rs (score >= 0.85) devolvía filesystem ANTES
+    //!    de comparar con git, aunque la desc del catálogo de git traía
+    //!    «commits». Guild filesystem → file_read/file_list → listado.
+    //!
+    //! Parche: fuera («show», «filesystem») de VERB_TRIGGERS; «repo» en la desc
+    //! de git (catalog.rs) para desempatar el kw puro; docstring de `git_log`
+    //! con las palabras del caso de uso (guilds/builders/plugins/git.py).
+
+    use super::*;
+    use crate::router::catalog::builtin_catalog;
+
+    const INTENT: &str = "show me the last 10 commits in this repo";
+
+    /// El intent del README debe resolver a GUILD GIT sin embeddings
+    /// (determinístico). El umbral 0.1 es el suelo del matcher (línea 750):
+    /// el 0.25 de producción exige señal semántica real, que un test no puede
+    /// cargar (modelo denso). Lo que se pina es la PREFERENCIA git > filesystem.
+    #[test]
+    fn u64_readme_intent_resuelve_a_git() {
+        let matcher = GuildMatcher::new(builtin_catalog());
+        let m = matcher
+            .match_guild(INTENT, None, 0.1, None)
+            .expect("el intent del README debe enrutar a algún guild");
+        assert_eq!(m.guild_name, "git",
+            "«{INTENT}» debe ir a git, no a '{}' — el verbo «show» no puede secuestrar el intent", m.guild_name);
+    }
+
+    /// Sin embeddings, git debe superar a filesystem en kw puro: la desc del
+    /// catálogo de git trae «commits» y «repo», filesystem solo captura «show».
+    #[test]
+    fn u64_git_supera_a_filesystem_en_kw_puro() {
+        let tokens = tokenize(&INTENT.to_lowercase());
+        let git = builtin_catalog().into_iter().find(|g| g.name == "git").expect("git en catalogo");
+        let fs = builtin_catalog().into_iter().find(|g| g.name == "filesystem").expect("filesystem en catalogo");
+        let s_git = keyword_score(&tokens, &git.description, &git.name);
+        let s_fs = keyword_score(&tokens, &fs.description, &fs.name);
+        assert!(s_git > s_fs,
+            "git ({s_git}) debe superar a filesystem ({s_fs}) en el intent del README");
+    }
+
+    /// El fast-path del trigger ya no secuestra el intent: sin el verbo «show»
+    /// y sin trigger substring («show changes» etc. no están en la frase),
+    /// `trigger_match_pub` no devuelve filesystem.
+    #[test]
+    fn u64_trigger_fast_path_no_secuestra_a_filesystem() {
+        let matcher = GuildMatcher::new(builtin_catalog());
+        let t = matcher.trigger_match_pub(INTENT);
+        assert!(
+            t.as_ref().map(|m| m.guild_name.as_str()) != Some("filesystem"),
+            "el trigger fast-path no debe mandar el intent del README a filesystem: {t:?}"
+        );
+    }
+
+    /// No-regresión: los intents de ficheros legítimos siguen en filesystem
+    /// vía keyword puro de su descripción («show directory contents» literal).
+    #[test]
+    fn u64_show_directory_sigue_en_filesystem() {
+        let matcher = GuildMatcher::new(builtin_catalog());
+        let m = matcher
+            .match_guild("show directory contents", None, 0.25, None)
+            .expect("el intent de ficheros debe seguir enrutando");
+        assert_eq!(m.guild_name, "filesystem",
+            "quitar el verbo «show» no puede romper los intents de ficheros");
+    }
 }
