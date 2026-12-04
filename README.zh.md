@@ -227,7 +227,25 @@ curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.sh 
 irm https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.ps1 | iex
 ```
 
-这会把 `tylluan-nexus` 和 `tylluan-cli` 放进 `~/.tylluan/bin/` 并加入你的 PATH。**继续之前请打开一个新终端**，让 PATH 变更生效。
+### Windows，用大白话讲
+
+如果你从未用过终端，这就全是了。打开 **PowerShell**（开始菜单，输入
+`PowerShell`），把上面那行粘进去，回车。它会把 Tylluan 下载到你的用户文件夹
+（`~/.tylluan/bin`），不会往系统里装任何东西。
+
+- 如果你的电脑缺 **Visual C++ 运行时** 或 **Python 3.12**，它会帮你把两个都装上：
+  Python 装在你的用户文件夹里，你自己装的 Python 完全不碰。Windows 可能会弹窗问
+  权限；点“是”。
+- 大概 **6 分钟**，**首次启动**还要再多 **最多 5 分钟** 用来准备本地模型。窗口可能
+  看着卡住了；那是正常的。
+- 成了以后你会看到 `Tylluan is running at http://127.0.0.1:47004`。之后，
+  `curl http://127.0.0.1:47004/health` 会在它运行时返回 `"status":"ok"`。
+- **要是出了岔子**，窗口会留着不关：最后一行 `FAIL` 会写明缺什么、给出修好它的
+  确切命令。求助时把那行复制下来。要是它在那行之前就停了，再跑一遍同一个命令：
+  重复执行是安全的。
+
+这会把 `tylluan-nexus`（内核）和 `tylluan-cli` 放到 `~/.tylluan/bin/` 并加到 `PATH`
+里。之后请打开一个新终端。
 
 ### 2 — 启动
 
