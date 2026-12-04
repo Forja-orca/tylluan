@@ -64,39 +64,36 @@ describe('ApprovalsAndSecurityTab', () => {
   });
 
   it('consulta GET /api/v1/approvals, muestra lista unificada y botones según can_approve/can_hold/can_withdraw', async () => {
+    // fetchRaw devuelve el cuerpo ya parseado (no un Response) — T4540/U68.
     const fetchRaw = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        approvals: [
-          {
-            id: 'g-1',
-            kind: 'grant',
-            guild: 'filesystem',
-            tool_name: 'write_file',
-            agent_id: 'deep',
-            summary: '1 arg(s), hash A1B2C3D4',
-            state: 'pending',
-            can_approve: true,
-            can_hold: false,
-            can_withdraw: false,
-          },
-          {
-            id: 'p-1',
-            kind: 'plan',
-            guild: 'bash',
-            tool: 'run_cmd',
-            agent_id: 'antigravity',
-            summary: '2 arg(s), hash E5F60708',
-            state: 'held',
-            can_approve: false,
-            can_hold: true,
-            can_withdraw: true,
-          },
-        ],
-        count: 2,
-        judgement: { held: 1, withdrawn: 0 },
-      }),
+      approvals: [
+        {
+          id: 'g-1',
+          kind: 'grant',
+          guild: 'filesystem',
+          tool_name: 'write_file',
+          agent_id: 'deep',
+          summary: '1 arg(s), hash A1B2C3D4',
+          state: 'pending',
+          can_approve: true,
+          can_hold: false,
+          can_withdraw: false,
+        },
+        {
+          id: 'p-1',
+          kind: 'plan',
+          guild: 'bash',
+          tool: 'run_cmd',
+          agent_id: 'antigravity',
+          summary: '2 arg(s), hash E5F60708',
+          state: 'held',
+          can_approve: false,
+          can_hold: true,
+          can_withdraw: true,
+        },
+      ],
+      count: 2,
+      judgement: { held: 1, withdrawn: 0 },
     });
     const bridge = { fetchRaw } as unknown as NexusBridge;
 
@@ -125,28 +122,24 @@ describe('ApprovalsAndSecurityTab', () => {
     const fetchRaw = vi.fn().mockImplementation((url: string) => {
       if (url === '/api/v1/approvals') {
         return Promise.resolve({
-          ok: true,
-          status: 200,
-          json: async () => ({
-            approvals: [
-              {
-                id: 'p-9',
-                kind: 'plan',
-                guild: 'bash',
-                tool: 'run_cmd',
-                agent_id: 'deep',
-                state: 'pending',
-                can_approve: true,
-                can_hold: true,
-                can_withdraw: false,
-              },
-            ],
-            count: 1,
-            judgement: { held: 0, withdrawn: 0 },
-          }),
+          approvals: [
+            {
+              id: 'p-9',
+              kind: 'plan',
+              guild: 'bash',
+              tool: 'run_cmd',
+              agent_id: 'deep',
+              state: 'pending',
+              can_approve: true,
+              can_hold: true,
+              can_withdraw: false,
+            },
+          ],
+          count: 1,
+          judgement: { held: 0, withdrawn: 0 },
         });
       }
-      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+      return Promise.resolve({});
     });
     const bridge = { fetchRaw } as unknown as NexusBridge;
 
@@ -173,11 +166,8 @@ describe('ApprovalsAndSecurityTab', () => {
   });
 
   it('si /api/v1/approvals devuelve 401 muestra aviso sin exponer token y abre el modal de token', async () => {
-    const fetchRaw = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 401,
-      json: async () => ({ code: 'missing_token' }),
-    });
+    // El bridge lanza Error('Unauthorized') ante un 401 real (api-client.ts).
+    const fetchRaw = vi.fn().mockRejectedValue(new Error('Unauthorized'));
     const onOpenAuthModal = vi.fn();
     const bridge = { fetchRaw } as unknown as NexusBridge;
 
@@ -186,11 +176,23 @@ describe('ApprovalsAndSecurityTab', () => {
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(/HTTP 401/i);
     });
+    expect(screen.getByRole('alert')).toHaveTextContent(/Autenticación requerida/i);
     expect(screen.getByRole('alert')).not.toHaveTextContent(/Bearer\s+[A-Za-z0-9_-]{8,}/);
 
     const tokenBtn = screen.getByRole('button', { name: /Configurar Token/i });
     fireEvent.click(tokenBtn);
     expect(onOpenAuthModal).toHaveBeenCalledTimes(1);
+  });
+
+  it('muestra el error real cuando GET /api/v1/approvals falla (no un "HTTP undefined")', async () => {
+    const fetchRaw = vi.fn().mockRejectedValue(new Error('HTTP Error: 500: silva db locked'));
+    const bridge = { fetchRaw } as unknown as NexusBridge;
+
+    render(<ApprovalsAndSecurityTab bridge={bridge} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/HTTP Error: 500: silva db locked/);
+    });
   });
 
   it.each([
@@ -204,28 +206,24 @@ describe('ApprovalsAndSecurityTab', () => {
     const fetchRaw = vi.fn().mockImplementation((url: string) => {
       if (url === '/api/v1/approvals') {
         return Promise.resolve({
-          ok: true,
-          status: 200,
-          json: async () => ({
-            approvals: [
-              {
-                id: 'p-err-1',
-                kind: 'plan',
-                guild: 'bash',
-                tool: 'run_cmd',
-                agent_id: 'deep',
-                state: 'pending',
-                can_approve: true,
-                can_hold: true,
-                can_withdraw: true,
-              },
-            ],
-            count: 1,
-            judgement: { held: 0, withdrawn: 0 },
-          }),
+          approvals: [
+            {
+              id: 'p-err-1',
+              kind: 'plan',
+              guild: 'bash',
+              tool: 'run_cmd',
+              agent_id: 'deep',
+              state: 'pending',
+              can_approve: true,
+              can_hold: true,
+              can_withdraw: true,
+            },
+          ],
+          count: 1,
+          judgement: { held: 0, withdrawn: 0 },
         });
       }
-      return Promise.resolve({ ok: false, status, json: async () => ({}) });
+      return Promise.reject(new Error(`HTTP Error: ${status}`));
     });
     const bridge = { fetchRaw } as unknown as NexusBridge;
 
@@ -248,6 +246,42 @@ describe('ApprovalsAndSecurityTab', () => {
       expect(statusMsg).not.toHaveTextContent(/Bearer\s+[A-Za-z0-9_-]{8,}/);
     });
     expect(screen.getByText('p-err-1')).toBeInTheDocument();
+  });
+
+  it('acción aprobada: si el POST falla muestra el error real del backend, no "Error HTTP undefined"', async () => {
+    const fetchRaw = vi.fn().mockImplementation((url: string) => {
+      if (url === '/api/v1/approvals') {
+        return Promise.resolve({
+          approvals: [
+            {
+              id: 'p-fail-1',
+              kind: 'plan',
+              guild: 'bash',
+              tool: 'run_cmd',
+              agent_id: 'deep',
+              state: 'pending',
+              can_approve: true,
+              can_hold: false,
+              can_withdraw: false,
+            },
+          ],
+          count: 1,
+          judgement: { held: 0, withdrawn: 0 },
+        });
+      }
+      return Promise.reject(new Error('HTTP Error: 500: plan hash mismatch'));
+    });
+    const bridge = { fetchRaw } as unknown as NexusBridge;
+
+    render(<ApprovalsAndSecurityTab bridge={bridge} />);
+    await waitFor(() => expect(screen.getByText('p-fail-1')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /^Aprobar$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(/HTTP Error: 500: plan hash mismatch/);
+    });
+    expect(screen.getByText('p-fail-1')).toBeInTheDocument();
   });
 
   it('muestra aviso visible en Seguridad cuando /api/v1/setup-hint devuelve auth_required=false', async () => {
