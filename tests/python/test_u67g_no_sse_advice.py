@@ -33,8 +33,11 @@ def _safe(text):
 
 def test_cli_ready_banner_recommends_mcp_not_sse():
     src = _text(CLI)
-    assert 'Connect your MCP client to http://127.0.0.1:{port}/sse' not in src
-    assert 'Connect your MCP client to http://127.0.0.1:{port}/mcp' in src
+    # U65 renombro la variable del puerto ({port} -> {effective_port}); el
+    # criterio es la ruta, no el nombre de la variable.
+    banner = r'Connect your MCP client to http://127\.0\.0\.1:\{\w*port\}/'
+    assert not re.search(banner + 'sse', src)
+    assert re.search(banner + 'mcp', src)
 
 
 def test_cli_first_run_block_uses_streamable_http_with_the_header():

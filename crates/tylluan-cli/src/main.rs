@@ -417,6 +417,63 @@ async fn wait_for_health(client: &reqwest::Client, url: &str, cap_secs: u64) -> 
     }
 }
 
+// ── U65: el puerto del kernel no se da por bueno sin dueño verificado ──────
+//
+// `start` lanzaba el kernel sin mirar antes el puerto. Con el puerto ya
+// ocupado, el kernel nuevo moría solo (D-46: bind fallido → shutdown limpio →
+// exit 1, tras ~10s de reintentos de `bind_http_listener` en el kernel) y la
+// CLI, sondeando el puerto, podía anunciar «Kernel is ready» con lo que
+// respondiera el OCUPANTE — o con un 503 ajeno — y salir con 0. Dos capas:
+//   1) Pre-vuelo ANTES de lanzar: si el puerto ya tiene dueño, no se lanza
+//      nada — mensaje claro y salida con código distinto de 0 (exit 3).
+//   2) Vigilancia del proceso lanzado mientras se espera /health: si nuestro
+//      kernel muere antes de responder como kernel, cualquier respuesta en el
+//      puerto ya no es la nuestra — mensaje claro y exit 4 en vez de «ready».
+// (No se toca el contrato de /health del kernel: añadirle un PID rompería la
+// interoperabilidad con kernels ya instalados que el CLI debe entenderse.)
+
+/// U65: lo que devuelve el pre-vuelo cuando el puerto ya tiene dueño.
+#[derive(Debug)]
+struct PortOccupied {
+    /// Puerto ocupado (para el mensaje del caller).
+    port: u16,
+    /// Código de salida con el que el caller debe terminar el proceso (≠ 0).
+    exit_code: i32,
+}
+
+/// U65, capa 1: ¿ya hay alguien escuchando en `127.0.0.1:port`?
+///
+/// Un `TcpStream::connect_timeout` con éxito es la prueba mínima e
+/// independiente del protocolo: si TCP conecta, hay un dueño; si el puerto
+/// está libre, la conexión se rechaza al instante (localhost, sin pasar por
+/// HTTP ni por lo que diga el cuerpo). Decisión pura y testeable: el caller
+/// imprime el mensaje y sale con `occupied.exit_code`.
+fn start_preflight_guard(port: u16) -> Result<(), PortOccupied> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let probe = std::net::TcpStream::connect_timeout(
+        &addr,
+        std::time::Duration::from_millis(500),
+    );
+    if probe.is_ok() {
+        return Err(PortOccupied { port, exit_code: 3 });
+    }
+    Ok(())
+}
+
+/// U65, capa 2: vigila al hijo que lanzamos. Resuelve en cuanto el proceso
+/// termina; si no se puede vigilar (`try_wait` erróneo), no resuelve nunca —
+/// en el `select!` del caller decide entonces `wait_for_health`, igual que
+/// hasta ahora (fail-soft: no inventamos una muerte que no vimos).
+async fn wait_kernel_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status,
+            Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            Err(_) => std::future::pending().await,
+        }
+    }
+}
+
 // ── Resolución de `guilds/` para `tylluan doctor` ───────────────────────────
 //
 // INS-LINUX-DOCTOR-RUTA-GUILDS (2026-11-13): el paso [4/8] comprobaba solo
@@ -510,6 +567,24 @@ async fn main() -> Result<()> {
             println!("🚀 Starting TylluanNexus kernel...");
             let exe_path = find_kernel_exe()?;
 
+            // U65: el puerto efectivo se resuelve antes de lanzar — es el que
+            // comprobará el pre-vuelo y el que recibirá el kernel por `--port`.
+            let effective_port = port.unwrap_or(inst_port);
+
+            // U65, capa 1: si el puerto ya tiene dueño, no se lanza nada. Un
+            // kernel lanzado a un puerto ocupado muere solo (D-46, exit 1 tras
+            // ~10s de reintentos de bind) y la CLI anunciaba «Kernel is ready»
+            // con lo que respondiera el ocupante, saliendo con 0.
+            if let Err(occupied) = start_preflight_guard(effective_port) {
+                eprintln!(
+                    "❌ El puerto {} ya está ocupado por otro proceso: no se lanza el kernel. \
+                     Si es un Tylluan ya en marcha, `tylluan-cli status` lo confirma; \
+                     si es otro programa, ciérralo o cambia [nexus].port / usa `--port`.",
+                    occupied.port
+                );
+                std::process::exit(occupied.exit_code);
+            }
+
             // D-169 (decisión del TL, 2026-11-10): el kernel hereda el cwd del
             // operador y su raíz de modelos cae a `<cwd>/models` cuando
             // `TYLLUAN_MODELS_DIR` no está fijada, así que dos arranques desde
@@ -533,7 +608,8 @@ async fn main() -> Result<()> {
                 &std::env::current_dir().unwrap_or_default(),
             );
 
-            let child = cmd.spawn()
+            // U65: `mut` para poder vigilar la salida del proceso (capa 2).
+            let mut child = cmd.spawn()
                 .with_context(|| format!("Failed to launch kernel at {}", exe_path.display()))?;
             
             println!("✅ Kernel started with PID: {}", child.id());
@@ -541,18 +617,37 @@ async fn main() -> Result<()> {
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(2))
                 .build()?;
-            let port = port.unwrap_or(inst_port);
-            let url = format!("http://127.0.0.1:{port}/health");
+            let url = format!("http://127.0.0.1:{effective_port}/health");
 
-            if wait_for_health(&client, &url, STARTUP_WAIT_SECS).await {
-                println!("✅ Kernel is ready at http://127.0.0.1:{port}");
-                println!("🌐 Connect your MCP client to http://127.0.0.1:{port}/mcp");
-            } else {
-                println!(
-                    "⚠️ Kernel started but not ready within {STARTUP_WAIT_SECS}s. Check logs \
-                     (a cold preload of the embedding model can legitimately exceed a minute — \
-                     the kernel may still be booting; `tylluan-cli status` re-checks /health)."
-                );
+            // U65, capa 2: la espera de /health compite con la vigilancia del
+            // proceso que lanzamos. Si nuestro kernel muere (puerto robado tras
+            // el pre-vuelo, bind fallido, crash), nada de lo que responda en el
+            // puerto es el kernel que lanzamos: se informa y se sale con código
+            // distinto de 0 en vez de anunciar «ready» con un extraño.
+            let kernel_pid = child.id();
+            tokio::select! {
+                ready = wait_for_health(&client, &url, STARTUP_WAIT_SECS) => {
+                    if ready {
+                        println!("✅ Kernel is ready at http://127.0.0.1:{effective_port}");
+                        println!("🌐 Connect your MCP client to http://127.0.0.1:{effective_port}/mcp");
+                    } else {
+                        println!(
+                            "⚠️ Kernel started but not ready within {STARTUP_WAIT_SECS}s. Check logs \
+                             (a cold preload of the embedding model can legitimately exceed a minute — \
+                             the kernel may still be booting; `tylluan-cli status` re-checks /health)."
+                        );
+                    }
+                }
+                died = wait_kernel_exit(&mut child) => {
+                    let code = died.code().unwrap_or(-1);
+                    eprintln!(
+                        "❌ El proceso del kernel que lanzamos (PID {kernel_pid}) terminó \
+                         (exit code {code}) antes de responder como kernel en /health. No hay \
+                         kernel nuevo en marcha: si algo responde en el puerto {effective_port}, \
+                         no es lo que lanzamos. Revisa el log del kernel."
+                    );
+                    std::process::exit(4);
+                }
             }
         }
         Commands::Stop { port, data_dir, token, force } => {
@@ -3009,6 +3104,102 @@ mod startup_wait_tests {
         assert!(
             ready,
             "un 503 (kernel vivo con readiness `failed`) cuenta como arrancado, no como fallo"
+        );
+    }
+
+    // ══ U65: `start` no da por bueno un puerto que ya tenía dueño ════════════
+
+    /// **U65 (capa 1)**: puerto ocupado ANTES de lanzar → error y código de
+    /// salida distinto de 0. Antes `start` lanzaba el kernel igual; el kernel
+    /// moría solo (D-46: exit 1 tras ~10s de reintentos de bind) y la CLI
+    /// anunciaba «Kernel is ready» con lo que respondiera el ocupante,
+    /// saliendo con 0. El puerto del fixture sale de
+    /// `TcpListener::bind("127.0.0.1:0")` — uno libre al azar, nunca el 47004
+    /// del kernel real.
+    ///
+    /// Mutación: hacer que `start_preflight_guard` devuelva siempre `Ok(())`
+    /// (quitar la comprobación) deja este test en rojo.
+    #[test]
+    fn u65_puerto_ocupado_da_error_y_codigo_de_salida_no_cero() {
+        let ocupante = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = ocupante.local_addr().unwrap().port();
+        assert_ne!(
+            puerto, 47004,
+            "el fixture nunca puede pisar el puerto del kernel real"
+        );
+
+        let veredicto = start_preflight_guard(puerto);
+        let ocupado = veredicto.expect_err("un puerto con dueño no puede pasar el pre-vuelo");
+        assert_eq!(ocupado.port, puerto, "el error nombra el puerto ocupado");
+        assert_ne!(
+            ocupado.exit_code, 0,
+            "el código de salida tiene que ser distinto de 0"
+        );
+    }
+
+    /// **U65 (el otro lado de la capa 1)**: un puerto sin nadie escuchando
+    /// pasa el pre-vuelo. Puerto 9 (discard) por la misma convención que
+    /// `wait_for_health_honors_cap_when_nothing_listens` más arriba.
+    #[test]
+    fn u65_puerto_libre_pasa_el_prevuelo() {
+        let veredicto = start_preflight_guard(9);
+        assert!(
+            veredicto.is_ok(),
+            "sin nadie escuchando, el pre-vuelo no puede bloquear el arranque"
+        );
+    }
+
+    /// **U65 (capa 2)**: el vigilante devuelve el estado del hijo en cuanto
+    /// termina. El kernel NO se lanza aquí (regla del encargo: ni un kernel
+    /// real): un proceso trivial con exit 7 hace de hijo. Regla del repo: el
+    /// `#[cfg(...)]` va dentro del cuerpo del test, nunca encima del `#[test]`.
+    #[tokio::test]
+    async fn u65_vigilante_devuelve_el_estado_del_hijo_muerto() {
+        #[cfg(windows)]
+        let mut hijo = std::process::Command::new("cmd")
+            .args(["/C", "exit", "7"])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn trivial de prueba (cmd /C exit 7)");
+        #[cfg(not(windows))]
+        let mut hijo = std::process::Command::new("sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .expect("spawn trivial de prueba (sh -c exit 7)");
+
+        let status = wait_kernel_exit(&mut hijo).await;
+        assert_eq!(
+            status.code(),
+            Some(7),
+            "el vigilante tiene que devolver el estado del proceso terminado"
+        );
+    }
+
+    /// **U65 (el otro lado de la capa 2)**: mientras el hijo vive, el
+    /// vigilante no resuelve (no inventa muertes).
+    #[tokio::test]
+    async fn u65_vigilante_no_resuelve_mientras_el_hijo_vive() {
+        #[cfg(windows)]
+        let mut hijo = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "5", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn trivial de prueba (ping ~4s)");
+        #[cfg(not(windows))]
+        let mut hijo = std::process::Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .spawn()
+            .expect("spawn trivial de prueba (sleep 5)");
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            wait_kernel_exit(&mut hijo),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "hijo vivo => el vigilante no puede dar salida (timeout de 800ms agotado)"
         );
     }
 

@@ -98,16 +98,9 @@ export function ApprovalsAndSecurityTab({
     setFetchError(null);
     setAuthRequired(false);
     try {
-      const res = await bridge.fetchRaw('/api/v1/approvals');
-      if (res.status === 401) {
-        setAuthRequired(true);
-        setFetchError('Autenticación requerida (HTTP 401): configura tu Bearer Token para consultar las aprobaciones pendientes.');
-        return;
-      }
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} al consultar /api/v1/approvals`);
-      }
-      const data = (await res.json()) as ApprovalsApiResponse;
+      // fetchRaw ya devuelve el cuerpo JSON parseado y lanza en 401/no-ok
+      // (mismo contrato que T4540: el resultado NO es un Response).
+      const data = (await bridge.fetchRaw('/api/v1/approvals')) as ApprovalsApiResponse | null;
       if (Array.isArray(data?.approvals)) {
         setRemoteApprovals(data.approvals);
       }
@@ -115,7 +108,13 @@ export function ApprovalsAndSecurityTab({
         setJudgement(data.judgement);
       }
     } catch (err) {
-      setFetchError(err instanceof Error ? err.message : 'Error al consultar /api/v1/approvals');
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/401|unauthorized/i.test(msg)) {
+        setAuthRequired(true);
+        setFetchError('Autenticación requerida (HTTP 401): configura tu Bearer Token para consultar las aprobaciones pendientes.');
+      } else {
+        setFetchError(msg || 'Error al consultar /api/v1/approvals');
+      }
     } finally {
       setLoadingApprovals(false);
     }
@@ -132,21 +131,13 @@ export function ApprovalsAndSecurityTab({
     setActionBusyId(id);
     setActionFeedback(null);
     try {
-      const res = await bridge.fetchRaw(`/api/v1/approvals/${encodeURIComponent(id)}/${action}`, {
+      // fetchRaw devuelve el cuerpo JSON ya parseado y lanza en 401/no-ok
+      // (mismo contrato que T4540: el resultado NO es un Response).
+      await bridge.fetchRaw(`/api/v1/approvals/${encodeURIComponent(id)}/${action}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: body ? JSON.stringify(body) : undefined,
       });
-      if (!res.ok) {
-        if (res.status === 403) {
-          setActionFeedback(`Permiso denegado (HTTP 403) al ejecutar ${action} sobre ${id}.`);
-        } else if (res.status === 409) {
-          setActionFeedback(`Conflicto de estado (HTTP 409) al ejecutar ${action} sobre ${id}: la acción ya fue procesada o cambió de estado.`);
-        } else {
-          setActionFeedback(`Error HTTP ${res.status} al ejecutar ${action} sobre ${id}.`);
-        }
-        return;
-      }
       if (action === 'hold') {
         setHoldTargetId(null);
         setHoldReason('');
@@ -154,7 +145,14 @@ export function ApprovalsAndSecurityTab({
       }
       await loadApprovals();
     } catch (err) {
-      setActionFeedback(err instanceof Error ? err.message : `Error al ejecutar ${action}.`);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/403/.test(msg)) {
+        setActionFeedback(`Permiso denegado (HTTP 403) al ejecutar ${action} sobre ${id}.`);
+      } else if (/409/.test(msg)) {
+        setActionFeedback(`Conflicto de estado (HTTP 409) al ejecutar ${action} sobre ${id}: la acción ya fue procesada o cambió de estado.`);
+      } else {
+        setActionFeedback(msg || `Error al ejecutar ${action}.`);
+      }
     } finally {
       setActionBusyId(null);
     }

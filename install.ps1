@@ -20,7 +20,12 @@ param(
     [switch]$Upgrade,
     # H-20261122-INSTALLPS1-WINDOWS-LIMPIO: si se pasa, NO se intenta instalar el
     # VC++ Redistributable ni Python (solo se comprueban y se dice como hacerlo).
-    [switch]$SkipPrereqs
+    [switch]$SkipPrereqs,
+    # U51 (Jose, 2026-12-01): instalar Python con winget SOLO con permiso y
+    # avisando. Con -Yes se acepta sin preguntar (desatendido). Con `irm | iex`
+    # no se pueden pasar parametros: para ese camino vale TYLLUAN_INSTALL_YES=1.
+    # Sin ninguna de las dos, en consola se pregunta S/N y un NO aborta.
+    [switch]$Yes
 )
 
 # Execution Policy guard - detect Restricted/AllSigned before anything else
@@ -63,8 +68,9 @@ function Write-Err($Text) {
 # medido en la VM: `tylluan-cli install` devolvia -1073741515). Se comprueba ANTES
 # de usar el CLI y, si falta, se instala el redistributable con winget.
 #
-# (B2) Sin un Python real >= 3.12 los 45 guilds Python no pueden crear su .venv y el
-# supervisor los reintenta en bucle (readiness=failed). El alias de la Microsoft
+# (B2) Sin un Python real 3.11-3.14 (U51, Jose 2026-12-01) los 45 guilds Python
+# no pueden crear su .venv y el supervisor los reintenta en bucle
+# (readiness=failed). El alias de la Microsoft
 # Store (WindowsApps\python.exe) NO es un Python: se rechaza a proposito.
 function Test-VCRuntime {
     foreach ($Nombre in @('vcruntime140.dll', 'vcruntime140_1.dll')) {
@@ -109,12 +115,18 @@ function Test-EsAliasDeLaTienda([string]$Ruta) {
     return ($Ruta -match '\\WindowsApps\\')
 }
 
-# Devuelve @{Path=...; Version=...} de un Python REAL >= 3.12, o $null.
+# Devuelve @{Path=...; Version=...} de un Python REAL 3.11-3.14, o $null.
+# U51 (Jose, 2026-12-01): el rango valido es 3.11 a 3.14, inclusive, y lo
+# decide Test-VersionEnRangoPython (un solo sitio para cambiarlo).
+function Test-VersionEnRangoPython([int]$Mayor, [int]$Menor) {
+    return (($Mayor -eq 3 -and $Menor -ge 11 -and $Menor -le 14))
+}
+
 function Resolve-RealPython {
     $Candidatos = New-Object System.Collections.Generic.List[string]
     # 1) uno que hubiera instalado winget en el perfil del usuario (no entra en PATH
     #    de la sesion actual hasta abrir otra consola)
-    foreach ($V in @('312', '313')) {
+    foreach ($V in @('311', '312', '313', '314')) {
         $Candidatos.Add((Join-Path $env:LOCALAPPDATA "Programs\Python\Python$V\python.exe"))
     }
     # 2) lo que haya en PATH, saltando el alias de la Tienda
@@ -128,7 +140,7 @@ function Resolve-RealPython {
         $Salida = (& $Ruta --version 2>&1 | Out-String).Trim()
         if ($Salida -match '^Python (\d+)\.(\d+)') {
             $Mayor = [int]$Matches[1]; $Menor = [int]$Matches[2]
-            if ($Mayor -gt 3 -or ($Mayor -eq 3 -and $Menor -ge 12)) {
+            if (Test-VersionEnRangoPython $Mayor $Menor) {
                 return @{ Path = $Ruta; Version = $Salida }
             }
         }
@@ -136,11 +148,71 @@ function Resolve-RealPython {
     return $null
 }
 
+# U51 (Jose, 2026-12-01): winget SOLO con permiso y avisando. Estas dos
+# funciones son la puerta unica de esa decision.
+# Convert-ToPermit interpreta la respuesta S/N (PowerShell -match ya es
+# case-insensitive: "S", "si", "Y", "YES" conceden; cualquier otra cosa,
+# incluida una respuesta vacia, deniega).
+function Convert-ToPermit([string]$Respuesta) {
+    return ($Respuesta -match '^\s*(s|si|y|yes)\s*$')
+}
+
+# Muestra QUE se va a instalar y pide permiso. Devuelve $true solo con un
+# permiso explicito:
+#   - -Yes / TYLLUAN_INSTALL_YES=1   -> desatendido, sin preguntar.
+#   - consola interactiva            -> pregunta S/N con Read-Host.
+#   - stdin redirigido (CI, pipes)   -> no hay nadie que pueda responder: NO es
+#     permiso y NO se pregunta (Read-Host podria quedarse esperando entrada que
+#     nunca llega). Guarda el motivo en $script:PermisoWingetPython para que
+#     quien llama distinga "el usuario dijo no" de "no habia quien preguntara".
+$script:PermisoWingetPython = 'no-preguntado'
+function Request-WingetPermission([string]$PaqueteId, [string]$Motivo) {
+    $script:PermisoWingetPython = 'denegado'
+    if ($Yes) { $script:PermisoWingetPython = 'parametro -Yes'; return $true }
+    if ($env:TYLLUAN_INSTALL_YES -eq '1') { $script:PermisoWingetPython = 'TYLLUAN_INSTALL_YES=1'; return $true }
+    if ([Console]::IsInputRedirected) { $script:PermisoWingetPython = 'sin consola (stdin redirigido)'; return $false }
+    Write-Host ""
+    Write-Host "  $Motivo" -ForegroundColor Yellow
+    Write-Host "  Se puede instalar con winget, con este comando exacto:" -ForegroundColor Yellow
+    Write-Host "    winget install --id $PaqueteId --exact --scope user" -ForegroundColor Cyan
+    Write-Host "  (en tu perfil de usuario; no toca ningun Python ya instalado en el sistema)" -ForegroundColor Yellow
+    $Resp = Read-Host "  Instalarlo? (S/N)"
+    if (Convert-ToPermit $Resp) {
+        $script:PermisoWingetPython = 'confirmado en consola'
+        return $true
+    }
+    return $false
+}
+
+# U51 (Jose, 2026-12-01): Python valido = 3.11 a 3.14; instalar con winget SOLO
+# si Request-WingetPermission da permiso. Con un "no" explicito del usuario se
+# aborta el instalador (Write-Err: exit 1, o throw dentro de `irm | iex`)
+# dejando en pantalla como instalarlo a mano. Sin consola que pregunte (CI) o
+# sin winget NO aborta: sigue el instalador y el bloque de guilds avisara de
+# que falta Python, igual que hoy con -SkipPrereqs.
 function Install-PythonWinget {
     $Winget = Get-WingetPath
-    if (-not $Winget) { return $false }
-    Write-Host "  Falta Python 3.12+: instalando con winget (en tu perfil, sin tocar el sistema)..." -ForegroundColor Yellow
-    & $Winget install --id Python.Python.3.12 --exact --scope user --silent `
+    if (-not $Winget) {
+        $script:PermisoWingetPython = 'sin winget'
+        return $false
+    }
+    $Paquete = "Python.Python.3.12"
+    $Motivo = "Falta un Python 3.11-3.14 en esta maquina y los guilds Python lo necesitan."
+    if (-not (Request-WingetPermission -PaqueteId $Paquete -Motivo $Motivo)) {
+        if ($script:PermisoWingetPython -eq 'denegado') {
+            Write-Host ""
+            Write-Host "  Vale: NO se instala nada con winget." -ForegroundColor Yellow
+            Write-Host "  Para completar la instalacion, instala Python 3.11 a 3.14 a mano con UNA de estas:" -ForegroundColor Yellow
+            Write-Host "    winget install --id $Paquete --exact --scope user" -ForegroundColor Cyan
+            Write-Host "    https://www.python.org/downloads/  (elegir 3.11, 3.12, 3.13 o 3.14)" -ForegroundColor Cyan
+            Write-Host "  (El alias de la Microsoft Store no sirve: no crea .venv.)" -ForegroundColor Yellow
+            Write-Host "  Despues, vuelve a ejecutar este instalador." -ForegroundColor Yellow
+            Write-Err "Instalacion de Python cancelada por el usuario: no hay permiso para usar winget."
+        }
+        return $false
+    }
+    Write-Host "  Permiso: $script:PermisoWingetPython. Instalando $Paquete con winget (en tu perfil, sin tocar el sistema)..." -ForegroundColor Yellow
+    & $Winget install --id $Paquete --exact --scope user --silent `
         --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 | Out-Null
     return [bool](Resolve-RealPython)
 }
@@ -559,12 +631,15 @@ if ($SkipGuildDeps) {
     Write-Host "  Skipped (-SkipGuildDeps)." -ForegroundColor Yellow
     Write-GuildDepsManualHint
 } else {
-    # B2: solo un Python REAL >= 3.12 sirve. El alias de la Microsoft Store
-    # (WindowsApps\python.exe) responde a `python` y no es un Python: con el, el
+    # B2: solo un Python REAL 3.11-3.14 sirve (U51, Jose 2026-12-01). El alias
+    # de la Microsoft Store (WindowsApps\python.exe) responde a `python` y no es
+    # un Python: con el, el
     # `.venv` no se crea y el kernel queda en readiness=failed con los guilds en
     # bucle de reinicio (medido en la VM).
     $PyReal = Resolve-RealPython
     if (-not $PyReal -and -not $SkipPrereqs) {
+        # U51: dentro se muestra que se va a instalar y se pide permiso (S/N,
+        # -Yes o TYLLUAN_INSTALL_YES=1). Un NO del usuario aborta el instalador.
         if (Install-PythonWinget) { $PyReal = Resolve-RealPython }
     }
     $GuildPy = if ($PyReal) { $PyReal.Path } else { $null }
@@ -581,11 +656,11 @@ if ($SkipGuildDeps) {
     } elseif (-not $GuildPy) {
         # Sin Python real NO se finge que la instalacion esta completa: el kernel
         # arranca, pero los 45 guilds Python no van a poder correr.
-        Write-Host "  AVISO: no hay un Python 3.12+ real en esta maquina." -ForegroundColor Yellow
+        Write-Host "  AVISO: no hay un Python 3.11-3.14 real en esta maquina." -ForegroundColor Yellow
         Write-Host "  Los guilds Python NO van a funcionar (el kernel y la memoria MCP si)." -ForegroundColor Yellow
         Write-Host "  Instalalo con UNA de estas:" -ForegroundColor Yellow
         Write-Host "    winget install --id Python.Python.3.12 --exact --scope user" -ForegroundColor Cyan
-        Write-Host "    https://www.python.org/downloads/release/python-3120/" -ForegroundColor Cyan
+        Write-Host "    https://www.python.org/downloads/  (elegir 3.11, 3.12, 3.13 o 3.14)" -ForegroundColor Cyan
         Write-Host "  (El alias de la Microsoft Store no sirve: no crea .venv.)" -ForegroundColor Yellow
         Write-Host "  Despues, repite este instalador para completar los guilds." -ForegroundColor Yellow
         if (Test-Path -LiteralPath $VenvPy -PathType Leaf) { Write-GuildDepsManualHint }
@@ -593,7 +668,8 @@ if ($SkipGuildDeps) {
         $VerOk = $false
         $Ver = ""
         try {
-            & $GuildPy -c "import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)" 2>$null | Out-Null
+            # U51: mismo rango que Test-VersionEnRangoPython (3.11 a 3.14).
+            & $GuildPy -c "import sys; sys.exit(0 if (3,11) <= sys.version_info[:2] <= (3,14) else 1)" 2>$null | Out-Null
             $VerOk = ($LASTEXITCODE -eq 0)
             $Ver = ((& $GuildPy --version 2>&1) | Out-String).Trim()
         } catch {
@@ -601,7 +677,7 @@ if ($SkipGuildDeps) {
         }
         if (-not $VerOk) {
             if ($Ver -notmatch '^Python \d') { $Ver = "Python not usable" }
-            Write-Host "  $Ver - guilds need Python 3.12+. Upgrade: https://www.python.org/downloads/" -ForegroundColor Yellow
+            Write-Host "  $Ver - guilds need Python 3.11-3.14. Install: https://www.python.org/downloads/" -ForegroundColor Yellow
         } else {
             if (-not (Test-Path -LiteralPath $VenvPy -PathType Leaf)) {
                 Write-Host "  Creating $VenvDir with $Ver ..." -ForegroundColor White
