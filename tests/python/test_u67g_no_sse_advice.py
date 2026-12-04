@@ -47,6 +47,33 @@ def test_cli_first_run_block_uses_streamable_http_with_the_header():
     assert 'Authorization: Bearer' in block, _safe(block)
 
 
+def test_cli_claude_desktop_line_points_at_the_connectors_ui():
+    """U67g-d: la entrada de Claude Desktop no debe poder leerse como pegalo en el JSON.
+
+    Fuente primaria citada por deep (T5915): claude_desktop_config.json esta documentado
+    solo para servidores locales stdio; lo remoto va por Settings > Connectors > Custom
+    Connector y {type:http,url,headers} esta documentado para Claude Code, no para Desktop.
+    Se comprueba la ENTRADA completa (linea de Desktop mas sus continuaciones), no una sola
+    linea, para no atar el test al formato del println.
+    """
+    src = _text(CLI)
+    start = src.index('println!("   Connect your MCP client:");')
+    lineas = src[start : src.index('println!("     curl', start)].splitlines()
+    inicio = [i for i, linea in enumerate(lineas) if 'Claude Desktop' in linea]
+    assert len(inicio) == 1, _safe(str(len(inicio)) + ' lineas de Claude Desktop')
+    entrada = [lineas[inicio[0]]]
+    for linea in lineas[inicio[0] + 1:]:
+        if 'Claude Code' in linea or 'curl' in linea:
+            break
+        entrada.append(linea)
+    texto = ' '.join(entrada)
+    assert 'Connectors' in texto and 'Custom Connector' in texto, _safe(texto)
+    assert 'http://127.0.0.1:{inst_port}/mcp' in texto, _safe(texto)
+    assert 'type:http' in texto or 'type: http' in texto, _safe(texto)
+    assert 'claude_desktop_config.json' in texto, _safe(texto)
+    assert '/sse' not in texto, _safe(texto)
+
+
 def test_kernel_boot_banner_lists_mcp_not_sse():
     lines = [linea for linea in _text(KERNEL_MAIN).splitlines() if 'Standard Endpoints:' in linea]
     assert len(lines) == 1, _safe('\n'.join(lines))
@@ -93,5 +120,5 @@ if __name__ == '__main__':
                 fails += 1
                 detalle = f'FAIL  {nombre}: {type(e).__name__}: {str(e)[:500]}'
                 print(detalle.encode('ascii', 'backslashreplace').decode('ascii'))
-    print(f'--- 6 tests, {fails} fallos')
+    print(f'--- 7 tests, {fails} fallos')
     raise SystemExit(1 if fails else 0)

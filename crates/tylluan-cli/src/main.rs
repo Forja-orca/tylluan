@@ -1009,7 +1009,8 @@ async fn main() -> Result<()> {
                         println!("🎉 Tylluan is running at http://127.0.0.1:{inst_port}");
                         println!();
                         println!("   Connect your MCP client:");
-                        println!("     Claude Desktop -> http://127.0.0.1:{inst_port}/mcp  (Streamable HTTP; ver docs/getting-started/QUICKSTART.md)");
+                        println!("     Claude Desktop -> Settings > Connectors > Custom Connector, URL http://127.0.0.1:{inst_port}/mcp");
+                        println!("                      (no escribir type:http en claude_desktop_config.json: no documentado para Desktop)");
                         println!("     Claude Code   -> /mcp add tylluan --transport http http://127.0.0.1:{inst_port}/mcp --header \"Authorization: Bearer <token>\"");
                         println!("     curl          -> curl http://127.0.0.1:{inst_port}/health");
                         break;
