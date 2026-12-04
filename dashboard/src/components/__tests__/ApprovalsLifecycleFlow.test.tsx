@@ -4,6 +4,19 @@ import React from 'react';
 import { ApprovalsAndSecurityTab } from '../ApprovalsAndSecurityTab';
 import type { NexusBridge } from '../../lib/nexus-bridge';
 
+// Contrato real de fetchRaw (T4540): devuelve el cuerpo JSON ya parseado y lanza
+// "Unauthorized" en 401 y "HTTP Error: N" en otro no-ok. Los mocks de abajo
+// describen la respuesta HTTP; este adaptador la convierte a ese contrato.
+type FakeHttp = { ok: boolean; status: number; json: () => Promise<unknown> };
+const asContract = (impl: (url: string, init?: RequestInit) => Promise<FakeHttp>) =>
+  async (url: string, init?: RequestInit) => {
+    const r = await impl(url, init);
+    if (r.status === 401) throw new Error('Unauthorized');
+    if (!r.ok) throw new Error(`HTTP Error: ${r.status}`);
+    return r.json();
+  };
+
+
 vi.mock('../TrustConsoleTab', () => ({ TrustConsoleTab: () => <div /> }));
 vi.mock('../QuarantinePanel', () => ({ QuarantinePanel: () => <div /> }));
 vi.mock('../AuditTrailPanel', () => ({ default: () => <div /> }));
@@ -24,7 +37,7 @@ describe('Flujo de aprobaciones hold/withdraw con 401/403/409 (T4385)', () => {
       return { ok: false, status: 404, json: async () => ({}) };
     });
 
-    const bridge = { fetchRaw } as unknown as NexusBridge;
+    const bridge = { fetchRaw: asContract(fetchRaw) } as unknown as NexusBridge;
     render(<ApprovalsAndSecurityTab bridge={bridge} onOpenAuthModal={onOpenAuthModal} />);
 
     const alert = await screen.findByRole('alert');
@@ -68,7 +81,7 @@ describe('Flujo de aprobaciones hold/withdraw con 401/403/409 (T4385)', () => {
       return { ok: false, status: 404, json: async () => ({}) };
     });
 
-    const bridge = { fetchRaw } as unknown as NexusBridge;
+    const bridge = { fetchRaw: asContract(fetchRaw) } as unknown as NexusBridge;
     render(<ApprovalsAndSecurityTab bridge={bridge} />);
 
     await screen.findByText('ap-403-1');
@@ -130,7 +143,7 @@ describe('Flujo de aprobaciones hold/withdraw con 401/403/409 (T4385)', () => {
       return { ok: false, status: 404, json: async () => ({}) };
     });
 
-    const bridge = { fetchRaw } as unknown as NexusBridge;
+    const bridge = { fetchRaw: asContract(fetchRaw) } as unknown as NexusBridge;
     render(<ApprovalsAndSecurityTab bridge={bridge} />);
 
     await screen.findByText('ap-409-1');

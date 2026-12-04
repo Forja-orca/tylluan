@@ -75,7 +75,13 @@ export default function A2aPanel({ notify }: Props) {
     if (!bridge) return;
     setActingApprovalId(id);
     try {
-      await bridge.approveAction(id);
+      const res = (await bridge.approveAction(id)) as { success?: boolean; message?: string } | null;
+      if (res?.success !== true) {
+        const msg = res?.message || 'el backend no confirmó la acción';
+        console.error(`Approval of '${id}' not confirmed:`, msg);
+        notify(`Approval failed: ${msg}`, 'error');
+        return;
+      }
       notify(`Action approved successfully`, 'info');
       await refreshData();
     } catch (e: unknown) {
@@ -90,7 +96,13 @@ export default function A2aPanel({ notify }: Props) {
     if (!bridge) return;
     setActingApprovalId(id);
     try {
-      await bridge.rejectAction(id);
+      const res = (await bridge.rejectAction(id)) as { success?: boolean; message?: string } | null;
+      if (res?.success !== true) {
+        const msg = res?.message || 'el backend no confirmó la acción';
+        console.error(`Rejection of '${id}' not confirmed:`, msg);
+        notify(`Rejection failed: ${msg}`, 'error');
+        return;
+      }
       notify(`Action rejected successfully`, 'info');
       await refreshData();
     } catch (e: unknown) {
