@@ -870,6 +870,7 @@ Write-Host "  Keep that file private: anyone who has it can use your Tylluan." -
 Write-Host ""
 Write-Host "  curl (verify):" -ForegroundColor White
 Write-Host "    curl http://127.0.0.1:$Port/health"
+Write-Host "  tylluan-cli stop --instance $Instance" -ForegroundColor White
 Write-Host ""
 Write-Host "For better retrieval (BGE-M3):" -ForegroundColor Yellow
 Write-Host "  tylluan-cli download-models"
