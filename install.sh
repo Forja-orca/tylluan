@@ -398,6 +398,18 @@ else
   elif ! "$GUILD_PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1; then
     info "  $("$GUILD_PY" --version 2>&1) found — guilds need Python 3.12+."
     info "  Upgrade: https://www.python.org/downloads/"
+  elif ! "$GUILD_PY" -c 'import venv, ensurepip' >/dev/null 2>&1; then
+    # U53: Debian/Ubuntu ship python3 without the venv module (python3-venv is a
+    # separate package). `-m venv` failed and `|| true` hid it, so the guilds were
+    # left down with a vague message. Say what is missing and the exact command.
+    PYVER=$("$GUILD_PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)
+    info "  A $("$GUILD_PY" --version 2>&1) le falta el modulo venv/ensurepip: no puedo crear ${VENV_DIR}."
+    if [ -n "$PYVER" ]; then
+      info "  Instalalo y repite el instalador: sudo apt install python${PYVER}-venv"
+    else
+      info "  Instalalo y repite el instalador: sudo apt install python3-venv"
+    fi
+    guild_deps_hint
   else
     if [ ! -x "${VENV_PY}" ]; then
       info "  Creating ${VENV_DIR} with $("$GUILD_PY" --version 2>&1)..."

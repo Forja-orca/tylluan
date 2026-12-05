@@ -237,7 +237,7 @@ function Test-TylluanReleaseChecksums {
     )
 
     if (-not (Test-Path -LiteralPath $ChecksPath -PathType Leaf)) {
-        throw "checksums.txt not found at $ChecksPath"
+        throw "No encuentro la lista de comprobacion (checksums.txt) en $ChecksPath. El release vino incompleto: vuelve a descargarlo. No instalo nada sin poder comprobar los ficheros."
     }
 
     $root = Split-Path -Parent $ChecksPath
@@ -275,13 +275,13 @@ function Test-TylluanReleaseChecksums {
         }
         $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
         if ($got -ne $want) {
-            throw "SHA-256 mismatch for ${name}: expected $want, got $got"
+            throw "El fichero $name no coincide con su huella (esperaba $want, encontre $got). Puede estar corrupto o manipulado: borra la descarga y repite el instalador desde la release oficial."
         }
         $seen[$name] = $true
     }
 
     if ($entries -eq 0) {
-        throw "checksums.txt is empty; refusing to install unverified binaries"
+        throw "La lista de comprobacion (checksums.txt) esta vacia. Sin huellas no puedo verificar los binarios: descarga otra vez el release oficial y repite."
     }
     foreach ($expected in $ExpectedFiles) {
         if (-not $seen.ContainsKey($expected)) {

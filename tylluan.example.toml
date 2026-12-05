@@ -46,6 +46,16 @@ embedding_model = "mxbai-embed-large"
 vector_dimensions = 1024
 # Max vector search results before partitioning
 vector_limit = 5000
+# Extra ONNX model (~1GB RAM) that adds a lexical signal to hybrid search.
+# hybrid_sparse_enabled = false
+# Two-stage retrieval: skip the dense query embed when FTS5 and sparse agree.
+# cascade_enabled = false
+# Only trust stored vectors written by the engine that produced them.
+# embedding_fingerprint_filter = false
+# Return "no relevant memory" instead of noise below this fused score (0 = off).
+# recall_abstain_min_score = 0.0
+# Cross-encoder reranker; false = pure RRF (cheaper, lower quality).
+# reranker_enabled = true
 
 [mesh.gossip]
 # Peer knowledge synchronisation over the mesh.

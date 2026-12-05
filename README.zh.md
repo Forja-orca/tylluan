@@ -558,6 +558,12 @@ curl -X PUT http://127.0.0.1:47004/api/v1/federation/peers/node-b/permissions \
 
 `dispatch_allow` 接受精确的 `guild.tool` 条目（不支持通配符）；其他一律拒绝并记录审计。列出会执行代码的族群（`bash`、`filesystem`、`code`）会被接受，但附带强烈警告。拒绝会写入审计日志。
 
+## 停止、你的数据、卸载
+
+- **停止：** `tylluan-cli stop`。开启认证时用 `--token` 传入令牌；如果同时运行多个内核，再传 `--port`（或 `--data-dir`）。
+- **你的数据：** SQLite 数据库是相对于内核启动目录的 `./data/tylluan.db`，其余文件也在那里的 `data/` 中。停掉内核后复制该目录即可备份；`~/.tylluan` 里还有令牌和缓存。
+- **卸载：** 先停掉内核并备份数据。运行 `bash scripts/uninstall.sh`（Linux/macOS）或 `powershell -File scripts/uninstall.ps1`（Windows）：它删除 `~/.tylluan/bin` 中的启动器，并**保留你的记忆**、知识图谱和令牌。只有 `--purge`（或 `-Purge`）才会删除数据，而且会先做一份带时间戳的副本，再要求你输入 `BORRAR` 确认。之后请从 `PATH` 中删除安装器添加的那一行。如果令牌丢失，删除 `.tylluan-token` 并重启：会生成新令牌，需要重新交给每个客户端。
+
 ## 安全性
 
 Tylluan 会在你的机器上运行**真实代码**。在任何重要的地方部署它之前，请先读：
