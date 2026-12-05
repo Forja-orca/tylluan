@@ -6,6 +6,24 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+### Installation
+- A clean install now registers the 20 catalog guilds it never reached (`781fa18e`, U16), and the Linux one-liner uses
+  `bash` as documented (`2b09085d`).
+- The installers print a connection command that actually connects (`8bc7e5d8`), and the checksum gate refuses empty
+  or incomplete manifests (pinned by `tests/test_install_ps1_checksums.ps1` in CI).
+
+### Security
+- `tylluan_ingest` confines file reads to the allowed roots (`59d02a1a`, U03a).
+- `POST /api/v1/config` only changes the keys marked editable, and the local `dev_mode` shortcut applies only to
+  connections from this machine (`e5a0f179`, `ed3a3cad`).
+- Background phases read the audit table where it is actually written (`81c088f7`, U32).
+
+### Runtime and panel
+- Background loops expose cadence and heartbeat in `/runtime/tasks` (`0d518aa9`, U25).
+
+### Documentation
+- The web search section says what it really covers: open sources, not the whole web (`8e4cbdb4`, U35).
+
 ### Changed — web search uses open sources only (U35)
 - No guild reads the result pages of DuckDuckGo, Google, Bing or Mojeek any more, and none relies on third-party
   SearXNG instances. By default search covers Wikipedia, OpenAlex, arXiv, Crossref and StackExchange through their

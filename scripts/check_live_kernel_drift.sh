@@ -103,7 +103,9 @@ echo "Every commit merged since ${live_commit} is NOT active in the running proc
 echo "Rebuild and restart to close the gap:"
 echo ""
 win_path=$(pwd -W 2>/dev/null | sed 's#/#\\#g' || pwd)
-echo "    taskkill /IM tylluan-nexus.exe /F"
+echo "    # Para SOLO esta instancia, por puerto o PID; nunca por nombre de proceso:"
+echo "    tylluan-cli stop --port <PUERTO>"
+echo "    # (en Windows, el lanzador la vuelve a arrancar; matar por nombre mata todas)"
 echo "    cd $win_path"
 echo "    cargo build --release -p tylluan-kernel"
 echo "    .\\tylluan-mcp.bat"

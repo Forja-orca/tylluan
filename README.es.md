@@ -188,7 +188,7 @@ Dos o más instancias de Tylluan pueden sincronizar memorias con pares que aprue
 
 - **Parar:** `tylluan-cli stop`. Con la autenticación activada necesita el token: pasa `--token`. Si hay más de un kernel en marcha, pasa también `--port` (o `--data-dir`) para parar el correcto.
 - **Tus datos:** la base SQLite es `./data/tylluan.db` relativa al directorio desde el que se arrancó el kernel, con el resto de sus ficheros en `data/` allí. Haz una copia de esa carpeta con el kernel parado.
-- **Desinstalar:** borra `~/.tylluan/` y quita la entrada de `PATH` que añadió el instalador. Si pierdes el token, borra `.tylluan-token` y reinicia: se genera uno nuevo y hay que dárselo otra vez a cada cliente.
+- **Desinstalar:** para antes el kernel (`tylluan-cli stop`) y haz copia de tus datos. Ejecuta `bash scripts/uninstall.sh` (Linux/macOS) o `powershell -File scripts/uninstall.ps1` (Windows): quita los lanzadores de `~/.tylluan/bin` y **conserva tus recuerdos**, el grafo y el token. Solo `--purge` (o `-Purge`) borra datos, y lo hace tras pedirte que escribas `BORRAR` y después de una copia con fecha. Luego quita la entrada de `PATH` que añadió el instalador. Si pierdes el token, borra `.tylluan-token` y reinicia: se genera uno nuevo y hay que dárselo otra vez a cada cliente.
 
 ## Estado
 

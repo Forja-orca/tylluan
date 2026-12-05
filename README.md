@@ -188,7 +188,7 @@ Two or more Tylluan instances can sync memories with peers you approve one by on
 
 - **Stop:** `tylluan-cli stop`. With authentication on it needs the token: pass `--token`. If more than one kernel runs, also pass `--port` (or `--data-dir`) so it stops the right one.
 - **Your data:** the SQLite database is `./data/tylluan.db` relative to the directory the kernel was started from, with the rest of its files in `data/` there. Back it up by copying that folder while the kernel is stopped.
-- **Uninstall:** delete `~/.tylluan/` and remove the `PATH` entry the installer added. If you lose the token, delete `.tylluan-token` and restart: a new one is generated, and every client must be given it again.
+- **Uninstall:** stop the kernel first (`tylluan-cli stop`) and back up your data. Run `bash scripts/uninstall.sh` (Linux/macOS) or `powershell -File scripts/uninstall.ps1` (Windows): it removes the launchers in `~/.tylluan/bin` and **keeps your memories**, the graph and the token. Only `--purge` (or `-Purge`) deletes data, and it asks you to type `BORRAR` after making a timestamped copy. Then remove the `PATH` entry the installer added. If you lose the token, delete `.tylluan-token` and restart: a new one is generated, and every client must be given it again.
 
 ## Status
 
