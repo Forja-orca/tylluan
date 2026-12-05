@@ -21,7 +21,7 @@ import type { MemoryStats } from '../hooks/useNexus';
 import { useNexus } from '../hooks/useNexus';
 import { cn } from '../lib/utils';
 import { IngestPanel } from './IngestPanel';
-import { RadialSilvaGraph } from './graph/RadialSilvaGraph';
+import { RaicesTylluan3D } from './graph/raices/RaicesTylluan3D';
 
 interface Props {
   bridge: NexusBridge | null;
@@ -66,7 +66,7 @@ interface ExtendedGraphNode extends Omit<GraphNode, 'lifecycle_state'> {
 
 export function KnowledgeGraphTab({ bridge, notify, memoryStats }: Props) {
   useNexus();
-  const [activeSubView, setActiveSubView] = useState<'graph' | 'list'>('list');
+  const [activeSubView, setActiveSubView] = useState<'graph' | 'list'>('graph');
   const [selectedGraphNodeId, setSelectedGraphNodeId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<ExtendedGraphNode[]>([]);
@@ -253,7 +253,7 @@ export function KnowledgeGraphTab({ bridge, notify, memoryStats }: Props) {
           </div>
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-foreground">Cortex Knowledge</h2>
-            <p className="text-[11px] text-muted-foreground">SilvaDB visualizer & search engine</p>
+            <p className="text-[11px] text-muted-foreground">Raíces vivas: el uso real de recursos y la memoria de Tylluan</p>
           </div>
         </div>
 
@@ -275,7 +275,7 @@ export function KnowledgeGraphTab({ bridge, notify, memoryStats }: Props) {
               activeSubView === 'graph' ? "bg-card text-primary border border-border shadow-sm" : "text-muted-foreground hover:text-foreground border border-transparent"
             )}
           >
-            <Network className="w-3.5 h-3.5" aria-hidden="true" /> Graph Canvas
+            <Network className="w-3.5 h-3.5" aria-hidden="true" /> Raíces
           </button>
           <button 
             type="button" 
@@ -294,7 +294,7 @@ export function KnowledgeGraphTab({ bridge, notify, memoryStats }: Props) {
               activeSubView === 'list' ? "bg-card text-primary border border-border shadow-sm" : "text-muted-foreground hover:text-foreground border border-transparent"
             )}
           >
-            <List className="w-3.5 h-3.5" aria-hidden="true" /> List Explorer
+            <List className="w-3.5 h-3.5" aria-hidden="true" /> Recuerdos
           </button>
         </div>
       </div>
@@ -310,11 +310,7 @@ export function KnowledgeGraphTab({ bridge, notify, memoryStats }: Props) {
                     <RefreshCw className="w-4 h-4 animate-spin" /> Cargando visor de grafo...
                   </div>
                 }>
-                  <RadialSilvaGraph
-                    bridge={bridge}
-                    initialNodeId={selectedGraphNodeId}
-                    onSelectNode={setSelectedGraphNodeId}
-                  />
+                  <RaicesTylluan3D bridge={bridge} resaltado={selectedGraphNodeId} onSelectNode={setSelectedGraphNodeId} />
                 </Suspense>
               </div>
               <IngestPanel bridge={bridge} notify={notify} onIngestComplete={handleIngestComplete} />
@@ -740,8 +736,8 @@ export function KnowledgeGraphTab({ bridge, notify, memoryStats }: Props) {
                         <div className="flex items-center gap-1">
                           <button
                             type="button"
-                            title="Ver en constelación radial"
-                            aria-label={`Ver vecindad de ${node.label || node.id} en constelación radial`}
+                            title="Ver en las raíces"
+                            aria-label={`Ver ${node.label || node.id} en las raíces`}
                             onClick={() => {
                               setSelectedGraphNodeId(node.id);
                               setActiveSubView('graph');
@@ -844,8 +840,8 @@ export function KnowledgeGraphTab({ bridge, notify, memoryStats }: Props) {
                               <span className="text-[11px] font-mono font-medium text-amber-800 dark:text-amber-400">{(node.weight || 0).toFixed(2)}</span>
                               <button
                                 type="button"
-                                title="Ver en constelación radial"
-                                aria-label={`Ver vecindad de ${node.label || node.id} en grafo`}
+                                title="Ver en las raíces"
+                                aria-label={`Ver ${node.label || node.id} en las raíces`}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   setSelectedGraphNodeId(node.id);

@@ -1,0 +1,364 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { NexusBridge } from '../../../lib/nexus-bridge';
+import {
+  construirRaices, engancharNodos, fraccionesVisibles, metricasARaices, RADIO_MUNDO,
+  type DefRaiz, type Metricas, type NodoMemoria, type Rama, type Vec3,
+} from './modelo';
+
+/**
+ * Raíces vivas de Tylluan: una semilla central de la que crecen en esfera las raíces de energía (una por
+ * recurso, cian como la raíz de Senedd) que se alargan o se retraen con el uso real de cada momento. Los
+ * recuerdos de Silva van enganchados a ellas (se aprietan cuando la raíz encoge y se esparcen cuando crece)
+ * y se unen entre sí por cilios finos color ámbar, que son las relaciones reales del grafo.
+ * Canvas 2D con proyección 3D propia: sin dependencias nuevas.
+ */
+
+interface Props {
+  bridge: NexusBridge;
+  /** Recuerdo a resaltar (elegido en la lista). Si no está entre los dibujados, no se resalta nada. */
+  resaltado?: string | null;
+  onSelectNode?: (id: string) => void;
+}
+
+const REFRESCO_METRICAS_MS = 3000;
+const REFRESCO_GRAFO_MS = 30000;
+const MAX_NODOS = 60;
+const FPS_MAX = 30;
+const SUAVIZADO = 0.035;
+const FOCAL = 900;
+const GIRO_AUTO = 0.07; // rad/s
+const COLOR_HALO = '63,244,255';
+const COLOR_NUCLEO = '168,251,255';
+const COLOR_CILIO = '226,184,110';
+const COLOR_NODO = '240,250,255';
+
+interface Enlace { a: number; b: number; peso: number }
+
+function rotar(p: Vec3, yaw: number, pitch: number): Vec3 {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const x = p[0] * cy - p[2] * sy;
+  const z = p[0] * sy + p[2] * cy;
+  return [x, p[1] * cp - z * sp, p[1] * sp + z * cp];
+}
+
+async function leer(bridge: NexusBridge, ruta: string, signal: AbortSignal): Promise<unknown> {
+  try {
+    return await bridge.fetchRaw(ruta, { signal });
+  } catch {
+    return null;
+  }
+}
+
+export function RaicesTylluan3D({ bridge, resaltado = null, onSelectNode }: Props) {
+  const lienzo = useRef<HTMLCanvasElement | null>(null);
+  const [raices, setRaices] = useState<DefRaiz[]>(() => metricasARaices({}));
+  const [conDatos, setConDatos] = useState<boolean | null>(null);
+  const [grafo, setGrafo] = useState<{ nodos: Array<{ id: string; etiqueta: string; tipo: string }>; enlaces: Array<{ source: string; target: string; weight?: number }> }>({ nodos: [], enlaces: [] });
+  const [tip, setTip] = useState<{ x: number; y: number; texto: string } | null>(null);
+
+  // Forma estable: solo cambia si cambia el conjunto de raíces o de guilds activos, no en cada refresco.
+  const firma = raices.map((r) => r.id + ':' + (r.hijos ?? []).map((h) => h.id).join(',')).join('|');
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const ramas: Rama[] = useMemo(() => construirRaices(raices), [firma]);
+  const nodos: NodoMemoria[] = useMemo(() => engancharNodos(grafo.nodos, ramas, raices), [grafo.nodos, ramas]); // eslint-disable-line react-hooks/exhaustive-deps
+  const enlaces: Enlace[] = useMemo(() => {
+    const idx = new Map(nodos.map((n, i) => [n.id, i]));
+    return grafo.enlaces.flatMap((l) => {
+      const a = idx.get(l.source), b = idx.get(l.target);
+      return a === undefined || b === undefined || a === b ? [] : [{ a, b, peso: Math.max(0.05, Math.min(1, l.weight ?? 0.3)) }];
+    });
+  }, [grafo.enlaces, nodos]);
+
+  // Datos del kernel: métricas cada 3 s y grafo cada 30 s, en pausa con la pestaña oculta.
+  useEffect(() => {
+    const ctl = new AbortController();
+    const metricas = async () => {
+      if (document.hidden) return;
+      const [status, golden, utilization, interoception] = await Promise.all([
+        leer(bridge, '/api/v1/system/status', ctl.signal),
+        leer(bridge, '/api/v1/health/golden-signals', ctl.signal),
+        leer(bridge, '/api/v1/guilds/utilization', ctl.signal),
+        leer(bridge, '/api/v1/interoception', ctl.signal),
+      ]);
+      if (ctl.signal.aborted) return;
+      setConDatos(Boolean(status || golden || utilization));
+      setRaices(metricasARaices({ status, golden, utilization, interoception } as Metricas));
+    };
+    const deGrafo = async () => {
+      if (document.hidden) return;
+      const g = (await leer(bridge, `/api/v1/silva/graph?limit=${MAX_NODOS}`, ctl.signal)) as
+        | { nodes?: Array<Record<string, unknown>>; links?: Array<{ source: string; target: string; weight?: number }> } | null;
+      if (ctl.signal.aborted || !g) return;
+      setGrafo({
+        nodos: (g.nodes ?? []).slice(0, MAX_NODOS).map((n) => ({
+          id: String(n.id ?? ''),
+          etiqueta: String(n.label ?? n.content ?? n.id ?? '').slice(0, 90),
+          tipo: String(n.type ?? n.node_type ?? ''),
+        })).filter((n) => n.id),
+        enlaces: Array.isArray(g.links) ? g.links : [],
+      });
+    };
+    void metricas();
+    void deGrafo();
+    const t1 = setInterval(() => void metricas(), REFRESCO_METRICAS_MS);
+    const t2 = setInterval(() => void deGrafo(), REFRESCO_GRAFO_MS);
+    return () => { ctl.abort(); clearInterval(t1); clearInterval(t2); };
+  }, [bridge]);
+
+  // Estado de animación fuera de React: los niveles se acercan suavemente al objetivo.
+  const vivo = useRef({ niveles: {} as Record<string, number>, yaw: 0.6, pitch: -0.25, zoom: 1, arrastre: null as null | { x: number; y: number }, proy: [] as Array<[number, number, number]> });
+  const objetivos = useMemo(() => {
+    const o: Record<string, number> = {};
+    for (const r of raices) {
+      o[r.id] = r.nivel;
+      for (const h of r.hijos ?? []) o[h.id] = h.nivel;
+    }
+    return o;
+  }, [raices]);
+  const objetivosRef = useRef(objetivos);
+  const resaltadoRef = useRef(resaltado);
+  resaltadoRef.current = resaltado;
+  objetivosRef.current = objetivos;
+
+  useEffect(() => {
+    const canvas = lienzo.current;
+    let ctx: CanvasRenderingContext2D | null = null;
+    try { ctx = canvas?.getContext('2d') ?? null; } catch { ctx = null; }
+    if (!canvas || !ctx) return;
+    const quieto = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    const v = vivo.current;
+    const troncos = ramas.filter((r) => r.padre < 0).map((r) => r.clave);
+    const savia: Array<{ rama: number; u: number; vel: number; tam: number }> = [];
+    let raf = 0, ultimo = 0;
+    const t0 = performance.now();
+
+    const ajustar = () => {
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const { width, height } = canvas.getBoundingClientRect();
+      canvas.width = Math.max(1, Math.round(width * dpr));
+      canvas.height = Math.max(1, Math.round(height * dpr));
+      ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+    ajustar();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(ajustar) : null;
+    ro?.observe(canvas);
+
+    const cuadro = (ahora: number) => {
+      raf = requestAnimationFrame(cuadro);
+      if (document.hidden || ahora - ultimo < 1000 / FPS_MAX) return;
+      const dt = Math.min(0.1, (ahora - (ultimo || ahora)) / 1000);
+      ultimo = ahora;
+      const t = (ahora - t0) / 1000;
+      const W = canvas.clientWidth, H = canvas.clientHeight;
+      const c = ctx!;
+
+      // Niveles: crecen y decrecen suave (sin transición si el sistema pide menos movimiento).
+      for (const [k, obj] of Object.entries(objetivosRef.current)) {
+        const act = v.niveles[k] ?? 0.02;
+        v.niveles[k] = quieto ? obj : act + (obj - act) * SUAVIZADO;
+      }
+      const f = fraccionesVisibles(ramas, v.niveles);
+      const carga = troncos.length ? troncos.reduce((s, k) => s + (v.niveles[k] ?? 0), 0) / troncos.length : 0;
+      if (!quieto && !v.arrastre) v.yaw += GIRO_AUTO * dt;
+
+      const escala = (Math.min(W, H) / (RADIO_MUNDO * 1.9)) * v.zoom;
+      const proyectar = (p: Vec3): [number, number, number] => {
+        const r = rotar(p, v.yaw, v.pitch);
+        const k = FOCAL / (FOCAL + r[2]);
+        return [W / 2 + r[0] * k * escala, H / 2 + r[1] * k * escala, k];
+      };
+
+      // Fondo: noche profunda con un leve resplandor en la semilla.
+      const fondo = c.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * 0.7);
+      fondo.addColorStop(0, '#06202a');
+      fondo.addColorStop(1, '#010509');
+      c.globalCompositeOperation = 'source-over';
+      c.fillStyle = fondo;
+      c.fillRect(0, 0, W, H);
+
+      const respira = 0.78 + 0.22 * Math.sin(t * (0.9 + carga * 2.5));
+      const vaiven = quieto ? 0 : 1.5 + carga * 6;
+      const vivas: Array<{ i: number; pts: Array<[number, number, number]>; z: number }> = [];
+      ramas.forEach((r, i) => {
+        if (f[i] <= 0.002) return;
+        const n = r.pts.length - 1, hasta = Math.max(1, Math.round(n * f[i]));
+        const pts: Array<[number, number, number]> = [];
+        let z = 0;
+        for (let j = 0; j <= hasta; j++) {
+          const s = j / n, osc = Math.sin(t * (0.7 + carga) + r.fase + j * 0.35) * vaiven * (r.prof + 1) * s * s;
+          const p = r.pts[j];
+          const q = proyectar([p[0] + r.perp[0] * osc, p[1] + r.perp[1] * osc, p[2] + r.perp[2] * osc]);
+          pts.push(q);
+          z += q[2];
+        }
+        vivas.push({ i, pts, z: z / pts.length });
+      });
+      vivas.sort((a, b) => a.z - b.z); // lo lejano primero
+
+      // Raíces de energía: halo ancho y núcleo, suma de luz.
+      c.globalCompositeOperation = 'lighter';
+      c.lineCap = 'round';
+      c.lineJoin = 'round';
+      for (const { i, pts, z } of vivas) {
+        const r = ramas[i];
+        const prof = Math.max(0.25, Math.min(1.3, (z - 0.7) * 2));
+        const gr = r.grosor * (0.35 + 0.65 * Math.min(1, (v.niveles[r.clave] ?? 0) * 1.6)) * z * escala * 0.9;
+        c.beginPath();
+        c.moveTo(pts[0][0], pts[0][1]);
+        for (let j = 1; j < pts.length; j++) c.lineTo(pts[j][0], pts[j][1]);
+        c.strokeStyle = `rgba(${COLOR_HALO},${(0.11 * respira * prof).toFixed(3)})`;
+        c.lineWidth = gr * 3.2 + 2;
+        c.stroke();
+        c.strokeStyle = `rgba(${COLOR_NUCLEO},${((0.45 + 0.4 * respira) * prof).toFixed(3)})`;
+        c.lineWidth = Math.max(0.5, gr);
+        c.stroke();
+      }
+
+      // Savia de luz: chispas que salen de la semilla y corren hacia las puntas; más cuanta más carga.
+      if (!quieto) {
+        const quiero = Math.min(70, Math.round(carga * 60) + 4);
+        while (savia.length < quiero && vivas.length) {
+          const elegida = vivas[Math.floor(Math.random() * vivas.length)];
+          savia.push({ rama: elegida.i, u: 0, vel: 0.25 + Math.random() * 0.3 + carga * 0.4, tam: 0.8 + Math.random() * 1.2 });
+        }
+        const porRama = new Map(vivas.map((x) => [x.i, x.pts]));
+        for (let s = savia.length - 1; s >= 0; s--) {
+          const ch = savia[s];
+          ch.u += ch.vel * dt;
+          const pts = porRama.get(ch.rama);
+          if (!pts || ch.u >= 1 || savia.length > quiero + 8) { savia.splice(s, 1); continue; }
+          const p = pts[Math.min(pts.length - 1, Math.floor(ch.u * (pts.length - 1)))];
+          c.fillStyle = `rgba(232,254,255,${Math.sin(ch.u * Math.PI).toFixed(2)})`;
+          c.beginPath();
+          c.arc(p[0], p[1], ch.tam * p[2], 0, Math.PI * 2);
+          c.fill();
+        }
+      }
+
+      // Semilla central.
+      const centro = proyectar([0, 0, 0]);
+      const brillo = c.createRadialGradient(centro[0], centro[1], 0, centro[0], centro[1], 26 * escala * (0.8 + carga));
+      brillo.addColorStop(0, `rgba(${COLOR_NUCLEO},${(0.55 * respira).toFixed(2)})`);
+      brillo.addColorStop(1, 'rgba(0,0,0,0)');
+      c.fillStyle = brillo;
+      c.beginPath();
+      c.arc(centro[0], centro[1], 26 * escala * (0.8 + carga), 0, Math.PI * 2);
+      c.fill();
+
+      // Nodos: cabalgan sobre la parte crecida de su rama (apretados si encoge, esparcidos si crece).
+      c.globalCompositeOperation = 'source-over';
+      const proy: Array<[number, number, number]> = nodos.map((n) => {
+        // Si su rama no ha crecido, el recuerdo se recoge en la parte viva más cercana de la misma raíz.
+        let ri = n.rama;
+        while (ramas[ri].padre >= 0 && f[ri] <= 0.002) ri = ramas[ri].padre;
+        const r = ramas[ri];
+        const fr = Math.max(0.06, f[ri] || 0);
+        const p = r.pts[Math.min(r.pts.length - 1, Math.round(n.u * fr * (r.pts.length - 1)))];
+        return proyectar([p[0] + n.desvio[0], p[1] + n.desvio[1], p[2] + n.desvio[2]]);
+      });
+      v.proy = proy;
+
+      // Cilios: relaciones reales entre recuerdos, finos y ámbar, curvados hacia fuera de la esfera.
+      c.lineWidth = 0.7;
+      for (const e of enlaces) {
+        const a = proy[e.a], b = proy[e.b];
+        const ondea = quieto ? 0 : Math.sin(t * 1.3 + e.a * 0.7) * 6;
+        const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
+        const cx = W / 2 + (mx - W / 2) * 1.18 + ondea, cy = H / 2 + (my - H / 2) * 1.18 - ondea;
+        c.strokeStyle = `rgba(${COLOR_CILIO},${((0.07 + 0.3 * e.peso) * Math.min(1, (a[2] + b[2]) / 2)).toFixed(3)})`;
+        c.beginPath();
+        c.moveTo(a[0], a[1]);
+        c.quadraticCurveTo(cx, cy, b[0], b[1]);
+        c.stroke();
+      }
+      proy.forEach((p, i) => {
+        c.fillStyle = `rgba(${COLOR_NODO},${Math.min(1, 0.35 + 0.6 * p[2]).toFixed(2)})`;
+        c.beginPath();
+        c.arc(p[0], p[1], 2.1 * p[2] * Math.max(0.8, escala), 0, Math.PI * 2);
+        c.fill();
+        if (nodos[i].id === resaltadoRef.current) {
+          c.strokeStyle = `rgba(${COLOR_CILIO},${(0.6 + 0.4 * respira).toFixed(2)})`;
+          c.lineWidth = 1.5;
+          c.beginPath();
+          c.arc(p[0], p[1], 7 + 2 * respira, 0, Math.PI * 2);
+          c.stroke();
+        }
+      });
+    };
+    raf = requestAnimationFrame(cuadro);
+    return () => { cancelAnimationFrame(raf); ro?.disconnect(); };
+  }, [ramas, nodos, enlaces]);
+
+  // Interacción: arrastrar gira, la rueda acerca, pasar por encima de un recuerdo lo muestra.
+  const alMover = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const v = vivo.current;
+    if (v.arrastre) {
+      v.yaw += (e.clientX - v.arrastre.x) * 0.006;
+      v.pitch = Math.max(-1.3, Math.min(1.3, v.pitch + (e.clientY - v.arrastre.y) * 0.006));
+      v.arrastre = { x: e.clientX, y: e.clientY };
+      return;
+    }
+    const caja = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - caja.left, y = e.clientY - caja.top;
+    let mejor = -1, dmin = 12 * 12;
+    v.proy.forEach((p, i) => {
+      const d = (p[0] - x) ** 2 + (p[1] - y) ** 2;
+      if (d < dmin) { dmin = d; mejor = i; }
+    });
+    setTip(mejor >= 0 ? { x, y, texto: nodos[mejor]?.etiqueta || nodos[mejor]?.id || '' } : null);
+  };
+  const alPulsar = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (tip && onSelectNode) {
+      const i = vivo.current.proy.findIndex((p) => (p[0] - tip.x) ** 2 + (p[1] - tip.y) ** 2 < 144);
+      if (i >= 0) onSelectNode(nodos[i].id);
+    }
+    vivo.current.arrastre = { x: e.clientX, y: e.clientY };
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
+
+  const resumen = raices.map((r) => `${r.nombre} ${r.valor}`).join('; ');
+  return (
+    <section
+      aria-label="Raíces vivas de Tylluan: uso de recursos en tiempo real"
+      className="relative flex-1 min-h-[420px] rounded-lg border border-border overflow-hidden bg-[#010509]"
+    >
+      <canvas
+        ref={lienzo}
+        aria-hidden="true"
+        data-testid="raices-lienzo"
+        className="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing touch-none"
+        onPointerMove={alMover}
+        onPointerDown={alPulsar}
+        onPointerUp={() => { vivo.current.arrastre = null; }}
+        onPointerLeave={() => { vivo.current.arrastre = null; setTip(null); }}
+        onWheel={(e) => { vivo.current.zoom = Math.max(0.6, Math.min(2.4, vivo.current.zoom * (e.deltaY > 0 ? 0.92 : 1.08))); }}
+      />
+      <ul className="absolute top-3 left-3 space-y-1 text-[11px] text-cyan-50/90 pointer-events-none" aria-label="Recursos">
+        {raices.map((r) => (
+          <li key={r.id} className="flex items-center gap-2">
+            <span className="w-16 font-semibold">{r.nombre}</span>
+            <span className="w-20 h-1 rounded-full bg-white/10 overflow-hidden" aria-hidden="true">
+              <span className="block h-full bg-[#3ff4ff]" style={{ width: `${Math.round(r.nivel * 100)}%` }} />
+            </span>
+            <span className="text-cyan-100/70">{r.valor}</span>
+          </li>
+        ))}
+      </ul>
+      <p className="absolute bottom-3 right-3 text-[11px] text-amber-100/70 pointer-events-none">
+        <span className="inline-block w-4 h-px align-middle mr-1.5 bg-amber-300/70" aria-hidden="true" />
+        {nodos.length} recuerdos · {enlaces.length} relaciones
+        {conDatos === false ? ' · sin datos del kernel' : ''}
+      </p>
+      <p className="sr-only">{resumen}</p>
+      {tip ? (
+        <div
+          role="tooltip"
+          className="absolute max-w-xs px-2 py-1 rounded bg-black/80 border border-amber-300/30 text-[11px] text-amber-50 pointer-events-none"
+          style={{ left: tip.x + 12, top: tip.y + 12 }}
+        >
+          {tip.texto}
+        </div>
+      ) : null}
+    </section>
+  );
+}

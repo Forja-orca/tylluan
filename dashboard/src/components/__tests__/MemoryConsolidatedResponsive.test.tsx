@@ -12,8 +12,8 @@ vi.mock('../ContradictionsTab', () => ({
   ContradictionsTab: () => <div data-testid="mock-contradictions-tab" />,
 }));
 
-vi.mock('../RadialSilvaGraph', () => ({
-  RadialSilvaGraph: () => <div data-testid="mock-radial-graph" />,
+vi.mock('../graph/raices/RaicesTylluan3D', () => ({
+  RaicesTylluan3D: () => <div data-testid="mock-raices" />,
 }));
 
 vi.mock('../IngestPanel', () => ({
