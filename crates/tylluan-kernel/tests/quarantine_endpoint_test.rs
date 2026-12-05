@@ -24,6 +24,7 @@ use tower::ServiceExt;
 use tylluan_kernel::transport::http::{HttpState, build_router};
 
 const MASTER: &str = "master-test-token";
+const AGENT: &str = "agent-test-token";
 const LIST: &str = "/api/v1/memory/quarantine";
 
 /// Inserta un nodo directamente en la SilvaDB del estado, con control total de
@@ -267,10 +268,20 @@ async fn oauth_jwt_with_mcp_scope_gets_insufficient_scope_on_both_routes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn master_token_in_query_string_does_not_satisfy_the_operator_class() {
-    // E1: las rutas de operador exigen el token por CABECERA. Un `?token=`
-    // autentica la peticion pero no la clase — y debe seguir sin hacerlo aqui.
+async fn u67f_agent_token_does_not_satisfy_the_operator_class() {
+    // U67f: las rutas de operador exigen una credencial de operador por
+    // CABECERA. Un token de agente ACL autentica, pero no la clase — y debe
+    // seguir sin hacerlo aqui (antes se mandaba el maestro por `?token=`;
+    // desde U67f la query se rechaza con 401 antes de llegar al gate).
     let state = state_with_token("quarantine_query_token").await;
-    let (status, _) = get_with(&state, &format!("{LIST}?token={MASTER}"), None).await;
+    state
+        .config
+        .write()
+        .await
+        .security
+        .acl
+        .tokens
+        .insert(AGENT.to_string(), "admin".to_string());
+    let (status, _) = get_with(&state, LIST, Some(AGENT)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }

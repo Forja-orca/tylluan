@@ -1,8 +1,9 @@
 //! T1253 — revisión ADVERSARIAL (Buffy, turno 1268): casos que el test de
 //! Deep NO cubre, ejecutados sobre SU diff copiado a este worktree.
 //!
-//! Cubre: token maestro por query-string (debe 403, no autentica la clase
-//! operador), dev_mode (DevBypassDocumentado → 200), trailing slash y
+//! Cubre: token de agente ACL por cabecera (debe 403, no autentica la clase
+//! operador; U67f: la query-string se rechaza con 401), dev_mode
+//! (DevBypassDocumentado → 200), trailing slash y
 //! variante de mayúsculas (404, sin bypass del gate), límites degenerados
 //! (negativo / no numérico / desbordado → 400 sin panic), excerpt con
 //! emoji multibyte y CRLF (300 chars Unicode, no bytes), excerpt vacío,
@@ -19,6 +20,7 @@ use tower::ServiceExt;
 use tylluan_kernel::transport::http::{HttpState, build_router};
 
 const MASTER: &str = "master-buffy-rev-token";
+const AGENT: &str = "agent-buffy-rev-token";
 
 fn authed_app(state: Arc<HttpState>) -> axum::Router {
     build_router(state)
@@ -59,25 +61,30 @@ async fn get_json(app: &axum::Router, uri: &str, bearer: &str) -> serde_json::Va
     serde_json::from_slice(&bytes).expect("valid JSON body")
 }
 
-/// (2) El token maestro POR QUERY-STRING autentica pero NO satisface la clase
-/// operador (E1, turno 1237): ambos endpoints deben devolver 403 — no 200.
+/// (2) Un token de agente ACL (autenticado, NO operador) NO satisface la
+/// clase operador (E1, turno 1237): ambos endpoints deben devolver 403 — no
+/// 200. U67f: antes se mandaba el maestro por query-string; desde U67f esa
+/// vía responde 401 y el caso no-operador se prueba por CABECERA.
 #[tokio::test(flavor = "multi_thread")]
-async fn query_string_master_token_is_rejected_on_operator_reads() {
+async fn u67f_agent_token_is_rejected_on_operator_reads() {
     let state = support::test_state_custom("buffy_rev_qtoken", Some(MASTER.to_string()), false).await;
+    state
+        .config
+        .write()
+        .await
+        .security
+        .acl
+        .tokens
+        .insert(AGENT.to_string(), "admin".to_string());
     let app = authed_app(state);
 
     for path in ["/api/v1/decide/shadow", "/api/v1/silva/conflicted"] {
-        let uri = format!("{path}?token={MASTER}");
-        let status = status_of(&app, "GET", &uri, None).await;
+        let status = status_of(&app, "GET", path, Some(AGENT)).await;
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
-            "query-string master token must NOT open {path} (got {status})"
+            "agent token must NOT open {path} (got {status})"
         );
-        // Misma negación vía cabecera alternativa Authorization en query.
-        let uri = format!("{path}?Authorization={MASTER}");
-        let status = status_of(&app, "GET", &uri, None).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "Authorization= query on {path}");
     }
 }
 
