@@ -4,8 +4,8 @@ import React from 'react';
 import { KnowledgeGraphTab } from '../KnowledgeGraphTab';
 import type { NexusBridge } from '../../lib/nexus-bridge';
 
-vi.mock('../RadialSilvaGraph', () => ({
-  RadialSilvaGraph: () => <div data-testid="mock-radial-graph" />,
+vi.mock('../graph/raices/RaicesTylluan3D', () => ({
+  RaicesTylluan3D: () => <div data-testid="mock-raices" />,
 }));
 
 vi.mock('../IngestPanel', () => ({
@@ -23,7 +23,7 @@ describe('KnowledgeGraphTab — Textos accionables de error (T4355)', () => {
     } as unknown as NexusBridge;
 
     render(<KnowledgeGraphTab bridge={bridge} notify={vi.fn()} />);
-    fireEvent.click(screen.getByRole('tab', { name: /List Explorer/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Recuerdos/i }));
 
     await waitFor(() => {
       expect(screen.getByText(/Error al cargar recuerdos de SilvaDB/i)).toBeInTheDocument();
@@ -37,7 +37,7 @@ describe('KnowledgeGraphTab — Textos accionables de error (T4355)', () => {
     } as unknown as NexusBridge;
 
     render(<KnowledgeGraphTab bridge={bridge} notify={vi.fn()} />);
-    fireEvent.click(screen.getByRole('tab', { name: /List Explorer/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Recuerdos/i }));
 
     await waitFor(() => {
       expect(screen.getByText(/Error al cargar recuerdos de SilvaDB/i)).toBeInTheDocument();
