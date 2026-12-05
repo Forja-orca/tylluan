@@ -136,6 +136,11 @@ if [ "$RUN_RUST" = "1" ]; then
     else
         fail "cargo test -p tylluan-kernel --test ingest_path_confinement -- tylluan_ingest ya no confina las lecturas de ficheros (U03a)"
     fi
+    if $RUST_CARGO test -p tylluan-kernel --test query_token_reject; then
+        ok "cargo test -p tylluan-kernel --test query_token_reject"
+    else
+        fail "cargo test -p tylluan-kernel --test query_token_reject -- un token en la URL vuelve a autenticar fuera del fallback SSE (U67f)"
+    fi
     if $RUST_CARGO test -p tylluan-kernel --test contracts_test; then
         ok "cargo test -p tylluan-kernel --test contracts_test"
     else
