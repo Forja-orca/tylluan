@@ -562,6 +562,11 @@ say "Getting started:"
 say "  tylluan start    Start the Tylluan kernel"
 say "  tylluan status   Check if kernel is running"
 say "  tylluan doctor   Run diagnostic checks"
+if [ "$INSTANCE" != "default" ]; then
+  say "  tylluan stop --instance ${INSTANCE}    Stop the Tylluan kernel"
+else
+  say "  tylluan stop    Stop the Tylluan kernel (use --instance for named instances)"
+fi
 
 say ""
 say "For better retrieval (BGE-M3):"

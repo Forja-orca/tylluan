@@ -374,11 +374,9 @@ impl Doctor {
                         return false;
                     }
                 
-                let models_dir = std::path::Path::new("models");
-                if !models_dir.exists() {
-                    issues.push("WARNING: AI models directory not found".to_string());
-                    suggestions.push("Run setup-models.ps1 or call kernel with --download-models to resolve.".to_string());
-                }
+                // U21 (2026-12-04): el check de `models/` solo aplica si esta
+                // configuración tiene embeddings (ver `check_models_dir`).
+                check_models_dir(&config, std::path::Path::new("models"), issues, suggestions);
                 true
             }
             Err(e) => {
@@ -387,6 +385,36 @@ impl Doctor {
                 false
             }
         }
+    }
+}
+
+
+/// Comprueba el directorio `models/` de la configuración cargada.
+///
+/// U21 (2026-12-04): el check solo aplica si la configuración tiene
+/// embeddings. El perfil `portable` (`install.ps1` y `tylluan-cli install
+/// --profile portable`) escribe `embedding_model = "none"` y
+/// `vector_dimensions = 0`: es BM25-only, sin embeddings (README, "BM25
+/// keyword search only"). Ahí que falte `models/` es lo esperado: no es un
+/// issue, no se sugiere descargar modelos y el doctor no debe quedar
+/// `degraded` por eso (1 issue → `degraded`).
+///
+/// La ruta de `models/` y la config entran como parámetros para poder
+/// probarlo sin tocar disco.
+fn check_models_dir(
+    config: &crate::config::TylluanConfig,
+    models_dir: &std::path::Path,
+    issues: &mut Vec<String>,
+    suggestions: &mut Vec<String>,
+) {
+    let embeddings_configured =
+        config.memory.embedding_model != "none" && config.memory.vector_dimensions != 0;
+    if !embeddings_configured {
+        return;
+    }
+    if !models_dir.exists() {
+        issues.push("WARNING: AI models directory not found".to_string());
+        suggestions.push("Run setup-models.ps1 or call kernel with --download-models to resolve.".to_string());
     }
 }
 
@@ -489,5 +517,97 @@ mod buf_d9_tests {
             &cmd(&["python", "-c", "print('hola')", "bash"]),
             "bash"
         ));
+    }
+}
+
+/// U21 (2026-12-04): el doctor no debe exigir `models/` (ni sugerir
+/// `--download-models`) en instalaciones portables: son BM25-only, sin
+/// embeddings, así que no pueden quedar en `degraded` por eso.
+#[cfg(test)]
+mod portable_doctor_tests {
+    use super::check_models_dir;
+    use crate::config::TylluanConfig;
+
+    /// Config de prueba con embeddings + un `models_dir` que NO existe (el
+    /// `db_path` apunta a un directorio que sí existe, para que el check de
+    /// la base de datos no se active y el de modelos sea el único posible).
+    fn config_prueba(
+        embedding_model: &str,
+        vector_dimensions: u32,
+    ) -> (TylluanConfig, std::path::PathBuf) {
+        let mut config = TylluanConfig::default();
+        config.memory.db_path = std::env::temp_dir()
+            .join("tylluan-u21-doctor-prueba.db")
+            .to_string_lossy()
+            .into_owned();
+        config.memory.embedding_model = embedding_model.to_string();
+        config.memory.vector_dimensions = vector_dimensions;
+        let models_dir = std::env::temp_dir().join(format!(
+            "tylluan-u21-models-dir-que-no-existe-{}",
+            std::process::id()
+        ));
+        (config, models_dir)
+    }
+
+    /// Portable (`embedding_model = "none"`): sin issue y sin sugerencia.
+    #[test]
+    fn portable_no_reporta_falta_de_models() {
+        let (config, models_dir) = config_prueba("none", 0);
+        assert!(!models_dir.exists(), "el models_dir de la prueba no debe existir");
+
+        let mut issues = Vec::new();
+        let mut suggestions = Vec::new();
+        check_models_dir(&config, &models_dir, &mut issues, &mut suggestions);
+
+        assert!(
+            issues.is_empty(),
+            "portable no debe reportar issues: {issues:?}"
+        );
+        assert!(
+            suggestions.is_empty(),
+            "portable no debe sugerir descargas: {suggestions:?}"
+        );
+    }
+
+    /// `vector_dimensions = 0` (aunque el modelo no sea "none") también
+    /// salta el check: no hay embeddings que necesiten modelos.
+    #[test]
+    fn dimensiones_cero_salta_el_check_de_models() {
+        let (config, models_dir) = config_prueba("mxbai-embed-large", 0);
+        assert!(!models_dir.exists(), "el models_dir de la prueba no debe existir");
+
+        let mut issues = Vec::new();
+        let mut suggestions = Vec::new();
+        check_models_dir(&config, &models_dir, &mut issues, &mut suggestions);
+
+        assert!(
+            issues.is_empty(),
+            "sin dimensiones no debe reportar issues: {issues:?}"
+        );
+        assert!(
+            suggestions.is_empty(),
+            "sin dimensiones no debe sugerir descargas: {suggestions:?}"
+        );
+    }
+
+    /// Con embeddings configurados el check sigue aplicando: no se ha
+    /// neutralizado, solo se salta en portable.
+    #[test]
+    fn con_embeddings_el_check_de_models_aplica() {
+        let (config, models_dir) = config_prueba("mxbai-embed-large", 1024);
+        assert!(!models_dir.exists(), "el models_dir de la prueba no debe existir");
+
+        let mut issues = Vec::new();
+        let mut suggestions = Vec::new();
+        check_models_dir(&config, &models_dir, &mut issues, &mut suggestions);
+
+        assert!(
+            issues.iter().any(|i| i.contains("AI models directory not found")),
+            "debe reportarse el directorio de modelos: {issues:?}"
+        );
+        assert!(
+            suggestions.iter().any(|s| s.contains("--download-models")),
+            "debe sugerirse descargar modelos: {suggestions:?}"
+        );
     }
 }
