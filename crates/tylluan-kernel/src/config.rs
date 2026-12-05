@@ -1877,6 +1877,16 @@ pub struct SecurityConfig {
     pub sandbox: SandboxConfig,
     #[serde(default)]
     pub acl: AclConfig,
+    /// U67f: accept credentials from the query string (`?token=` /
+    /// `?Authorization=`) outside the documented SSE fallback. Off by default:
+    /// a token in the URL ends up in reverse-proxy access logs and browser
+    /// history. `/sse` and `/sse/download` always keep accepting it because
+    /// EventSource clients cannot set a custom header; the `/messages` endpoint
+    /// of a live SSE session does too (the transport advertises it with
+    /// `?token=`). Setting this to true restores the pre-U67f behaviour for
+    /// every other route.
+    #[serde(default)]
+    pub allow_query_token: bool,
     /// D-96: agent × external-MCP-server allow-list (disabled by default).
     #[serde(default)]
     pub external_acl: ExternalAclConfig,
@@ -2027,6 +2037,7 @@ impl Default for SecurityConfig {
             capabilities_enforce: default_capabilities_enforce(),
             sandbox: SandboxConfig::default(),
             acl: AclConfig::default(),
+            allow_query_token: false,
             external_acl: ExternalAclConfig::default(),
             encrypt_at_rest: default_encrypt_at_rest(),
             coherence_gate_hybrid_enabled: default_coherence_gate_hybrid_enabled(),

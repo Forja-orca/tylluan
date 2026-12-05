@@ -213,6 +213,14 @@ repeat_penalty = 1.1
 # encrypt_at_rest = true
 # 64-character hex key (32 bytes) for SQLCipher hexkey. Only hex chars allowed for safety.
 # encryption_key_hex = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+# U67f: accept auth tokens in the query string (?token= / ?Authorization=).
+# Off by default: a token in a URL leaks into reverse-proxy access logs and
+# browser history. /sse and /sse/download always keep accepting it because
+# EventSource clients cannot set a custom header; the /messages endpoint of a
+# live SSE session does too (the transport advertises it with ?token=).
+# Setting this to true restores the pre-U67f behaviour on every other route
+# (not recommended).
+# allow_query_token = false
 
 # CoherenceGate Layer 4 hybrid classification calling llama_backend. Defaults
 # to FALSE. When true, EVERY tylluan_recall (any agent, any time of day) can

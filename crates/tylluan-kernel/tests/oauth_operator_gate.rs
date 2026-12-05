@@ -143,28 +143,40 @@ async fn r15_loopback_enforced_and_r12_dev_mode_intact() {
     );
 }
 
-// ── E1 (decisión de José, Coloquio turno 1237): el token maestro por
-// query-string AUTENTICA, pero no satisface la clase operador ────────────────
+// ── E1 (decisión de José, Coloquio turno 1237) + U67f: un token de agente
+// ACL (autenticado, NO operador) en la CABECERA sigue sin satisfacer la clase
+// operador ─────────────────────────────────────────────────────────────────
 // Las rutas de `operator_class_required` exigen el token maestro por
-// CABECERA. Por query-string → 403 `operator_required` (el llamante está
-// autenticado, pero su medio no está autorizado en estas rutas; mismo trato
-// que un JWT OAuth, R14) con el sobre de error habitual. `/sse?token=` y el
-// sandbox del dashboard siguen autenticando (no son rutas de operador).
+// CABECERA. Un token de agente por cabecera → 403 `operator_required`
+// (autenticado, pero su medio no está autorizado en estas rutas; mismo trato
+// que un JWT OAuth, R14). Hasta U67f este test mandaba el maestro por
+// `?token=`; desde U67f la query se rechaza con 401 antes del gate, así que el
+// medio no-operador se representa con una credencial de agente. `/sse?token=`
+// sigue autenticando (no es ruta de operador).
 
 #[tokio::test(flavor = "multi_thread")]
-async fn e1_query_token_does_not_satisfy_operator_class() {
+async fn u67f_agent_token_does_not_satisfy_operator_class() {
     let state = support::test_state_custom(
         "e1_query_operator",
         Some("master-test-token".to_string()),
         false,
     )
     .await;
+    state
+        .config
+        .write()
+        .await
+        .security
+        .acl
+        .tokens
+        .insert("agent-test-token".to_string(), "admin".to_string());
     let app = build_router(state);
 
-    // (a) Token por query-string en una ruta de operador → 403 del gate.
+    // (a) Token de agente por cabecera en una ruta de operador → 403 del gate.
     let mut req = Request::builder()
         .method("PUT")
-        .uri("/api/v1/federation/peers/nonexistent/permissions?token=master-test-token")
+        .uri("/api/v1/federation/peers/nonexistent/permissions")
+        .header(header::AUTHORIZATION, "Bearer agent-test-token")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(PERMS_BODY))
         .unwrap();
@@ -174,13 +186,14 @@ async fn e1_query_token_does_not_satisfy_operator_class() {
     assert_eq!(
         resp.status(),
         StatusCode::FORBIDDEN,
-        "un token maestro por query-string NO satisface la clase operador (E1)"
+        "un token de agente NO satisface la clase operador (autenticado, no operador)"
     );
 
-    // (b) El ejemplo citado por el TL: /api/v1/bash?token=… también se rechaza.
+    // (b) Mismo rechazo en /api/v1/bash.
     let mut req = Request::builder()
         .method("POST")
-        .uri("/api/v1/bash?token=master-test-token")
+        .uri("/api/v1/bash")
+        .header(header::AUTHORIZATION, "Bearer agent-test-token")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from("{}"))
         .unwrap();
@@ -190,7 +203,7 @@ async fn e1_query_token_does_not_satisfy_operator_class() {
     assert_eq!(
         resp.status(),
         StatusCode::FORBIDDEN,
-        "/api/v1/bash exige el token por CABECERA (E1)"
+        "/api/v1/bash exige una credencial de operador por CABECERA"
     );
 
     // (c) El MISMO token por cabecera sigue pasando el gate (handler 404).

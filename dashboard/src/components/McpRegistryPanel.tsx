@@ -898,15 +898,15 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  {(() => {
  const activeBaseUrl = bridge?.getBaseUrl() || window.location.origin;
  const activeToken = bridge?.getToken() || '';
- const finalSseUrl = activeToken 
- ? `${activeBaseUrl}/sse?token=${encodeURIComponent(activeToken)}` 
- : `${activeBaseUrl}/sse`;
+ const mcpUrl = `${activeBaseUrl}/mcp`;
+ const authHeader = activeToken ? { Authorization: 'Bearer <token from .tylluan-token>' } : undefined;
 
  const claudeDesktopSnippet = JSON.stringify({
  mcpServers: {
  tylluan: {
- type: "sse",
- url: finalSseUrl
+ type: "http",
+ url: mcpUrl,
+ ...(authHeader ? { headers: authHeader } : {})
  }
  }
  }, null, 2);
@@ -914,13 +914,16 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  const vsCodeSnippet = JSON.stringify({
  mcpServers: {
  tylluan: {
- type: "sse",
- url: finalSseUrl
+ type: "http",
+ url: mcpUrl,
+ ...(authHeader ? { headers: authHeader } : {})
  }
  }
  }, null, 2);
 
- const claudeCodeCommand = `mcp add tylluan sse ${finalSseUrl}`;
+ const claudeCodeCommand = activeToken
+ ? `claude mcp add --transport http tylluan ${mcpUrl} --header "Authorization: Bearer <token from .tylluan-token>"`
+ : `claude mcp add --transport http tylluan ${mcpUrl}`;
 
  return (
  <div className="space-y-4">
@@ -1006,10 +1009,10 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  </div>
  <div className="relative group pr-8">
  <span className="text-slate-500 block font-mono text-[11px]">URL</span>
- <span className="text-emerald-400 font-mono font-bold break-all">{finalSseUrl}</span>
+ <span className="text-emerald-400 font-mono font-bold break-all">{mcpUrl}</span>
  <button
  type="button"
- onClick={() => copyToClipboard(finalSseUrl, 'Cursor URL')}
+ onClick={() => copyToClipboard(mcpUrl, 'Cursor URL')}
  className="absolute top-1 right-0 p-1.5 bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-50 rounded transition-all"
  title="Copy URL"
  >
@@ -1068,10 +1071,10 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  </div>
  <div className="p-3 bg-slate-950 border border-slate-850 rounded font-mono text-[11px] text-slate-300 break-all relative pr-10">
  <span className="text-slate-500 block text-[11px] uppercase font-mono mb-0.5">LM Studio Endpoint</span>
- {finalSseUrl}
+ {mcpUrl}
  <button
  type="button"
- onClick={() => copyToClipboard(finalSseUrl, 'LM Studio URL')}
+ onClick={() => copyToClipboard(mcpUrl, 'LM Studio URL')}
  className="absolute top-2.5 right-2 p-1.5 bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-50 rounded transition-all"
  title="Copy Endpoint"
  >

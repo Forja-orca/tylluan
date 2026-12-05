@@ -59,8 +59,11 @@ task_local! {
 pub enum AclAuthKind {
     /// The static master token (env/`.tylluan-token`) — the operator credential.
     MasterToken,
-    /// The master token presented via `?token=` query-string. Authenticates the
-    /// request (dashboard `/sse` + sandbox files), but does NOT satisfy the
+    /// The master token presented via `?token=` query-string. It authenticates
+    /// only on the documented SSE fallback (`/sse`, `/sse/download`, and the
+    /// `/messages` endpoint of a live SSE session) or when
+    /// `security.allow_query_token=true`; every other query-token request is
+    /// rejected with 401 `query_token_rejected` (U67f). It never satisfies the
     /// operator class: operator routes require the token in the Authorization
     /// header (E1, Jose via TL turno 1237).
     MasterTokenQuery,
@@ -632,6 +635,39 @@ pub fn peer_is_loopback(request: &Request) -> bool {
         .is_some_and(|peer| peer.0.ip().is_loopback())
 }
 
+/// U67f: does this request carry the query-string credential of a *live* SSE
+/// session? The classic SSE transport advertises its POST endpoint as
+/// `/messages?sessionId=<id>&token=<t>` (`sse.rs`). A client that cannot set an
+/// `Authorization` header on the handshake cannot set it on the follow-up
+/// POST either, so that one endpoint keeps accepting the query token for the
+/// session it names -- the same compatibility reason as `/sse`. Anything else
+/// (a bare `POST /messages?token=..`, a guessed/expired session id) stays
+/// rejected.
+async fn live_sse_session_allows_query_token(
+    state: &Arc<HttpState>,
+    path: &str,
+    query: &str,
+) -> bool {
+    if path != "/messages" {
+        return false;
+    }
+    let session_id = query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        if key != "sessionId" && key != "session_id" {
+            return None;
+        }
+        Some(
+            urlencoding::decode(value)
+                .map(|decoded| decoded.into_owned())
+                .unwrap_or_else(|_| value.to_string()),
+        )
+    });
+    let Some(session_id) = session_id else {
+        return false;
+    };
+    state.sessions.read().await.contains_key(&session_id)
+}
+
 /// Bearer token authentication middleware.
 pub async fn bearer_auth_middleware(
     State(state): State<Arc<HttpState>>,
@@ -827,6 +863,39 @@ pub async fn bearer_auth_middleware(
     // Resolve ACL role + bound agent_id for this request
     let query_str = request.uri().query().unwrap_or("");
     let bearer_token = extract_token(&headers, query_str);
+
+    // U67f: a token in the URL leaks into reverse-proxy access logs and
+    // browser history. Reject it with 401 unless the operator opted into the
+    // legacy fallback. `/sse` and `/sse/download` are exempt because
+    // EventSource clients (dashboard, some MCP clients) cannot set a header;
+    // that fallback is documented and stays working. The classic SSE transport
+    // has a second leg -- it advertises `/messages?sessionId=..&token=..` as the
+    // client's POST endpoint (sse.rs) -- so that endpoint accepts the query
+    // token too, but only while the session it names is live; a bare
+    // `POST /messages?token=..` is still rejected.
+    let has_query_credential = query_carries_credential(query);
+    let is_sse_fallback = uri == "/sse"
+        || uri == "/sse/download"
+        || (has_query_credential && live_sse_session_allows_query_token(&state, uri, query).await);
+    if has_query_credential && !is_sse_fallback {
+        let allow_query_token = {
+            state.config.read().await.security.allow_query_token
+        };
+        if !allow_query_token {
+            warn!(
+                "🚫 U67f: rejected auth token in query string for {} -- use 'Authorization: Bearer <token>'",
+                uri
+            );
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": "query_token_rejected",
+                    "message": "Query-string auth tokens are rejected. Use 'Authorization: Bearer <token>'. To allow the legacy ?token= fallback, set security.allow_query_token = true in tylluan.toml (not recommended)."
+                })),
+            )
+                .into_response();
+        }
+    }
 
     // D-34: a guild credential is identified by the guild that minted it, not
     // by the ACL token tables (it is created at spawn and lives in memory).
@@ -1107,44 +1176,45 @@ pub fn sanitize_query(query: &str) -> String {
     }
 }
 
-/// Extracts auth token from HeaderMap or query string.
-///
-/// The query-string fallback (`?token=` / `?Authorization=`) exists only for
-/// SSE clients (dashboard, some MCP clients) that cannot set a custom header
-/// on an `EventSource` connection. External audit (2026-08-12) correctly
-/// flagged this as a real exposure surface: a query-string token ends up in
-/// reverse-proxy access logs and browser history in a way a header never
-/// does. `sanitize_query()` already redacts it from *our own* logs; the
-/// `warn!` below makes every other use visible in the operator's own logs
-/// too, so the header path stays the one to actually prefer.
+/// U67f: does the request present credential material in the query string
+/// (`?token=` / `?Authorization=`)? The middleware rejects it unless
+/// `security.allow_query_token` is true. It is checked on the raw query, not
+/// on whichever credential `extract_token()` would pick: otherwise a caller
+/// could authorize with `?token=<válido>` while sending a bogus
+/// `Authorization` header and dodge the rejection.
+pub fn query_carries_credential(query: &str) -> bool {
+    query.split('&').any(|pair| {
+        let Some((key, value)) = pair.split_once('=') else {
+            return false;
+        };
+        matches!(key, "token" | "Authorization") && !value.is_empty()
+    })
+}
+
+/// Extracts the auth token from the `Authorization` header or, as a legacy
+/// fallback, from the query string (`?token=` / `?Authorization=`). The
+/// middleware decides whether the query form is acceptable (U67f); this
+/// function only resolves which credential the request presented.
 pub fn extract_token(headers: &HeaderMap, query: &str) -> Option<String> {
-    headers
+    if let Some(token) = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|s| s.to_string())
-        .or_else(|| {
-            query.split('&').find_map(|pair| {
-                if let Some((k, v)) = pair.split_once('=') {
-                    if k == "token" || k == "Authorization" {
-                        warn!(
-                            "extract_token(): auth token supplied via query string, not header -- \
-                             this leaks into reverse-proxy access logs and browser history. \
-                             Prefer 'Authorization: Bearer <token>' where the client can set it."
-                        );
-                        if let Ok(decoded) = urlencoding::decode(v) {
-                            Some(decoded.into_owned())
-                        } else {
-                            Some(v.to_string())
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            })
-        })
+    {
+        return Some(token.to_string());
+    }
+
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        if key != "token" && key != "Authorization" {
+            return None;
+        }
+        Some(
+            urlencoding::decode(value)
+                .map(|decoded| decoded.into_owned())
+                .unwrap_or_else(|_| value.to_string()),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1258,6 +1328,24 @@ mod tests {
 
         // 4. No token
         assert_eq!(extract_token(&headers_empty, "foo=bar&baz=123"), None);
+    }
+
+    #[test]
+    fn u67f_query_carries_credential_detects_the_url_forms() {
+        assert!(query_carries_credential("token=abc"));
+        assert!(query_carries_credential("x=1&Authorization=abc&y=2"));
+        assert!(!query_carries_credential(""));
+        assert!(!query_carries_credential("x=1&y=2"));
+        assert!(!query_carries_credential("token="));
+        assert!(!query_carries_credential("mytoken=abc"));
+    }
+
+    #[test]
+    fn u67f_query_token_rejected_by_default() {
+        assert!(
+            !crate::config::SecurityConfig::default().allow_query_token,
+            "query-string auth tokens must be rejected unless the operator opts in"
+        );
     }
 
     // M31-P1 (2026-07-25): these functions were implemented and wired weeks
