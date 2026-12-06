@@ -39,6 +39,97 @@ const BLOCKED_HOSTS: [&str; 6] = [
     "metadata",
 ];
 
+
+/// IPv4 no global (fail-closed) con predicados ESTABLES del toolchain fijado
+/// (1.99.1): is_global() es E0658 inestable (issue #27709), por eso no se usa.
+/// is_private cubre 10/8, 172.16/12, 192.168/16; is_documentation cubre
+/// 192.0.2/24, 198.51.100/24, 203.0.113/24.
+fn ipv4_is_global(ip: &std::net::Ipv4Addr) -> bool {
+    if ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+    {
+        return false;
+    }
+    let o = ip.octets();
+    // rangos no cubiertos por los predicados estables:
+    !((o[0] == 100 && (o[1] & 0xC0) == 0x40) // 100.64.0.0/10 CGNAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 asignaciones IETF
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 relay 6to4 (obsoleto)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
+        || o[0] >= 240) // 240.0.0.0/4 reserved
+}
+
+/// IPv6 no global (fail-closed; predicados estables + rangos extra). El llamador ya resolvio ::ffff:/96
+/// via to_ipv4_mapped(); aqui llega el resto.
+fn ipv6_is_global(ip6: &std::net::Ipv6Addr) -> bool {
+    let s = ip6.segments();
+    // ::/96 IPv4-compatible (obsoleto): aplicar las reglas IPv4 a los 32 bits bajos
+    if s[0..6].iter().all(|&x| x == 0) {
+        let v4 = std::net::Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xFF) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xFF) as u8,
+        );
+        return ipv4_is_global(&v4);
+    }
+    if ip6.is_unspecified() || ip6.is_loopback() || ip6.is_multicast() {
+        return false;
+    }
+    if (s[0] & 0xFFC0) == 0xFE80 { return false; } // fe80::/10 link-local
+    if (s[0] & 0xFE00) == 0xFC00 { return false; } // fc00::/7 ULA
+    if (s[0] & 0xFF00) == 0xFF00 { return false; } // ff00::/8 multicast
+    if s[0] == 0x2001 && s[1] == 0x0DB8 { return false; } // 2001:db8::/32 doc
+    if s[0] == 0x2001 && s[1] == 0x0002 { return false; } // 2001:2::/48 benchmarking
+    if s[0] == 0x2001 && (s[1] & 0xFFF0) == 0x0010 { return false; } // 2001:10::/28 ORCHID
+    if s[0] == 0x2002 { return false; } // 2002::/16 6to4 (conservador)
+    if s[0] == 0x0100 && s[1..].iter().all(|&x| x == 0) { return false; } // 100::/64 discard
+    true
+}
+
+/// U03 fase 2 (cierre del hueco SSRF, GO TL T6180): regla por defecto cuando
+/// `allowed_hosts` esta vacio — solo se aceptan hosts globalmente enrutables.
+/// Cubre privados IPv4 (10/8, 172.16/12, 192.168/16, CGNAT 100.64/10),
+/// loopback, link-local (169.254/16, fe80::/10), ULA fc00::/7, multicast,
+/// reserved, unspecified, IPv4-mapped (::ffff:a.b.c.d -> reglas IPv4) y
+/// literales IP no canonicos (decimal 2130706433, hex 0x7f000001, octal)
+/// que `Ipv4Addr::from_str` no parsea pero un resolver inet_aton si aceptaria.
+fn default_host_block_reason(host: &str) -> Option<String> {
+    if BLOCKED_HOSTS.contains(&host) {
+        return Some(format!("host '{host}' is blocked"));
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        if !ipv4_is_global(&ip) {
+            return Some(format!("ipv4 '{ip}' is not globally routable"));
+        }
+        return None;
+    }
+    if let Ok(ip6) = host.parse::<std::net::Ipv6Addr>() {
+        if let Some(v4) = ip6.to_ipv4_mapped() {
+            if !ipv4_is_global(&v4) {
+                return Some(format!("ipv4-mapped '{ip6}' is not globally routable"));
+            }
+            return None;
+        }
+        if !ipv6_is_global(&ip6) {
+            return Some(format!("ipv6 '{ip6}' is not globally routable"));
+        }
+        return None;
+    }
+    let lower = host.to_ascii_lowercase();
+    let numeric_ip_like = host.chars().any(|c| c.is_ascii_digit())
+        && host.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if numeric_ip_like || lower.starts_with("0x") {
+        return Some(format!("host '{host}' looks like a non-canonical IP literal"));
+    }
+    None
+}
+
 /// Valida la URL en fase 1. Devuelve (url normalizada, host en minusculas).
 /// Solo se acepta `https://`, se rechaza userinfo (`user:pass@host`) y, con
 /// `allowed_hosts` vacio, cualquier host local/link-local/metadata.
@@ -91,18 +182,8 @@ fn validate_repo_url(raw: &str, allowed_hosts: &[String]) -> Result<(String, Str
             return Err(format!("host '{host}' is not in repo_import.allowed_hosts"));
         }
     } else {
-        if BLOCKED_HOSTS.contains(&host.as_str()) {
-            return Err(format!("host '{host}' is blocked"));
-        }
-        if let Ok(ip) = host.parse::<std::net::Ipv4Addr>()
-            && (ip.is_loopback() || ip.is_link_local() || ip.is_unspecified())
-        {
-            return Err(format!("host '{host}' is a local/link-local address"));
-        }
-        if let Ok(ip6) = host.parse::<std::net::Ipv6Addr>()
-            && (ip6.is_loopback() || ip6.is_unspecified())
-        {
-            return Err(format!("host '{host}' is a local address"));
+        if let Some(reason) = default_host_block_reason(&host) {
+            return Err(reason);
         }
     }
     Ok((url.to_string(), host))
@@ -359,6 +440,54 @@ mod tests {
         assert!(validate_repo_url("https://localhost/x", &[]).is_err());
         assert!(validate_repo_url("https://[::1]/x", &[]).is_err());
         assert!(validate_repo_url("https://169.254.169.254/x", &[]).is_err());
+    }
+
+    #[test]
+    fn default_blocks_private_linklocal_mapped_and_noncanonical() {
+        for bad in [
+            "https://10.0.0.5/x",
+            "https://172.16.0.1/x",
+            "https://172.31.255.255/x",
+            "https://192.168.1.1/x",
+            "https://100.64.0.1/x",
+            "https://0.0.0.0/x",
+            "https://224.0.0.1/x",
+            "https://255.255.255.255/x",
+            "https://192.0.2.1/x",
+            "https://[fe80::1]/x",
+            "https://[fe80::]/x",
+            "https://[fc00::1]/x",
+            "https://[ff02::1]/x",
+            "https://[2001:db8::1]/x",
+            "https://[::]/x",
+            "https://[::ffff:169.254.169.254]/x",
+            "https://[::ffff:127.0.0.1]/x",
+            "https://[::ffff:10.0.0.1]/x",
+            "https://2130706433/x",
+            "https://0x7f000001/x",
+            "https://0177.0.0.1/x",
+            "https://[::127.0.0.1]/x",
+            "https://[::10.0.0.1]/x",
+        ] {
+            assert!(validate_repo_url(bad, &[]).is_err(), "{bad} debio ser rechazada");
+        }
+    }
+
+    #[test]
+    fn default_allows_global_ips_and_names() {
+        for ok in [
+            "https://8.8.8.8/x",
+            "https://1.1.1.1/x",
+            "https://[2606:4700:4700::1111]/x",
+            "https://github.com/org/repo.git",
+            "https://gitlab.com/a/b",
+        ] {
+            assert!(
+                validate_repo_url(ok, &[]).is_ok(),
+                "{ok} debio ser aceptada: {:?}",
+                validate_repo_url(ok, &[])
+            );
+        }
     }
 
     #[test]

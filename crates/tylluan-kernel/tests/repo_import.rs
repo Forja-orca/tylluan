@@ -154,6 +154,25 @@ async fn rejects_bad_urls_with_400() {
         "https://[::1]/x",
         "https://169.254.169.254/latest/meta-data",
         "https://metadata.google.internal/x",
+        // U03 fase 2 (SSRF): privados v4, v6 no globales, IPv4-mapped, literales no canonicos
+        "https://10.0.0.5/x",
+        "https://172.16.0.1/x",
+        "https://192.168.1.1/x",
+        "https://100.64.0.1/x",
+        "https://0.0.0.0/x",
+        "https://224.0.0.1/x",
+        "https://255.255.255.255/x",
+        "https://[fe80::1]/x",
+        "https://[fc00::1]/x",
+        "https://[ff02::1]/x",
+        "https://[2001:db8::1]/x",
+        "https://[::]/x",
+        "https://[::ffff:169.254.169.254]/x",
+        "https://[::ffff:127.0.0.1]/x",
+        "https://[::ffff:10.0.0.1]/x",
+        "https://2130706433/x",
+        "https://0x7f000001/x",
+        "https://0177.0.0.1/x",
     ] {
         let (st, body) = call(app.clone(), post_import(bad)).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "url {bad} debio dar 400: {body}");
