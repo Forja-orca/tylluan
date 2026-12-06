@@ -141,6 +141,11 @@ if [ "$RUN_RUST" = "1" ]; then
     else
         fail "cargo test -p tylluan-kernel --test query_token_reject -- un token en la URL vuelve a autenticar fuera del fallback SSE (U67f)"
     fi
+    if $RUST_CARGO test -p tylluan-kernel --test repo_import; then
+        ok "cargo test -p tylluan-kernel --test repo_import"
+    else
+        fail "cargo test -p tylluan-kernel --test repo_import -- repo-import deja de exigir clase Operador o el validador de URL (U03)"
+    fi
     if $RUST_CARGO test -p tylluan-kernel --test contracts_test; then
         ok "cargo test -p tylluan-kernel --test contracts_test"
     else
