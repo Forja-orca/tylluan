@@ -46,6 +46,7 @@ pub mod api_repo_map;
 pub mod api_runtime;
 pub mod api_dispatches;
 pub mod api_decide;
+pub mod api_repo_import;
 pub mod mcp;
 pub mod routes;
 

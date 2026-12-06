@@ -372,5 +372,10 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/acl/enroll/claim", post(super::api_enroll::enroll_claim_handler))
         .route("/api/v1/acl/enroll/pending", get(super::api_enroll::enroll_pending_handler))
         .route("/api/v1/acl/enroll/decide", post(super::api_enroll::enroll_decide_handler))
+
+        // U03 fase 1 (ADR-033 R4): mision de importacion en cuarentena. Solo REST,
+        // sin tool MCP nueva (CONTRACT-01 intacto). Clase Operador (ver auth.rs).
+        .route("/api/v1/repo-import", get(api_repo_import::repo_import_list_handler).post(api_repo_import::repo_import_create_handler))
+        .route("/api/v1/repo-import/{id}", get(api_repo_import::repo_import_get_handler))
 }
 

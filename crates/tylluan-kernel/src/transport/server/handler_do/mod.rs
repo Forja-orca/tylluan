@@ -74,6 +74,7 @@ mod guild_args;
 mod prepare;
 mod sentinel_cmd;
 mod llama_cmd;
+mod repo_import;
 
 use prepare::{execute_guild_call_with_progress, resolve_and_prepare_tool_call};
 
@@ -326,6 +327,13 @@ pub async fn handle_tylluan_do(
     // same discipline as the pre-IQE trigger fast-path in routing.rs.
     if guild_hint.is_none() && coloquio_utils::is_coloquio_dispatch_intent(&intent) {
         guild_hint = Some("coloquio".to_string());
+    }
+
+    // U03 fase MCP: intent determinista "importa el repo <url>" crea la misión
+    // en cuarentena vía el mismo core que POST /api/v1/repo-import. Sin tool
+    // nueva (CONTRACT-01) y antes del matcher, sobre el intent original.
+    if let Some(result) = repo_import::handle_repo_import_intent(server, &intent, &agent_id).await {
+        return result;
     }
 
     // Deterministic nodo/node prefix — agent-to-agent messaging
