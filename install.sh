@@ -462,9 +462,9 @@ else
   if [ -f "${DATA_DIR}/tylluan.toml" ]; then
     say "Existing tylluan.toml found - keeping it. Starting kernel..."
     if [ "$INSTANCE" = "default" ]; then
-      (cd "${DATA_DIR}" && "${BIN_DIR}/tylluan" start) &
+      (cd "${DATA_DIR}" && "${BIN_DIR}/tylluan" start) </dev/null >/dev/null 2>&1 &
     else
-      (cd "${DATA_DIR}" && "${BIN_DIR}/tylluan" start --instance "${INSTANCE}") &
+      (cd "${DATA_DIR}" && "${BIN_DIR}/tylluan" start --instance "${INSTANCE}") </dev/null >/dev/null 2>&1 &
     fi
   else
     say "Installing portable profile (writes tylluan.toml + starts kernel)..."
@@ -475,7 +475,7 @@ else
       # `start --instance`: es el unico camino que le pasa al kernel su
       # TYLLUAN_DATA_DIR (si no, el kernel usaria ./data-port-<puerto>).
       "${BIN_DIR}/tylluan" install --profile portable --no-start --dir "${DATA_DIR}" ${INSTALL_PORT_ARG}
-      (cd "${DATA_DIR}" && "${BIN_DIR}/tylluan" start --instance "${INSTANCE}") &
+      (cd "${DATA_DIR}" && "${BIN_DIR}/tylluan" start --instance "${INSTANCE}") </dev/null >/dev/null 2>&1 &
     fi
   fi
 

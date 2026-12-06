@@ -146,6 +146,11 @@ pub struct TylluanConfig {
     #[serde(default)]
     pub security: SecurityConfig,
 
+    /// U03 fase 1 (ADR-033 R4): importador de repos como guild. Opt-in y
+    /// apagado por defecto; en esta fase SOLO crea la mision en cuarentena.
+    #[serde(default)]
+    pub repo_import: RepoImportConfig,
+
     /// M31-P0: deterministic pre/post hooks around the 6 sovereign tools.
     /// `[[hooks]]` array-of-tables in TOML, see security::hooks::HookRule.
     #[serde(default)]
@@ -1848,6 +1853,22 @@ impl Default for TunnelConfig {
 fn default_wsl_bridge_port() -> u16 { 3031 }
 
 fn default_max_requests_per_agent() -> u32 { 60 }
+
+/// U03 fase 1 (ADR-033 R4): importador de repos como guild. Opt-in, apagado
+/// por defecto. En fase 1 NADA se clona, descarga ni ejecuta del repo.
+#[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RepoImportConfig {
+    /// Master switch. `false` por defecto (ADR-033: opt-in).
+    pub enabled: bool,
+    /// Allow-list de hosts. Vacia = cualquier host https publico (en fase 1 no
+    /// hay fetch igualmente, pero se bloquean loopback/link-local/metadata);
+    /// si no esta vacia, solo se aceptan estos hosts (un host local solo entra
+    /// si el operador lo lista aqui explicitamente).
+    pub allowed_hosts: Vec<String>,
+}
+
+
 
 
 // ─── Security Configuration (Sandbox + ACL) ─────────────────────────

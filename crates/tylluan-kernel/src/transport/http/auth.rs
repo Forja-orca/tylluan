@@ -347,6 +347,8 @@ pub fn operator_class_required(method: &str, path: &str) -> bool {
         || path.starts_with("/api/v1/autoresearch/")
         || path.starts_with("/api/v1/a2a/agents")
         || path.starts_with("/api/v1/dispatches/")
+        // U03 fase 1: crear/listar misiones de importacion es clase Operador.
+        || path.starts_with("/api/v1/repo-import")
     {
         return true;
     }

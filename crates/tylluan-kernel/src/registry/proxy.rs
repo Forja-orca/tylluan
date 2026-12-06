@@ -1102,20 +1102,33 @@ impl SseMcpProxy {
         }
     }
 
-    /// Reject cleartext HTTP to non-localhost hosts at call time.
-    /// This mirrors connect()'s validate_url but runs on every request,
-    /// making the guard visible to static analysis (CodeQL).
-    fn guard_cleartext_transmission(url: &str) -> Result<()> {
-        if let Ok(parsed) = reqwest::Url::parse(url)
-            && parsed.scheme() == "http"
-                && let Some(host) = parsed.host_str()
-                    && host != "127.0.0.1" && host != "localhost" && host != "::1" {
-                        return Err(anyhow::anyhow!(
-                            "Security violation: Cleartext transmission of sensitive information \
-                             blocked for external host '{host}'. Use HTTPS instead."
-                        ));
-                    }
-        Ok(())
+    /// Reject cleartext HTTP to non-localhost hosts at call time AND return
+    /// the parsed, validated `Url`, so callers post to the `Url` object instead
+    /// of a re-formatted string. CodeQL rust/cleartext-transmission barrier:
+    /// the sensitive query is appended via `query_pairs_mut`, never `format!`.
+    /// Mirrors connect()'s validate_url but runs on every request.
+    fn guard_cleartext_transmission(url: &str) -> Result<reqwest::Url> {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|e| anyhow::anyhow!("invalid URL '{url}': {e}"))?;
+        if parsed.scheme() == "http"
+            && let Some(host) = parsed.host_str()
+                && host != "127.0.0.1" && host != "localhost" && host != "::1" {
+                    return Err(anyhow::anyhow!(
+                        "Security violation: Cleartext transmission of sensitive information \
+                         blocked for external host '{host}'. Use HTTPS instead."
+                    ));
+                }
+        Ok(parsed)
+    }
+
+    /// Session POST URL built the CodeQL-safe way: validated base `Url` from
+    /// the guard plus `sessionId` appended as an encoded query pair. Both SSE
+    /// POST sites (jsonrpc and the notifications/initialized fire-and-forget)
+    /// use this; the cql22 tests fail if the guard call is removed.
+    fn session_post_url(post_url: &str, session_id: &str) -> Result<reqwest::Url> {
+        let mut url = Self::guard_cleartext_transmission(post_url)?;
+        url.query_pairs_mut().append_pair("sessionId", session_id);
+        Ok(url)
     }
 
     /// Send JSON-RPC request via POST and await the response from the SSE stream.
@@ -1134,11 +1147,10 @@ impl SseMcpProxy {
             map.insert(id, tx);
         }
 
-        let post_url = format!("{}?sessionId={}", self.post_url, self.session_id);
-        Self::guard_cleartext_transmission(&post_url)?;
+        let post_url = Self::session_post_url(&self.post_url, &self.session_id)?;
         let send_result = tokio::time::timeout(
             self.tool_call_timeout,
-            self.client.post(&post_url).json(&body).send(),
+            self.client.post(post_url).json(&body).send(),
         )
         .await;
 
@@ -1199,11 +1211,10 @@ impl SseMcpProxy {
         })).await?;
 
         // notifications/initialized (no response expected)
-        let notif_url = format!("{}?sessionId={}", self.post_url, self.session_id);
-        // U19: same cleartext guard as jsonrpc(); defense in depth for the
-        // fire-and-forget notification (today it shares jsonrpc's URL).
-        Self::guard_cleartext_transmission(&notif_url)?;
-        let _ = self.client.post(&notif_url)
+        // U19 + CodeQL barrier: same validated session URL as jsonrpc()
+        // (guard returns the parsed Url; sessionId via query_pairs_mut).
+        let notif_url = Self::session_post_url(&self.post_url, &self.session_id)?;
+        let _ = self.client.post(notif_url)
             .json(&serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/initialized",
@@ -1312,6 +1323,37 @@ impl ProxyKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cql22_guard_rejects_cleartext_to_external_host() {
+        // Si se debilita el guard (quita el chequeo de esquema/host), este test falla.
+        assert!(SseMcpProxy::guard_cleartext_transmission("http://evil.example.com/messages?sessionId=abc").is_err());
+        assert!(SseMcpProxy::guard_cleartext_transmission("http://169.254.169.254/latest").is_err());
+        assert!(SseMcpProxy::guard_cleartext_transmission("http://10.0.0.5/x").is_err());
+    }
+
+    #[test]
+    fn cql22_guard_allows_https_and_loopback_and_returns_parsed_url() {
+        let u = SseMcpProxy::guard_cleartext_transmission("https://guild.example.com/messages").unwrap();
+        assert_eq!(u.scheme(), "https");
+        let u = SseMcpProxy::guard_cleartext_transmission("http://127.0.0.1:47004/messages").unwrap();
+        assert_eq!(u.host_str(), Some("127.0.0.1"));
+        let u = SseMcpProxy::guard_cleartext_transmission("http://localhost:9999/messages").unwrap();
+        assert_eq!(u.host_str(), Some("localhost"));
+        assert!(SseMcpProxy::guard_cleartext_transmission("not a url").is_err());
+    }
+
+    #[test]
+    fn cql22_session_post_url_appends_session_via_query_pairs() {
+        // sessionId como query pair (encoded), nunca en un format! tainted.
+        let u = SseMcpProxy::session_post_url("https://guild.example.com/messages", "abc/1?x").unwrap();
+        assert_eq!(u.as_str(), "https://guild.example.com/messages?sessionId=abc%2F1%3Fx");
+        let u = SseMcpProxy::session_post_url("http://127.0.0.1:47004/messages", "s1").unwrap();
+        assert_eq!(u.as_str(), "http://127.0.0.1:47004/messages?sessionId=s1");
+        // MUTACION: si se quita la llamada al guard en session_post_url,
+        // el http externo devolveria Ok y este assert falla.
+        assert!(SseMcpProxy::session_post_url("http://evil.example.com/messages", "s1").is_err());
+    }
 
     #[test]
     fn test_error_result() {
