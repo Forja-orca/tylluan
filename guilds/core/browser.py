@@ -219,8 +219,22 @@ async def search_web(query: str) -> str:
     Returns:
         Confirmation that browser opened with search.
     """
-    # Use DuckDuckGo as default search engine (no tracking)
-    search_url = f"https://duckduckgo.com/?q={query.replace(' ', '+')}"
+    # U35 (decision 2026-12-01): nunca se abre una pagina de resultados de un
+    # buscador de terceros (sus robots.txt lo prohiben). Solo se abre la instancia
+    # SearXNG propia que declare el operador via TYLLUAN_SEARX_URLS.
+    instances = [
+        u.strip().rstrip("/")
+        for u in os.environ.get("TYLLUAN_SEARX_URLS", "").strip().split(",")
+        if u.strip()
+    ]
+    if not instances:
+        return (
+            "No search page opened (U35: third-party search engines are not used). "
+            "Set TYLLUAN_SEARX_URLS to your own SearXNG instance to search from the "
+            "browser, or use the websearch guild (open sources: Wikipedia, OpenAlex, "
+            "arXiv, Crossref, StackExchange)."
+        )
+    search_url = f"{instances[0]}/search?q={query.replace(' ', '+')}&format=html"
     return await browser_navigate(search_url)
 
 
