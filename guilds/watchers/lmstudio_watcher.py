@@ -14,7 +14,10 @@ import os
 
 import httpx
 
-from forja_watcher import ForjaWatcher
+try:
+    from guilds.watchers.forja_watcher import ForjaWatcher
+except ImportError:  # arranque directo como script
+    from forja_watcher import ForjaWatcher
 
 LM_BASE = os.getenv("LM_STUDIO_URL", "http://127.0.0.1:1234")
 LM_MODEL = os.getenv("LM_STUDIO_MODEL", "google/gemma-4-12b")

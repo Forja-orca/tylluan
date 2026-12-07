@@ -194,7 +194,7 @@ pub async fn sentinel_status_handler() -> impl axum::response::IntoResponse {
 pub fn write_gate_stats_json() -> serde_json::Value {
     use crate::security::write_gate::{
         judge_answered_count, judge_skipped_sentinel_count, judge_spawn_count,
-        judge_unavailable_count,
+        judge_unavailable_count, LAYER2_POLICY,
     };
     serde_json::json!({
         "layer2_spawned": judge_spawn_count(),
@@ -208,8 +208,9 @@ pub fn write_gate_stats_json() -> serde_json::Value {
         "invariant": "layer2_spawned == layer2_answered + layer2_unavailable + layer2_skipped_sentinel + en_vuelo",
         // V-06 (T4849): constante de diseno, no medida. Quien quiera saber si la capa 2
         // guarda mire `layer2_unavailable` y `layer2_policy`.
-        "layer2_fails_open": true,
-        "layer2_policy": "fail_open",
+        // SEG-ASI06: la política declarada viene de la constante nombrada, no de un literal.
+        "layer2_fails_open": LAYER2_POLICY == "fail_open",
+        "layer2_policy": LAYER2_POLICY,
         "note": "layer 2 is fail-open BY DESIGN: when the ephemeral grammar judge is unavailable the node is written anyway and only layer 1 (deterministic) applied. In mode=observe layer 2 does not guard by design and /health shows it; layer2_unavailable > 0 means it was ASKED and could not answer; layer2_skipped_sentinel counts the times the local sentinel answered first, so spawned - answered - unavailable is NOT a hung judge.",
     })
 }
@@ -266,6 +267,11 @@ mod tests_write_gate_stats {
         }
         assert_eq!(v.get("layer2_fails_open"), Some(&serde_json::json!(true)));
         assert_eq!(v.get("layer2_policy"), Some(&serde_json::json!("fail_open")));
+        // SEG-ASI06: el JSON declara la misma constante nombrada que el módulo.
+        assert_eq!(
+            v.get("layer2_policy"),
+            Some(&serde_json::json!(crate::security::write_gate::LAYER2_POLICY))
+        );
         let nota = v.get("note").and_then(|n| n.as_str()).unwrap_or("");
         assert!(nota.contains("BY DESIGN"), "la nota debe decir que el fail-open es de diseno: {nota}");
         assert!(nota.contains("observe"), "y nombrar el modo observe: {nota}");

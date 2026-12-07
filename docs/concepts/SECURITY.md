@@ -155,6 +155,16 @@ closes that gap with two layers, deliberately not blocking on the second:
 | 1. Known injection patterns | Synchronous, before Coloquio post / DCR / any write | Same `poison_patterns.rs` list the Coherence Gate uses | Hard rejection — the node is never created |
 | 2. LLM judge | Async, fire-and-forget, after the node already exists | Manipulative/instructive content that isn't a known static pattern | Marks `quarantined = 1` + reason; never blocks the write, never deletes |
 
+**Recorded design decision (SEG-ASI06):** layer 2 failing open is the accepted
+policy, not an oversight. Layer 1 always runs before the write, and blocking
+writes on an unavailable ephemeral judge would turn judge downtime into a
+write-side denial of service on `tylluan_remember`. The mitigation is
+observability: the `layer2_*` counters and the declared policy
+(`layer2_policy`, `layer2_fails_open`) are exposed at
+`GET /api/v1/security/sentinel` (D-134) and pinned by the named constant
+`LAYER2_POLICY` in `security/write_gate.rs`, so a silent policy change fails
+CI.
+
 Quarantined nodes are excluded from `tylluan_recall` (single post-fusion
 filter covering all 3 candidate sources) and from federation
 (`get_shareable_nodes()`) — but not physically deleted, so a false positive

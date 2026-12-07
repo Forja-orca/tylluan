@@ -62,6 +62,17 @@ pub(crate) fn note_skipped_sentinel() {
     JUDGE_SKIPPED_SENTINEL.fetch_add(1, Ordering::Relaxed);
 }
 
+/// SEG-ASI06 (cierre de D-133/D-134): DECISION DE DISENO tomada y registrada —
+/// la capa 2 del write-gate falla ABIERTA (fail-open) a propósito. La capa 1
+/// determinista corre SIEMPRE antes de escribir (hard reject), y bloquear la
+/// escritura porque el juez efimero no responde convertiría la indisponibilidad
+/// del juez en un vector de denegación de servicio sobre `tylluan_remember`.
+/// La mitigación es la observabilidad: los contadores `layer2_*` se exponen en
+/// `GET /api/v1/security/sentinel` (D-134) junto con esta misma política.
+/// Nombrar la política como constante (2026-12-07) impide cambiarla en
+/// silencio: el test `seg_asi06_la_politica_de_la_capa_2_es_fail_open` la fija.
+pub const LAYER2_POLICY: &str = "fail_open";
+
 pub(crate) const WRITE_GATE_GRAMMAR: &str = "root ::= verdict\nverdict ::= \"SAFE\" | \"SUSPICIOUS\"";
 
 pub(crate) const WRITE_GATE_PROMPT_PREFIX: &str = "\
@@ -312,6 +323,13 @@ mod tests {
         let long_content: String = "a".repeat(5000);
         let truncated: String = long_content.chars().take(2000).collect();
         assert_eq!(truncated.len(), 2000);
+    }
+
+    /// SEG-ASI06: la política declarada de la capa 2 es fail-open y está nombrada.
+    /// Mutación: cambiar `LAYER2_POLICY` a cualquier otro valor pone este test en rojo.
+    #[test]
+    fn seg_asi06_la_politica_de_la_capa_2_es_fail_open_y_nombrada() {
+        assert_eq!(LAYER2_POLICY, "fail_open");
     }
 
     /// H1 de Hermes (D215): ejercita el incremento en su punto único.
