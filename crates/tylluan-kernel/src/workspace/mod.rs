@@ -22,6 +22,7 @@
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -133,7 +134,7 @@ pub enum ClaimOutcome {
 }
 
 /// Una reclamacion activa (para comprobaciones e inspeccion).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ActiveClaim {
     pub task_id: String,
     pub agent_id: String,
@@ -700,6 +701,117 @@ fn set_status(conn: &Connection, task_id: &str, status: &str) -> Result<()> {
 }
 
 /// Hash opaco del testigo de un reclamo (nunca se guarda el testigo en claro).
+/// F9-2 (REST de solo lectura): fila serializable de `tasks`.
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskRow {
+    pub id: String,
+    pub title: String,
+    pub paths_glob: String,
+    pub priority: i64,
+    pub base_commit: String,
+    pub acceptance_cmd: String,
+    pub status: String,
+    pub dirty_paths: String,
+    pub created_seq: Option<i64>,
+    pub updated_seq: Option<i64>,
+}
+
+/// F9-2: fila serializable de `agents`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentRow {
+    pub id: String,
+    pub kind: String,
+    pub capabilities: String,
+    pub state: String,
+    pub last_heartbeat: i64,
+}
+
+/// F9-2: fila serializable de `events` (payload viaja como texto JSON).
+#[derive(Debug, Clone, Serialize)]
+pub struct EventRow {
+    pub seq: i64,
+    pub ts: i64,
+    pub agent_id: String,
+    pub task_id: String,
+    pub kind: String,
+    pub payload: String,
+}
+
+impl WorkspaceStore {
+    fn map_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
+        Ok(TaskRow {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            paths_glob: r.get(2)?,
+            priority: r.get(3)?,
+            base_commit: r.get(4)?,
+            acceptance_cmd: r.get(5)?,
+            status: r.get(6)?,
+            dirty_paths: r.get(7)?,
+            created_seq: r.get(8)?,
+            updated_seq: r.get(9)?,
+        })
+    }
+
+    /// F9-2 (solo lectura): lista tareas con filtro opcional de estado.
+    /// El filtro va como parametro ligado, nunca interpolado en el SQL.
+    pub fn list_tasks(&self, status: Option<&str>, limit: i64) -> Result<Vec<TaskRow>> {
+        let conn = self.conn()?;
+        let limit = limit.clamp(1, 500);
+        let base = "SELECT id, title, paths_glob, priority, base_commit, acceptance_cmd, status, dirty_paths, created_seq, updated_seq FROM tasks";
+        let rows = if let Some(s) = status {
+            let mut st = conn.prepare(&format!("{base} WHERE status = ?2 ORDER BY created_seq LIMIT ?1"))?;
+            st.query_map(params![limit, s], Self::map_task_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            let mut st = conn.prepare(&format!("{base} ORDER BY created_seq LIMIT ?1"))?;
+            st.query_map(params![limit], Self::map_task_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows)
+    }
+
+    /// F9-2 (solo lectura): lista agentes y su ultimo latido.
+    pub fn list_agents(&self) -> Result<Vec<AgentRow>> {
+        let conn = self.conn()?;
+        let mut st =
+            conn.prepare("SELECT id, kind, capabilities, state, last_heartbeat FROM agents ORDER BY id")?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(AgentRow {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    capabilities: r.get(2)?,
+                    state: r.get(3)?,
+                    last_heartbeat: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// F9-2 (solo lectura): eventos con seq > since_seq, en orden.
+    pub fn list_events(&self, since_seq: i64, limit: i64) -> Result<Vec<EventRow>> {
+        let conn = self.conn()?;
+        let limit = limit.clamp(1, 500);
+        let mut st = conn.prepare(
+            "SELECT seq, ts, agent_id, task_id, kind, payload FROM events WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+        )?;
+        let rows = st
+            .query_map(params![since_seq, limit], |r| {
+                Ok(EventRow {
+                    seq: r.get(0)?,
+                    ts: r.get(1)?,
+                    agent_id: r.get(2)?,
+                    task_id: r.get(3)?,
+                    kind: r.get(4)?,
+                    payload: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+}
 pub fn token_hash(task_id: &str, agent_id: &str, epoch: i64, expires_at: i64) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();

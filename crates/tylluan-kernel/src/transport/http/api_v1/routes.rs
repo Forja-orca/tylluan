@@ -377,5 +377,15 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         // sin tool MCP nueva (CONTRACT-01 intacto). Clase Operador (ver auth.rs).
         .route("/api/v1/repo-import", get(api_repo_import::repo_import_list_handler).post(api_repo_import::repo_import_create_handler))
         .route("/api/v1/repo-import/{id}", get(api_repo_import::repo_import_get_handler))
+
+        // M04/F9-2 primer incremento (ADR-026 §3.3): REST de SOLO LECTURA del
+        // broker de workspace (F9-0/F9-1 ya en main). Opt-in via [workspace]
+        // enabled=true. Sin tool MCP nueva (CONTRACT-01 intacto); clase default
+        // (agent-class): no esta en operator_class_required, como otros GET.
+        .route("/api/v1/workspace/status", get(api_workspace::workspace_status_handler))
+        .route("/api/v1/workspace/tasks", get(api_workspace::workspace_tasks_handler))
+        .route("/api/v1/workspace/claims", get(api_workspace::workspace_claims_handler))
+        .route("/api/v1/workspace/agents", get(api_workspace::workspace_agents_handler))
+        .route("/api/v1/workspace/events", get(api_workspace::workspace_events_handler))
 }
 

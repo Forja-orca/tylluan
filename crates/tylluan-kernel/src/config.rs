@@ -151,6 +151,10 @@ pub struct TylluanConfig {
     #[serde(default)]
     pub repo_import: RepoImportConfig,
 
+    /// M04/F9-2 (ADR-026): REST de solo lectura del broker de workspace.
+    #[serde(default)]
+    pub workspace: WorkspaceConfig,
+
     /// M31-P0: deterministic pre/post hooks around the 6 sovereign tools.
     /// `[[hooks]]` array-of-tables in TOML, see security::hooks::HookRule.
     #[serde(default)]
@@ -1866,6 +1870,17 @@ pub struct RepoImportConfig {
     /// si no esta vacia, solo se aceptan estos hosts (un host local solo entra
     /// si el operador lo lista aqui explicitamente).
     pub allowed_hosts: Vec<String>,
+}
+
+/// M04/F9-2 (ADR-026 §3.3): superficie REST del broker de espacio de trabajo.
+/// Opt-in, apagado por defecto: con `enabled = false` los handlers de
+/// `/api/v1/workspace/*` responden 404. F9-0/F9-1 (workspace.db) NO dependen
+/// de este flag (main.rs abre la base siempre); solo la API REST queda gated.
+#[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WorkspaceConfig {
+    /// Master switch de la REST `/api/v1/workspace/*` (solo lectura en F9-2).
+    pub enabled: bool,
 }
 
 
