@@ -411,3 +411,32 @@ fn four_agents_two_hundred_tasks_load_test() {
         );
     }
 }
+
+#[test]
+fn f9_2_listados_de_solo_lectura_devuelven_tasks_agents_y_events() {
+    let (_dir, store) = store();
+    let now = 1_000_000i64;
+    store.create_task(now, &TaskSpec::new("t1", "a/**")).unwrap();
+    store.create_task(now, &TaskSpec::new("t2", "b/**")).unwrap();
+    let outcome = store.claim("ag1", "t1", "a/**", now).unwrap();
+    assert!(matches!(outcome, ClaimOutcome::Claimed(_)));
+    store.heartbeat("ag1", "t1", now + 1).unwrap();
+
+    let tasks = store.list_tasks(None, 100).unwrap();
+    assert_eq!(tasks.len(), 2, "dos tareas creadas");
+    let claimed = store.list_tasks(Some("claimed"), 100).unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, "t1");
+    assert_eq!(claimed[0].paths_glob, "a/**");
+    let limit = store.list_tasks(None, 1).unwrap();
+    assert_eq!(limit.len(), 1, "el limite se aplica");
+
+    let agents = store.list_agents().unwrap();
+    assert!(agents.iter().any(|a| a.id == "ag1"), "heartbeat hace upsert en agents: {agents:?}");
+
+    let all = store.list_events(0, 100).unwrap();
+    assert_eq!(all.len(), 4, "created x2 + claimed + heartbeat: {all:?}");
+    let tail = store.list_events(2, 100).unwrap();
+    assert_eq!(tail.len(), 2, "since filtra por seq: {tail:?}");
+    assert!(tail.iter().all(|e| e.seq > 2));
+}
