@@ -81,6 +81,11 @@ fn ipv6_is_global(ip6: &std::net::Ipv6Addr) -> bool {
     if ip6.is_unspecified() || ip6.is_loopback() || ip6.is_multicast() {
         return false;
     }
+    // U03 f3: NAT64 WKP 64:ff9b::/96 — los 32 bits bajos son IPv4 embebida.
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0) {
+        let v4 = std::net::Ipv4Addr::new((s[6] >> 8) as u8, (s[6] & 0xFF) as u8, (s[7] >> 8) as u8, (s[7] & 0xFF) as u8);
+        return ipv4_is_global(&v4);
+    }
     if (s[0] & 0xFFC0) == 0xFE80 { return false; } // fe80::/10 link-local
     if (s[0] & 0xFE00) == 0xFC00 { return false; } // fc00::/7 ULA
     if (s[0] & 0xFF00) == 0xFF00 { return false; } // ff00::/8 multicast
@@ -128,6 +133,51 @@ fn default_host_block_reason(host: &str) -> Option<String> {
         return Some(format!("host '{host}' looks like a non-canonical IP literal"));
     }
     None
+}
+
+/// U03 fase 3 (anti-rebinding): clasifica una IP YA RESUELTA por DNS.
+/// El validador de URL solo ve el literal del host; un hostname puede resolver
+/// a IP privada en el momento del fetch (rebinding / TOCTOU DNS). La fase de
+/// fetch DEBE llamar a validate_resolved_addrs con TODAS las IPs de la respuesta
+/// y conectar solo a la IP devuelta (pin), con SNI/Host al hostname validado.
+/// Puro: sin sockets ni HTTP (gate de fuente intacto), solo std::net.
+// Fase 1 inerte (sin fetch): la llamara la fase de fetch (ADR-033); allow(dead_code) hasta entonces.
+#[allow(dead_code)]
+pub(crate) fn resolved_addr_block_reason(addr: &std::net::IpAddr) -> Option<String> {
+    match addr {
+        std::net::IpAddr::V4(v4) => {
+            if ipv4_is_global(v4) { None } else { Some(format!("resolved ipv4 '{v4}' is not globally routable")) }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return if ipv4_is_global(&v4) { None } else { Some(format!("resolved ipv4-mapped '{v6}' is not globally routable")) };
+            }
+            let s = v6.segments();
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0) {
+                let v4 = std::net::Ipv4Addr::new((s[6] >> 8) as u8, (s[6] & 0xFF) as u8, (s[7] >> 8) as u8, (s[7] & 0xFF) as u8);
+                return if ipv4_is_global(&v4) { None } else { Some(format!("resolved nat64 '{v6}' embeds non-global ipv4 '{v4}'")) };
+            }
+            if ipv6_is_global(v6) { None } else { Some(format!("resolved ipv6 '{v6}' is not globally routable")) }
+        }
+    }
+}
+
+/// Valida el conjunto de IPs resueltas para `host` ANTES de conectar.
+/// Falla cerrado si el conjunto es vacio o si ALGUNA IP no es global
+/// (rebinding: no basta con que una sea buena). Devuelve la IP a pinearse.
+// Fase 1 inerte (sin fetch): la llamara la fase de fetch (ADR-033); allow(dead_code) hasta entonces.
+#[allow(dead_code)]
+pub(crate) fn validate_resolved_addrs(host: &str, addrs: &[std::net::IpAddr]) -> Result<std::net::IpAddr, String> {
+    let host = host.strip_suffix('.').unwrap_or(host); // trailing dot
+    if addrs.is_empty() {
+        return Err(format!("host '{host}' resolved to no addresses"));
+    }
+    for a in addrs {
+        if let Some(reason) = resolved_addr_block_reason(a) {
+            return Err(format!("host '{host}': {reason}"));
+        }
+    }
+    Ok(addrs[0])
 }
 
 /// Valida la URL en fase 1. Devuelve (url normalizada, host en minusculas).
@@ -421,7 +471,7 @@ pub async fn repo_import_get_handler(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_repo_url;
+    use super::{resolved_addr_block_reason, validate_repo_url, validate_resolved_addrs};
 
     #[test]
     fn accepts_https_and_extracts_host() {
@@ -440,6 +490,36 @@ mod tests {
         assert!(validate_repo_url("https://localhost/x", &[]).is_err());
         assert!(validate_repo_url("https://[::1]/x", &[]).is_err());
         assert!(validate_repo_url("https://169.254.169.254/x", &[]).is_err());
+    }
+
+    #[test]
+    fn f3_resolved_global_set_is_approved_and_pinned() {
+        let ips: Vec<std::net::IpAddr> = vec!["8.8.8.8".parse().unwrap(), "2606:4700:4700::1111".parse().unwrap()];
+        let pin = validate_resolved_addrs("example.com", &ips).expect("conjunto global aprobado");
+        assert_eq!(pin, ips[0], "el pin es la primera IP aprobada");
+    }
+
+    #[test]
+    fn f3_resolved_any_private_ip_rejects_whole_set() {
+        let ips: Vec<std::net::IpAddr> = vec!["93.184.216.34".parse().unwrap(), "192.168.1.1".parse().unwrap()];
+        let err = validate_resolved_addrs("attacker.example", &ips).unwrap_err();
+        assert!(err.contains("not globally routable"), "{err}");
+    }
+
+    #[test]
+    fn f3_resolved_mapped_nat64_linklocal_rejected() {
+        for bad in ["::ffff:10.0.0.1", "64:ff9b::a00:1", "fe80::1"] {
+            let ip: std::net::IpAddr = bad.parse().unwrap();
+            let reason = resolved_addr_block_reason(&ip).unwrap_or_else(|| panic!("{bad} debe rechazarse"));
+            assert!(reason.contains("not globally routable") || reason.contains("embeds non-global"), "{bad}: {reason}");
+        }
+    }
+
+    #[test]
+    fn f3_resolved_empty_fails_closed_and_trailing_dot_ok() {
+        assert!(validate_resolved_addrs("example.com.", &[]).is_err());
+        let ips: Vec<std::net::IpAddr> = vec!["1.1.1.1".parse().unwrap()];
+        assert!(validate_resolved_addrs("example.com.", &ips).is_ok(), "trailing dot no rompe");
     }
 
     #[test]

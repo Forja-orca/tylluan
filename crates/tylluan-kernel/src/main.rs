@@ -545,6 +545,10 @@ async fn main() -> anyhow::Result<()> {
 
     let cli_token = setup::get_cli_arg(&args, "--token");
 
+    // U76: dejar rastro de los panics en logs/panic.log. Con panic="abort" en
+    // release el proceso muere (0xc0000409) sin escribir nada en kernel.log.
+    tylluan_kernel::logging::install_panic_hook(std::path::Path::new("./logs"));
+
     // Logging must come up before anything else logs; is_stdio also gates stdout usage below.
     let is_stdio = init_logging(&args);
 
