@@ -16,7 +16,6 @@ ever one copy to fix.
 from guilds.core.silva_utils import (  # noqa: F401
     DRIFT_SENSITIVE_TYPES,
     KERNEL_URL,
-    AUTH_TOKEN,
     compress_for_storage,
     get_silva_db_path,
     add_node,
