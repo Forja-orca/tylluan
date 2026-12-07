@@ -172,6 +172,7 @@ async fn rejects_bad_urls_with_400() {
         "https://[::ffff:10.0.0.1]/x",
         "https://2130706433/x",
         "https://0x7f000001/x",
+        "https://[64:ff9b::a00:1]/x",   // U03 f3: NAT64 WKP con IPv4 privada embebida
         "https://0177.0.0.1/x",
     ] {
         let (st, body) = call(app.clone(), post_import(bad)).await;

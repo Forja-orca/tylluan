@@ -628,6 +628,47 @@ pub fn read_audit_file(cfg: &LoggingConfig, name: &str) -> io::Result<Option<Str
     fs::read_to_string(&path).map(Some)
 }
 
+
+/// U76: hook de panic que deja rastro en `<dir>/panic.log`.
+///
+/// En release el perfil usa `panic = "abort"` (Cargo.toml): un panic imprime en
+/// consola y el proceso muere (0xc0000409 en Windows) sin que `kernel.log`
+/// registre nada. Este hook antepone una linea con payload + file:line a
+/// `<dir>/panic.log` y despues delega en el hook previo (la consola sigue igual).
+/// El hook nunca puede entrar en panic el mismo: todo error de E/S se ignora.
+pub fn install_panic_hook(dir: &Path) {
+    let dir = dir.to_path_buf();
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<payload Box<dyn Any>>".to_string()
+        };
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "<sin location>".to_string());
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let line = format!("{secs} PANIC {payload} at {loc}\n");
+        if fs::create_dir_all(&dir).is_ok()
+            && let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("panic.log"))
+        {
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.flush();
+        }
+        prev_hook(info);
+    }));
+}
+
 #[cfg(test)]
 mod redaction_tests {
     use super::*;
@@ -1297,4 +1338,29 @@ mod tests_h36 {
 
         assert!(!p.exists(), "un fichero con contenido de hace 30 dias SI debe recogerse");
     }
+    static PANIC_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn panic_hook_escribe_payload_y_file_line_en_panic_log() {
+        let _guard = PANIC_HOOK_TEST_LOCK.lock().unwrap();
+        let saved = std::panic::take_hook();
+        let dir = std::env::temp_dir().join(format!("u76_panic_hook_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        install_panic_hook(&dir);
+        let r = std::panic::catch_unwind(|| panic!("u76-marker-xyz"));
+        assert!(r.is_err(), "el panic debe propagarse al catch_unwind");
+        let contenido =
+            fs::read_to_string(dir.join("panic.log")).expect("panic.log debe existir tras el panic");
+        assert!(
+            contenido.contains("u76-marker-xyz"),
+            "el payload debe quedar en panic.log: {contenido}"
+        );
+        assert!(
+            contenido.contains("logging.rs"),
+            "el file del panic debe quedar en panic.log: {contenido}"
+        );
+        std::panic::set_hook(saved);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }
