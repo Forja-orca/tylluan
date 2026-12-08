@@ -5,6 +5,8 @@
 # Case 3: detached HEAD + CI push to main (GITHUB_EVENT_NAME=push, GITHUB_REF_NAME=main) citing a HEAD outside origin/main => FAIL.
 # Mutation: remove enforce_main_ancestor gate/check => case 2 still fails? No - case 2 must be caught by new check.
 set -euo pipefail
+# El CI exporta GITHUB_* del push real; cada caso fija las suyas.
+unset GITHUB_EVENT_NAME GITHUB_REF_NAME
 cd "$(dirname "$0")/.."
 
 TMP="$(mktemp -d)"
