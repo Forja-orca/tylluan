@@ -1,5 +1,16 @@
 # Tylluan v0.17.4 — Agent Instructions (Codex / OpenCode)
 
+<!-- NORMA-VERDAD -->
+> **SIN CONFIRMACIÓN REAL, NO HAY AFIRMACIÓN REAL.** Nada se da por hecho, verde, entregado ni arreglado sin un comando ejecutado ahora y su salida pegada. Si no lo has comprobado, escribe «no verificado» y no lo afirmes. Esto va antes que cualquier otra norma. (Orden de José, 6-dic-2026.)
+<!-- NORMA-VERDAD -->
+
+
+<!-- NORTE-MEMORIA -->
+> **NORTE DE LA MEMORIA (8-dic-2026).** La memoria de Tylluan está creada y pensada para los agentes: para que mantengan estado y conversaciones sin perder nada. Toda decisión sobre memoria se mide contra esto.
+>
+> Objetivo (todavía no es el estado actual; lo verificado está en `STATUS.md`): una sola interfaz para el agente; captura única con proveniencia; hechos, grafo y tiempo («qué es verdad ahora» frente a «qué lo era antes»); recuperación híbrida; consolidación en segundo plano; memoria legible, auditable y portable; compartida o aislada entre agentes. El agente no nace de cero en cada sesión.
+<!-- NORTE-MEMORIA -->
+
 <!-- RUTAS-DE-LECTURA:BEGIN (bloque identico en todos los ficheros agenticos; lo vigila scripts/check_read_routes.sh) -->
 ## Rutas de lectura (orden obligatorio, rutas desde la raiz del repo)
 
