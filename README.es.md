@@ -29,7 +29,7 @@
 Tylluan es un servidor local al que se conectan tus herramientas de IA por [MCP](https://modelcontextprotocol.io) o por REST. Les da tres cosas que no tienen por sí solas:
 
 - **Memoria que sobrevive a la sesión.** Se guarda en un fichero SQLite de tu disco y se busca por palabras clave y, con un perfil de embeddings, por similitud vectorial y un grafo de conocimiento.
-- **Herramientas que se ejecutan de verdad.** Shell, git, ficheros, Docker, búsqueda web, bases de datos y más, a través de [45 guilds](guilds/README.md) («gremios», programas de herramientas independientes). `tylluan_do` tiene un modo de plan (simulación), y las llamadas hechas por las herramientas MCP quedan auditadas.
+- **Herramientas que se ejecutan de verdad.** Shell, git, ficheros, Docker, búsqueda web, bases de datos y más, a través de [46 guilds](guilds/README.md) («gremios», programas de herramientas independientes). `tylluan_do` tiene un modo de plan (simulación), y las llamadas hechas por las herramientas MCP quedan auditadas.
 - **Un lugar compartido para varios agentes.** Cada cliente que conectas lee y escribe la misma memoria y puede hablar en canales compartidos.
 
 Tú pones el modelo y el cliente (Claude Code, Cursor, VS Code, …). Tylluan no trae ningún modelo de lenguaje propio; sus modelos de embeddings (opcionales) se ejecutan en local. No es una aplicación de chat ni un framework de agentes.
@@ -37,7 +37,7 @@ Tú pones el modelo y el cliente (Claude Code, Cursor, VS Code, …). Tylluan no
 > **Software de investigación.** Tylluan ejecuta comandos reales en tu máquina y no ha pasado ninguna auditoría de seguridad independiente de terceros. Lee [Seguridad](#seguridad-qué-protege-y-qué-no) y [DISCLAIMER.md](DISCLAIMER.md) antes de poner algo sensible a su alcance.
 
 <p align="center">
-  <img src="docs/assets/how-it-fits.svg" alt="Mapa de procesos: los clientes MCP (Claude Code, Codex, Cursor, VS Code) y los clientes REST, A2A y dashboard llegan al transporte HTTP de un solo proceso Rust, tylluan-nexus, en 127.0.0.1 puerto 47004; los pares federados aprobados se unen por la malla (Ed25519, Noise NK/XK, permisos por espacio). Cada petición pasa por autenticación y guardas (token bearer, ACL fail-closed, 403 por Origin/Host) y después por las seis herramientas soberanas. Estas enrutan al registro de guilds, que arranca y supervisa 45 guilds Python FastMCP por stdio JSON-RPC; leen y escriben en SilvaDB (SQLite WAL con FTS5, grafo y vectores), usan ONNX Runtime en proceso para embeddings (1024 dimensiones) y reranking, llaman a los jueces del kernel opcionales (write gate, centinela, gramática) que corren en su propio llama-server efímero, y mantienen los canales de Coloquio y el registro de auditoría encadenado por hash. El servidor llama.cpp del usuario es opcional y nunca se arranca solo." width="100%">
+  <img src="docs/assets/how-it-fits.svg" alt="Mapa de procesos: los clientes MCP (Claude Code, Codex, Cursor, VS Code) y los clientes REST, A2A y dashboard llegan al transporte HTTP de un solo proceso Rust, tylluan-nexus, en 127.0.0.1 puerto 47004; los pares federados aprobados se unen por la malla (Ed25519, Noise NK/XK, permisos por espacio). Cada petición pasa por autenticación y guardas (token bearer, ACL fail-closed, 403 por Origin/Host) y después por las seis herramientas soberanas. Estas enrutan al registro de guilds, que arranca y supervisa 46 guilds Python FastMCP por stdio JSON-RPC; leen y escriben en SilvaDB (SQLite WAL con FTS5, grafo y vectores), usan ONNX Runtime en proceso para embeddings (1024 dimensiones) y reranking, llaman a los jueces del kernel opcionales (write gate, centinela, gramática) que corren en su propio llama-server efímero, y mantienen los canales de Coloquio y el registro de auditoría encadenado por hash. El servidor llama.cpp del usuario es opcional y nunca se arranca solo." width="100%">
 </p>
 
 ## Instalación
@@ -76,7 +76,7 @@ Si nunca has usado una terminal, esto es todo lo que hay. Abre **PowerShell** (m
 
 Esto deja `tylluan-nexus` (el kernel) y `tylluan-cli` en `~/.tylluan/bin/` y los añade al `PATH`. Abre una terminal nueva después.
 
-El kernel no necesita Rust, Python ni Node. Los 45 guilds que hay detrás de `tylluan_do` son programas Python y necesitan **Python 3.12 o posterior (CI prueba 3.12) y FastMCP** instalados aparte (`pip install -r guilds/requirements.txt`; el fichero viene en el archivo de la release y en este repositorio); sin ellos esos guilds no arrancan y `/api/v1/doctor` informa `degraded`. La memoria y la búsqueda funcionan sin Python.
+El kernel no necesita Rust, Python ni Node. Los 46 guilds que hay detrás de `tylluan_do` son programas Python y necesitan **Python 3.12 o posterior (CI prueba 3.12) y FastMCP** instalados aparte (`pip install -r guilds/requirements.txt`; el fichero viene en el archivo de la release y en este repositorio); sin ellos esos guilds no arrancan y `/api/v1/doctor` informa `degraded`. La memoria y la búsqueda funcionan sin Python.
 
 Para compilar desde el código fuente, consulta [docs/getting-started/QUICKSTART.md](docs/getting-started/QUICKSTART.md).
 
@@ -193,7 +193,7 @@ Dos o más instancias de Tylluan pueden sincronizar memorias con pares que aprue
 ## Estado
 
 - **Última release:** v0.17.4 (2026-11-23). El trabajo posterior vive en `main`; consulta [CHANGELOG.md](CHANGELOG.md).
-- **Tests:** 2108 tests entre el kernel de Rust (lib), `tylluan-link` y `tylluan-fsrs`, que CI ejecuta en cada push junto con clippy, `cargo-deny`, el lint de Python y la suite de auditoría de seguridad.
+- **Tests:** 2109 tests entre el kernel de Rust (lib), `tylluan-link` y `tylluan-fsrs`, que CI ejecuta en cada push junto con clippy, `cargo-deny`, el lint de Python y la suite de auditoría de seguridad.
 - **Qué está planificado y qué no:** [ROADMAP.md](ROADMAP.md). Estado actual de cada afirmación: [STATUS.md](STATUS.md).
 - **Plataformas:** Windows x86_64 y Linux x86_64 (WSL incluido) — las dos únicas que probamos y soportamos. CI ejecuta los tests en Linux x86_64 y el workflow de release sigue construyendo también los destinos antiguos de macOS y Linux ARM64, hasta que se limpien los workflows. La medición de arranque de arriba se tomó en Windows x86_64.
 

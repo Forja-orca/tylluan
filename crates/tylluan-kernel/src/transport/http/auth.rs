@@ -347,8 +347,11 @@ pub fn operator_class_required(method: &str, path: &str) -> bool {
         || path.starts_with("/api/v1/autoresearch/")
         || path.starts_with("/api/v1/a2a/agents")
         || path.starts_with("/api/v1/dispatches/")
-        // U03 fase 1: crear/listar misiones de importacion es clase Operador.
-        || path.starts_with("/api/v1/repo-import")
+        // U03 fase 1: crear misiones de importacion es clase Operador.
+        // U03 fase guild (2026-12-07, alt. A de DISENO_U03_GUILD.md): la LECTURA
+        // (GET list/get) pasa a agent-class para que el guild `repo_import`
+        // (token agent-class, D-34) pueda consultar misiones; POST sigue Operador.
+        || (m != "GET" && path.starts_with("/api/v1/repo-import"))
     {
         return true;
     }
@@ -463,6 +466,19 @@ mod approvals_operator_class_tests {
         assert!(!operator_class_required("GET", "/api/v1/approvals/abc-123"));
         // Y una ruta con prefijo parecido no se cuela por el `starts_with`.
         assert!(!operator_class_required("POST", "/api/v1/approvalsXYZ"));
+    }
+
+    /// U03 fase guild (alt. A): GET de repo-import es agent-class (el guild
+    /// `repo_import` lee misiones con su token agent-class); POST (crear) sigue
+    /// siendo Operador. Mutación: volver a incluir GET en el gate pone este
+    /// test en rojo.
+    #[test]
+    fn u03_guild_repo_import_get_es_agente_post_es_operador() {
+        assert!(!operator_class_required("GET", "/api/v1/repo-import"));
+        assert!(!operator_class_required("GET", "/api/v1/repo-import/import-x-00000000"));
+        assert!(operator_class_required("POST", "/api/v1/repo-import"));
+        assert!(operator_class_required("POST", "/api/v1/repo-import/import-x-00000000/state"));
+        assert!(operator_class_required("DELETE", "/api/v1/repo-import/import-x-00000000"));
     }
 }
 
