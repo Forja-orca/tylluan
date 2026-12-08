@@ -57,7 +57,6 @@ exec_like_tool_names_all_guilds  verde  2/2  (T2729 + log hermes_backlog4_runs.l
 exec_tools_declarations_cover_fn_table  verde  1/1  (T2729 + log hermes_backlog4_runs.log)
 fingerprint_counters_endpoint_test  verde  1/1  (T2729 + log hermes_backlog4_runs.log)
 guild_env_audit  verde  2/2  (T2729 + log hermes_backlog4_runs.log)
-guild_env_reads_are_covered  verde  1/1  (T2729 + log hermes_backlog4_runs.log)
 guilds_v2_integration  verde  30/30  (T2729 + log hermes_backlog4_runs.log)
 health_sovereign_count  verde  1/1  (T2729 + log hermes_backlog4_runs.log)
 http_endpoint_tests  verde  9/9  (log deep_run_http_endpoint_tests.log)
