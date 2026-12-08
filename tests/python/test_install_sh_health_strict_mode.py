@@ -32,7 +32,25 @@ def _run(body: str) -> subprocess.CompletedProcess:
         f"{_readiness_line()}\n"
         'echo "READINESS=[$READINESS]"\n'
     )
-    return subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+    # U-CRLF: pass the script through stdin as bytes (`bash -s`), NOT through the
+    # command line (`bash -c`). On Windows shutil.which("bash") resolves to the WSL
+    # bash.exe, which mangles quoted arguments sent over the Windows command line:
+    # `cut -d'"'` loses its single-character delimiter ("the delimiter must be a
+    # single character"), the pipeline yields empty output and 3 of 4 tests fail
+    # even though install.sh is fine (measured: install.sh on disk is LF, CR=0; the
+    # script text built here is clean -- only the -c transport corrupts it). Bytes on
+    # stdin arrive intact. Same pattern as test_u67_connect_instructions.py. On
+    # Linux (/bin/bash) -c and -s behave identically, so nothing changes there, and
+    # what these tests assert is unchanged.
+    r = subprocess.run(
+        [BASH, "-s"], input=script.encode("utf-8"), capture_output=True, timeout=30
+    )
+    return subprocess.CompletedProcess(
+        r.args,
+        r.returncode,
+        r.stdout.decode("utf-8", "replace"),
+        r.stderr.decode("utf-8", "replace"),
+    )
 
 
 def test_kernel_published_before_d212_does_not_kill_the_installer():

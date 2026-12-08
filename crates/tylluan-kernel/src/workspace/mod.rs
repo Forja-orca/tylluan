@@ -32,6 +32,11 @@ pub const LEASE_MS: i64 = 120_000;
 /// Latido esperado de un agente con reclamo vivo: 15 s.
 pub const HEARTBEAT_MS: i64 = 15_000;
 
+/// F9-2-NITS (nit 1): cuenta ejecuciones de `init_schema` para probar que el
+/// handler REST cachea el store y no re-ejecuta el esquema en cada GET
+/// (test `nit1_init_schema_no_se_reejecuta_en_cada_get` en tests/workspace_api.rs).
+pub static INIT_SCHEMA_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Tipos de evento permitidos (los que fija el contrato de F9-0).
 pub const EVENT_KINDS: &[&str] = &[
     "created",
@@ -174,6 +179,7 @@ impl WorkspaceStore {
 
     /// Crea el esquema si no existe. Idempotente.
     pub fn init_schema(&self) -> Result<()> {
+        INIT_SCHEMA_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let conn = self.conn()?;
         conn.execute_batch(
             r#"
