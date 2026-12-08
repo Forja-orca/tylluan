@@ -494,6 +494,61 @@ fn drop_trailing_commas(block: &str) -> String {
     out
 }
 
+/// U96b (F1): convierte `True`/`False`/`None` DESNUDOS fuera de cadenas en
+/// `true`/`false`/`null` de JSON. El `.replace("True", "true")` legado era
+/// ciego y corrompia tambien los valores de texto que contenian esas palabras
+/// (REV-U96 F1: `"description": "True y False son keywords"` pasaba a
+/// `"true y false son keywords"`). Los limites de palabra son naturales: se
+/// captura la palabra completa y solo se mapea si es exactamente un literal
+/// de Python. Dentro de cadenas (con escapes) no se toca nada.
+fn replace_python_literals(block: &str) -> String {
+    let mut out = String::with_capacity(block.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let chars: Vec<char> = block.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                out.push(ch);
+                i += 1;
+            }
+            c if c.is_alphabetic() || c == '_' => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                match word.as_str() {
+                    "True" => out.push_str("true"),
+                    "False" => out.push_str("false"),
+                    "None" => out.push_str("null"),
+                    _ => out.push_str(&word),
+                }
+            }
+            _ => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Extract CAPABILITIES dict from a Python guild file.
 ///
 /// D-35(a): antes, la linea con la llave de cierre se descartaba (el `break`
@@ -508,6 +563,11 @@ fn drop_trailing_commas(block: &str) -> String {
 /// comentarios en la linea inicial; si la declaracion existe y no se puede
 /// leer, falla en voz alta (`tracing::error!`) antes de devolver None — nunca
 /// None silencioso, que es como se perdio el control de exec_tools de browser.
+///
+/// U96b (REV-U96 F1/F2): la conversion de literales Python a JSON es ahora
+/// sensible a cadenas (los valores de texto con True/False/None ya no se
+/// corrompen) y se retiran los reemplazos legado de coma-llave, redundantes
+/// con drop_trailing_commas y corruptores de cadenas.
 pub fn extract_capabilities(content: &str) -> Option<serde_json::Value> {
     match extract_capabilities_checked(content) {
         Ok(v) => v,
@@ -567,13 +627,12 @@ fn extract_capabilities_checked(content: &str) -> Result<Option<serde_json::Valu
         return Ok(None);
     }
 
-    let json_str = drop_trailing_commas(&json)
-        .replace("True", "true")
-        .replace("False", "false")
-        .replace("None", "null")
-        // Python permite coma final antes de `}`; JSON no.
-        .replace(",}", "}")
-        .replace(", }", "}");
+    // U96b: conversion unica sensible a cadenas. F1: True/False/None solo
+    // fuera de cadenas (replace_python_literals). F2: se retiran los
+    // reemplazos legado .replace(",}", "}") y .replace(", }", "}") —
+    // drop_trailing_commas ya quita las comas antes de ]/} fuera de cadenas,
+    // y los reemplazos legado corrompian cadenas con esas secuencias (REV-U96).
+    let json_str = replace_python_literals(&drop_trailing_commas(&json));
     serde_json::from_str(&json_str)
         .map(Some)
         .map_err(|e| format!("{e}; bloque acumulado: {json_str}"))
@@ -966,6 +1025,41 @@ mod tests {
             logged.contains("CAPABILITIES declarado pero ilegible"),
             "debe loguear en voz alta; log capturado: {logged}"
         );
+    }
+
+    // U96b (REV-U96 F1): los valores de texto con True/False/None sobreviven
+    // intactos — el .replace ciego legado los corrompia.
+    #[test]
+    fn u96b_texto_con_true_false_none_intacto() {
+        let src = "CAPABILITIES = {\n    \"description\": \"True y False son keywords, None tampoco\",\n}\n";
+        let parsed = extract_capabilities(src).expect("parsea");
+        assert_eq!(
+            parsed["description"].as_str(),
+            Some("True y False son keywords, None tampoco"),
+            "F1: el texto con True/False/None debe sobrevivir intacto; obtener: {}",
+            parsed["description"]
+        );
+    }
+
+    // U96b (REV-U96 F2): `,}` y `, }` dentro de cadenas sobreviven intactos —
+    // los reemplazos legado los corrompi (y eran redundantes).
+    #[test]
+    fn u96b_coma_llave_en_cadena_intacta() {
+        let src = "CAPABILITIES = {\n    \"r\": \"x,}\",\n    \"s\": \"y, }\",\n}\n";
+        let parsed = extract_capabilities(src).expect("parsea");
+        assert_eq!(parsed["r"].as_str(), Some("x,}"), "F2: coma-llave en cadena intacta");
+        assert_eq!(parsed["s"].as_str(), Some("y, }"), "F2: coma-espacio-llave en cadena intacta");
+    }
+
+    // U96b: fuera de cadenas, los True/False/None desnudos siguen pasando a
+    // true/false/null de JSON.
+    #[test]
+    fn u96b_literal_python_fuera_de_cadena_se_convierte() {
+        let src = "CAPABILITIES = {\n    \"a\": True,\n    \"b\": False,\n    \"c\": None,\n}\n";
+        let parsed = extract_capabilities(src).expect("parsea");
+        assert_eq!(parsed["a"], serde_json::json!(true));
+        assert_eq!(parsed["b"], serde_json::json!(false));
+        assert!(parsed["c"].is_null(), "None -> null; obtener: {}", parsed["c"]);
     }
 
     #[test]

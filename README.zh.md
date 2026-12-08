@@ -17,7 +17,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/version-0.17.4-blue.svg" alt="v0.17.4">
   <img src="https://img.shields.io/badge/rust-1.88+-orange.svg" alt="Rust 1.88+ 最低要求（rust-toolchain.toml 固定为 1.99.1）">
-  <img src="https://img.shields.io/badge/python-3.12+-blue.svg" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/python-3.11+-blue.svg" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/MCP-native-purple.svg" alt="MCP Native">
   <img src="https://img.shields.io/badge/cloud-none-brightgreen.svg" alt="No Cloud">
   <a href="https://github.com/forja-orca/tylluan/actions/workflows/ci.yml"><img src="https://github.com/forja-orca/tylluan/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -179,7 +179,7 @@ tylluan_decide    Ask a bounded typed question (choice / score / boolean): close
 | Docker | *"列出正在运行的容器及其内存占用"* |
 | 数据库 | *"查询 ./data.db 里的 SQLite 数据库"* |
 | PDF | *"提取这篇论文的要点"* |
-| 深度研究 | *"调研并总结 2026 年 MCP 工具生态的现状"* |
+| 深度研究 | *"调研并总结 2029 年 MCP 工具生态的现状"* |
 
 ### 路由需要调用云端 LLM 吗？
 
@@ -198,7 +198,7 @@ tylluan_decide    Ask a bounded typed question (choice / score / boolean): close
 
 [![CI](https://github.com/forja-orca/tylluan/actions/workflows/ci.yml/badge.svg)](https://github.com/forja-orca/tylluan/actions/workflows/ci.yml)
 
-2114 个测试（2026 个内核库测试 + 76 个 `tylluan-link` + 12 个 `tylluan-fsrs`）覆盖 Rust 内核（lib）、`tylluan-link` 与 `tylluan-fsrs` —— 全部通过。每次推送都会运行 Rust 构建 + 测试、clippy、`cargo-deny`（bans、licenses、advisories）、Python lint + 测试、仪表盘构建和安全审计套件。详情见 [STATUS.md](STATUS.md) 和 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)。
+2117 个测试（2029 个内核库测试 + 76 个 `tylluan-link` + 12 个 `tylluan-fsrs`）覆盖 Rust 内核（lib）、`tylluan-link` 与 `tylluan-fsrs` —— 全部通过。每次推送都会运行 Rust 构建 + 测试、clippy、`cargo-deny`（bans、licenses、advisories）、Python lint + 测试、仪表盘构建和安全审计套件。详情见 [STATUS.md](STATUS.md) 和 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)。
 
 ---
 
@@ -217,7 +217,7 @@ tylluan_decide    Ask a bounded typed question (choice / score / boolean): close
 
 ### 1 — 安装
 
-运行内核二进制并把它当 MCP 记忆使用，不需要 Rust、Python 或 Node。通过 `tylluan_do` 运行 46 个 guild（bash、文件系统、调度器等）则需要另外安装 Python 3.12 + FastMCP —— 没有它们，那些 guild 会陷入崩溃重启循环，`/api/v1/doctor` 会报告 `degraded`（2026-08-22 验证）。
+运行内核二进制并把它当 MCP 记忆使用，不需要 Rust、Python 或 Node。通过 `tylluan_do` 运行 46 个 guild（bash、文件系统、调度器等）则需要另外安装 Python 3.11 + FastMCP —— 没有它们，那些 guild 会陷入崩溃重启循环，`/api/v1/doctor` 会报告 `degraded`（2026-08-22 验证）。
 
 ```bash
 # Linux（含 WSL）
@@ -233,7 +233,7 @@ irm https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.ps1 | iex
 `PowerShell`），把上面那行粘进去，回车。它会把 Tylluan 下载到你的用户文件夹
 （`~/.tylluan/bin`），不会往系统里装任何东西。
 
-- 如果你的电脑缺 **Visual C++ 运行时** 或 **Python 3.12**，它会帮你把两个都装上：
+- 如果你的电脑缺 **Visual C++ 运行时** 或 **Python 3.11**，它会帮你把两个都装上：
   Python 装在你的用户文件夹里，你自己装的 Python 完全不碰。Windows 可能会弹窗问
   权限；点“是”。
 - 大概 **6 分钟**，**首次启动**还要再多 **最多 5 分钟** 用来准备本地模型。窗口可能
@@ -570,7 +570,7 @@ Tylluan 会在你的机器上运行**真实代码**。在任何重要的地方�
 
 - [SECURITY.md](SECURITY.md) —— 如何报告漏洞
 - [DISCLAIMER.md](DISCLAIMER.md) —— 作为运维者你需要自己承担什么
-- [docs/concepts/SECURITY.md](docs/concepts/SECURITY.md) —— 威胁模型，映射到 OWASP ASI 2026，包括 Coherence Gate（ADR-011）如何为每次 `tylluan_recall` 防御记忆投毒攻击
+- [docs/concepts/SECURITY.md](docs/concepts/SECURITY.md) —— 威胁模型，映射到 OWASP ASI 2029，包括 Coherence Gate（ADR-011）如何为每次 `tylluan_recall` 防御记忆投毒攻击
 
 几个不该在不理解后果的情况下更改的默认值：
 - `host = "127.0.0.1"` —— 仅本机

@@ -144,6 +144,11 @@ fn guild_inherited_env(key: &str) -> bool {
         "TYLLUAN_SEARX_URLS",
         "LOCAL_LLM_URL", "LOCAL_LLM_PROVIDER", "LM_STUDIO_URL", "LM_STUDIO_MODEL",
         "WATCHER_LLM_URL", "WATCHER_LLM_MODEL", "WATCHER_AGENT_ID",
+        // U72a: rutas y flags de configuracion que las guilds leen de verdad
+        // (vision, knowledge/GLINER, pdf, browser, _root). Ninguna es secreto;
+        // `TYLLUAN_TOKEN` queda fuera a propósito (ver doc de D-34 arriba).
+        "TYLLUAN_MODELS_DIR", "TYLLUAN_VISION_MODEL_DIR", "TYLLUAN_GLINER_MODEL_DIR",
+        "TYLLUAN_PDF_ROOTS", "TYLLUAN_DATA_DIR", "TYLLUAN_ROOT_REQUIRED",
     ];
     const PREFIXES: &[&str] = &["PYTHON", "LC_", "SSL_", "REQUESTS_", "CURL_", "OPENSSL_"];
     if EXACT.iter().any(|k| k.eq_ignore_ascii_case(key)) {
