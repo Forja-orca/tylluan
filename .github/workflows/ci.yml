@@ -131,9 +131,11 @@ jobs:
           pip install ruff pytest pytest-asyncio
           pip install --require-hashes -r guilds/requirements-hashes.txt
       - name: Ruff lint
-        run: ruff check guilds/ tests/python/
+        run: ruff check guilds/ tests/python/ scripts/tests/
       - name: Pytest
-        run: pytest tests/python/
+        # Rutas explicitas extra: 3 ficheros de test viven fuera de tests/python/,
+        # asi que el testpaths por defecto nunca los recolecta (BUF-D6 / T6242).
+        run: pytest tests/python/ guilds/core/test_coloquio_autor.py guilds/core/test_gemma_coordinator.py scripts/tests/test_kernel_token.py
 
   dashboard-lint:
     name: Dashboard — lint
