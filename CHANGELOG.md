@@ -29,6 +29,10 @@ All notable changes to Tylluan are documented here.
   SearXNG instances. By default search covers Wikipedia, OpenAlex, arXiv, Crossref and StackExchange through their
   published APIs, **not the whole web**, and the answer says so. Your own SearXNG: `TYLLUAN_SEARX_URLS` (needs a
   kernel built with this change, which lets that variable reach the guild).
+- **U35 cerrado** (2026-12-08, deep2): la prueba de cierre es `tests/python/test_u35b_browser_search_default.py`
+  (en el arbol desde `843e1672`; 3 tests) junto con `tests/python/test_u35_websearch_security.py` (SSRF,
+  incluido el rechazo de 127.0.0.1:47004). No hace falta linea de CI: `.github/workflows/ci.yml` ejecuta
+  `pytest tests/python/` completo. La rama tl/u35-busqueda queda obsoleta (no aplica sobre main).
 
 ### Security
 - `snow` (the Noise handshake used by federation) moves to the patched 0.9.7 line: RUSTSEC-2026-0626, a failed

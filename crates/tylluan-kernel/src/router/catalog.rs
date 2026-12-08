@@ -449,6 +449,51 @@ fn push_capabilities_block(code: &str, out: &mut String, depth: &mut i32) -> boo
     false
 }
 
+/// U96: quita las comas finales de un bloque Python acumulado (solo fuera de
+/// cadenas): una `,` seguida solo de whitespace y de `]` o `}` no es JSON.
+fn drop_trailing_commas(block: &str) -> String {
+    let mut out = String::with_capacity(block.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let chars: Vec<char> = block.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                out.push(ch);
+            }
+            ',' => {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < chars.len() && (chars[j] == ']' || chars[j] == '}') {
+                    // coma final antes de ] o }: se descarta (U96)
+                } else {
+                    out.push(ch);
+                }
+            }
+            _ => out.push(ch),
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Extract CAPABILITIES dict from a Python guild file.
 ///
 /// D-35(a): antes, la linea con la llave de cierre se descartaba (el `break`
@@ -458,7 +503,26 @@ fn push_capabilities_block(code: &str, out: &mut String, depth: &mut i32) -> boo
 /// llaves fuera de cadenas e incluyendo el `}` final; los comentarios `#`
 /// (tambien con llaves dentro) se ignoran fuera de cadenas. Se sigue soportando
 /// el dict de una linea y la conversion `True`/`False`/`None` de Python a JSON.
-fn extract_capabilities(content: &str) -> Option<serde_json::Value> {
+///
+/// U96: tolera coma final antes de `]`/`}` (con whitespace intermedio) y
+/// comentarios en la linea inicial; si la declaracion existe y no se puede
+/// leer, falla en voz alta (`tracing::error!`) antes de devolver None — nunca
+/// None silencioso, que es como se perdio el control de exec_tools de browser.
+pub fn extract_capabilities(content: &str) -> Option<serde_json::Value> {
+    match extract_capabilities_checked(content) {
+        Ok(v) => v,
+        Err(detail) => {
+            tracing::error!(
+                "CAPABILITIES declarado pero ilegible: la guild queda SIN capabilities. {detail}"
+            );
+            None
+        }
+    }
+}
+
+/// Como `extract_capabilities`, pero Err(detalle) cuando existe la declaracion
+/// y no parsea; Ok(None) cuando no hay declaracion.
+fn extract_capabilities_checked(content: &str) -> Result<Option<serde_json::Value>, String> {
     let mut started = false;
     let mut depth = 0i32;
     let mut json = String::new();
@@ -480,6 +544,8 @@ fn extract_capabilities(content: &str) -> Option<serde_json::Value> {
             let Some(body) = rest.strip_prefix('{') else {
                 continue;
             };
+            // U96: comentario tras la coma en la linea inicial (`CAPABILITIES = {  # ...`)
+            let body = strip_python_comment(body);
             started = true;
             depth = 1;
             json.push('{');
@@ -498,17 +564,19 @@ fn extract_capabilities(content: &str) -> Option<serde_json::Value> {
     }
 
     if json.is_empty() || json == "{}" {
-        return None;
+        return Ok(None);
     }
 
-    let json_str = json
+    let json_str = drop_trailing_commas(&json)
         .replace("True", "true")
         .replace("False", "false")
         .replace("None", "null")
         // Python permite coma final antes de `}`; JSON no.
         .replace(",}", "}")
         .replace(", }", "}");
-    serde_json::from_str(&json_str).ok()
+    serde_json::from_str(&json_str)
+        .map(Some)
+        .map_err(|e| format!("{e}; bloque acumulado: {json_str}"))
 }
 
 /// Extract individual tool names declared via `@mcp.tool` / `@app.tool` / `@tool` in Python guild files.
@@ -832,6 +900,72 @@ mod tests {
 
         assert!(extract_capabilities("OTRA_COSA = 1").is_none());
         assert!(extract_capabilities("CAPABILITIES = {}").is_none());
+    }
+
+    // U96 (ROJO antes del fix): coma final antes de `]` en una lista, vista en
+    // guilds/core/browser.py (PR 61). Hoy `extract_capabilities` devuelve None
+    // en silencio y se pierde el control de exec_tools.
+    #[test]
+    fn u96_coma_final_antes_de_corchete_en_lista() {
+        let src = "CAPABILITIES = {\n    \"exec_tools\": [\"browser_navigate\", \"search_web\",],\n    \"process_execution\": False,\n}\n";
+        let parsed = extract_capabilities(src).expect("coma final antes de ] debe parsear (U96)");
+        assert_eq!(parsed["exec_tools"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["process_execution"], serde_json::json!(false));
+    }
+
+    // U96 (ROJO antes del fix): comentario tras la coma en la linea inicial
+    // (`CAPABILITIES = {  # ...`) — hoy el comentario se mete al JSON y falla.
+    #[test]
+    fn u96_comentario_en_la_linea_inicial_tras_la_llave() {
+        let src = "CAPABILITIES = {  # declaracion\n    \"process_execution\": True,  # sin ejecucion\n}\n";
+        let parsed = extract_capabilities(src).expect("comentario en la linea inicial debe parsear (U96)");
+        assert_eq!(parsed["process_execution"], serde_json::json!(true));
+    }
+
+    // U96: coma final antes de `]` con el corchete en la linea siguiente.
+    #[test]
+    fn u96_coma_final_antes_de_corchete_en_linea_siguiente() {
+        let src = "CAPABILITIES = {\n    \"network_hosts\": [\n        \"x:443\",\n    ],\n}\n";
+        let parsed = extract_capabilities(src).expect("coma final antes de ] en linea aparte debe parsear (U96)");
+        assert_eq!(parsed["network_hosts"][0], serde_json::json!("x:443"));
+    }
+
+    // U96: declaracion presente pero ilegible -> Err en el checked + error loud
+    // (tracing) en el wrapper; nunca None silencioso. Mutacion: quitar el
+    // tracing::error! del wrapper hace fallar este test.
+    #[test]
+    fn u96_declarado_roto_falla_en_voz_alta() {
+        use std::sync::{Arc, Mutex};
+
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf2 = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Buf(buf2.clone()))
+            .with_max_level(tracing::Level::ERROR)
+            .finish();
+
+        let broken = "CAPABILITIES = {\n    \"process_execution\": Verdadero,\n}\n";
+        assert!(extract_capabilities_checked(broken).is_err());
+        assert!(extract_capabilities_checked("OTRA_COSA = 1").unwrap().is_none());
+        let r = tracing::subscriber::with_default(subscriber, || extract_capabilities(broken));
+        assert!(r.is_none());
+        let logged = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+        assert!(
+            logged.contains("CAPABILITIES declarado pero ilegible"),
+            "debe loguear en voz alta; log capturado: {logged}"
+        );
     }
 
     #[test]
