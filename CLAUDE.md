@@ -11,6 +11,14 @@
 > Objetivo (todavía no es el estado actual; lo verificado está en `STATUS.md`): una sola interfaz para el agente; captura única con proveniencia; hechos, grafo y tiempo («qué es verdad ahora» frente a «qué lo era antes»); recuperación híbrida; consolidación en segundo plano; memoria legible, auditable y portable; compartida o aislada entre agentes. El agente no nace de cero en cada sesión.
 <!-- NORTE-MEMORIA -->
 
+<!-- NORTE-PILARES -->
+> **SEGUNDO PILAR, herramientas (8-dic-2026).** Un agente usa cientos de herramientas sin llenar su contexto: pocas puertas a la vista, descubrimiento bajo demanda, y la orquestación y el filtrado ocurren dentro de Tylluan, sobre las guilds; solo vuelve el resultado. Cada llamada interna pasa por los mismos permisos y auditoría.
+>
+> **TERCER PILAR, federación (8-dic-2026).** Instancias propias o de un equipo comparten conocimiento de forma explícita, cifrada, con origen y revocable, en LAN o enlace privado, sin nube central ni malla global.
+>
+> **El cierre del proyecto es:** memoria, herramientas y federación en producción, sin errores conocidos y comprobados por otro. Son objetivos; lo que funciona hoy está en `STATUS.md`.
+<!-- NORTE-PILARES -->
+
 <!-- RUTAS-DE-LECTURA:BEGIN (bloque identico en todos los ficheros agenticos; lo vigila scripts/check_read_routes.sh) -->
 ## Rutas de lectura (orden obligatorio, rutas desde la raiz del repo)
 
