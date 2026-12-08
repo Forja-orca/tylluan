@@ -254,6 +254,8 @@ jobs:
           # en push, github.sha es main directo -> comportamiento invariante.
       - name: Verify STATUS.md cites exactly one HEAD and it's the real one
         run: bash scripts/check_head_sync.sh
+      - name: Meta-test check_head_sync.sh (HEAD must be in main on main/CI push)
+        run: bash scripts/test_check_head_in_main.sh
 
   docs-reality-check:
     name: Docs — path/port/version citations match reality

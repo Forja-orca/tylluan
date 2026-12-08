@@ -62,6 +62,22 @@ fi
 # unnoticed in the 2026-08-22 incident this script exists to prevent).
 MAX_LAG=2
 
+main_ref=""
+if git rev-parse --verify -q origin/main >/dev/null 2>&1; then
+    main_ref="origin/main"
+elif git rev-parse --verify -q main >/dev/null 2>&1; then
+    main_ref="main"
+fi
+# U40 v2: solo forzar "cita en main" cuando estamos en main o en push CI a main.
+# En ramas de PR el HEAD citado es el de la propia rama (aun no en main) y bloquearia el pre-push.
+enforce_main_ancestor=0
+cur_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+if [ "$cur_branch" = "main" ] || [ "$cur_branch" = "master" ]; then
+    enforce_main_ancestor=1
+elif [ "${GITHUB_EVENT_NAME:-}" = "push" ] && { [ "${GITHUB_REF_NAME:-}" = "main" ] || [ "${GITHUB_REF_NAME:-}" = "master" ]; }; then
+    enforce_main_ancestor=1
+fi
+
 for h in "${found_heads[@]}"; do
     if ! git cat-file -e "$h" 2>/dev/null; then
         echo "❌ STATUS.md cites HEAD \`$h\`, which isn't a commit that exists in this repo at all."
@@ -70,6 +86,11 @@ for h in "${found_heads[@]}"; do
     fi
     if ! git merge-base --is-ancestor "$h" HEAD 2>/dev/null; then
         echo "❌ STATUS.md cites HEAD \`$h\`, which is not an ancestor of the current HEAD (\`$real_head\`) -- wrong branch or rewritten history."
+        problems=1
+        continue
+    fi
+    if [ "$enforce_main_ancestor" -eq 1 ] && [ -n "$main_ref" ] && ! git merge-base --is-ancestor "$h" "$main_ref" 2>/dev/null; then
+        echo "❌ STATUS.md cites HEAD '$h', which is not an ancestor of $main_ref -- on main/CI-push-to-main the cited HEAD must be in main (rebase+cita HEAD)."
         problems=1
         continue
     fi
