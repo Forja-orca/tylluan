@@ -58,21 +58,21 @@ except ImportError:  # ejecucion aislada: _websec.py vive junto a este fichero
 
 # D-46: capacidades declarativas (aditivo). Solo estas dos herramientas lanzan un
 # proceso (el navegador del sistema); el resto no ejecuta nada.
+# U90 research_search solo habla con estas APIs publicas (o con la
+# instancia SearXNG propia declarada en TYLLUAN_SEARX_URLS).
+# U90 research_fetch acepta CUALQUIER destino publico, no solo los de
+# network_hosts (advisory-only, config.rs): declarado aqui por claridad.
 CAPABILITIES = {
     "process_execution": False,
     "exec_tools": {
         "browser_navigate": {"why": "subprocess.run para lanzar el navegador del sistema"},
         "search_web": {"why": "delega en browser_navigate"},
     },
-    # U90 research_search solo habla con estas APIs publicas (o con la
-    # instancia SearXNG propia declarada en TYLLUAN_SEARX_URLS).
     "network_hosts": [
         "export.arxiv.org:443", "api.openalex.org:443", "api.crossref.org:443",
         "api.github.com:443", "hn.algolia.com:443", "api.stackexchange.com:443",
-        "en.wikipedia.org:443",
+        "en.wikipedia.org:443"
     ],
-    # U90 research_fetch acepta CUALQUIER destino publico, no solo los de
-    # network_hosts (advisory-only, config.rs): declarado aqui por claridad.
     "network_any_public_host": True,
 }
 
