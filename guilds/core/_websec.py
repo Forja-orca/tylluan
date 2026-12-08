@@ -26,9 +26,11 @@ todo esto vive en la stdlib para que el port no arrastre paquetes nuevos.
 from __future__ import annotations
 
 import gzip
+import http.client
 import ipaddress
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -193,11 +195,10 @@ def _as_ip_or_none(host: str) -> Optional[str]:
 def assert_public_url(raw: str) -> str:
     """SSRF (chequeo sintactico): devuelve la URL NORMALIZADA o WebsecError.
 
-    Residual declarado (N1 de la revision dsh2): se valida el DNS antes de
-    conectar, pero urllib vuelve a resolver al abrir el socket. Con un DNS que
-    alterne respuestas (rebinding) entre la validacion y el connect, ese
-    segundo lookup podria caer en una IP privada. Cerrarlo exige fijar el peer
-    de la conexion; no se hace aqui y queda documented como limite.
+    Residual N1 (rebinding DNS) CERRADO en U91: http_get resuelve el nombre
+    con fail-closed y el fetch por defecto (_pinned_fetch) abre el socket a
+    la IP ya validada con Host/SNI del nombre original; ya no hay una segunda
+    resolucion en el connect.
     """
     try:
         u = urllib.parse.urlsplit(str(raw))
@@ -253,8 +254,9 @@ def assert_resolves_public(
 ) -> None:
     """SSRF por DNS: un nombre publico que resuelva a IP privada se rechaza.
 
-    Sin DNS (error de resolucion) no se rechaza aqui: el fetch fallara solo,
-    no hay destino al que llegar.
+    Sin DNS (error de resolucion) esta funcion no rechaza (fail-open); en la
+    ruta real de http_get la resolucion la hace _pinned_fetch con fail-closed
+    (U91), asi que un nombre que no resuelve no llega a abrirse.
     """
     try:
         host = urllib.parse.urlsplit(url).hostname or ""
@@ -284,9 +286,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _urllib_fetch(url, *, timeout, method, headers, data):
-    """Fetch real; sustituible en pruebas. Devuelve response-like con
-    .status/.headers/.read(); los 3xx-5xx llegan como HTTPError usable."""
+def _urllib_fetch(url, *, timeout, method, headers, data, lookup=None):
+    """Fetch CRUDO (sin fijar peer ni validar IP); sustituible en pruebas.
+
+    Devuelve response-like con .status/.headers/.read(); los 3xx-5xx llegan
+    como HTTPError usable. SOLO para destinos ya confiados del operador
+    (p.ej. instancias searx locales declaradas en TYLLUAN_SEARX_URLS): la
+    ruta segura de http_get usa _default_fetch = _pinned_fetch (U91), que
+    fija el peer a la IP validada."""
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     opener = urllib.request.build_opener(_NoRedirect())
     try:
@@ -295,8 +302,93 @@ def _urllib_fetch(url, *, timeout, method, headers, data):
         return e
 
 
+def _resolve_public_addrs(url, lookup=None):
+    """Resuelve el host de url UNA vez y exige que TODAS las IPs sean publicas.
+
+    Fail-closed (U91): error de resolucion o lista vacia -> WebsecError
+    (antes fail-open). IP literal (ya validada por assert_public_url) se
+    devuelve tal cual. El fetch fija el peer a la primera de la lista.
+    """
+    try:
+        host = urllib.parse.urlsplit(url).hostname or ""
+    except ValueError:
+        raise WebsecError("URL invalida") from None
+    host = host.strip("[]")
+    if not host:
+        raise WebsecError("URL invalida")
+    if is_ip_literal(host):
+        return [host]
+    try:
+        addrs = (lookup or _default_lookup)(host)
+    except OSError as e:
+        raise WebsecError(f"resolucion fallida, fail closed (U91): {host}: {e}") from None
+    if not addrs:
+        raise WebsecError(f"resolucion vacia, fail closed (U91): {host}")
+    for a in addrs:
+        v4 = _as_ip_or_none(a)
+        if v4 is not None:
+            if is_private_ipv4(v4):
+                raise WebsecError(
+                    f"destino no publico rechazado (SSRF por DNS): {host} -> {a}"
+                )
+        elif ":" in a and is_private_ipv6(a):
+            raise WebsecError(
+                f"destino no publico rechazado (SSRF por DNS): {host} -> {a}"
+            )
+    return list(addrs)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS a la IP fijada con SNI y cert contra el nombre original (U91)."""
+
+    def __init__(self, ip, port, pin_host, context, timeout):
+        super().__init__(ip, port, timeout=timeout, context=context)
+        self._pin_host = pin_host
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._pin_host)
+
+
+def _open_pinned(scheme, ip, port, host, timeout):
+    """Conexion al peer fijado ip; en HTTPS con SNI = host (U91)."""
+    if scheme == "https":
+        return _PinnedHTTPSConnection(ip, port, host, ssl.create_default_context(), timeout)
+    return http.client.HTTPConnection(ip, port, timeout=timeout)
+
+
+def _pinned_fetch(url, *, timeout, method, headers, data, lookup=None, addrs=None):
+    """Fetch por defecto de http_get (U91): fija el peer de la conexion.
+
+    Conecta a la IP ya validada con Host/SNI del nombre original: un DNS que
+    cambie entre la validacion y el connect no puede desviar la peticion a
+    una IP privada (cierra el residual N1 de assert_public_url).
+    """
+    norm = assert_public_url(url)
+    u = urllib.parse.urlsplit(norm)
+    scheme = u.scheme
+    host = u.hostname or ""
+    default_port = 443 if scheme == "https" else 80
+    port = u.port or default_port
+    if addrs is None:
+        addrs = _resolve_public_addrs(norm, lookup=lookup)
+    ip = addrs[0]
+    path = u.path or "/"
+    if u.query:
+        path += "?" + u.query
+    hdrs = dict(headers or {})
+    disp = f"[{host}]" if ":" in host else host
+    hdrs["Host"] = disp if port == default_port else f"{disp}:{port}"
+    hdrs.setdefault("Connection", "close")
+    conn = _open_pinned(scheme, ip, port, host, timeout)
+    conn.request(method, path, body=data, headers=hdrs)
+    resp = conn.getresponse()
+    resp._tylluan_conn = conn  # que el socket viva mientras se lee
+    return resp
+
+
 FetchFn = Callable[..., Any]
-_default_fetch: FetchFn = _urllib_fetch
+_default_fetch: FetchFn = _pinned_fetch
 
 
 def _decode_body(resp: Any, raw: bytes) -> str:
@@ -398,6 +490,11 @@ def http_get(
     El ritmo por host (N5 de la revision dsh2) solo se aplica con el fetch
     real: con un `fetch` inyectado (pruebas) se omite a proposito, asi que no
     es un limitador garantizado para llamantes externos.
+
+    U91: con el fetch por defecto (_pinned_fetch) la conexion se fija a la
+    IP validada en cada salto (Host/SNI del nombre original, fail-closed ante
+    error de resolucion); con `fetch` inyectado el pinning es responsabilidad
+    del llamador.
     """
     do_fetch = fetch or _default_fetch
     current = str(url)
@@ -408,22 +505,28 @@ def http_get(
         data = urllib.parse.urlencode(form).encode("utf-8")
     for hop in range(max_redirects + 1):
         current = assert_public_url(current)
-        assert_resolves_public(current, lookup=lookup)
+        if fetch is not None:
+            # con fetch inyectado (pruebas) se valida aqui; con el fetch real
+            # la resolucion fail-closed la hace _pinned_fetch (U91)
+            assert_resolves_public(current, lookup=lookup)
         if polite and fetch is None:
             host = host_of(current)
             polite_delay(host, max(DEFAULTS["per_host_delay_s"], HOST_DELAYS.get(host, 0.0)))
-        resp = do_fetch(
-            current,
-            timeout=timeout_s,
-            method=cur_method,
-            headers={
+        kw = {
+            "timeout": timeout_s,
+            "method": cur_method,
+            "headers": {
                 "User-Agent": USER_AGENT,
                 "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
                 "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
                 **(headers or {}),
             },
-            data=data,
-        )
+            "data": data,
+        }
+        if fetch is None:
+            # U91: el fetch por defecto fija el peer a la IP ya validada
+            kw["lookup"] = lookup
+        resp = do_fetch(current, **kw)
         status = int(getattr(resp, "status", None) or getattr(resp, "code", 0) or 0)
         loc = resp.headers.get("location") if status and 300 <= status < 400 else None
         if loc:

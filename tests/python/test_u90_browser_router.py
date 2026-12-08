@@ -158,6 +158,21 @@ class _Resp:
         pass
 
 
+def test_searx_usa_fetch_crudo_pero_el_default_sigue_si_ser_publico(monkeypatch):
+    # La instancia searx puede ser local: su fetch crudo NO pasa por la
+    # validacion de IP publica (W._urllib_fetch); las URLs que devuelve si.
+    monkeypatch.setenv("TYLLUAN_SEARX_URLS", "http://127.0.0.1:8888")
+    usados = []
+    def raw(url, **kw):
+        usados.append(url)
+        return _Resp(200, json.dumps({"results": []}).encode())
+    def default(url, **kw):
+        raise AssertionError("el default publico no debe usarse para searx")
+    monkeypatch.setattr(B.W, "_urllib_fetch", raw)
+    monkeypatch.setattr(B.W, "_default_fetch", default)
+    assert B._u90_searx("q", 5) == []
+    assert usados and usados[0].startswith("http://127.0.0.1:8888/search?")
+
 def test_searx_opt_in_filtra_urls_de_resultado(monkeypatch):
     # La instancia es opt-in del operador (puede ser local) y se llama sin
     # validacion de IP publica, pero las URLs que DEVUELVE pasan por el filtro
