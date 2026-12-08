@@ -63,7 +63,7 @@ Si nunca has usado una terminal, esto es todo lo que hay. Abre **PowerShell** (m
 `PowerShell`), pega la línea de arriba y pulsa Intro. Descarga Tylluan en tu carpeta de usuario
 (`~/.tylluan/bin`) y no instala nada en todo el sistema.
 
-- Si a tu equipo le falta el **runtime de Visual C++** o **Python 3.12**, instala los dos por ti:
+- Si a tu equipo le falta el **runtime de Visual C++** o **Python 3.11**, instala los dos por ti:
   Python queda dentro de tu carpeta de usuario y tu propio Python no se toca. Windows puede pedirte
   permiso; di que sí.
 - Tarda unos **6 minutos**, y el **primer arranque** necesita **hasta 5 minutos** más mientras
@@ -76,7 +76,7 @@ Si nunca has usado una terminal, esto es todo lo que hay. Abre **PowerShell** (m
 
 Esto deja `tylluan-nexus` (el kernel) y `tylluan-cli` en `~/.tylluan/bin/` y los añade al `PATH`. Abre una terminal nueva después.
 
-El kernel no necesita Rust, Python ni Node. Los 46 guilds que hay detrás de `tylluan_do` son programas Python y necesitan **Python 3.12 o posterior (CI prueba 3.12) y FastMCP** instalados aparte (`pip install -r guilds/requirements.txt`; el fichero viene en el archivo de la release y en este repositorio); sin ellos esos guilds no arrancan y `/api/v1/doctor` informa `degraded`. La memoria y la búsqueda funcionan sin Python.
+El kernel no necesita Rust, Python ni Node. Los 46 guilds que hay detrás de `tylluan_do` son programas Python y necesitan **Python 3.11 o posterior (CI prueba 3.12) y FastMCP** instalados aparte (`pip install -r guilds/requirements.txt`; el fichero viene en el archivo de la release y en este repositorio); sin ellos esos guilds no arrancan y `/api/v1/doctor` informa `degraded`. La memoria y la búsqueda funcionan sin Python.
 
 Para compilar desde el código fuente, consulta [docs/getting-started/QUICKSTART.md](docs/getting-started/QUICKSTART.md).
 
@@ -165,7 +165,7 @@ Para cambiar de perfil, para primero el kernel y ejecuta `tylluan-cli install --
 - Mem0, Letta, Zep, Cognee y otros llevan años en producción y tienen comunidades más grandes. Tylluan es joven; v0.17.4 es su última release.
 - No es un servicio alojado. No hay panel de equipo, ni copias de seguridad gestionadas, ni soporte. Existe un dashboard en React en `dashboard/`, pero los binarios publicados no lo incluyen: compila desde el código con `--features bundled-dashboard` para servirlo desde el kernel.
 - No está endurecido para redes hostiles. Mantenlo en `127.0.0.1`.
-- Varios gremios necesitan Python 3.12 o posterior, y algunos (la búsqueda web, por ejemplo) salen a internet cuando se lo pides.
+- Varios gremios necesitan Python 3.11 o posterior, y algunos (la búsqueda web, por ejemplo) salen a internet cuando se lo pides.
 
 **Calidad de recuperación.** En LongMemEval-S (50 preguntas) con el modelo BGE-M3, Tylluan obtuvo Recall@5 82 %, Recall@10 90 % y una latencia mediana de 12,9 ms en CPU ([resultados en bruto](benchmarks/longmemeval_v0.12.0.json)). Fue en v0.12.0 el 2026-07-05. Repetido el 2026-11-07 sobre `main` (build release, reranker desactivado, las mismas 50 preguntas): BGE-M3 lo reproduce exactamente (Recall@5 82 %, Recall@10 90 %; [en bruto](benchmarks/longmemeval_2026-11-07_bgem3.json)) y el modelo por defecto actual, `mxbai-embed-large`, obtiene Recall@1 64 %, Recall@5 84 %, Recall@10 88 % ([en bruto](benchmarks/longmemeval_2026-11-07_mxbai.json)). Con 50 preguntas la diferencia entre los dos modelos no es estadísticamente significativa (McNemar sobre top-1, p=0,07): léelo como «no empeora», no como una mejora. Es un conjunto pequeño, las latencias miden solo el paso de búsqueda y no es una comparación con otros sistemas.
 
@@ -193,7 +193,7 @@ Dos o más instancias de Tylluan pueden sincronizar memorias con pares que aprue
 ## Estado
 
 - **Última release:** v0.17.4 (2026-11-23). El trabajo posterior vive en `main`; consulta [CHANGELOG.md](CHANGELOG.md).
-- **Tests:** 2114 tests entre el kernel de Rust (lib), `tylluan-link` y `tylluan-fsrs`, que CI ejecuta en cada push junto con clippy, `cargo-deny`, el lint de Python y la suite de auditoría de seguridad.
+- **Tests:** 2117 tests entre el kernel de Rust (lib), `tylluan-link` y `tylluan-fsrs`, que CI ejecuta en cada push junto con clippy, `cargo-deny`, el lint de Python y la suite de auditoría de seguridad.
 - **Qué está planificado y qué no:** [ROADMAP.md](ROADMAP.md). Estado actual de cada afirmación: [STATUS.md](STATUS.md).
 - **Plataformas:** Windows x86_64 y Linux x86_64 (WSL incluido) — las dos únicas que probamos y soportamos. CI ejecuta los tests en Linux x86_64 y el workflow de release sigue construyendo también los destinos antiguos de macOS y Linux ARM64, hasta que se limpien los workflows. La medición de arranque de arriba se tomó en Windows x86_64.
 
