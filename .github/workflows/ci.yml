@@ -43,6 +43,7 @@ jobs:
       - run: cargo test -p tylluan-kernel --test ingest_path_confinement
       - run: cargo test -p tylluan-kernel --test query_token_reject
       - run: cargo test -p tylluan-kernel --test repo_import
+      - run: cargo test -p tylluan-kernel --test workspace_api
       - run: cargo test -p tylluan-cli
       # Optional features get no --features anywhere else in CI, so tylluan-link's
       # mainline-dht code never compiled: it was written against the mainline 0.x
