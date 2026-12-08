@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use rmcp::model::CallToolRequestParam;
 use serde_json::Value;
 use tylluan_kernel::registry::guild_process::enforce_capabilities;
-use tylluan_kernel::router::catalog::builtin_catalog;
+use tylluan_kernel::router::catalog::{builtin_catalog, extract_capabilities};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -243,63 +243,31 @@ fn repo_file(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
 }
 
-/// Parseo CORRECTO de la declaración `CAPABILITIES = { ... }` del `.py` (a
-/// diferencia de `extract_capabilities`, cierra el bloque multilínea).
+/// Lee las CAPABILITIES declaradas del `.py` via el parser del propio kernel.
 fn declared_capabilities(rel: &str) -> Value {
     let path = repo_file(rel);
     let content = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("no se pudo leer {}: {e}", path.display()));
-    let mut collecting = false;
-    let mut depth = 0usize;
-    let mut buf = String::new();
-    for line in content.lines() {
-        let t = line.trim();
-        if !collecting {
-            if let Some(pos) = t.find("CAPABILITIES") {
-                let after = t[pos + 12..].trim();
-                if let Some(rest) = after.strip_prefix('=') {
-                    let rest = rest.trim();
-                    if rest.starts_with('{') {
-                        collecting = true;
-                        buf.push_str(rest);
-                        for ch in rest.chars() {
-                            match ch {
-                                '{' => depth += 1,
-                                '}' => depth = depth.saturating_sub(1),
-                                _ => {}
-                            }
-                        }
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                }
-            }
-        } else {
-            buf.push(' ');
-            buf.push_str(t);
-            for ch in t.chars() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-            }
-            if depth == 0 {
-                break;
-            }
-        }
-    }
-    let js = buf
-        .replace("True", "true")
-        .replace("False", "false")
-        .replace("None", "null")
-        // Python permite coma final antes de `}`; JSON no.
-        .replace(", }", "}")
-        .replace(",}", "}");
-    serde_json::from_str(&js).unwrap_or_else(|e| {
-        panic!("CAPABILITIES no parseables en {}: {e} (payload: {js})", path.display())
-    })
+    declared_capabilities_from_str(&content)
+}
+
+/// U96: lector UNICO y correcto = el del kernel (`extract_capabilities`, pub
+/// desde U96 y tolerante a coma final antes de `]`/`}` y a comentarios). El
+/// duplicado local tenia los mismos limites y se retira.
+fn declared_capabilities_from_str(content: &str) -> Value {
+    extract_capabilities(content)
+        .unwrap_or_else(|| panic!("CAPABILITIES no parseables: {content}"))
+}
+
+// U96: el lector (ahora el del kernel) tolera coma final antes de `]` y
+// comentarios tras coma / en la linea inicial (caso browser.py, PR 61).
+// Fue ROJO con el duplicado local (rc=101) y es verde delegando en el kernel.
+#[test]
+fn u96_lector_tolera_coma_final_y_comentarios() {
+    let src = "CAPABILITIES = {  # bloque\n    \"exec_tools\": [\"a\", \"b\",],  # coma final\n    \"network_hosts\": [\n        \"x:443\",  # host\n    ],\n}\n";
+    let v = declared_capabilities_from_str(src);
+    assert_eq!(v["exec_tools"].as_array().unwrap().len(), 2);
+    assert_eq!(v["network_hosts"][0], serde_json::json!("x:443"));
 }
 
 fn params(tool: &str, args: &[(&str, &str)]) -> CallToolRequestParam {
