@@ -28,10 +28,11 @@ from mcp.server.fastmcp import FastMCP
 
 from guilds.core import kernel_auth
 
+# sólo loopback al kernel (KERNEL_BASE)
 CAPABILITIES = {
     "process_execution": False,
     "filesystem_scope": [],
-    "network_hosts": [],  # sólo loopback al kernel (KERNEL_BASE)
+    "network_hosts": [],
 }
 
 mcp = FastMCP("repo_import")
