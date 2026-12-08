@@ -153,3 +153,22 @@ async fn workspace_rest_es_agent_class_y_sin_escritura() {
     let (status, _b) = call(app.clone(), post).await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "F9-2 v1 es solo lectura: POST debe ser 405, dio {status}");
 }
+/// F9-2-NITS nit 1: `init_schema` se ejecuta UNA vez al abrir el store cacheado,
+/// no en cada GET. Antes del fix (open por peticion) suma +1 por GET -> falla.
+#[tokio::test(flavor = "multi_thread")]
+async fn nit1_init_schema_no_se_reejecuta_en_cada_get() {
+    let (state, _g) = state_with_workspace(true).await;
+    let app = build_app(state);
+    let (s, _) = call(app.clone(), get("/api/v1/workspace/status", MASTER)).await;
+    assert_eq!(s, StatusCode::OK);
+    let base = tylluan_kernel::workspace::INIT_SCHEMA_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..5 {
+        let (s, _) = call(app.clone(), get("/api/v1/workspace/tasks", MASTER)).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    let after = tylluan_kernel::workspace::INIT_SCHEMA_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        after.saturating_sub(base) <= 1,
+        "nit1: init_schema se re-ejecuta por GET ({base} -> {after})"
+    );
+}
