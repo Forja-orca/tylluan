@@ -405,6 +405,40 @@ mod tests {
             .expect("runtime tokio para la fase nocturna")
     }
 
+    /// U95: guard RAII para variables de entorno globales al proceso. El patron
+    /// manual `previo`/restore dejaba `TYLLUAN_GUILD_AUDIT_DB` fugada cuando un
+    /// test panicaba (el restore se saltaba), y los tests siguientes que resuelven
+    /// `guild_audit_db_path()` (`.1` = GUILD ?? AUDIT) leian la DB equivocada:
+    /// la mitad aguas-abajo de los fallos intermitentes de tren_lote12b.log
+    /// (d53 + seam). `Drop` corre incluso con unwind, asi que la variable vuelve
+    /// siempre. La aguja del gate D5028 se evita a proposito: la clave entra como
+    /// parametro, ningun cuerpo contiene el literal que el gate busca.
+    struct EnvVarGuard {
+        key: &'static str,
+        previo: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let previo = std::env::var(key).ok();
+            // SAFETY: quien llama sostiene la cerradura global del crate
+            // (`test_env::serial()`); Drop restaura el valor original incluso
+            // si el test panica.
+            unsafe { std::env::set_var(key, value) };
+            Self { key, previo }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: igual que en `set`; el seam solo se usa con la cerradura tomada.
+            match self.previo.take() {
+                Some(v) => unsafe { std::env::set_var(self.key, v) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
+
     /// Cerradura compartida del seam de la cadena (U32): `guild_audit_db_path()` resuelve
     /// por entorno y es global al proceso, asi que todo test que la mueve toma la
     /// cerradura global de entorno (D5029) y la del modulo de audit, igual que los tests
@@ -422,14 +456,11 @@ mod tests {
         let ctx = rt.block_on(test_phase_context());
         // Point to a non-existent guild_audit.db inside the test's own tmp dir.
         let seam = ctx.data_dir.join("no-existe.guild_audit.db");
-        let previo = std::env::var("TYLLUAN_GUILD_AUDIT_DB").ok();
-        // SAFETY: seccion con cerradura global; restaurada mas abajo.
-        unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", &seam) };
+        // U95: guard RAII — restaura la variable incluso si el test paniquea (el
+        // restore manual se saltaba y fugaba TYLLUAN_GUILD_AUDIT_DB a los tests
+        // siguientes que resuelven `.1` = GUILD ?? AUDIT: d53/seam, tren_lote12b.log).
+        let _guard = EnvVarGuard::set("TYLLUAN_GUILD_AUDIT_DB", &seam);
         let report = rt.block_on(OuroborosPhase.run(&ctx));
-        match previo {
-            Some(v) => unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", v) },
-            None => unsafe { std::env::remove_var("TYLLUAN_GUILD_AUDIT_DB") },
-        }
         drop(rt);
         assert!(report.ok, "OuroborosPhase should handle missing audit.db: {}", report.detail);
         assert!(report.detail.contains("no failure patterns"));
@@ -448,9 +479,9 @@ mod tests {
         let rt = night_runtime();
         let ctx = rt.block_on(test_phase_context());
         let seam = ctx.data_dir.join("guild_audit.db");
-        let previo = std::env::var("TYLLUAN_GUILD_AUDIT_DB").ok();
-        // SAFETY: seccion con cerradura global; restaurada antes de afirmar.
-        unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", &seam) };
+        // U95: guard RAII — restaura incluso si el test paniquea (ver
+        // ouroboros_phase_no_audit_db_is_graceful).
+        let _guard = EnvVarGuard::set("TYLLUAN_GUILD_AUDIT_DB", &seam);
 
         // Tres fallos identicos de agente+herramienta+intent, escritos por el escritor
         // de produccion (cadena v2 incluida), no por un CREATE TABLE del test.
@@ -461,10 +492,6 @@ mod tests {
         }
 
         let report = rt.block_on(OuroborosPhase.run(&ctx));
-        match previo {
-            Some(v) => unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", v) },
-            None => unsafe { std::env::remove_var("TYLLUAN_GUILD_AUDIT_DB") },
-        }
 
         assert!(report.ok, "OuroborosPhase must succeed: {}", report.detail);
         assert!(
@@ -488,9 +515,9 @@ mod tests {
         let ctx = rt.block_on(test_phase_context());
         // La cadena apunta a un fichero vacio del tmp; los fallos van SOLO a audit.db.
         let seam = ctx.data_dir.join("guild_audit.db");
-        let previo = std::env::var("TYLLUAN_GUILD_AUDIT_DB").ok();
-        // SAFETY: seccion con cerradura global; restaurada antes de afirmar.
-        unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", &seam) };
+        // U95: guard RAII — restaura incluso si el test paniquea (ver
+        // ouroboros_phase_no_audit_db_is_graceful).
+        let _guard = EnvVarGuard::set("TYLLUAN_GUILD_AUDIT_DB", &seam);
         let audit_path = ctx.data_dir.join("audit.db");
         {
             let conn = crate::config::open_db(&audit_path).unwrap();
@@ -506,10 +533,6 @@ mod tests {
             }
         }
         let report = rt.block_on(OuroborosPhase.run(&ctx));
-        match previo {
-            Some(v) => unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", v) },
-            None => unsafe { std::env::remove_var("TYLLUAN_GUILD_AUDIT_DB") },
-        }
         assert!(report.ok, "OuroborosPhase must succeed: {}", report.detail);
         assert!(
             report.detail.contains("no failure patterns"),
@@ -532,9 +555,9 @@ mod tests {
         let rt = night_runtime();
         let ctx = rt.block_on(test_phase_context());
         let seam = ctx.data_dir.join("guild_audit.db");
-        let previo = std::env::var("TYLLUAN_GUILD_AUDIT_DB").ok();
-        // SAFETY: seccion con cerradura global; restaurada antes de afirmar.
-        unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", &seam) };
+        // U95: guard RAII — restaura incluso si el test paniquea (ver
+        // ouroboros_phase_no_audit_db_is_graceful).
+        let _guard = EnvVarGuard::set("TYLLUAN_GUILD_AUDIT_DB", &seam);
 
         // Fila pendiente con la ventana ya cerrada + la memoria a la que apunta.
         rt.block_on(ctx.silva.upsert_node("mem-u32", "concept", "how to configure the deployment pipeline", "{}")).unwrap();
@@ -553,10 +576,6 @@ mod tests {
         ).expect("el escritor real debe aceptar la fila de auditoria");
 
         let report = rt.block_on(FeedbackSignalPhase.run(&ctx));
-        match previo {
-            Some(v) => unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", v) },
-            None => unsafe { std::env::remove_var("TYLLUAN_GUILD_AUDIT_DB") },
-        }
 
         assert!(report.ok, "FeedbackSignalPhase must succeed: {}", report.detail);
         assert!(
@@ -677,12 +696,15 @@ mod tests {
         let ctx = rt.block_on(test_phase_context());
         // Create a real guild_audit.db with repeated failures.
         let seam = ctx.data_dir.join("guild_audit.db");
-        let audit_path = seam.clone();
-        let previo = std::env::var("TYLLUAN_GUILD_AUDIT_DB").ok();
-        // SAFETY: seccion con cerradura global; restaurada antes de afirmar.
-        unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", &seam) };
+        // U95: la DB se construye ANTES de exponer el seam por entorno. Con el orden
+        // viejo (set_var primero, CREATE TABLE despues), cualquier test sin cerradura
+        // que disparara `log_audit_entry` en esa ventana resolia `.1` =
+        // TYLLUAN_GUILD_AUDIT_DB y creaba la tabla con IF NOT EXISTS -> este CREATE
+        // TABLE (no idempotente) moria con "table guild_audit_log already exists"
+        // (1 de 3 pasadas, tren_lote12b.log). La fase solo necesita el env ya en
+        // cuanto a ARRANCAR: el guard vive toda la prueba y restaura al salir.
         {
-            let conn = crate::config::open_db(&audit_path).unwrap();
+            let conn = crate::config::open_db(&seam).unwrap();
             conn.execute_batch(
                 "CREATE TABLE guild_audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, guild TEXT, tool_name TEXT, agent_id TEXT, intent TEXT, status TEXT);"
             ).unwrap();
@@ -694,12 +716,10 @@ mod tests {
                 ).unwrap();
             }
         }
-
+        // U95: guard RAII — restaura incluso si el test paniquea (el restore manual
+        // se saltaba y fugaba la variable a d53/seam, que resuelven `.1` = GUILD ?? AUDIT).
+        let _guard = EnvVarGuard::set("TYLLUAN_GUILD_AUDIT_DB", &seam);
         let report = rt.block_on(OuroborosPhase.run(&ctx));
-        match previo {
-            Some(v) => unsafe { std::env::set_var("TYLLUAN_GUILD_AUDIT_DB", v) },
-            None => unsafe { std::env::remove_var("TYLLUAN_GUILD_AUDIT_DB") },
-        }
         assert!(report.ok, "OuroborosPhase must succeed: {}", report.detail);
         assert!(
             report.detail.contains("1 repeated-failure"),

@@ -328,10 +328,17 @@ class _U90Headers:
 
 
 def _u90_fetch(url, **kw):
-    """Fetch de _websec que ademas recuerda los headers de la respuesta final."""
-    resp = W._urllib_fetch(url, **kw)
+    """Fetch por defecto de _websec (tras U91 fija el peer a la IP ya
+    validada) que ademas recuerda los headers de la respuesta final."""
+    resp = W._default_fetch(url, **kw)
     _U90Headers.last = getattr(resp, "headers", None)
     return resp
+
+
+def _u90_raw_fetch(url, **kw):
+    """Fetch crudo de _websec: SOLO para la instancia searx declarada por el
+    operador (puede ser local); no valida ni fija peer."""
+    return W._urllib_fetch(url, **kw)
 
 def _u90_baja(url, *, fetch=None, lookup=None):
     """GET con todas las barreras de _websec en cada salto; cuerpo acotado.
@@ -456,7 +463,7 @@ def _u90_searx(c, n, fetch=None):
         if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
             continue
         try:
-            do = fetch or _u90_fetch
+            do = fetch or _u90_raw_fetch
             resp = do(url, timeout=30, method="GET", headers=_U90_UA, data=None)
             status = int(getattr(resp, "status", None) or getattr(resp, "code", 0) or 0)
             body, _tr = W.read_capped(resp, _U90_BYTES_MAX)
