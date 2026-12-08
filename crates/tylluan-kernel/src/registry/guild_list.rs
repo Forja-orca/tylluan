@@ -69,6 +69,7 @@ pub const LAZY_GUILDS: &[(&str, &str, bool)] = &[
     ("sequential_thinking", "guilds.scholars.plugins.sequential_thinking", false),
     ("system_metrics", "guilds.watchers.plugins.system_metrics", false),
     ("websearch", "guilds.core.websearch", false),
+    ("repo_import", "guilds.core.repo_import", false),
 ];
 
 #[cfg(test)]

@@ -131,7 +131,7 @@ The kernel exposes exactly 6 sovereign tools:
 
 ## 7. Python Guilds
 
-Guilds extend Tylluan's execution capabilities. Guild scripts in `guilds/` are auto-discovered on boot (45 default routable guilds).
+Guilds extend Tylluan's execution capabilities. Guild scripts in `guilds/` are auto-discovered on boot (46 default routable guilds).
 
 The installers already do this: they create `~/.tylluan/.venv` and install the dependencies from `guilds/requirements-hashes.txt` there (never into your system Python). For a source build, use the repository's own virtualenv with the same hash-locked file:
 

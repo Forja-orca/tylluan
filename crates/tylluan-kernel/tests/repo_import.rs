@@ -407,7 +407,9 @@ fn source_gate_list_intact_meta_test() {
 }
 
 /// H2 (rev cruzada dsh T6101): un JWT OAuth de agente (clase NO operador)
-/// recibe 403 en POST y GET /api/v1/repo-import; el token maestro pasa
+/// recibe 403 en POST /api/v1/repo-import (crear sigue siendo clase Operador);
+/// desde la fase guild (U03 alt. A, 2026-12-07) el GET es agent-class (200)
+/// para que el guild `repo_import` pueda leer misiones; el token maestro pasa
 /// el gate de clase (patron r14 de tests/oauth_operator_gate.rs).
 #[tokio::test(flavor = "multi_thread")]
 async fn non_operator_jwt_gets_403_on_repo_import() {
@@ -438,8 +440,21 @@ async fn non_operator_jwt_gets_403_on_repo_import() {
     let (status, body) = call(app.clone(), get).await;
     assert_eq!(
         status,
-        StatusCode::FORBIDDEN,
-        "H2: JWT de agente no operador debe recibir 403 en GET, body={body}"
+        StatusCode::OK,
+        "U03 fase guild: JWT de agente no operador lee (GET 200) las misiones, body={body}"
+    );
+    // Y el GET de detalle también: agent-class.
+    let get_one = Request::builder()
+        .method("GET")
+        .uri("/api/v1/repo-import/import-nope-00000000")
+        .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _body) = call(app.clone(), get_one).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "U03 fase guild: GET detalle con JWT de agente llega al handler (404, no 403), dio {status}"
     );
 
     // Control positivo: el master token pasa el gate de clase operador

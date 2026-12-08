@@ -119,6 +119,7 @@ fn guild_overrides() -> HashMap<&'static str, (GuildWeight, Vec<&'static str>)> 
     m.insert("docker", (GuildWeight::Heavy, vec!["command"]));
     m.insert("coloquio", (GuildWeight::Medium, vec!["channel_id"]));
     m.insert("websearch", (GuildWeight::Heavy, vec!["query"]));
+    m.insert("repo_import", (GuildWeight::Medium, vec!["url"]));
     m.insert("search", (GuildWeight::Heavy, vec!["query"]));
     m.insert("browser", (GuildWeight::Heavy, vec!["url"]));
     m.insert("code", (GuildWeight::Heavy, vec!["path"]));
@@ -203,6 +204,7 @@ fn description_override(name: &str) -> Option<&'static str> {
         "search" => "Semantic and keyword search across indexed content",
         "pdf" => "PDF document reading and text extraction",
         "websearch" => "Web search engine queries and result fetching",
+        "repo_import" => "Repository import missions: create (quarantined, inert phase 1), list and inspect",
         "code_reviewer" => "Code review and quality checks",
         "coloquio" => "Coloquio multi-agent conversation channels",
         "mcp_bridge" => "External MCP server integration bridge",
@@ -1186,7 +1188,7 @@ def stats() -> str:
             "coloquio", "coloquio_digest", "comfy_ui", "data_tools", "database", "deep_analysis", "deep_web_research",
             "docker", "filesystem", "formatter", "git", "ingest", "knowledge",
             "mcp_bridge", "memory", "monitor", "n8n_bridge", "night_reasoner", "llama_backend", "seed_tools", "pdf", "scrapling", "search",
-            "sequential_thinking", "system_metrics", "vision", "websearch",
+            "sequential_thinking", "system_metrics", "vision", "websearch", "repo_import",
             // V1 Port — guilds/builders/plugins/, guilds/watchers/plugins/, guilds/wardens/plugins/, guilds/scholars/plugins/
             "audio_tools", "ffmpeg_tools", "screenshot_tools", "clipboard_tools",
             "local_llm_proxy", "cron_scheduler", "coordinator", "biome_warden", "ast_surgeon", "scheduler",

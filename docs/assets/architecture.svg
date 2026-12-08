@@ -199,7 +199,7 @@
       <text x="80" y="655" fill="#93c5fd" font-size="11" font-weight="700" letter-spacing="1">5. TASK EXECUTION &amp; AGENTIC COLLABORATION</text>
 
       <rect x="80" y="665" width="310" height="85" rx="8" fill="#0f172a" stroke="#2563eb" stroke-width="1"/>
-      <text x="95" y="688" fill="#ffffff" font-size="13" font-weight="700">45 Python Guilds</text>
+      <text x="95" y="688" fill="#ffffff" font-size="13" font-weight="700">46 Python Guilds</text>
       <text x="95" y="706" fill="#93c5fd" font-size="11">• FastMCP stdio child processes</text>
       <text x="95" y="722" fill="#93c5fd" font-size="11">• Dynamic execution on-demand &amp; IPC :47004</text>
       <text x="95" y="738" fill="#93c5fd" font-size="11">• Tools: code, bash, docker, websearch, etc.</text>

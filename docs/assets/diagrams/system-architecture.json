@@ -170,7 +170,7 @@
     {
       "id": "guilds",
       "type": "backend",
-      "label": "45 guilds",
+      "label": "46 guilds",
       "sublabel": "Python FastMCP processes",
       "pos": [
         900,

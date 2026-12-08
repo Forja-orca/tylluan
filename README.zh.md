@@ -58,7 +58,7 @@ Tylluan 的核心是一个本地 Rust 内核，你的智能体通过 MCP 与它�
 |------------|---------|
 | **记忆** | BM25 + FTS5 + 本地向量搜索（server profile 下为 1024 维原生 `mxbai-embed-large`；portable 下为 BM25），经 RRF 融合，外加 LightRAG 风格的图遍历（PageRank + 度数惩罚） |
 | **智能体身份** | 声明式智能体契约（`.tylluan/agents.toml`）—— 按 `agent_id` 分配角色，无需手动接线 |
-| **工具** | 45 个 guild —— bash、git、文件系统、Docker、代码分析、视觉、网络搜索等 —— 启动时自动发现 |
+| **工具** | 46 个 guild —— bash、git、文件系统、Docker、代码分析、视觉、网络搜索等 —— 启动时自动发现 |
 | **协作** | 多智能体频道（Coloquio）、共享文档、有界工作契约（Bounded Work Contracts） |
 | **联邦** | 对等节点知识同步，Noise NK / ChaCha20-Poly1305 加密，带溯源（provenance）追踪，防回声循环 |
 | **网状网络（Mesh）** | 密码学本地 mesh：Kademlia 路由表 + Gossip 传播（知道对端密钥后使用 Noise NK、可选启用 LAN mDNS、节点须经运维者批准；没有任何发布版带 WAN bootstrap，因此不存在自主的全球连接）—— 旧版明文链路仅为向后兼容旧节点保留，见 [docs/concepts/SECURITY_FEDERATION.md](docs/concepts/SECURITY_FEDERATION.md) |
@@ -89,7 +89,7 @@ Tylluan 的核心是一个本地 Rust 内核，你的智能体通过 MCP 与它�
 ### 架构总览
 
 <p align="center">
-  <img src="docs/assets/how-it-fits.svg" alt="进程架构图：MCP 客户端（Claude Code、Codex、Cursor、VS Code）与 REST、A2A 及仪表盘客户端连接到单个 Rust 进程 tylluan-nexus 的 HTTP 传输层（127.0.0.1 端口 47004）；经批准的联邦对等节点通过加密网状网络加入（Ed25519、Noise NK/XK、按空间权限）。每个请求经过认证与守卫（bearer token、默认拒绝的 ACL、Origin/Host 403）后进入六个主权工具，路由至管理 45 个 Python FastMCP guild（stdio JSON-RPC）的注册表；读写 SilvaDB（带 FTS5、图与向量的 SQLite WAL），使用进程内 ONNX Runtime 进行 1024 维嵌入与重排序，可选调用运行在独立临时 llama-server 上的内核裁判（write gate、centinela、语法），并维护 Coloquio 频道与哈希链审计日志。用户自有的 llama.cpp 服务器为可选项且永不自动启动。" width="100%">
+  <img src="docs/assets/how-it-fits.svg" alt="进程架构图：MCP 客户端（Claude Code、Codex、Cursor、VS Code）与 REST、A2A 及仪表盘客户端连接到单个 Rust 进程 tylluan-nexus 的 HTTP 传输层（127.0.0.1 端口 47004）；经批准的联邦对等节点通过加密网状网络加入（Ed25519、Noise NK/XK、按空间权限）。每个请求经过认证与守卫（bearer token、默认拒绝的 ACL、Origin/Host 403）后进入六个主权工具，路由至管理 46 个 Python FastMCP guild（stdio JSON-RPC）的注册表；读写 SilvaDB（带 FTS5、图与向量的 SQLite WAL），使用进程内 ONNX Runtime 进行 1024 维嵌入与重排序，可选调用运行在独立临时 llama-server 上的内核裁判（write gate、centinela、语法），并维护 Coloquio 频道与哈希链审计日志。用户自有的 llama.cpp 服务器为可选项且永不自动启动。" width="100%">
 </p>
 
 ### 仪表盘
@@ -198,7 +198,7 @@ tylluan_decide    Ask a bounded typed question (choice / score / boolean): close
 
 [![CI](https://github.com/forja-orca/tylluan/actions/workflows/ci.yml/badge.svg)](https://github.com/forja-orca/tylluan/actions/workflows/ci.yml)
 
-2108 个测试（2020 个内核库测试 + 76 个 `tylluan-link` + 12 个 `tylluan-fsrs`）覆盖 Rust 内核（lib）、`tylluan-link` 与 `tylluan-fsrs` —— 全部通过。每次推送都会运行 Rust 构建 + 测试、clippy、`cargo-deny`（bans、licenses、advisories）、Python lint + 测试、仪表盘构建和安全审计套件。详情见 [STATUS.md](STATUS.md) 和 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)。
+2109 个测试（2021 个内核库测试 + 76 个 `tylluan-link` + 12 个 `tylluan-fsrs`）覆盖 Rust 内核（lib）、`tylluan-link` 与 `tylluan-fsrs` —— 全部通过。每次推送都会运行 Rust 构建 + 测试、clippy、`cargo-deny`（bans、licenses、advisories）、Python lint + 测试、仪表盘构建和安全审计套件。详情见 [STATUS.md](STATUS.md) 和 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)。
 
 ---
 
@@ -217,7 +217,7 @@ tylluan_decide    Ask a bounded typed question (choice / score / boolean): close
 
 ### 1 — 安装
 
-运行内核二进制并把它当 MCP 记忆使用，不需要 Rust、Python 或 Node。通过 `tylluan_do` 运行 45 个 guild（bash、文件系统、调度器等）则需要另外安装 Python 3.12 + FastMCP —— 没有它们，那些 guild 会陷入崩溃重启循环，`/api/v1/doctor` 会报告 `degraded`（2026-08-22 验证）。
+运行内核二进制并把它当 MCP 记忆使用，不需要 Rust、Python 或 Node。通过 `tylluan_do` 运行 46 个 guild（bash、文件系统、调度器等）则需要另外安装 Python 3.12 + FastMCP —— 没有它们，那些 guild 会陷入崩溃重启循环，`/api/v1/doctor` 会报告 `degraded`（2026-08-22 验证）。
 
 ```bash
 # Linux（含 WSL）
@@ -324,7 +324,7 @@ $env:TYLLUAN_TOKEN = Get-Content .tylluan-token
 | 主题 | 指南 |
 |-------|-------|
 | 配置、认证、故障排查 | [docs/getting-started/QUICKSTART.md](docs/getting-started/QUICKSTART.md) |
-| Python guild（45 个工具） | [guilds/README.md](guilds/README.md) |
+| Python guild（46 个工具） | [guilds/README.md](guilds/README.md) |
 | 从源码构建 | [docs/getting-started/QUICKSTART.md#build-from-source](docs/getting-started/QUICKSTART.md#build-from-source) |
 | CLI 参考 | `tylluan-cli --help` |
 | 安装 profile | `tylluan-cli install --profile=portable` |
@@ -410,7 +410,7 @@ flowchart LR
   end
 
   subgraph EXEC["Execution & Agent Collaboration"]
-    GUILDS["45 Python Guilds<br/>FastMCP stdio child processes"]
+    GUILDS["46 Python Guilds<br/>FastMCP stdio child processes"]
     COLOQUIO["Coloquio & Contracts<br/>Multi-Agent Channels · BWC"]
     WAKE["Stigmergy & Wake-Up (ADR-015)<br/>Insession Cron · Proactive Triggers"]
   end
