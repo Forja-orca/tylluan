@@ -45,6 +45,7 @@ MARKER = "MARCA-T168 nodo escrito antes de la copia"
 DATA_DBS = [
     "agent_profiles.db",
     "audit.db",
+    "guild_audit.db",
     "contracts.db",
     "curriculum.db",
     "episodes.db",

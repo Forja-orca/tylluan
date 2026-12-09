@@ -216,6 +216,7 @@ Medido en vivo la noche del 2026-08-30: `tylluan-nexus.exe` consumiendo ~4257% C
 - Cada agente trabaja SOLO en su propio worktree; nunca edita ni comitea en el checkout compartido (es lo que dispara la puerta anti-depredación, ADR-013, y ya costó incidentes repetidos).
 - Solo Claude Code comitea y empuja a `origin/main`; el resto entrega diff sin commitear más un informe.
 - Nada se da por publicado hasta que `git fetch origin` muestre `origin/main` igual al HEAD local.
+- Antes de entregar (parche + informe), corre `python scripts/pre_entrega.py --dir <entregas/TAREA-agente>` desde tu worktree: reglas locales (REGLA 13, cita de STATUS, docs), cifras de tests de los 6 documentos y parche contra `origin/main` (U59). Sin cargo y sin tocar el kernel de producción.
 
 ---
 

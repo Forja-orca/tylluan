@@ -392,11 +392,11 @@ else
     fi
   done
   if [ -z "$GUILD_PY" ]; then
-    info "  Python 3.11+ not found — Python guilds won't run (kernel + MCP memory unaffected)."
-    info "  Install Python 3.11+: https://www.python.org/downloads/"
+    info "  Python 3.12+ not found — Python guilds won't run (kernel + MCP memory unaffected)."
+    info "  Install Python 3.12+: https://www.python.org/downloads/"
     [ -x "${VENV_PY}" ] && guild_deps_hint || true
-  elif ! "$GUILD_PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
-    info "  $("$GUILD_PY" --version 2>&1) found — guilds need Python 3.11+."
+  elif ! "$GUILD_PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1; then
+    info "  $("$GUILD_PY" --version 2>&1) found — guilds need Python 3.12+."
     info "  Upgrade: https://www.python.org/downloads/"
   elif ! "$GUILD_PY" -c 'import venv, ensurepip' >/dev/null 2>&1; then
     # U53: Debian/Ubuntu ship python3 without the venv module (python3-venv is a
@@ -479,6 +479,46 @@ else
     fi
   fi
 
+# U54-GATE-BEGIN
+# U54: decide el resultado de un sondeo de /health. Entrada (variables):
+#   HEALTH_BODY, HEALTH_CODE, POLL, POLL_MAX. Salida por stdout:
+#   "accept"        -> la instalacion puede terminar con exito
+#   "wait"          -> seguir sondeando
+#   "fail <motivo>" -> la instalacion debe terminar con error (exit 1)
+# Regla U54: al llegar al ultimo sondeo, si una herramienta declarada
+# (guild always_on, listada en guilds_down) no arranco, o readiness=failed,
+# la instalacion FALLA en vez de solo avisar. Los kernels pre-D212 (sin
+# campo readiness) siguen valiendo por el codigo HTTP 200, como antes.
+u54_health_gate() {
+  local body="$HEALTH_BODY" code="$HEALTH_CODE" poll="$POLL" max="$POLL_MAX"
+  local readiness guilds_down
+  readiness=$(printf '%s' "$body" | grep -o '"readiness":"[a-z]*"' | head -1 | cut -d'"' -f4 || true)
+  # Compatibilidad pre-D212: sin `readiness` en el cuerpo, vale el 200.
+  [ -z "$readiness" ] && [ "$code" = "200" ] && readiness="ok"
+  guilds_down=$(printf '%s' "$body" | grep -o '"guilds_down":\[[^]]*\]' | head -1 | cut -d: -f2 || true)
+  if [ -z "$readiness" ]; then
+    if [ "$poll" -ge "$max" ]; then
+      printf 'fail kernel did not answer /health with a readable readiness (code=%s)\n' "$code"
+    else
+      printf 'wait\n'
+    fi
+    return 0
+  fi
+  if [ "$readiness" = "ok" ]; then
+    printf 'accept\n'
+    return 0
+  fi
+  if [ "$poll" -ge "$max" ]; then
+    if [ "$readiness" = "failed" ] || { [ -n "$guilds_down" ] && [ "$guilds_down" != "[]" ]; }; then
+      printf 'fail declared tools did not start (readiness=%s guilds_down=%s)\n' "$readiness" "${guilds_down:-[]}"
+    else
+      printf 'accept\n'
+    fi
+    return 0
+  fi
+  printf 'wait\n'
+}
+# U54-GATE-END
   say "Waiting for kernel to be ready..."
   KERNEL_PID=""
   for i in $(seq 1 30); do
@@ -524,18 +564,26 @@ else
     # Compatibilidad: las releases anteriores a D212 no emiten `readiness`. Si no viene,
     # vale el 200 (que es lo que siempre significó "kernel arriba").
     [ -z "$READINESS" ] && [ "$HEALTH_CODE" = "200" ] && READINESS="ok"
-    KERNEL_ANSWERS=0
-    [ -n "$READINESS" ] && KERNEL_ANSWERS=1
-    if [ "$READINESS" = "ok" ] || { [ "$i" -eq 30 ] && [ "$KERNEL_ANSWERS" -eq 1 ]; }; then
-      if ! kill -0 "$KERNEL_PID" 2>/dev/null; then
-        err "Port ${PORT} answers but PID ${KERNEL_PID} is not alive: another kernel is occupying it."
-      fi
-      if [ "$READINESS" != "ok" ]; then
-        warn "Kernel is up but readiness=${READINESS} (always-on guilds down: $(printf '%s' "$HEALTH_BODY" | grep -o '"guilds_down":\[[^]]*\]' | head -1 | cut -d: -f2)). Memory and recall work; guild tools may not."
-      fi
-      say "Tylluan is running at http://127.0.0.1:${PORT} (PID ${KERNEL_PID}, readiness=${READINESS})"
-      break
-    fi
+    # U54: la decision (accept/wait/fail) vive en u54_health_gate, con marcadores,
+    # para que el ensayo de instalacion ejecute ESTE codigo real y no una copia.
+    POLL="$i"; POLL_MAX=30
+    GATE=$(u54_health_gate)
+    case "$GATE" in
+      accept)
+        if ! kill -0 "$KERNEL_PID" 2>/dev/null; then
+          err "Port ${PORT} answers but PID ${KERNEL_PID} is not alive: another kernel is occupying it."
+        fi
+        if [ "$READINESS" != "ok" ]; then
+          warn "Kernel is up but readiness=${READINESS} (always-on guilds down: $(printf '%s' "$HEALTH_BODY" | grep -o '"guilds_down":\[[^]]*\]' | head -1 | cut -d: -f2)). Memory and recall work; guild tools may not."
+        fi
+        say "Tylluan is running at http://127.0.0.1:${PORT} (PID ${KERNEL_PID}, readiness=${READINESS})"
+        break
+        ;;
+      fail*)
+        # U54: herramienta declarada caida al final del sondeo -> la instalacion falla.
+        err "U54: ${GATE#fail } Check logs at ${DATA_DIR}/logs/"
+        ;;
+    esac
     if [ "$i" -eq 30 ]; then
       err "Kernel did not start within 30 seconds. Check logs at ${DATA_DIR}/logs/"
     fi

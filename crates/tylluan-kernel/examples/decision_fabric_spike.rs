@@ -4,7 +4,7 @@
 //! design, green-lit by the TL in T911/T914; interface agreed with Deep in
 //! T912):
 //!
-//! - `data/audit.db::guild_audit_log`  — every guild/kernel tool execution
+//! - `data/guild_audit.db::guild_audit_log`  — every guild/kernel tool execution
 //!   with intent, latency, status and system_snapshot (commit slice).
 //!   Ground truth for `route_guild`: the guild that ACTUALLY executed the
 //!   call (status='ok' only for labels).
@@ -77,7 +77,7 @@ use serde_json::json;
 
 // ─── routing vocabulary (measured distribution 2026-10-04, T908/T911) ───────
 
-/// Top guilds of audit.db by call count (95% of traffic); the rest bucket to
+/// Top guilds of guild_audit.db by call count (95% of traffic); the rest bucket to
 /// "other". `kernel` rows carry an empty intent (sovereign-tool self-calls)
 /// and are excluded from route questions by construction.
 const AUDIT_ROUTE_OPTIONS: [&str; 7] = [
@@ -143,7 +143,7 @@ struct AuditRow {
 }
 
 fn extract_audit() -> (Vec<AuditRow>, usize, usize) {
-    let conn = open_ro("data/audit.db");
+    let conn = open_ro("data/guild_audit.db");
     let mut stmt = conn
         .prepare(
             "SELECT id, timestamp, guild, agent_id, intent, status, latency_ms,
@@ -327,7 +327,7 @@ fn main() {
 
     println!("ADR-018 Fase 0 — dataset extractor + live baseline-A (decision_fabric_spike)");
 
-    // ── audit.db ────────────────────────────────────────────────────────────
+    // ── guild_audit.db ────────────────────────────────────────────────────────────
     let (audit, kernel_self_calls, audit_ok) = extract_audit();
     let audit_cut = split_cut(&audit.iter().map(|r| r.ts.clone()).collect::<Vec<_>>());
     let audit_route: Vec<&AuditRow> = audit
@@ -371,7 +371,7 @@ fn main() {
         .filter(|r| r.classification == "Differ" && r.success)
         .count();
 
-    println!("\n[profile] audit.db::guild_audit_log");
+    println!("\n[profile] guild_audit.db::guild_audit_log");
     println!("  rows total: {} (ok: {audit_ok})", audit.len());
     println!("  kernel self-calls (empty intent, no route question): {kernel_self_calls}");
     println!("  route-eligible items: {} (labels from ok: {})", audit_route.len(), audit_route_ok.len());
@@ -394,7 +394,7 @@ fn main() {
     // ── live baseline A agreement (the rules already in the data) ───────────
     // route: baseline predicts routed_guild; label = routed_guild on success
     // (construction ⇒ 100% on success rows; the MEANINGFUL audit-route check
-    // is whether guild in audit.db agrees with confusion.routed on the same
+    // is whether guild in guild_audit.db agrees with confusion.routed on the same
     // intent, computed below). hitl: baseline predicts "false" (needs human)
     // iff verdict == HumanAuthorizationRequired; label = lived outcome.
     let audit_route_agree = audit_route_ok.len(); // by construction (label := executed guild)

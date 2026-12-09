@@ -2,7 +2,7 @@
 """
 Task I-7: Curated Routing Dataset Generator and Validator.
 Constructs a comprehensive, grounded dataset of intents across all 45+ guilds,
-integrating real logs from data/audit.db with expert-curated cross-guild ambiguity
+integrating real logs from data/guild_audit.db with expert-curated cross-guild ambiguity
 and semantic paraphrase test cases for rigorous J-13 (embedding tiebreaker) evaluation.
 """
 
@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tools.guild_catalog import GUILDS, ROUTABLE_IDS
 
 OUTPUT_JSON = Path("benchmarks/dataset_i7_routing_curated.json")
-AUDIT_DB = Path("data/audit.db")
+AUDIT_DB = Path("data/guild_audit.db")
 
 # G6: Canonical catalog — derived from tools/guild_catalog.py (single source of truth).
 # This replaces the former hardcoded GUILD_CATALOG. All 44 routable guilds are
@@ -151,7 +151,7 @@ CURATED_EXEMPLARS = [
 ]
 
 def load_real_audit_intents():
-    """Extract real historical intents from data/audit.db with clean normalization."""
+    """Extract real historical intents from data/guild_audit.db with clean normalization."""
     if not AUDIT_DB.exists():
         return []
     
@@ -235,7 +235,7 @@ def build_curated_dataset():
             })
             real_added += 1
             
-    print(f"  Added {real_added} balanced real historical items from data/audit.db.")
+    print(f"  Added {real_added} balanced real historical items from data/guild_audit.db.")
     
     # 3. Deterministic Train (60%) / Held-Out (40%) Split with fixed random seed
     random.seed(42)

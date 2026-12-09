@@ -307,7 +307,7 @@ pub struct LoggingConfig {
     #[serde(default = "default_audit_retention_days")]
     pub audit_retention_days: u64,
 
-    /// D-84: días de retención de `guild_audit_log` (audit.db). Se borran
+    /// D-84: días de retención de `guild_audit_log` (guild_audit.db). Se borran
     /// solo las filas más antiguas en orden de id, preservando el ancla de
     /// cadena para que `verify_audit_chain` siga validando el tramo vivo.
     /// Default 0 (sin purga): borrar evidencia de auditoria es decision del dueño; se activa por configuracion.

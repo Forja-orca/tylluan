@@ -244,6 +244,7 @@ cargo test -p tylluan-link --all-targets 2>&1 | Select-String "test result"
 7. Todo commit lleva la pregunta de no-depredación respondida (ADR-013): corre `scripts/check_no_predation.sh` tras commitear y antes de reportar el cambio como verificado; tocar `transport/`, `guilds/`, `integrations/` o `tylluan*.toml` exige sección `## Impact` en el mensaje del commit.
 8. Cada agente trabaja SOLO en su propio worktree. Nunca edites ni comitees en el checkout compartido: es lo que activa la puerta anti-depredación (ADR-013, "WIP ajeno") y ya costó incidentes repetidos.
 9. Solo Claude Code comitea, empuja ramas y fusiona en `main`, siempre por pull request (ver `GOVERNANCE.md`). El resto entrega diff sin commitear más un informe; el pre-push ejecuta `scripts/verify.sh` (la tanda completa tarda más de media hora) y nunca se salta con `--no-verify`.
+10. Antes de entregar (parche + informe), corre `python scripts/pre_entrega.py --dir <entregas/TAREA-agente>` desde tu worktree: es el portero único de pre-entrega (U59) — reglas locales (REGLA 13, cita de STATUS, docs), consistencia de las cifras de tests de los 6 documentos y parche contra `origin/main`. Sin cargo y sin tocar el kernel de producción. No entregues con un ❌ sin explicarlo en el informe.
 
 **Perfiles declarativos (M19-P5):** ver [ADR-009](docs/reference/adr/ADR009_agents_declarative_contract.md) — `.tylluan/agents.toml` es el contrato máquina-legible que el kernel carga al arrancar (agent_id → rol ACL). Este archivo (AGENTS.md) sigue siendo la documentación humana; no se parsea.
 
