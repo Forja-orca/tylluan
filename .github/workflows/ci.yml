@@ -43,6 +43,7 @@ jobs:
       - run: cargo test -p tylluan-kernel --test ingest_path_confinement
       - run: cargo test -p tylluan-kernel --test query_token_reject
       - run: cargo test -p tylluan-kernel --test guild_env_reads_are_covered
+      - run: cargo test -p tylluan-kernel --test d5018_u44_audit_chain_readers
       - run: cargo test -p tylluan-kernel --test repo_import
       - run: cargo test -p tylluan-kernel --test workspace_api
       - run: cargo test -p tylluan-cli

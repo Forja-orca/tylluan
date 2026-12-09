@@ -43,6 +43,10 @@ impl JournalDb {
                  task        TEXT NOT NULL,
                  updated_at  INTEGER NOT NULL
              );
+             -- U44: tabla LOCAL del journal (esquema tool/args_preview), NO la cadena
+             -- canonica guild_audit_log de <DATA_DIR>/guild_audit.db, cuyo resolutor
+             -- es handler_do::audit::guild_audit_db_path. Toda consulta a la cadena
+             -- canonica debe pasar por esa ruta explicita; no mezclarlas.
              CREATE TABLE IF NOT EXISTS guild_audit_log (
                  id          INTEGER PRIMARY KEY AUTOINCREMENT,
                  timestamp   INTEGER NOT NULL,

@@ -115,6 +115,10 @@ Esto no es nuevo, pero se reafirma porque José pidió explícitamente
 5. **Ningún agente arranca/para el kernel de producción, nunca** — solo José
    reconstruye y reinicia. Un agente que necesita verificar un cambio en
    vivo se lo pide a José, no lo hace él mismo.
+6. **Antes de entregar, `python scripts/pre_entrega.py --dir <entregas/TAREA-agente>`** —
+   el portero único de pre-entrega de la flota (U59): reglas locales (REGLA 13,
+   cita de STATUS, docs), consistencia de las cifras de tests de los 6 documentos
+   y parche contra `origin/main`. Sin cargo y sin tocar el kernel de producción.
 
 ## 5. Qué hacer distinto a partir de ahora (resumen operativo)
 
