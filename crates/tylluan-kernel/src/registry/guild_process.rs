@@ -685,6 +685,26 @@ impl GuildProcess {
         }
     }
 
+    /// U110: segundos que restent de la ventana de backoff T13 de este guild.
+    ///
+    /// Contraparte numérica de `in_crash_backoff()`: `None` cuando no hay
+    /// backoff (corriendo, sin crashes, o ventana vencida); `Some(segundos)`
+    /// cuando el respawn aún está bloqueado. El retry loop del actor la usa
+    /// para decidir si puede esperar un backoff corto (primera muerte: 2 s)
+    /// sin congelar la llamada — ver `u110_retry_backoff_wait` en actor.rs.
+    pub fn crash_backoff_remaining_secs(&self) -> Option<u64> {
+        if self.is_running() || self.crash_count == 0 {
+            return None;
+        }
+        let backoff = Self::backoff_secs(self.crash_count);
+        let last = self.last_crash_at?;
+        let elapsed = last.elapsed().as_secs();
+        if elapsed >= backoff {
+            return None;
+        }
+        Some(backoff - elapsed)
+    }
+
     pub fn is_running(&self) -> bool {
         self.proxy.is_some()
     }
@@ -3133,6 +3153,69 @@ mod tests {
         assert_eq!(guild.crash_count, 0);
         assert!(guild.last_crash_at.is_none());
         assert!(!guild.is_running());
+    }
+
+    /// U110: `crash_backoff_remaining_secs` es la contraparte numérica de
+    /// `in_crash_backoff()`. Guardián de mutación: si devolviera `Some` con la
+    /// ventana vencida, el retry loop esperaría de más; si devolviera `None`
+    /// dentro de la ventana, la espera corta de U110 nunca se activaría.
+    #[test]
+    fn u110_crash_backoff_remaining_secs_refleja_la_ventana() {
+        let launcher = GuildLauncher::Python { module_path: "test.module".to_string() };
+        let mut guild = GuildProcess::new("u110", launcher, false, None, 3);
+
+        // Sin crashes: no hay backoff que esperar.
+        assert_eq!(guild.crash_backoff_remaining_secs(), None);
+
+        // Primera muerte recién contada (D-110): ventana 2^1 = 2 s.
+        guild.crash_count = 1;
+        guild.last_crash_at = Some(Instant::now());
+        let remaining = guild.crash_backoff_remaining_secs().expect("debe estar en backoff");
+        assert!((1..=2).contains(&remaining), "primera muerte: restante en [1,2], fue {remaining}");
+        assert!(guild.in_crash_backoff());
+
+        // Ventana vencida: fuera de backoff, el retry no debe esperar nada.
+        guild.last_crash_at = Some(Instant::now() - std::time::Duration::from_secs(5));
+        assert_eq!(guild.crash_backoff_remaining_secs(), None);
+        assert!(!guild.in_crash_backoff());
+
+        // El tope de 300 s sigue vigente con crashes masivos (sin desbordar).
+        guild.crash_count = 64;
+        guild.last_crash_at = Some(Instant::now());
+        assert!(guild.crash_backoff_remaining_secs().is_some_and(|r| r <= 300));
+    }
+
+    /// U110 (lock de estado): lo exacto que la rama TransportFailure del retry
+    /// loop deja detrás — el kill con generación cuenta la muerte (D-110),
+    /// limpia el slot y deja el guild en backoff corto. El Step 1 del retry
+    /// ahora espera esa ventana (tope 2 s) y respawnear en el acto; antes, los
+    /// 3 reintentos morían en <1 ms con "proxy or semaphore missing"
+    /// (medido en vivo 2026-12-08: websearch -> HTTP 500 tras taskkill).
+    #[tokio::test]
+    async fn u110_muerte_detras_deja_guild_en_backoff_corto_y_slot_limpio() {
+        let mut registry = GuildRegistry::new(PathBuf::from("."), 300, TimeoutsConfig::default(), 3);
+        let launcher = GuildLauncher::Http {
+            url: "http://127.0.0.1:9".to_string(),
+            headers: HashMap::new(),
+            timeout_ms: Some(1000),
+        };
+        let mut guild = GuildProcess::new("u110-lazy", launcher, false, None, 3);
+        let dead_generation = Arc::new(ProxyKind::Http(HttpMcpProxy::for_test("u110-lazy")));
+        guild.proxy = Some(Arc::clone(&dead_generation));
+        registry.guilds.insert("u110-lazy".to_string(), guild);
+
+        let kill = registry
+            .kill_guild_after_transport_failure_matching("u110-lazy", &dead_generation)
+            .await;
+        assert_eq!(kill, GuardedKill::Killed, "la generación exacta que falló sí se puede matar");
+        let g = &registry.guilds["u110-lazy"];
+        assert!(g.proxy.is_none(), "Killed debe limpiar el slot");
+        assert_eq!(g.crash_count, 1, "D-110: la muerte de transporte cuenta");
+        assert!(g.in_crash_backoff(), "la muerte contada arma el backoff T13");
+        assert!(
+            g.crash_backoff_remaining_secs().is_some_and(|r| r <= 2),
+            "primera muerte: el backoff debe ser corto (<=2 s) para que el retry lo espere"
+        );
     }
 
     #[tokio::test]

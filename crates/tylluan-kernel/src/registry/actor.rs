@@ -105,6 +105,33 @@ fn classify_err(err_text: &str) -> AttemptOutcome {
     }
 }
 
+/// U110 (2026-12-08): tope de la ventana de backoff T13 que el retry loop
+/// espera in situ tras una muerte de transporte. La primera muerte cuenta
+/// crash_count=1 -> backoff 2^1 = 2 s; a partir de la segunda (4 s+) se
+/// mantiene el espaciado D-110 (el intento se quema y la recuperación queda
+/// para la llamada siguiente, ventana por medio).
+const U110_BACKOFF_WAIT_CAP_SECS: u64 = 2;
+
+/// U110: ¿debe el retry loop esperar el backoff T13 que su propio kill armado
+/// (D-110 cuenta la muerte de transporte) acaba de activar? Sólo para el bail
+/// "crash backoff" de `ensure_guild_running` y sólo si la ventana restante cabe
+/// en el tope. Devuelve los segundos a esperar, o `None` si el intento debe
+/// seguir su curso (error de spawn, ventana larga, o éxito).
+///
+/// Prueba roja de U110 sin esta función: los 3 reintentos de la llamada que
+/// detectó la muerte morían en <1 ms con "proxy or semaphore missing"
+/// (HTTP 500) contra el backoff que el mismo kill acababa de armar.
+pub(crate) fn u110_retry_backoff_wait(
+    err: Option<&anyhow::Error>,
+    backoff_remaining_secs: Option<u64>,
+) -> Option<u64> {
+    let is_backoff_bail = err.is_some_and(|e| e.to_string().contains("crash backoff"));
+    if !is_backoff_bail {
+        return None;
+    }
+    backoff_remaining_secs.filter(|r| *r <= U110_BACKOFF_WAIT_CAP_SECS)
+}
+
 impl RegistryActor {
     /// Create the actor + handle pair. The Arc<RwLock<GuildRegistry>> is shared:
     /// the actor serializes mutations through messages, but the same Arc can
@@ -194,7 +221,44 @@ impl RegistryActor {
                                     let ao = reg.guilds.get(&guild_name).map(|g| g.always_on).unwrap_or(false);
                                     tracing::info!("🚀 [{}] Starting guild '{}' on demand (attempt {})",
                                         if ao { "always-on" } else { "lazy" }, guild_name, attempt);
-                                    let _ = reg.ensure_guild_running(&guild_name).await;
+                                    let ensured = reg.ensure_guild_running(&guild_name).await;
+                                    // U110: the guarded kill in the TransportFailure arm counts the
+                                    // death (D-110), which arms the T13 backoff — 2 s after the
+                                    // first death. Without the wait below, ensure_guild_running
+                                    // bails instantly with "crash backoff", the Result was dropped
+                                    // on the floor, and every retry attempt burned in under 1 ms
+                                    // with "proxy or semaphore missing": the call that detected the
+                                    // death could never respawn it in place (measured live
+                                    // 2026-12-08: websearch / deep_web_research -> HTTP 500).
+                                    // Wait the short backoff out (capped: repeated deaths keep the
+                                    // D-110 spacing) and drop the write lock while doing it so the
+                                    // registry never stalls on the wait.
+                                    let backoff_wait = u110_retry_backoff_wait(
+                                        ensured.as_ref().err(),
+                                        reg.guilds.get(&guild_name).and_then(|g| g.crash_backoff_remaining_secs()),
+                                    );
+                                    drop(reg);
+                                    if let Some(wait_secs) = backoff_wait {
+                                        tracing::info!(
+                                            "⏳ [Retry Loop] Guild '{}' en backoff T13 ({}s restantes) — esperando a respawnear (tope {}s, U110)",
+                                            guild_name, wait_secs, U110_BACKOFF_WAIT_CAP_SECS
+                                        );
+                                        tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                                        let mut reg2 = registry.write().await;
+                                        if let Err(e2) = reg2.ensure_guild_running(&guild_name).await {
+                                            tracing::warn!(
+                                                "🛑 [Retry Loop] ensure_guild_running falló para '{}' tras esperar el backoff: {e2}",
+                                                guild_name
+                                            );
+                                        }
+                                    } else if let Err(e) = ensured {
+                                        // Never drop the Result silently again (U110): the old
+                                        // `let _ =` hid the backoff bail for months.
+                                        tracing::warn!(
+                                            "🛑 [Retry Loop] ensure_guild_running falló para '{}': {e}",
+                                            guild_name
+                                        );
+                                    }
                                 }
                             }
                             // For lazy guilds just started, yield briefly so MCP handshake can complete
@@ -329,8 +393,12 @@ impl RegistryActor {
                                     // fast-paths forever — every call hits "Transport disconnected".
                                     // The supervisor only respawns always_on guilds (supervisor.rs),
                                     // so for LAZY guilds this cleanup + retry is the only recovery
-                                    // path. kill() also resets the T13 backoff since the death was
-                                    // not a spawn crash. Lifecycle bug observed live 2026-09-13.
+                                    // path. Lifecycle bug observed live 2026-09-13. U110
+                                    // (2026-12-08): the old claim that this kill resets the T13
+                                    // backoff has been false since D-110 — the guarded kill counts
+                                    // the death (crash_count + 1) and arms a 2 s backoff; Step 1 of
+                                    // the retry loop now waits that short window out (capped) so
+                                    // this "next attempt respawns it fresh" promise actually holds.
                                     // Guarded kill: never fire while another caller is mid-call.
                                     tracing::warn!(
                                         "🛑 [Actor] Guild '{}' transport failure — killing dead proxy so the next attempt respawns it fresh",
@@ -656,6 +724,28 @@ pub fn guild_summary_json(g: &GuildProcess) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::{classify_err, classify_ok, guild_summary_json, is_transport_failure, AttemptOutcome};
+
+    /// U110: la decisión de espera del retry loop, fijada como función pura.
+    /// Guardián de mutación: quitar el filtro del tope y la ventana larga
+    /// (8 s) pasaría a `Some(8)` — el loop se congelaría contra el espaciado
+    /// D-110; quitar el gate del string y un error de spawn esperaría 2 s
+    /// reintentando un spawn que ya falló.
+    #[test]
+    fn u110_retry_backoff_wait_only_short_t13_bails() {
+        use anyhow::anyhow;
+        let bail = anyhow!("Guild 'websearch' is in crash backoff (1/5 failures). Retry in 2s.");
+        // Bail de backoff dentro del tope (primera muerte, 2 s): esperar.
+        assert_eq!(super::u110_retry_backoff_wait(Some(&bail), Some(2)), Some(2));
+        // Bail de backoff fuera del tope (segunda muerte+): espaciado D-110.
+        assert_eq!(super::u110_retry_backoff_wait(Some(&bail), Some(8)), None);
+        // Otro error (spawn fallido): no esperar — el intento sigue su curso.
+        let spawn_err = anyhow!("spawn failed");
+        assert_eq!(super::u110_retry_backoff_wait(Some(&spawn_err), Some(2)), None);
+        // Éxito: nada que esperar.
+        assert_eq!(super::u110_retry_backoff_wait(None, Some(2)), None);
+        // Ventana ya vencida: nada que esperar.
+        assert_eq!(super::u110_retry_backoff_wait(Some(&bail), None), None);
+    }
     use rmcp::model::{CallToolResult, Content};
 
     #[test]
