@@ -548,6 +548,7 @@ def http_get(
             "body": body,
             "url": current,
             "truncated": truncated,
+            "content_type": str(resp.headers.get("content-type") or "").lower(),
         }
     raise WebsecError(f"demasiadas redirecciones (>{max_redirects})")
 
@@ -727,6 +728,91 @@ def looks_blocked(text: str) -> bool:
             "are you a robot",
         )
     )
+
+
+# ------------------------------------------------------- lectura de pagina --
+
+_TOOL_PREFIX_RE = re.compile(
+    r"^\s*(research_topic|research_search|web_search|search_web|scrape_search|fetch_page|scrape_url)\b[\s:,-]*", re.I)
+_ASK_PREFIX_RE = re.compile(
+    r"^\s*(?:por favor\s+)?(?:"
+    r"(?:busca(?:r|me)?|investiga(?:r)?)(?:\s+(?:en\s+(?:la\s+)?(?:web|internet)|informaci[oó]n))?(?:\s+sobre)?"
+    r"|(?:search|research|find|look\s+up)(?:\s+(?:the\s+web|web|online))?(?:\s+(?:for|about))"
+    r"|(?:search(?:\s+the)?\s+web|research)(?=\s*:)"
+    r")[\s:,-]+", re.I)
+_STOPWORDS = frozenset((
+    "the and for with from about how what why use using into que como para por con del los las una uno "
+    "sobre entre desde esta este son the of in on to is are a de la el en y o").split())
+
+
+def clean_query(text: str) -> str:
+    """Quita la orden ('busca en la web:', 'research_search') y deja la consulta."""
+    q = str(text or "").strip()
+    q = _ASK_PREFIX_RE.sub("", _TOOL_PREFIX_RE.sub("", q), count=1).strip()
+    return q or str(text or "").strip()
+
+
+def query_terms(query: str) -> list[str]:
+    words = re.findall(r"\w+", str(query or "").lower())
+    return list(dict.fromkeys(w for w in words if len(w) > 2 and w not in _STOPWORDS))
+
+
+def coverage(terms: list[str], text: str) -> int:
+    low = str(text or "").lower()
+    return sum(1 for t in terms if t in low)
+
+
+def best_passages(text: str, query: str, max_chars: int) -> str:
+    """Los bloques que mas terminos de la consulta contienen, en su orden original."""
+    terms = query_terms(query)
+    parts: list[str] = []
+    for line in (p.strip() for p in re.split(r"\n+", text) if p.strip()):
+        # Lineas cortas (titulos, listas, ordenes) se juntan: sueltas no dicen nada.
+        if parts and len(parts[-1]) < 250:
+            parts[-1] += "\n" + line
+        else:
+            parts.append(line)
+    scored = [(coverage(terms, p), i) for i, p in enumerate(parts)]
+    chosen, used = [], 0
+    for score, i in sorted(scored, key=lambda x: (-x[0], x[1])):
+        if not score or used >= max_chars:
+            break
+        chosen.append(i)
+        used += len(parts[i])
+    return "\n".join(parts[i] for i in sorted(chosen))[:max_chars]
+
+
+_READABLE_TYPES = ("text/", "application/json", "application/xml", "application/xhtml", "+json", "+xml",
+                   "application/javascript", "application/yaml", "application/toml")
+
+
+def read_page(url: str) -> dict:
+    """Lee una pagina publica con todas las barreras. {url, title, text} o {error}."""
+    target = str(url or "").strip()
+    if not target:
+        return {"error": "falta la URL"}
+    if "://" not in target:
+        target = "https://" + target
+    try:
+        target = assert_public_url(target)
+        if not robots_allows(target):
+            return {"error": f"robots.txt del sitio no permite leer esta ruta: {target}"}
+        res = http_get(target, timeout_s=20.0)
+    except WebsecError as e:
+        return {"error": str(e)}
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        return {"error": f"no se pudo leer {target}: {type(e).__name__}: {e}"[:200]}
+    if not res["ok"]:
+        return {"error": f"HTTP {res['status']} en {res['url']}"}
+    kind, body = res.get("content_type", ""), res["body"]
+    if body.startswith("%PDF") or "application/pdf" in kind:
+        return {"error": f"es un PDF: usa el guild pdf sobre una copia local ({res['url']})"}
+    if kind and not any(k in kind for k in _READABLE_TYPES):
+        return {"error": f"contenido no legible como texto ({kind}): {res['url']}"}
+    is_html = "html" in kind or body.lstrip()[:15].lower().startswith(("<!doctype html", "<html"))
+    title = extract_title(body) if is_html else ""
+    text = extract_main_text(body) if is_html else _ZERO_WIDTH_RE.sub("", body)
+    return {"url": res["url"], "title": title, "text": text.strip()}
 
 
 # ------------------------------------------------------ inyeccion/secretos -

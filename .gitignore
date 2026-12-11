@@ -204,6 +204,7 @@ mcp_tylluan_config.json
 briefings/
 agents/
 skills/
+!integrations/claude-plugin/skills/
 consultancy_kit/
 
 # Internal benchmarks and tests

@@ -1,0 +1,6 @@
+{
+  "name": "tylluan",
+  "version": "0.1.0",
+  "description": "Skills that teach an agent to use Tylluan's tools natively. Starts with web research.",
+  "author": { "name": "Tylluan Team" }
+}
