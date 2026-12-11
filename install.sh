@@ -381,6 +381,9 @@ guild_deps_hint() {
 if [ "$SKIP_GUILD_DEPS" -eq 1 ]; then
   info "  Skipped (--skip-guild-deps)."
   guild_deps_hint
+  # U-SMOKE (T6589): el operador pidio no instalar deps -> los guilds Python
+  # quedaran abajo a posta; el gate U54 no debe fallar la instalacion por ello.
+  U54_GUILD_DEPS_SKIPPED=1
 elif [ -x "${VENV_PY}" ] && "${VENV_PY}" -c 'from mcp.server.fastmcp import FastMCP; import psutil' >/dev/null 2>&1; then
   say "  guild deps OK in ${VENV_DIR}"
 else
@@ -395,9 +398,13 @@ else
     info "  Python 3.11+ not found — Python guilds won't run (kernel + MCP memory unaffected)."
     info "  Install Python 3.11+: https://www.python.org/downloads/"
     [ -x "${VENV_PY}" ] && guild_deps_hint || true
+    U54_GUILD_DEPS_SKIPPED=1
   elif ! "$GUILD_PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
     info "  $("$GUILD_PY" --version 2>&1) found — guilds need Python 3.11+."
     info "  Upgrade: https://www.python.org/downloads/"
+    # U-SMOKE (T6589): Python < 3.11 (p. ej. ubuntu-22.04 trae 3.10) -> no se
+    # crea .venv y los guilds quedaran abajo; el gate U54 acepta con aviso.
+    U54_GUILD_DEPS_SKIPPED=1
   elif ! "$GUILD_PY" -c 'import venv, ensurepip' >/dev/null 2>&1; then
     # U53: Debian/Ubuntu ship python3 without the venv module (python3-venv is a
     # separate package). `-m venv` failed and `|| true` hid it, so the guilds were
@@ -410,6 +417,7 @@ else
       info "  Instalalo y repite el instalador: sudo apt install python3-venv"
     fi
     guild_deps_hint
+    U54_GUILD_DEPS_SKIPPED=1
   else
     if [ ! -x "${VENV_PY}" ]; then
       info "  Creating ${VENV_DIR} with $("$GUILD_PY" --version 2>&1)..."
@@ -509,8 +517,20 @@ u54_health_gate() {
     return 0
   fi
   if [ "$poll" -ge "$max" ]; then
-    if [ "$readiness" = "failed" ] || { [ -n "$guilds_down" ] && [ "$guilds_down" != "[]" ]; }; then
-      printf 'fail declared tools did not start (readiness=%s guilds_down=%s)\n' "$readiness" "${guilds_down:-[]}"
+    if [ "$readiness" = "failed" ]; then
+      printf 'fail kernel readiness=failed (code=%s)\n' "$code"
+    elif [ -n "$guilds_down" ] && [ "$guilds_down" != "[]" ]; then
+      # U-SMOKE (T6589): si el instalador NO instalo las deps Python a posta
+      # (--skip-guild-deps, sin Python 3.11+, o sin modulo venv — p. ej.
+      # ubuntu-22.04 con Python 3.10), los guilds siempre_on quedaran abajo
+      # y eso NO es un fallo de instalacion: el kernel esta arriba y la
+      # memoria funciona. Se acepta (el llamador ya avisa con readiness!=ok).
+      # Sin la marca, guilds_down no vacio sigue siendo fail (contrato U54).
+      if [ "${U54_GUILD_DEPS_SKIPPED:-0}" = "1" ]; then
+        printf 'accept\n'
+      else
+        printf 'fail declared tools did not start (readiness=%s guilds_down=%s)\n' "$readiness" "${guilds_down:-[]}"
+      fi
     else
       printf 'accept\n'
     fi

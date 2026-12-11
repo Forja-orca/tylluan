@@ -192,11 +192,11 @@ Two or more Tylluan instances can sync memories with peers you approve one by on
 
 ## Status
 
-2131 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
+2135 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
 
 - **Latest release:** v0.17.4 (2026-11-23). Work since then lives on `main`; see [CHANGELOG.md](CHANGELOG.md).
 - **What is planned and what is not:** [ROADMAP.md](ROADMAP.md). Current state of every claim: [STATUS.md](STATUS.md).
-- **Platforms:** Windows x86_64 and Linux x86_64 (WSL included) — the only two we test and support. CI runs the tests on Linux x86_64 and the release workflow still builds the legacy macOS and Linux ARM64 targets as well, until the workflows are cleaned up. The start-up measurement above was taken on Windows x86_64.
+- **Platforms:** Windows x86_64 and Linux x86_64 (WSL included) — the only two we test and support. CI runs the tests on Linux x86_64, and the release workflow builds only those two targets (macOS and Linux ARM64 were dropped, D221). The start-up measurement above was taken on Windows x86_64.
 
 ## Documentation
 

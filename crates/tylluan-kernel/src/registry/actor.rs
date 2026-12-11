@@ -1,3 +1,5 @@
+use crate::config::ServiceConfig;
+use crate::registry::service_manager::ServiceManager;
 use crate::registry::guild_process::{GuildRegistry, GuildProcess, GuildStatus, GuildCallStats, GuardedKill};
 use anyhow::Result;
 use std::sync::Arc;
@@ -58,6 +60,8 @@ pub enum RegistryMessage {
 pub struct RegistryActor {
     receiver: mpsc::Receiver<RegistryMessage>,
     registry: Arc<RwLock<GuildRegistry>>,
+    services: Option<Arc<ServiceManager>>,
+    service_configs: std::collections::HashMap<String, ServiceConfig>,
 }
 
 /// A transport-level failure (child process died / stdio closed) vs a business
@@ -138,9 +142,20 @@ impl RegistryActor {
     /// also be held by TylluanServer for legacy direct-access patterns.
     pub fn new(registry: Arc<RwLock<GuildRegistry>>) -> (Self, RegistryHandle) {
         let (sender, receiver) = mpsc::channel(100);
-        let actor = Self { receiver, registry: registry.clone() };
+        let actor = Self {
+            receiver,
+            registry: registry.clone(),
+            services: None,
+            service_configs: std::collections::HashMap::new(),
+        };
         let handle = RegistryHandle::new(sender, registry);
         (actor, handle)
+    }
+
+    pub fn with_services(mut self, sm: Arc<ServiceManager>, configs: std::collections::HashMap<String, ServiceConfig>) -> Self {
+        self.services = Some(sm);
+        self.service_configs = configs;
+        self
     }
 
     pub async fn run(mut self) {
@@ -152,11 +167,19 @@ impl RegistryActor {
                     let _ = resp.send(());
                 }
                 RegistryMessage::EnsureRunning { name, resp } => {
+                    if let Some(sm) = &self.services
+                        && let Err(e) = sm.ensure_for_guild(&self.service_configs, &name).await
+                    {
+                        let _ = resp.send(Err(anyhow::anyhow!("servicio on-demand asociado a '{name}' fallo: {e}")));
+                        continue;
+                    }
                     let result = self.registry.write().await.ensure_guild_running(&name).await;
                     let _ = resp.send(result);
                 }
                 RegistryMessage::CallTool { guild_name, params, requested_by, resp } => {
                     let registry = Arc::clone(&self.registry);
+                    let services = self.services.clone();
+                    let service_configs = self.service_configs.clone();
                     tokio::spawn(async move {
                         let call_started_unix = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -215,6 +238,11 @@ impl RegistryActor {
                                             GuardedKill::Missing => {}
                                         }
                                     }
+                                }
+                                if let Some(sm) = &services
+                                    && let Err(e) = sm.ensure_for_guild(&service_configs, &guild_name).await
+                                {
+                                    tracing::warn!("servicio on-demand de '{guild_name}' no arranco: {e}");
                                 }
                                 let needs_start = reg.guilds.get(&guild_name).map(|g| !g.is_running()).unwrap_or(false);
                                 if needs_start {

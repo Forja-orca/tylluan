@@ -1035,7 +1035,7 @@ pub struct GremioConfig {
     pub agents: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServiceConfig {
     pub command: Option<String>,
     pub args: Option<Vec<String>>,
@@ -1044,7 +1044,17 @@ pub struct ServiceConfig {
     pub url: Option<String>,
     pub env: Option<HashMap<String, String>>,
     pub timeout_ms: Option<u64>,
+    /// U-DEMANDA (T6581): guilds cuyo arranque bajo demanda dispara este
+    /// servicio (p. ej. `triggers = ["comfy_ui"]`). Vacío = solo always_on.
+    /// Solo se lee de tylluan.toml; ninguna API ni agente puede editarlo.
+    #[serde(default)]
+    pub triggers: Vec<String>,
+    /// U-DEMANDA: parada por inactividad de servicios on-demand, en segundos.
+    #[serde(default = "default_service_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
 }
+
+fn default_service_idle_timeout_secs() -> u64 { 300 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExternalMcpConfig {

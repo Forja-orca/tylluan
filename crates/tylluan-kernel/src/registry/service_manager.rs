@@ -7,7 +7,7 @@ use crate::config::ServiceConfig;
 use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tracing::{info, error, warn, debug};
@@ -19,6 +19,8 @@ pub struct RunningService {
     pub name: String,
     pub config: ServiceConfig,
     pub child: Child,
+    /// U-DEMANDA (T6581): última vez que un guild trigger lo usó.
+    pub last_used: Instant,
 }
 
 /// Orchestrates background processes that operate alongside the MCP hub.
@@ -44,6 +46,79 @@ impl ServiceManager {
                 }
         }
         Ok(())
+    }
+
+    /// U-DEMANDA (T6581): nombre del servicio on-demand asociado a un guild
+    /// (el primero cuyo `triggers` lo contiene y no es always_on). Puro.
+    pub fn service_for_guild<'a>(configs: &'a HashMap<String, ServiceConfig>, guild: &str) -> Option<&'a str> {
+        configs
+            .iter()
+            .find(|(_, c)| !c.always_on && c.triggers.iter().any(|g| g == guild))
+            .map(|(n, _)| n.as_str())
+    }
+
+    /// U-DEMANDA: ¿un servicio on-demand debe parar por inactividad?
+    /// Solo si tiene triggers, no es always_on y lleva idle_timeout_secs sin uso.
+    pub fn should_idle_stop(cfg: &ServiceConfig, last_used: Instant, now: Instant) -> bool {
+        !cfg.always_on
+            && !cfg.triggers.is_empty()
+            && now.duration_since(last_used) >= Duration::from_secs(cfg.idle_timeout_secs)
+    }
+
+    /// U-DEMANDA: arranca (si hace falta) el servicio declarado por el guild y,
+    /// si tiene `url`, espera readiness HTTP. Sin `[services]` no hace nada.
+    /// El command/args/env salen solo de tylluan.toml (config de arranque).
+    pub async fn ensure_for_guild(&self, configs: &HashMap<String, ServiceConfig>, guild: &str) -> Result<()> {
+        let Some(name) = Self::service_for_guild(configs, guild) else { return Ok(()) };
+        let name = name.to_string();
+        if self.services.read().await.contains_key(&name) {
+            self.touch(&name).await;
+            return Ok(());
+        }
+        let cfg = configs
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| anyhow!("service '{name}' ya no está en la config"))?;
+        self.spawn_service(&name, &cfg).await?;
+        self.touch(&name).await;
+        if let Some(url) = &cfg.url {
+            let ready_ms = cfg.timeout_ms.unwrap_or(60_000);
+            self.wait_ready(&name, url, ready_ms).await?;
+        }
+        Ok(())
+    }
+
+    /// Marca uso reciente del servicio (cada dispatch del guild trigger).
+    pub async fn touch(&self, name: &str) {
+        let mut map = self.services.write().await;
+        if let Some(svc) = map.get_mut(name) {
+            svc.last_used = Instant::now();
+        }
+    }
+
+    /// Readiness por HTTP: sondea `url` hasta que responda o se agote el plazo.
+    async fn wait_ready(&self, name: &str, url: &str, timeout_ms: u64) -> Result<()> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if !self.services.read().await.contains_key(name) {
+                return Err(anyhow!("service '{name}' murió durante el arranque"));
+            }
+            match client.get(url).send().await {
+                Ok(r) if r.status().is_success() => {
+                    info!("✅ Service '{name}' ready at {url}");
+                    return Ok(());
+                }
+                Ok(r) => debug!("service '{name}' aún no listo ({} {url})", r.status()),
+                Err(e) => debug!("service '{name}' readiness: {e}"),
+            }
+            if Instant::now() >= deadline {
+                return Err(anyhow!("service '{name}' no estuvo listo en {timeout_ms} ms ({url})"));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     /// Spawn a specific service by name.
@@ -104,6 +179,7 @@ impl ServiceManager {
                     name: name.to_string(),
                     config: config.clone(),
                     child,
+                    last_used: Instant::now(),
                 });
                 info!("✅ Service '{}' started successfully ({}ms)", name, timeout_ms);
                 Ok(())
@@ -237,10 +313,32 @@ impl ServiceManager {
                                 name: name.clone(),
                                 config: cfg,
                                 child,
+                                last_used: Instant::now(),
                             });
                             info!("✅ Watchdog: '{}' restarted", name);
                         }
                         Err(e) => error!("🚨 Watchdog: failed to restart '{}': {}", name, e),
+                    }
+                }
+
+                // U-DEMANDA (T6581): parar servicios on-demand por inactividad.
+                //Sólo se mata el proceso que ESTE kernel arrancó (child.kill() sobre su PID).
+                let idle_stop: Vec<String> = {
+                    let map = services_ref.read().await;
+                    let now = Instant::now();
+                    map.iter()
+                        .filter(|(_, svc)| Self::should_idle_stop(&svc.config, svc.last_used, now))
+                        .map(|(name, _)| name.clone())
+                        .collect()
+                };
+                for name in idle_stop {
+                    let mut map = services_ref.write().await;
+                    if let Some(mut svc) = map.remove(&name) {
+                        warn!(
+                            "🛑 Watchdog: servicio on-demand '{}' idle >= {}s — parando su PID",
+                            name, svc.config.idle_timeout_secs
+                        );
+                        let _ = svc.child.kill().await;
                     }
                 }
             }
@@ -275,9 +373,7 @@ mod tests {
             command: Some(cmd),
             args: Some(args),
             always_on: true,
-            url: None,
-            env: None,
-            timeout_ms: None,
+            ..Default::default()
         });
 
         manager.spawn_configured_services(&configs).await.unwrap();
@@ -288,5 +384,70 @@ mod tests {
         
         let after_shutdown = manager.list_running().await;
         assert_eq!(after_shutdown.len(), 0);
+    }
+
+    fn cfg_on_demand(triggers: &[&str], idle: u64) -> ServiceConfig {
+        ServiceConfig {
+            command: Some("true".to_string()),
+            always_on: false,
+            triggers: triggers.iter().map(|s| s.to_string()).collect(),
+            idle_timeout_secs: idle,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn udem_service_for_guild_encuentra_trigger() {
+        let mut configs = HashMap::new();
+        configs.insert("comfyui".to_string(), cfg_on_demand(&["comfy_ui"], 300));
+        configs.insert("fijo".to_string(), ServiceConfig { always_on: true, triggers: vec!["bash".to_string()], ..Default::default() });
+        assert_eq!(ServiceManager::service_for_guild(&configs, "comfy_ui"), Some("comfyui"));
+        assert_eq!(ServiceManager::service_for_guild(&configs, "bash"), None, "always_on no cuenta como on-demand");
+        assert_eq!(ServiceManager::service_for_guild(&configs, "otro"), None);
+        assert_eq!(ServiceManager::service_for_guild(&HashMap::new(), "comfy_ui"), None, "sin [services] nada cambia");
+    }
+
+    #[test]
+    fn udem_should_idle_stop_solo_on_demand_y_viejo() {
+        let now = Instant::now();
+        let cfg = cfg_on_demand(&["comfy_ui"], 300);
+        assert!(ServiceManager::should_idle_stop(&cfg, now - Duration::from_secs(301), now));
+        assert!(!ServiceManager::should_idle_stop(&cfg, now - Duration::from_secs(10), now), "reciente no para");
+        let mut always = cfg.clone();
+        always.always_on = true;
+        assert!(!ServiceManager::should_idle_stop(&always, now - Duration::from_secs(9999), now), "always_on nunca para por idle");
+        let sin_triggers = ServiceConfig { always_on: false, ..Default::default() };
+        assert!(!ServiceManager::should_idle_stop(&sin_triggers, now - Duration::from_secs(9999), now));
+    }
+
+    #[tokio::test]
+    async fn udem_ensure_for_guild_sin_services_no_hace_nada() {
+        let manager = ServiceManager::new();
+        // Sin [services]: Ok y ningún proceso arrancado.
+        manager.ensure_for_guild(&HashMap::new(), "comfy_ui").await.unwrap();
+        assert!(manager.list_running().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn udem_ensure_for_guild_arranca_y_es_idempotente() {
+        let manager = ServiceManager::new();
+        let mut configs = HashMap::new();
+        let cmd = if cfg!(target_os = "windows") { "cmd" } else { "sh" };
+        let args = if cfg!(target_os = "windows") { vec!["/c".to_string(), "timeout /t 30 >nul".to_string()] } else { vec!["-c".to_string(), "sleep 30".to_string()] };
+        configs.insert("demo".to_string(), ServiceConfig {
+            command: Some(cmd.to_string()),
+            args: Some(args),
+            triggers: vec!["demo_guild".to_string()],
+            ..Default::default()
+        });
+        manager.ensure_for_guild(&configs, "demo_guild").await.unwrap();
+        assert_eq!(manager.list_running().await, vec!["demo".to_string()]);
+        // Segunda llamada: no duplica proceso.
+        manager.ensure_for_guild(&configs, "demo_guild").await.unwrap();
+        assert_eq!(manager.list_running().await.len(), 1);
+        // Guild sin trigger: no arranca nada.
+        manager.ensure_for_guild(&configs, "otro_guild").await.unwrap();
+        assert_eq!(manager.list_running().await.len(), 1);
+        manager.shutdown_all().await;
     }
 }
