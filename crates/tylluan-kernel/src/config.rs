@@ -1667,6 +1667,11 @@ pub struct SilvaConfig {
     /// Default OFF: no behavior change and no extra RAM unless explicitly enabled.
     #[serde(default = "default_hybrid_sparse_enabled")]
     pub hybrid_sparse_enabled: bool,
+    /// U98: deja fuera de recall el eco de acciones (`tylluan_do episode | ...`),
+    /// que llenaba la ventana del reranker con ordenes antiguas de los agentes.
+    /// Se siguen guardando y aparecen en las busquedas episodicas.
+    #[serde(default = "default_recall_exclude_action_echo")]
+    pub recall_exclude_action_echo: bool,
 
     /// Opt-in two-stage retrieval cascade (arXiv:2404.13357 Two-Step SPLADE pattern).
     /// Stage 1 fuses FTS5+learned-sparse lexically; if ≥3 results are backed by BOTH
@@ -1763,6 +1768,7 @@ impl Default for SilvaConfig {
             decay_half_life_hours: default_decay_half_life_hours(),
             sync_interval_ms: default_sync_interval(),
             hybrid_sparse_enabled: default_hybrid_sparse_enabled(),
+            recall_exclude_action_echo: default_recall_exclude_action_echo(),
             cascade_enabled: default_cascade_enabled(),
             embedding_fingerprint_filter: default_embedding_fingerprint_filter(),
             embed_batching_enabled: false,
@@ -2061,7 +2067,7 @@ fn default_encrypt_at_rest() -> bool {
 fn default_intent_filter() -> bool { true }
 fn default_capabilities_enforce() -> bool { false }
 fn default_coherence_gate_hybrid_enabled() -> bool { false }
-fn default_coherence_semantic_scope() -> String { "all".to_string() }
+fn default_coherence_semantic_scope() -> String { "off".to_string() }
 fn default_mark_uploads_untrusted() -> bool { false }
 fn default_judge_dedup_window_secs() -> u64 { 60 }
 fn default_judge_dedup_max_entries() -> usize { 256 }
@@ -3369,6 +3375,7 @@ fn default_decay_prune_threshold() -> f64 { 0.15 }
 pub fn default_decay_half_life_hours() -> u64 { 336 }  // 14 días
 
 pub fn default_hybrid_sparse_enabled() -> bool { false }
+pub fn default_recall_exclude_action_echo() -> bool { true }
 
 pub fn default_cascade_enabled() -> bool { false }
 /// T1277-D: default OFF — observation mode. See `SilvaConfig::embedding_fingerprint_filter`.

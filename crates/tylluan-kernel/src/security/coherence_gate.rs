@@ -38,6 +38,11 @@ const SEMANTIC_PENALTY: f32 = 0.1;
 /// y deja en paz a los débiles (ya rankeados abajo, penalizarlos no protege).
 pub const SEMANTIC_SCOPE_ALL: &str = "all";
 pub const SEMANTIC_SCOPE_CONFLICTING_TOP: &str = "conflicting_top";
+/// U98: sin penalizacion por parecido (default). El coseno consulta-recuerdo mide
+/// parecido, no verdad: una respuesta rara vez llega a 0.85 respecto a su pregunta
+/// y en produccion se penalizaban todos los candidatos (30/30). Las capas de
+/// patrones de inyeccion y de procedencia no dependen de este alcance.
+pub const SEMANTIC_SCOPE_OFF: &str = "off";
 /// Above this fraction filtered/penalized, the caller should surface a warning.
 pub const WARN_FILTER_RATIO: f32 = 0.5;
 
@@ -792,6 +797,7 @@ fn semantic_scope_penalizes(scope: &str, cosim: f32, score: f32, median_score: f
         return false;
     }
     match scope {
+        SEMANTIC_SCOPE_OFF => false,
         SEMANTIC_SCOPE_CONFLICTING_TOP => score >= median_score,
         _ => true,
     }
@@ -1170,12 +1176,12 @@ mod tests {
     }
 
     #[test]
-    fn semantic_scope_default_is_all_in_config_struct() {
-        // El default del struct es "all": coincide con el de serde
-        // (default_coherence_semantic_scope en config.rs) y con el del server
+    fn semantic_scope_default_is_off_in_config_struct() {
+        // U98: el default del struct es "off", igual que el de serde
+        // (default_coherence_semantic_scope en config.rs) y el del server
         // (transport/server/mod.rs). Si alguno cambia, este test lo avisa.
         let cfg = crate::config::SecurityConfig::default();
-        assert_eq!(cfg.coherence_semantic_scope, SEMANTIC_SCOPE_ALL);
+        assert_eq!(cfg.coherence_semantic_scope, SEMANTIC_SCOPE_OFF);
     }
 
     /// Guard that serializes every test which observes or moves the
@@ -2464,5 +2470,18 @@ mod judge_dedup_tests {
         let weak = survivors.iter().find(|(n, _)| n.id == "weak").expect("weak");
         assert!((strong.1 - 0.09).abs() < 1e-5, "fuerte penalizado x0.1, got {}", strong.1);
         assert!((weak.1 - 0.1).abs() < 1e-5, "debil intacto, got {}", weak.1);
+    }
+}
+#[cfg(test)]
+mod u98_scope_off_tests {
+    use super::*;
+
+    #[test]
+    fn off_no_penaliza_ningun_coseno_y_es_el_default() {
+        for cosim in [-1.0f32, 0.0, 0.5, 0.84] {
+            assert!(!semantic_scope_penalizes(SEMANTIC_SCOPE_OFF, cosim, 0.9, 0.1));
+        }
+        assert!(semantic_scope_penalizes(SEMANTIC_SCOPE_ALL, 0.5, 0.9, 0.1));
+        assert_eq!(crate::config::SecurityConfig::default().coherence_semantic_scope, SEMANTIC_SCOPE_OFF);
     }
 }

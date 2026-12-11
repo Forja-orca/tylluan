@@ -2249,6 +2249,22 @@ async fn stale_embeddings_detects_real_hash_mismatch_but_not_pre_hash_sentinel()
     assert!(!stale.contains(&"h3".to_string()), "unknown-pre-hash sentinel never triggers re-embed");
 }
 
+/// U-VECTORES: el reindexador atiende primero lo recien guardado.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_embeddings_newest_first() {
+    let db = SilvaDB::in_memory().await.unwrap();
+    for (id, fecha) in [("v:medio", "2026-02-01"), ("v:nuevo", "2026-03-01"), ("v:viejo", "2026-01-01")] {
+        db.upsert_node(id, "episode", id, "{}").await.unwrap();
+        db.conn
+            .lock()
+            .await
+            .execute("UPDATE nodes SET created_at = ?1 WHERE id = ?2", rusqlite::params![fecha, id])
+            .unwrap();
+    }
+    let stale = db.get_stale_embeddings("mxbai", Some("sha256:x"), &[]).await.unwrap();
+    assert_eq!(stale, vec!["v:nuevo", "v:medio", "v:viejo"]);
+}
+
 /// T-DSH-138 (C-1): `reindex_skip_types` excluye tipos del listado stale.
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_embeddings_skip_types_filters_only_listed_types() {

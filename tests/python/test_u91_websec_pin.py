@@ -195,3 +195,22 @@ def test_respuesta_legible_y_429_sin_excepcion(monkeypatch):
     res = W.http_get("http://rebind.test/x", lookup=lambda h: [PUBLICA], polite=False)
     assert res["ok"] is False and res["status"] == 429
     assert res["body"] == "slow down"
+
+
+@pytest.mark.parametrize(
+    "url, path, host",
+    [
+        ("https://es.example.org/wiki/B\u00faho", "/wiki/B%C3%BAho", "es.example.org"),
+        ("https://es.example.org/wiki/B%C3%BAho?q=a%26b&r=\u00f1 x", "/wiki/B%C3%BAho?q=a%26b&r=%C3%B1%20x", "es.example.org"),
+        ("https://espa\u00f1a.example/a", "/a", "xn--espaa-rta.example"),
+    ],
+)
+def test_url_con_tildes_se_envia_en_ascii(monkeypatch, url, path, host):
+    # http.client rechaza lo no ASCII: sin codificar, una direccion en
+    # castellano no se podia leer. Mutacion: quitar quote() o idna.
+    pedidos = instalar(monkeypatch, [Resp(200, b"ok", {"Content-Type": "text/plain"})])
+    W._pinned_fetch(url, timeout=5, method="GET", headers={}, data=None, lookup=lambda h: [PUBLICA])
+    _, ip, _, sni, conn = pedidos[0]
+    _, enviado, cabeceras = conn.requests[0]
+    assert (ip, enviado, cabeceras["Host"], sni) == (PUBLICA, path, host, host)
+    assert enviado.isascii()

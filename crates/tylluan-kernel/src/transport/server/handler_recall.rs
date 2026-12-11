@@ -113,6 +113,11 @@ impl RecallCache {
 /// M31-P1: Memory isolation — if `agent_id` has memory_isolation=true,
 /// filter out nodes that don't belong to it. Was duplicated verbatim across
 /// the cache-hit and live-query paths; consolidated into one call site.
+/// U98: registro automatico de una orden `tylluan_do`, no conocimiento.
+fn is_action_echo(node: &GraphNode) -> bool {
+    node.node_type == "episode" && node.content.starts_with("tylluan_do episode |")
+}
+
 async fn apply_memory_isolation(scored: &mut Vec<(GraphNode, f32)>, agent_id: &Option<String>) {
     let Some(aid) = agent_id else { return };
     let Ok(config_lock) = crate::config::TylluanConfig::load_cached() else { return };
@@ -846,6 +851,11 @@ if let Some(cached) = cached_docs {
             graph_meta = meta.graph_contrib;
             candidates = std::mem::take(&mut results);
         }
+    }
+
+    // U98: el eco se quita ANTES del reranker para que no le ocupe la ventana.
+    if server.recall_exclude_action_echo && !episodic {
+        candidates.retain(|(n, _)| !is_action_echo(n));
     }
 
     // Stage 2: Jina cross-encoder rerank on top-50 candidates (if available)
@@ -1752,5 +1762,27 @@ mod tests {
             text.contains("texto limpio"),
             "a clean node must still be recalled: {text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod u98_echo_tests {
+    use super::*;
+
+    fn nodo(node_type: &str, content: &str) -> GraphNode {
+        GraphNode {
+            id: "n".into(), node_type: node_type.into(), content: content.into(), metadata: "{}".into(),
+            weight: 1.0, protected: false, conflicted: false, topic_key: None, created_at: None, updated_at: None,
+            last_touched: chrono::Utc::now(), valid_from: None, valid_until: None, shareable: false,
+            content_hash: String::new(), provenance: "local".into(),
+        }
+    }
+
+    #[test]
+    fn solo_el_registro_automatico_de_acciones_es_eco() {
+        assert!(is_action_echo(&nodo("episode", "tylluan_do episode | agent: x | intent: y")));
+        assert!(!is_action_echo(&nodo("episode", "Decidimos usar el puerto 47004")));
+        assert!(!is_action_echo(&nodo("lesson", "tylluan_do episode | citado en una leccion")));
+        assert!(!is_action_echo(&nodo("episode", "nota sobre tylluan_do episode | en medio")));
     }
 }

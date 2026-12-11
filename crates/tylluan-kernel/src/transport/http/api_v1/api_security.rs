@@ -22,10 +22,12 @@ pub async fn coherence_gate_stats() -> impl axum::response::IntoResponse {
     let stats = coherence_gate::cumulative_stats();
     let cfg_scope = crate::config::TylluanConfig::load()
         .map(|c| c.security.coherence_semantic_scope)
-        .unwrap_or_else(|_| coherence_gate::SEMANTIC_SCOPE_ALL.to_string());
+        .unwrap_or_else(|_| coherence_gate::SEMANTIC_SCOPE_OFF.to_string());
     let known = matches!(
         cfg_scope.as_str(),
-        coherence_gate::SEMANTIC_SCOPE_ALL | coherence_gate::SEMANTIC_SCOPE_CONFLICTING_TOP
+        coherence_gate::SEMANTIC_SCOPE_OFF
+            | coherence_gate::SEMANTIC_SCOPE_ALL
+            | coherence_gate::SEMANTIC_SCOPE_CONFLICTING_TOP
     );
     Json(serde_json::json!({
         "ok": true,

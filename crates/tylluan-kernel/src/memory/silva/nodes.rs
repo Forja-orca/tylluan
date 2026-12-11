@@ -746,12 +746,15 @@ impl super::SilvaDB {
                 let ph: Vec<String> = (0..skip_types.len()).map(|i| format!("?{}", i + 4)).collect();
                 format!(" AND n.type NOT IN ({})", ph.join(", "))
             };
+            // U-VECTORES: lo reciente primero. El reindexador toma solo los primeros de
+            // cada vuelta y, sin orden, un recuerdo nuevo esperaba detras de miles.
             let sql = format!(
                 "SELECT DISTINCT n.id FROM nodes n
                  LEFT JOIN node_embeddings e ON n.id = e.node_id
                  WHERE (e.node_id IS NULL
                     OR e.model_name != ?1
-                    OR (e.model_hash IS NOT NULL AND e.model_hash != ?3 AND ?2 IS NOT NULL AND e.model_hash != ?2){extra_missing_sparse}){skip_clause}"
+                    OR (e.model_hash IS NOT NULL AND e.model_hash != ?3 AND ?2 IS NOT NULL AND e.model_hash != ?2){extra_missing_sparse}){skip_clause} \
+                 ORDER BY n.created_at DESC"
             );
             let mut stmt = conn.prepare(&sql)?;
             let mut all_params: Vec<Box<dyn rusqlite::ToSql>> = vec![
