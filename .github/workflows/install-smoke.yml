@@ -41,8 +41,13 @@ permissions:
 jobs:
   install-smoke-linux:
     name: Install — Linux (x86_64)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
+      - name: "Ensure Python 3.12+ and the venv module (U-SMOKE - ubuntu-22.04 ships 3.10, below the U51 floor 3.11, so install.sh never creates .venv and the U54 gate fails the install)"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-venv
+          python3 --version
       - name: Install Tylluan via install.sh
         run: curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.sh | bash
 

@@ -298,9 +298,15 @@ impl McpProxy {
         // matches the guild exactly is also an orphan even if it is a healthy
         // ~80 MB inference guild.
         if exe_name.to_lowercase().contains("python") {
-            let exact_module = cmd_lower.contains(&format!("guilds.core.{pattern_lower}"))
-                || cmd_lower.contains(&format!("guilds.{pattern_lower}"))
-                || cmd_lower.contains(&format!("guilds.{pattern_lower}."));
+            // T6462: los guilds externos (external_mcp) se lanzan por RUTA
+            // (`guilds/dupguild.py`), no por modulo con puntos; sin la forma
+            // con barras sus nietos huerfanos nunca se recogen (repro vivo
+            // 2026-12-10: sobreviven a stop y a los respawns).
+            let cmd_norm = cmd_lower.replace('\\', "/");
+            let exact_module = cmd_norm.contains(&format!("guilds.core.{pattern_lower}"))
+                || cmd_norm.contains(&format!("guilds.{pattern_lower}"))
+                || cmd_norm.contains(&format!("guilds.{pattern_lower}."))
+                || cmd_norm.contains(&format!("guilds/{pattern_lower}.py"));
             // D-120 (riesgo que señaló dsh en T2863 antes de que esto despierte):
             // el patrón medido de un guild sano es kernel -> python padre -> python
             // hijo con la MISMA línea de comandos. Sin esta guarda, `exact_module`
@@ -1470,5 +1476,27 @@ mod tests {
     fn t_dsh_106_low_memory_stale_stub_still_reaped() {
         let cmd = r#""python" -m guilds.scholars.plugins.memory"#;
         assert!(McpProxy::is_guild_orphan(cmd, "python.exe", false, false, 2_000, "memory"));
+    }
+
+    /// T6462-deep2 (repro vivo 2026-12-10, kernel propio 47111, variante B):
+    /// un nieto de un guild EXTERNO lanzado por ruta (`guilds/dupguild.py
+    /// --child`) con el padre muerto debe recogerse aunque tenga memoria alta.
+    /// En main la forma ruta se le escapa a `exact_module` (solo mira puntos)
+    /// y el huerfano sobrevive a stop y a los respawns (procs finales=2).
+    /// La guarda D-120 (padre vivo => no huerfano) se mantiene.
+    #[test]
+    fn t6462_huerfano_ruta_externa_padre_muerto_se_recoge() {
+        let cmd_bs = r#""python.exe" "C:\otro-proyecto\guilds\dupguild.py" --child"#;
+        let cmd_fw = r#""python.exe" "C:/otro-proyecto/guilds/dupguild.py" --child"#;
+        for cmd in [cmd_bs, cmd_fw] {
+            assert!(
+                McpProxy::is_guild_orphan(cmd, "python.exe", false, false, 80_000, "dupguild"),
+                "huerfano con cmdline de ruta (guilds/dupguild.py) y padre muerto debe recogerse: {cmd}"
+            );
+            assert!(
+                !McpProxy::is_guild_orphan(cmd, "python.exe", false, true, 80_000, "dupguild"),
+                "nieto con el padre vivo no puede ser huerfano (guarda D-120): {cmd}"
+            );
+        }
     }
 }
