@@ -2843,6 +2843,40 @@ mod tests {
         );
     }
 
+    /// Quitar un guild de `always_on` debe tener efecto: la caché no lo restaura.
+    #[test]
+    fn registry_json_no_restaura_always_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let nuevo = || GuildRegistry::new(
+            dir.path().to_path_buf(),
+            30,
+            TimeoutsConfig { handshake_secs: 5, tool_call_secs: 30 },
+            3,
+        );
+        let mut antes = nuevo();
+        antes.guilds.insert(
+            "externo".to_string(),
+            GuildProcess::new(
+                "externo",
+                GuildLauncher::Http {
+                    url: "https://example.invalid/mcp".to_string(),
+                    headers: HashMap::new(),
+                    timeout_ms: None,
+                },
+                true,
+                None,
+                3,
+            ),
+        );
+        antes.save().expect("save");
+
+        let mut despues = nuevo();
+        despues.load().expect("load");
+
+        let guild = despues.guilds.get("externo").expect("el guild se carga de la cache");
+        assert!(!guild.always_on, "always_on lo decide la configuración, no registry.json");
+    }
+
     /// Antes del arreglo este test se pone rojo: `save()` serializaba el launcher
     /// con los headers ya resueltos.
     #[test]
@@ -4276,7 +4310,6 @@ impl GuildRegistry {
         struct PersistedGuild {
             name: String,
             launcher: GuildLauncher,
-            always_on: bool,
             tool_timeout_ms: Option<u64>,
             crash_count: u32,
             last_crash_unix: Option<i64>,
@@ -4322,7 +4355,10 @@ impl GuildRegistry {
             let _tool_timeout = pg.tool_timeout_ms.map(std::time::Duration::from_millis);
             let last_crash_at = pg.last_crash_unix.map(|_| Instant::now());
 
-            let mut guild = GuildProcess::new(&pg.name, pg.launcher.clone(), pg.always_on, pg.tool_timeout_ms, self.max_concurrent);
+            // `always_on` lo decide solo la configuración, nunca esta caché: si se
+            // restaurara, quitar un guild de `always_on` en tylluan.toml no tendría
+            // efecto y no volvería a descargarse por inactividad.
+            let mut guild = GuildProcess::new(&pg.name, pg.launcher.clone(), false, pg.tool_timeout_ms, self.max_concurrent);
             guild.crash_count = pg.crash_count;
             guild.last_crash_at = last_crash_at;
 
