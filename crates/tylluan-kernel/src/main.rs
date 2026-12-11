@@ -1484,7 +1484,11 @@ async fn main() -> anyhow::Result<()> {
     // (which serializes mutations via messages) and TylluanServer (which still
     // uses direct .read().await/.write().await for legacy paths).
     let registry_arc = Arc::new(RwLock::new(registry_raw));
+    // U-DEMANDA (T6581): el ServiceManager se crea antes que el actor para
+    // inyectarlo: los guilds lazy arrancan antes su servicio on-demand.
+    let service_manager = Arc::new(ServiceManager::new());
     let (registry_actor, registry) = RegistryActor::new(registry_arc.clone());
+    let registry_actor = registry_actor.with_services(service_manager.clone(), config.services.clone());
     bg_spawn!(background_tasks, "registry-actor", "Procesos y guilds", tylluan_kernel::runtime::shutdown::WaitPolicy::Skip, async move {
         registry_actor.run().await;
     });
@@ -1535,7 +1539,7 @@ async fn main() -> anyhow::Result<()> {
     let _doc_token_guard = doc_token;
 
     // ─── Initialize Auxiliary Service Manager ────────────────────────
-    let service_manager = Arc::new(ServiceManager::new());
+    // (Arc creado antes, junto al RegistryActor: U-DEMANDA T6581)
     if let Err(e) = service_manager.spawn_configured_services(&config.services).await {
         warn!("⚠️ Some auxiliary services failed to start: {}", e);
     }

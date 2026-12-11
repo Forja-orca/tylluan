@@ -64,6 +64,36 @@ jobs:
           echo "::error::Kernel did not start within 30 seconds"
           exit 1
 
+  # U-SMOKE (T6589, 2026-12-11): pierna de regresion en el piso real de
+  # Python. ubuntu-22.04 trae Python 3.10 (< suelo 3.11 de U50): install.sh no
+  # crea .venv, los guilds always_on quedan abajo y el gate U54 debia fallar la
+  # instalacion (rojo). Tras el parche el gate acepta con aviso (kernel arriba,
+  # memoria OK) y esta pierna debe quedar verde. Los binarios se construyen en
+  # ubuntu-22.04 (release.yml), asi que corren aqui sin problema de glibc.
+  install-smoke-linux-py310:
+    name: Install — Linux x86_64, Python 3.10 (ubuntu-22.04)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: "Ensure the venv module (python3-venv)"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-venv
+          python3 --version
+      - name: Install Tylluan via install.sh
+        run: curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.sh | bash
+      - name: Verify health endpoint
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:47004/health >/dev/null 2>&1; then
+              echo "::notice::Tylluan kernel is UP"
+              curl -s http://127.0.0.1:47004/health
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Kernel did not start within 30 seconds"
+          exit 1
+
   install-smoke-windows:
     name: Install — Windows (x86_64)
     runs-on: windows-2022

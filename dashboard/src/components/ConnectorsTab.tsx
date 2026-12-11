@@ -93,6 +93,17 @@ interface SetupHintData {
   [key: string]: unknown;
 }
 
+// U-PANEL-UI: metadatos que devuelve GET /api/v1/acl/tokens (clase Operador).
+// NUNCA incluye el valor del token: solo id (hash "sha256:<hex>" o "legacy"),
+// agent_id, scope, denied_tools y plaintext_stored.
+export interface AclTokenInfo {
+  id: string;
+  agent_id: string;
+  scope: string;
+  denied_tools: string[];
+  plaintext_stored: boolean;
+}
+
 export type ConnectorSubTab = 'sessions' | 'external' | 'catalog' | 'guides';
 
 export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' | 'error') => void }) {
@@ -105,6 +116,10 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
   const [revokingIds, setRevokingIds] = useState<Set<string>>(new Set());
   const [copiedText, setCopiedText] = useState<string | null>(null);
   const [hint, setHint] = useState<SetupHintData | null>(null);
+  // U-PANEL-UI: tokens ACL (solo metadatos). null = no se pudo leer (403/404);
+  // denied = el kernel pidio clase Operador y el dashboard no la tiene.
+  const [aclTokens, setAclTokens] = useState<AclTokenInfo[] | null>(null);
+  const [aclTokensDenied, setAclTokensDenied] = useState(false);
 
   const subTabList: ConnectorSubTab[] = ['sessions', 'external', 'catalog', 'guides'];
   const subTabRefs = useRef<Record<ConnectorSubTab, HTMLButtonElement | null>>({
@@ -164,15 +179,28 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
 
     setLocalLoading(true);
     try {
-      const [data, hintData, extData] = await Promise.allSettled([
+      const [data, hintData, extData, tokensData] = await Promise.allSettled([
         bridge.getCapabilities(),
         bridge.fetchRaw('/api/v1/setup-hint', { signal: controller.signal }),
         bridge.fetchRaw('/api/v1/mcp/external', { signal: controller.signal }),
+        bridge.fetchRaw('/api/v1/acl/tokens', { signal: controller.signal }),
       ]);
       if (data.status === 'fulfilled') setCapabilities(data.value as CapabilitiesData);
       if (hintData.status === 'fulfilled') setHint(hintData.value as SetupHintData);
       if (extData.status === 'fulfilled' && Array.isArray(extData.value)) {
         setExternalServers(extData.value as ExternalMcpServer[]);
+      }
+      // U-PANEL-UI: GET /api/v1/acl/tokens es clase Operador. Si el dashboard no
+      // tiene token de operador (o el kernel aun no expone el endpoint) no es un
+      // error de carga: simplemente no se muestra la lista.
+      if (tokensData.status === 'fulfilled') {
+        const t = tokensData.value as { tokens?: AclTokenInfo[] };
+        setAclTokens(Array.isArray(t?.tokens) ? t.tokens : []);
+        setAclTokensDenied(false);
+      } else {
+        const msg = tokensData.reason instanceof Error ? tokensData.reason.message : '';
+        setAclTokens(null);
+        setAclTokensDenied(/40[13]|Unauthorized/.test(msg));
       }
     } catch (e) {
       if (e instanceof Error && e.name === 'AbortError') return;
@@ -276,7 +304,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
 }`;
 
   const restCurl = `curl -X POST ${hint?.verify?.dashboard ?? baseUrl}/api/v1/do \\
-  -H "Authorization: Bearer TU_TOKEN_AQUI" \\
+  -H "Authorization: Bearer $TYLLUAN_TOKEN" \\
   -H "Content-Type: application/json" \\
   -d '{
     "intent": "Read the contents of README.md and summarize it",
@@ -530,6 +558,77 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                 </div>
               )}
             </div>
+
+            {/* U-PANEL-UI: tokens ACL via GET /api/v1/acl/tokens — solo metadatos, nunca el valor */}
+            {aclTokens !== null && (
+              <div className="bg-card p-4 rounded-lg border border-border shadow-sm">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-border">
+                  <div>
+                    <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
+                      <Shield className="w-4 h-4 text-primary" />
+                      <span>Tokens de Acceso (ACL)</span>
+                    </h3>
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      Metadatos de <code>GET /api/v1/acl/tokens</code>. El valor del token nunca se muestra en el dashboard.
+                    </p>
+                  </div>
+                  <span className="px-2.5 py-1 rounded bg-muted text-xs font-mono text-muted-foreground border border-border">
+                    {aclTokens.length} token{aclTokens.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+                {aclTokens.length === 0 ? (
+                  <p className="py-6 text-center text-xs text-muted-foreground">Sin tokens ACL configurados en <code>[security.acl.tokens]</code>.</p>
+                ) : (
+                  <div className="overflow-x-auto mt-3">
+                    <table className="w-full text-left border-collapse text-xs font-sans">
+                      <thead>
+                        <tr className="bg-muted/60 border-b border-border text-foreground font-semibold">
+                          <th className="px-3.5 py-2.5 border-r border-border/60">ID</th>
+                          <th className="px-3.5 py-2.5 border-r border-border/60">Agente</th>
+                          <th className="px-3.5 py-2.5 border-r border-border/60">Scope</th>
+                          <th className="px-3.5 py-2.5 border-r border-border/60">Herramientas denegadas</th>
+                          <th className="px-3.5 py-2.5">Almacenamiento</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border">
+                        {aclTokens.map((t) => (
+                          <tr key={`${t.agent_id}:${t.id}`} className="hover:bg-muted/30 transition-colors">
+                            <td className="px-4 py-3 font-mono text-[11px] text-foreground" title={t.id}>
+                              {t.id.length > 24 ? `${t.id.slice(0, 24)}…` : t.id}
+                            </td>
+                            <td className="px-4 py-3">
+                              <span className="text-xs font-mono text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-md border border-emerald-500/20">
+                                {t.agent_id}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3 font-mono text-[11px] text-muted-foreground">{t.scope}</td>
+                            <td className="px-4 py-3 font-mono text-[11px] text-muted-foreground">
+                              {t.denied_tools.length > 0 ? t.denied_tools.join(', ') : '—'}
+                            </td>
+                            <td className="px-4 py-3">
+                              {t.plaintext_stored ? (
+                                <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30 text-[11px]">
+                                  valor en claro en config (solo se marca)
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30 text-[11px]">
+                                  solo hash sha256
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+            {aclTokensDenied && (
+              <div className="p-3 rounded-md border border-border bg-muted/40 text-xs text-muted-foreground">
+                La lista de tokens ACL requiere token de operador (clase Operador). En local (127.0.0.1) no hace falta token.
+              </div>
+            )}
           </div>
         )}
 
@@ -945,7 +1044,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                   <div className="p-4 rounded bg-amber-500/5 border border-amber-500/10 flex gap-3 text-xs text-slate-400 leading-normal">
                     <Info className="w-4 h-4 text-amber-500/80 shrink-0 mt-0.5" />
                     <div>
-                      <span className="font-bold text-amber-400">Clave de Seguridad:</span> La autenticación Bearer se gestiona mediante la variable de entorno <code>TYLLUAN_TOKEN</code>. El token por defecto es <code>TU_TOKEN_AQUI</code>.
+                      <span className="font-bold text-amber-400">Clave de Seguridad:</span> En local (127.0.0.1) no hace falta token. En acceso remoto use el Bearer definido en la variable de entorno <code>TYLLUAN_TOKEN</code> (o en <code>.tylluan-token</code>); el valor nunca se muestra en el dashboard.
                     </div>
                   </div>
 
@@ -1061,7 +1160,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                     <div className="text-xs font-bold text-slate-400">Cabeceras HTTP Requeridas:</div>
                     <div className="grid grid-cols-3 gap-2 text-xs font-mono">
                       <div className="text-slate-500 font-bold">Authorization</div>
-                      <div className="col-span-2 text-emerald-400">Bearer TU_TOKEN_AQUI</div>
+                      <div className="col-span-2 text-emerald-400">Bearer $TYLLUAN_TOKEN <span className="text-slate-500">(en local no hace falta)</span></div>
 
                       <div className="text-slate-500 font-bold">Content-Type</div>
                       <div className="col-span-2 text-slate-300">application/json</div>

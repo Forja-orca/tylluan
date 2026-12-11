@@ -634,3 +634,10 @@ jobs:
       # supervisor. Este gate fija el orden en los dos instaladores.
       - name: Installer order gate (venv before kernel)
         run: python3 scripts/check_installer_order.py
+      # U-SMOKE (T6589, 2026-12-11): fixtures del gate U54 de install.sh.
+      # Extraen el gate VIVO via los marcadores U54-GATE-BEGIN/END y fijan que
+      # guilds_down con deps saltadas a posta (Python < 3.11, p. ej. ubuntu-22.04)
+      # se acepta, y que sin la marca (o con readiness=failed) sigue siendo fail.
+      # Hermetico (mktemp, sin red ni cargo), corre en cada push.
+      - name: install.sh U54 gate fixtures (meta-test)
+        run: bash scripts/test_install_sh_u54_gate.sh
