@@ -7,47 +7,39 @@ import json
 import re
 from mcp.server.fastmcp import FastMCP
 
+from guilds.core import _websec as W
+
 mcp = FastMCP("scrapling")
 
-# Try Scrapling (primary), fallback to requests+BeautifulSoup
+# Scrapling or BeautifulSoup only parse; the page is always downloaded by the web security
+# layer, which refuses private addresses on every redirect hop (U-WEB1).
 HAS_SCRAPLING = False
 HAS_FALLBACK = False
 try:
-    from scrapling.fetchers import StealthyFetcher, Fetcher
+    import scrapling.parser  # noqa: F401
     HAS_SCRAPLING = True
 except ImportError:
     try:
-        import requests
-        from bs4 import BeautifulSoup
+        from bs4 import BeautifulSoup  # noqa: F401
         HAS_FALLBACK = True
-    except ImportError:  # silent-ok: ni scrapling ni requests: HAS_* ya inicializados a False
+    except ImportError:  # silent-ok: sin parser externo queda la extraccion basica
         pass
 
 
+def _download(url: str) -> tuple[str, str]:
+    """(html, error). No JavaScript is executed."""
+    try:
+        target = W.assert_public_url(url)
+        if not W.robots_allows(target):
+            return "", "robots.txt does not allow this path"
+        res = W.http_get(target, timeout_s=30.0)
+    except Exception as e:  # the reason goes back to the caller
+        return "", f"{type(e).__name__}: {e}"[:200]
+    return (res["body"], "") if res["ok"] else ("", f"HTTP {res['status']}")
+
+
 def _fetch(url: str, dynamic: bool = False) -> str:
-    """Fetch a URL using best available method."""
-    if HAS_SCRAPLING:
-        try:
-            if dynamic:
-                p = StealthyFetcher.fetch(url, headless=True, network_idle=True)
-            else:
-                p = Fetcher.fetch(url)
-            if p and p.status == 200:
-                return p.text
-        except Exception:  # silent-ok: cadena de estrategias: si esta falla, se prueba la siguiente
-            pass
-
-    if HAS_FALLBACK:
-        try:
-            import requests
-            resp = requests.get(url, timeout=30,
-                                headers={"User-Agent": "TylluanNexus/3.0"})
-            if resp.status_code == 200:
-                return resp.text
-        except Exception:  # silent-ok: cadena de estrategias: si esta falla, se prueba la siguiente
-            pass
-
-    return ""
+    return _download(url)[0]
 
 
 def _extract_text(html: str) -> str:
@@ -104,13 +96,9 @@ def scrape_url(url: str = "", dynamic: bool = False, intent: str = "",
     if not target.startswith(("http://", "https://")):
         target = "https://" + target
 
-    if not HAS_SCRAPLING and not HAS_FALLBACK:
-        return ("❌ No scraping engine available. "
-                "Install: pip install scrapling requests beautifulsoup4")
-
-    html = _fetch(target, dynamic=dynamic)
+    html, error = _download(target)
     if not html:
-        return f"❌ Could not access URL: {target}"
+        return f"❌ Could not access URL: {target} ({error or 'empty page'})"
 
     title = _extract_title(html)
     text = _extract_text(html)
@@ -121,7 +109,7 @@ def scrape_url(url: str = "", dynamic: bool = False, intent: str = "",
     lines.append(f"({n_text} chars extraídos de {n_chars} totales)")
     lines.append("")
     lines.append(text)
-    return "\n".join(lines)
+    return W.wrap_untrusted(W.redact_secrets("\n".join(lines))[0], "scrapling/scrape_url")
 
 
 @mcp.tool()

@@ -1,3 +1,5 @@
+> **NUNCA AFIRMO SIN REVISAR EL ESTADO REAL DE LAS COSAS.**
+
 # Tylluan — Reglas del Entorno de Desarrollo y Visualización de Arquitectura
 
 <!-- NORMA-VERDAD -->

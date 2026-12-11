@@ -1,3 +1,5 @@
+> **NUNCA AFIRMO SIN REVISAR EL ESTADO REAL DE LAS COSAS.**
+
 # Tylluan v0.17.4 — Claude Code Instructions
 
 <!-- NORMA-VERDAD -->

@@ -14,7 +14,8 @@ CAPABILITIES = {
     "filesystem_scope": [],
     "network_hosts": [
         "es.wikipedia.org:443", "en.wikipedia.org:443", "api.openalex.org:443",
-        "export.arxiv.org:443", "api.crossref.org:443", "api.stackexchange.com:443"
+        "export.arxiv.org:443", "api.crossref.org:443", "api.stackexchange.com:443",
+        "api.github.com:443", "hn.algolia.com:443"
     ],
 }
 
@@ -31,14 +32,15 @@ from guilds.core import _websec as W
 
 mcp = FastMCP("websearch")
 
-DEFAULT_ENGINES = ["wikipedia", "openalex", "arxiv", "crossref", "stackexchange"]
+DEFAULT_ENGINES = ["wikipedia", "openalex", "arxiv", "crossref", "stackexchange", "github", "hackernews"]
 ENGINE_WEIGHTS = {
     "searx": 1.0, "wikipedia": 0.85, "openalex": 0.8, "arxiv": 0.8, "crossref": 0.75,
-    "stackexchange": 0.85,
+    "stackexchange": 0.85, "github": 0.9, "hackernews": 0.65,
 }
 ACADEMIC_ENGINES = ("openalex", "arxiv", "crossref")
+SINGLE_QUERY_ENGINES = ACADEMIC_ENGINES + ("github", "hackernews")
 SCOPE_NOTE = (
-    "Alcance: fuentes abiertas (Wikipedia, OpenAlex, arXiv, Crossref, StackExchange), "
+    "Alcance: fuentes abiertas (Wikipedia, OpenAlex, arXiv, Crossref, StackExchange, GitHub, Hacker News), "
     "no toda la web. Para la web general, conecta tu propio SearXNG con TYLLUAN_SEARX_URLS."
 )
 SEARCH_TIMEOUT_S = 12.0
@@ -174,6 +176,41 @@ def engine_stackexchange(query: str, max_results: int) -> list[dict]:
     return [r for r in out if r["url"]]
 
 
+def engine_github(query: str, max_results: int) -> list[dict]:
+    res = W.http_get(
+        f"https://api.github.com/search/repositories?q={urllib.parse.quote_plus(query)}"
+        f"&per_page={min(5, max_results)}",
+        timeout_s=SEARCH_TIMEOUT_S,
+        headers={"Accept": "application/vnd.github+json"},
+    )
+    if not res["ok"]:
+        return []
+    return [
+        {"url": r.get("html_url") or "", "title": r.get("full_name") or "",
+         "snippet": f"{r.get('description') or ''} · {r.get('stargazers_count', 0)} estrellas",
+         "publishedAt": r.get("pushed_at")}
+        for r in _json(res).get("items") or [] if r.get("html_url")
+    ]
+
+
+def engine_hackernews(query: str, max_results: int) -> list[dict]:
+    res = W.http_get(
+        f"https://hn.algolia.com/api/v1/search?query={urllib.parse.quote_plus(query)}"
+        f"&tags=story&hitsPerPage={min(5, max_results)}",
+        timeout_s=SEARCH_TIMEOUT_S,
+        headers={"Accept": "application/json"},
+    )
+    if not res["ok"]:
+        return []
+    return [
+        {"url": h.get("url") or f"https://news.ycombinator.com/item?id={h.get('objectID')}",
+         "title": h.get("title") or "",
+         "snippet": f"{h.get('points', 0)} puntos · {str(h.get('created_at'))[:10]}",
+         "publishedAt": h.get("created_at")}
+        for h in _json(res).get("hits") or []
+    ]
+
+
 def searx_instances() -> list[str]:
     """Solo las instancias que declara la persona (TYLLUAN_SEARX_URLS). Ninguna de terceros."""
     env = os.environ.get("TYLLUAN_SEARX_URLS", "").strip()
@@ -223,6 +260,8 @@ ENGINES = {
     "arxiv": engine_arxiv,
     "crossref": engine_crossref,
     "stackexchange": engine_stackexchange,
+    "github": engine_github,
+    "hackernews": engine_hackernews,
 }
 
 
@@ -259,7 +298,9 @@ def multi_search(query: str, max_results: int, engines: list[str], expand: bool 
     jobs = []
     for i, q in enumerate(queries):
         for name in names:
-            if name == "arxiv" and i:  # su ToU pide una conexion y una cada 3 s
+            # Las variantes ("... documentation guide") solo ensucian estos indices, y arXiv
+            # y GitHub limitan el ritmo: reciben la consulta tal cual, una vez.
+            if name in SINGLE_QUERY_ENGINES and i:
                 continue
             jobs.append((name, q))
 
@@ -278,6 +319,16 @@ def multi_search(query: str, max_results: int, engines: list[str], expand: bool 
                 errors.setdefault(name, err)
             else:
                 lists.setdefault(name, []).extend(items)
+
+    # En una consulta no academica, los indices de articulos devuelven coincidencias sueltas
+    # ("interface", "messages"): se exige al menos la mitad de los terminos (y no menos de dos).
+    terms = W.query_terms(query)
+    if not W.is_academic_query(query) and len(terms) > 1:
+        needed = max(2, (len(terms) + 1) // 2)
+        for name in ACADEMIC_ENGINES:
+            if name in lists:
+                lists[name] = [r for r in lists[name]
+                               if W.coverage(terms, f"{r.get('title')} {r.get('snippet')}") >= needed]
 
     for name in names:
         if name in errors:
@@ -309,11 +360,11 @@ def web_search(query: str = "", num_results: int = 12, intent: str = "",
         query: Search query.
         num_results: Maximum fused results (1-20, default 12).
         engines: Optional subset: wikipedia, openalex, arxiv, crossref,
-            stackexchange, searx (only with your own TYLLUAN_SEARX_URLS).
+            stackexchange, github, hackernews, searx (only with your own TYLLUAN_SEARX_URLS).
         expand: Expand the query with derived variants (default true).
         lang: Wikipedia language edition (default es).
     """
-    q = (query or intent or command or "").strip()
+    q = W.clean_query(query or intent or command or "")
     if not q:
         return "❌ Specify what to search: 'search the web: <query>'"
     n = max(1, min(int(num_results or 12), 20))

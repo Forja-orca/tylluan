@@ -33,7 +33,7 @@ FORBIDDEN = (
 )
 OPEN_HOSTS = {
     "es.wikipedia.org", "en.wikipedia.org", "api.openalex.org", "export.arxiv.org",
-    "api.crossref.org", "api.stackexchange.com",
+    "api.crossref.org", "api.stackexchange.com", "api.github.com", "hn.algolia.com",
 }
 
 
