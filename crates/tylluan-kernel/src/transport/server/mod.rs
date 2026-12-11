@@ -73,6 +73,8 @@ pub struct TylluanServer {
     /// Opt-in two-stage recall cascade ([silva] cascade_enabled). Set from main
     /// after construction; false keeps the legacy always-dense recall path.
     pub recall_cascade_enabled: bool,
+    /// U98: ver `[silva] recall_exclude_action_echo`.
+    pub recall_exclude_action_echo: bool,
     /// Opt-in gate for CoherenceGate Layer 4 calling llama_backend from every
     /// tylluan_recall ([security] coherence_gate_hybrid_enabled). Defaults to
     /// false: hybrid_classify() used to fire unconditionally, silently
@@ -182,8 +184,9 @@ impl TylluanServer {
             agent_memory: None,
             low_memory_mode: false,
             recall_cascade_enabled: false,
+            recall_exclude_action_echo: true,
             coherence_gate_hybrid_enabled: false,
-            coherence_gate_semantic_scope: "all".to_string(),
+            coherence_gate_semantic_scope: "off".to_string(),
             dcr_policy: "legacy".to_string(),
             deep_eval_enabled: false,
             deep_eval_interval_hours: 24,

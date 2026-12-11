@@ -376,6 +376,11 @@ def _pinned_fetch(url, *, timeout, method, headers, data, lookup=None, addrs=Non
     path = u.path or "/"
     if u.query:
         path += "?" + u.query
+    # http.client solo admite ASCII: se codifica lo que no lo sea (tildes,
+    # espacios) sin recodificar lo que ya venga como %XX.
+    path = urllib.parse.quote(path, safe="%/:=&?~#+!$,;'@()*[]-._")
+    if not host.isascii():
+        host = host.encode("idna").decode("ascii")
     hdrs = dict(headers or {})
     disp = f"[{host}]" if ":" in host else host
     hdrs["Host"] = disp if port == default_port else f"{disp}:{port}"
