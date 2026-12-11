@@ -517,6 +517,7 @@ jobs:
           cargo test -p tylluan-kernel --test audit_behavior_mb7_rows
           cargo test -p tylluan-kernel --test regression_d55_d56_outside_crate
           cargo test -p tylluan-kernel --test mcp_origin_guard
+          cargo test -p tylluan-kernel --test u_mcp_202
           cargo test -p tylluan-kernel --test regression_origin_host_outside_crate
           cargo test -p tylluan-kernel --test whoami_endpoint_test
           cargo test -p tylluan-kernel --test cycle_closeout_memory
