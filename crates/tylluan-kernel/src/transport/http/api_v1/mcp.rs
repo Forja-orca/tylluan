@@ -331,6 +331,12 @@ pub async fn mcp_handler(
     if method_http == axum::http::Method::OPTIONS {
         return (StatusCode::OK, [("allow", "POST, OPTIONS")]).into_response();
     }
+    // U-MCP-202: en /mcp solo hay POST (y OPTIONS); el stream SSE vive en /sse.
+    // Cualquier otro método (p. ej. GET sin Accept: text/event-stream) es
+    // 405 Method Not Allowed, no un 400/415 por body o Content-Type.
+    if method_http != axum::http::Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [("allow", "POST, OPTIONS")]).into_response();
+    }
     if let Some(rejection) = reject_non_json_content_type(&method_http, &headers) {
         return rejection;
     }
@@ -519,8 +525,14 @@ pub async fn mcp_handler(
         return (StatusCode::OK, axum::Json(result)).into_response();
     }
 
-    if method == "ping" || method == "notifications/initialized" {
+    if method == "ping" {
         return (StatusCode::OK, axum::Json(serde_json::json!({ "jsonrpc": "2.0", "result": {}, "id": id }))).into_response();
+    }
+    if method == "notifications/initialized" {
+        // U-MCP-202: es una notificación fire-and-forget. Streamable HTTP exige
+        // 202 Accepted SIN cuerpo; devolver 200 con {"id":null,...} hace que
+        // clientes estrictos (rmcp/Codex) corten la conexión.
+        return StatusCode::ACCEPTED.into_response();
     }
 
     let server_arc = match state.server.as_ref() {

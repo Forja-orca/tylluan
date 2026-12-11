@@ -474,6 +474,35 @@ fn enforce_security_guard(config: &TylluanConfig, cli_token: &Option<String>) {
         warn!("⚠️ TYLLUAN_ALLOW_INSECURE=1 set — kernel running LAN-exposed without auth. You accepted the risk.");
     }
 
+    // SEG-PUENTE (T6527-A): el portproxy WSL escucha en 0.0.0.0 (tunnel/mod.rs),
+    // así que un bridge activo con dev_mode o sin token es el mismo RCE de LAN
+    // que host="0.0.0.0". Con [tunnel] enabled=false no cambia nada (prod actual).
+    {
+        use tylluan_kernel::security::guard::{tunnel_guard_decision, BootGuard};
+        match tunnel_guard_decision(&config.tunnel, config.nexus.dev_mode, no_token, has_override) {
+            BootGuard::Allow => {}
+            BootGuard::Warn => warn!(
+                "⚠️ TYLLUAN_ALLOW_INSECURE=1 set — WSL bridge portproxy (0.0.0.0:{}) active without auth. You accepted the risk.",
+                config.tunnel.wsl_bridge_port
+            ),
+            BootGuard::Refuse => {
+                eprintln!();
+                eprintln!("⛔ INSECURE CONFIG REFUSED");
+                eprintln!("   [tunnel] enabled=true + wsl_bridge=true → portproxy 0.0.0.0:{} → 127.0.0.1:{}", config.tunnel.wsl_bridge_port, config.nexus.port);
+                eprintln!("   dev_mode={} / TYLLUAN_TOKEN not set → bearer auth is disabled", config.nexus.dev_mode);
+                eprintln!();
+                eprintln!("   The WSL bridge exposes the kernel on every network interface — unauthenticated RCE on your LAN/WiFi.");
+                eprintln!();
+                eprintln!("   Choose ONE:");
+                eprintln!("     (a) tylluan.toml: [tunnel] enabled = false   (recommended)");
+                eprintln!("     (b) Set env TYLLUAN_TOKEN=<strong-token> AND set dev_mode = false");
+                eprintln!("     (c) Set env TYLLUAN_ALLOW_INSECURE=1         (you accept the risk)");
+                eprintln!();
+                std::process::exit(1);
+            }
+        }
+    }
+
     // Additional guard: dev_mode=true on any non-localhost host (Hallazgo #7)
     if config.nexus.dev_mode && host != "127.0.0.1" && host != "localhost" && !has_override {
         panic!(
