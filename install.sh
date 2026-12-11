@@ -392,11 +392,11 @@ else
     fi
   done
   if [ -z "$GUILD_PY" ]; then
-    info "  Python 3.12+ not found — Python guilds won't run (kernel + MCP memory unaffected)."
-    info "  Install Python 3.12+: https://www.python.org/downloads/"
+    info "  Python 3.11+ not found — Python guilds won't run (kernel + MCP memory unaffected)."
+    info "  Install Python 3.11+: https://www.python.org/downloads/"
     [ -x "${VENV_PY}" ] && guild_deps_hint || true
-  elif ! "$GUILD_PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1; then
-    info "  $("$GUILD_PY" --version 2>&1) found — guilds need Python 3.12+."
+  elif ! "$GUILD_PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+    info "  $("$GUILD_PY" --version 2>&1) found — guilds need Python 3.11+."
     info "  Upgrade: https://www.python.org/downloads/"
   elif ! "$GUILD_PY" -c 'import venv, ensurepip' >/dev/null 2>&1; then
     # U53: Debian/Ubuntu ship python3 without the venv module (python3-venv is a
