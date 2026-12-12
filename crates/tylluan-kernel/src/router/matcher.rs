@@ -1775,6 +1775,24 @@ mod u64_readme_git_tests {
         );
     }
 
+    /// U64 (2026-12-12, parche deep): la frase LITERAL del README debe caer en
+    /// el trigger fast-path de git (score 0.95) aunque no haya motor de
+    /// embeddings. Sin el parche, sin embeddings el kw puro no llega al umbral
+    /// 0.25 -> NO_GUILD_MATCH (reproducido en vivo, kernel de prueba :47555).
+    /// El parche anade "last 10 commits" / "show me the last" / "commits in this
+    /// repo" al Use-for de git_log (guilds/builders/plugins/git.py).
+    #[test]
+    fn u64_intent_literal_del_readme_hace_trigger_a_git() {
+        let matcher = GuildMatcher::new(builtin_catalog());
+        let t = matcher.trigger_match_pub(INTENT);
+        assert_eq!(
+            t.as_ref().map(|m| m.guild_name.as_str()),
+            Some("git"),
+            "el intent literal del README debe triggear git en el fast-path: {t:?}"
+        );
+        assert!(t.as_ref().map(|m| m.score >= 0.9).unwrap_or(false), "fast-path score alto: {t:?}");
+    }
+
     /// No-regresión: los intents de ficheros legítimos siguen en filesystem
     /// vía keyword puro de su descripción («show directory contents» literal).
     #[test]
