@@ -182,7 +182,7 @@ async def git_add(path: str = ".", cwd: str | None = None) -> str:
 
 @mcp.tool()
 async def git_log(n: int = 10, cwd: str | None = None) -> str:
-    """Show the commit history. Use for: git log, last commits, recent commits, repo commit log, show commits, commit history."""
+    """Show the commit history. Use for: git log, last commits, recent commits, repo commit log, show commits, commit history, last 10 commits, show me the last, commits in this repo."""
     args = ["--no-optional-locks", "log", "-n", str(n), "--oneline", "--decorate"]
     return await _run_git(args, cwd)
 
