@@ -64,12 +64,19 @@ jobs:
           echo "::error::Kernel did not start within 30 seconds"
           exit 1
 
-  # U-SMOKE (T6589, 2026-12-11): pierna de regresion en el piso real de
-  # Python. ubuntu-22.04 trae Python 3.10 (< suelo 3.11 de U50): install.sh no
-  # crea .venv, los guilds always_on quedan abajo y el gate U54 debia fallar la
-  # instalacion (rojo). Tras el parche el gate acepta con aviso (kernel arriba,
-  # memoria OK) y esta pierna debe quedar verde. Los binarios se construyen en
-  # ubuntu-22.04 (release.yml), asi que corren aqui sin problema de glibc.
+  # U-SMOKE-v2 (T6656, 2026-12-12): pierna de regresion en el piso real de
+  # Python. ubuntu-22.04 trae Python 3.10 (< suelo 3.11 de U50). Con el binario
+  # v0.17.4 los 5 guilds always_on quedan abajo -> readiness_of() devuelve
+  # "failed" (guilds_up==0), no "degraded", y el gate U54 falla aunque el
+  # instalador pusiera la marca U54_GUILD_DEPS_SKIPPED (fixture C5 de
+  # scripts/test_install_sh_u54_gate.sh): pierna ROJA desde 2df61bfc.
+  # Arreglo (opcion (a) del TL): la pierna instala con --download-python, el
+  # camino real del usuario con Python viejo: install.sh descarga CPython
+  # portable 3.12 (U50 v2) a ~/.tylluan/python, crea ~/.tylluan/.venv con el,
+  # instala las deps de los guilds con hashes y los guilds suben -> readiness=ok.
+  # El paso "Verify guild venv" es el cazador de mutacion: sin el flag en
+  # py3.10 no existe .venv y el paso falla (rojo). Los binarios se construyen
+  # en ubuntu-22.04 (release.yml), asi que corren aqui sin problema de glibc.
   install-smoke-linux-py310:
     name: Install — Linux x86_64, Python 3.10 (ubuntu-22.04)
     runs-on: ubuntu-22.04
@@ -79,8 +86,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y python3-venv
           python3 --version
-      - name: Install Tylluan via install.sh
-        run: curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.sh | bash
+      - name: Install Tylluan via install.sh (--download-python, U-SMOKE-v2)
+        run: curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.sh | bash -s -- --download-python
+      - name: "Verify guild venv has Python >= 3.11 (fails if --download-python is dropped)"
+        run: |
+          "$HOME/.tylluan/.venv/bin/python" --version
+          "$HOME/.tylluan/.venv/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'
       - name: Verify health endpoint
         run: |
           for i in $(seq 1 30); do
