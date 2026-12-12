@@ -29,7 +29,7 @@
 Tylluan is a local server that your AI tools connect to over [MCP](https://modelcontextprotocol.io) or plain REST. It gives them three things they do not have on their own:
 
 - **Memory that outlives the session.** Stored in a SQLite file on your disk and searched by keyword and, with an embedding profile, by vector similarity and a knowledge graph.
-- **Tools that actually run.** Shell, git, files, Docker, web search, databases and more, through [45 "guilds"](guilds/README.md) (separate tool programs). `tylluan_do` has a plan (dry-run) mode, and calls made through the MCP tools are audited.
+- **Tools that actually run.** Shell, git, files, Docker, web search, databases and more, through [46 "guilds"](guilds/README.md) (separate tool programs). `tylluan_do` has a plan (dry-run) mode, and calls made through the MCP tools are audited.
 - **One shared place for several agents.** Every client you connect reads and writes the same memory and can talk in shared channels.
 
 You bring the model and the client (Claude Code, Cursor, VS Code, …). Tylluan brings no language model of its own; its embedding models (optional) run locally. It is not a chat app and not an agent framework.
@@ -37,7 +37,7 @@ You bring the model and the client (Claude Code, Cursor, VS Code, …). Tylluan 
 > **Research software.** Tylluan runs real commands on your machine and has had no independent third-party security audit. Read [Security](#security-what-it-protects-and-what-it-does-not) and [DISCLAIMER.md](DISCLAIMER.md) before you put anything sensitive near it.
 
 <p align="center">
-  <img src="docs/assets/how-it-fits.svg" alt="Process map: MCP clients (Claude Code, Codex, Cursor, VS Code) and REST, A2A and dashboard clients reach the HTTP transport of one Rust process, tylluan-nexus, on 127.0.0.1 port 47004; approved federation peers join through the mesh (Ed25519, Noise NK/XK, per-space permissions). Every request passes auth and guards (bearer token, fail-closed ACL, Origin/Host 403) and then the six sovereign tools. Tools route intent to the guild registry, which spawns and supervises 45 Python FastMCP guilds over stdio JSON-RPC; they read and write SilvaDB (SQLite WAL with FTS5, graph and vectors), use in-process ONNX Runtime for embeddings (1024 dimensions) and reranking, call the opt-in kernel judges (write gate, sentinel, grammar) that run on their own ephemeral llama-server, and keep Coloquio channels plus the hash-chained audit log. A user-owned llama.cpp server is optional and never starts on its own." width="100%">
+  <img src="docs/assets/how-it-fits.svg" alt="Process map: MCP clients (Claude Code, Codex, Cursor, VS Code) and REST, A2A and dashboard clients reach the HTTP transport of one Rust process, tylluan-nexus, on 127.0.0.1 port 47004; approved federation peers join through the mesh (Ed25519, Noise NK/XK, per-space permissions). Every request passes auth and guards (bearer token, fail-closed ACL, Origin/Host 403) and then the six sovereign tools. Tools route intent to the guild registry, which spawns and supervises 46 Python FastMCP guilds over stdio JSON-RPC; they read and write SilvaDB (SQLite WAL with FTS5, graph and vectors), use in-process ONNX Runtime for embeddings (1024 dimensions) and reranking, call the opt-in kernel judges (write gate, sentinel, grammar) that run on their own ephemeral llama-server, and keep Coloquio channels plus the hash-chained audit log. A user-owned llama.cpp server is optional and never starts on its own." width="100%">
 </p>
 
 ## Install
@@ -123,7 +123,7 @@ From an MCP client you do not call these endpoints. You just ask your agent to r
 
 ## The six tools
 
-With the default configuration of the current `main` branch, every connected client sees exactly these six tools, however many guilds run underneath. The published v0.17.1 release exposes five: `tylluan_decide` arrived after that tag.
+With the default configuration of the current `main` branch, every connected client sees exactly these six tools, however many guilds run underneath. Every published release since v0.17.2 exposes exactly these six; v0.17.1 had five, without `tylluan_decide`.
 
 | Tool | What it does |
 |------|--------------|
@@ -204,7 +204,7 @@ Two or more Tylluan instances can sync memories with peers you approve one by on
 |---|---|
 | [Quickstart](docs/getting-started/QUICKSTART.md) | Configuration, authentication, troubleshooting, building from source |
 | [Architecture](docs/concepts/ARCHITECTURE.md) | How the pieces fit |
-| [Guilds](guilds/README.md) | The 45 tool programs behind `tylluan_do` |
+| [Guilds](guilds/README.md) | The 46 tool programs behind `tylluan_do` |
 | [Architecture decisions](docs/reference/adr/) | Why things are the way they are |
 | [Contributing](CONTRIBUTING.md) | How to help |
 
