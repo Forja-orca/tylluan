@@ -332,6 +332,11 @@ pub struct GuildProcess {
     pub crash_count: u32,
     /// When the last crash occurred (for backoff window calculation)
     pub last_crash_at: Option<Instant>,
+    /// U55 (T6646): razón cerrada de por qué el guild está caído (None = sano).
+    pub down_reason: Option<DownReason>,
+    /// U55 (T6646): texto de error ya truncado/redactado — solo se expone en la
+    /// ruta autenticada /api/v1/guilds; /health solo lleva el reason_code.
+    pub last_error: Option<String>,
     /// Last recorded latency in ms
     pub last_latency_ms: Option<u64>,
     /// Total successful calls
@@ -613,6 +618,8 @@ impl GuildProcess {
             tool_timeout: tool_timeout_ms.map(std::time::Duration::from_millis),
             crash_count: 0,
             last_crash_at: None,
+            down_reason: None,
+            last_error: None,
             last_latency_ms: None,
             total_calls: 0,
             restarts: Vec::new(),
@@ -642,6 +649,8 @@ impl GuildProcess {
             tool_timeout: tool_timeout_ms.map(std::time::Duration::from_millis),
             crash_count: 0,
             last_crash_at: None,
+            down_reason: None,
+            last_error: None,
             last_latency_ms: None,
             total_calls: 0,
             restarts: Vec::new(),
@@ -819,13 +828,39 @@ impl GuildProcess {
 GuildLauncher::Python { module_path } => {
                 let python = find_python().await.map_err(|e| {
                     error!("❌ find_python() failed: {}. Check .venv exists!", e);
+                    // U55 (T6646): el spawn falló — razón cerrada + texto redactado.
+                    self.down_reason = Some(DownReason::SpawnFailed);
+                    self.last_error = Some(redact_error(&e.to_string()));
                     e
                 })?;
+                // U55 (T6646 decisión 3): piso FIJO 3.11 (constante PY_MIN, igual
+                // que install.sh/U50; sin knob). Interprete demasiado viejo: NO
+                // spawnear, razón PythonTooOld y mensaje claro en /api/v1/guilds.
+                let version = python_version_line(&python).await;
+                if !meets_python_min(&version) {
+                    self.down_reason = Some(DownReason::PythonTooOld);
+                    self.last_error = Some(redact_error(&format!(
+                        "requiere Python >= 3.11 (encontrado: {})",
+                        version.trim()
+                    )));
+                    error!(
+                        "❌ [U55] guild '{}': el interprete {} es mas viejo que el piso 3.11 ({}) — NO se lanza (piso del instalador U50; decsion T6646)",
+                        self.name, python, version.trim()
+                    );
+                    anyhow::bail!(
+                        "python too old for guilds (>= 3.11 required, found: {})",
+                        version.trim()
+                    );
+                }
                 // Caso 3+10 del estudio INSTALL-PYTHON-DISCOVERY (T4346; import real
                 // corregido en D207): el interprete se elige igual que antes, pero si no
                 // puede hacer el import que los guilds usan de verdad hay que decirlo con
                 // ruta, version y arreglo en vez de dejar que cada guild muera solo.
-                warn_guild_deps_once(&python).await;
+                // U55: además de la sonda al log, la razón queda registrada (deps_missing).
+                if let Some(msg) = warn_guild_deps_once(&python).await {
+                    self.down_reason = Some(DownReason::DepsMissing);
+                    self.last_error = Some(redact_error(&msg));
+                }
 
                 // S1: Docker sandbox — profile-based (guild-level only, no session)
                 // Strict: all guilds, Balanced: bash/code only, Permissive: none
@@ -1299,7 +1334,18 @@ GuildLauncher::Python { module_path } => {
         // observed live 2026-09-13.
         self.crash_count = 0;
         self.last_crash_at = None;
+        // U55: un kill intencional (unload, retry-respawn, shutdown) no deja el
+        // guild «caído con razón» — se limpia el estado de U55 también.
+        self.down_reason = None;
+        self.last_error = None;
         Ok(())
+    }
+
+    /// U55 (T6646 decisión 2): TODA escritura de `last_error` pasa por aquí —
+    /// queda truncado y redactado (primera línea, ≤300 chars, sin rutas ni
+    /// tokens). Mutación del TL: meter una ruta cruda en last_error debe fallar.
+    pub fn set_last_error(&mut self, raw: &str) {
+        self.last_error = Some(redact_error(raw));
     }
 
     /// Elapsed time since last access.
@@ -1450,6 +1496,10 @@ impl GuildRegistry {
             && let Some(guild) = self.guilds.get_mut(name) {
                 guild.crash_count = prev.saturating_add(1);
                 guild.last_crash_at = Some(Instant::now());
+                // U55 (T6646): la muerte queda contada Y explicada (texto fijo
+                // seguro, sin rutas; redactado por set_last_error).
+                guild.down_reason = Some(DownReason::Crash);
+                guild.set_last_error("transport failure: process died (D-110)");
             }
         killed
     }
@@ -2099,6 +2149,8 @@ impl GuildRegistry {
                     tools_count: g.tools.len(),
                     idle_seconds: g.idle_seconds(),
                     restarts_5m,
+                    down_reason: g.down_reason,
+                    crash_backoff: g.in_crash_backoff(),
                     total_calls: g.perf_total_calls.load(Ordering::Relaxed),
                     last_latency_ms: g.last_latency_ms,
                     launcher_type,
@@ -2310,6 +2362,78 @@ impl GuildRegistry {
     }
 }
 
+/// U55 (T6646): conjunto CERRADO de razones por las que un guild está caído.
+/// Sin texto libre: /health solo expone este código; el texto (truncado y
+/// redactado) vive solo en /api/v1/guilds (superficie autenticada, clase A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownReason {
+    /// El proceso murió por fallo de transporte (contabilidad D-110).
+    Crash,
+    /// El spawn en sí falló (interprete, sandbox, comando).
+    SpawnFailed,
+    /// El interprete no puede importar lo que los guilds necesitan (sonda de deps).
+    DepsMissing,
+    /// El interprete es más viejo que el piso fijo `PY_MIN` (3.11, U50).
+    PythonTooOld,
+}
+
+/// U55 (T6646 decisión 3): piso FIJO 3.11 — el mismo de install.sh (U50);
+/// sin knob en tylluan.toml.
+pub const PY_MIN: (u32, u32) = (3, 11);
+
+/// U55: función pura — ¿esta salida de `--version` cumple el piso `PY_MIN`?
+/// «Python 3.11.9» → true; «Python 3.10.13» → false; «Python 3.12.0» → true.
+/// Si no puede parsear una versión devuelve true: no se bloquea lo que no se
+/// puede probar que es viejo (la sonda de deps y los errores de spawn dicen
+/// el problema real).
+pub fn meets_python_min(version_line: &str) -> bool {
+    let b = version_line.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let Some(rel_dot) = b[i..].iter().position(|&c| c == b'.') else {
+            i += 1;
+            continue;
+        };
+        let dot = i + rel_dot;
+        if dot + 1 < b.len() && b[dot + 1].is_ascii_digit() {
+            let mut j = dot + 1;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if let (Ok(maj), Ok(min)) = (
+                version_line[i..dot].parse::<u32>(),
+                version_line[dot + 1..j].parse::<u32>(),
+            ) {
+                return (maj, min) >= PY_MIN;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// U55 (T6646 decisión 2): primera línea, ≤300 chars, sin rutas ni tokens.
+/// Puerta básica; U55b refinará las reglas.
+pub fn redact_error(text: &str) -> String {
+    let first = text.lines().next().unwrap_or("").trim();
+    let win = regex::Regex::new(r#"[A-Za-z]:[\\/][^\s\"']*(?:[\\/][^\s\"']*)*"#).expect("regex constante");
+    let out = win.replace_all(first, "<path>");
+    let unix = regex::Regex::new(r"(?:/[A-Za-z0-9_.-]+){2,}").expect("regex constante");
+    let out = unix.replace_all(&out, "<path>");
+    let tok = regex::Regex::new(r"[A-Za-z0-9+/=_-]{32,}").expect("regex constante");
+    let out = tok.replace_all(&out, "<token>").into_owned();
+    if out.chars().count() > 300 {
+        out.chars().take(300).collect()
+    } else {
+        out
+    }
+}
+
 /// Status snapshot of a guild (for reporting/TUI).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GuildStatus {
@@ -2319,6 +2443,12 @@ pub struct GuildStatus {
     pub tools_count: usize,
     pub idle_seconds: u64,
     pub restarts_5m: u32,
+    /// U55 (T6646): razón cerrada de por qué está caído (null si sano).
+    /// Sin texto libre — el texto vive solo en /api/v1/guilds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_reason: Option<DownReason>,
+    /// U55 (T6646): backoff de crashes (D212) — /health lo usa para la lista `down`.
+    pub crash_backoff: bool,
     pub total_calls: u64,
     pub last_latency_ms: Option<u64>,
     pub launcher_type: String,
@@ -2486,6 +2616,19 @@ pub fn python_no_disponible() -> bool {
 }
 
 pub async fn find_python() -> Result<String> {
+    // U55b (GO T6674): seam para el test de integración del punto de llamada —
+    // si el operador fija esta variable de entorno, ese intérprete manda. Mismo
+    // patrón que TYLLUAN_DATA_DIR / TYLLUAN_AUDIT_DB: en producción no está
+    // fijada y la cadena venv/PATH corre igual que siempre. La usan los tests
+    // para forzar un intérprete de versión vieja sin depender de la máquina.
+    #[cfg(test)]
+    {
+        if let Ok(override_path) = std::env::var("TYLLUAN_PYTHON_OVERRIDE")
+            && !override_path.trim().is_empty()
+        {
+            return Ok(override_path);
+        }
+    }
     // 0. Try local .venv with robust ABSOLUTE check (Sovereign priority)
     //
     // P1 installer (TL order 2026-11-10): the installers put the guild deps in
@@ -2654,19 +2797,192 @@ async fn probe_guild_deps(python: &str) -> Option<String> {
 
 /// Registra una sola vez si el interprete de los guilds puede importar sus
 /// dependencias. Se llama en la ruta de spawn, antes de lanzar el hijo.
-async fn warn_guild_deps_once(python: &str) {
+/// U55: devuelve el mensaje cuando la sonda falla (para que el caller registre
+/// la razón `deps_missing` en el guild); None si OK o ya sondeado.
+async fn warn_guild_deps_once(python: &str) -> Option<String> {
     if GUILD_DEPS_CHECKED.swap(true, Ordering::Relaxed) {
-        return;
+        return None;
     }
     match probe_guild_deps(python).await {
-        Some(message) => error!("{message}"),
-        None => debug!("Dependencias de los guilds OK en '{python}'"),
+        Some(message) => {
+            error!("{message}");
+            Some(message)
+        }
+        None => {
+            debug!("Dependencias de los guilds OK en '{python}'");
+            None
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── U55 (T6646): por qué está caído un guild + piso de Python ───────
+
+    #[test]
+    fn u55_meets_python_min_floor_3_11() {
+        assert!(meets_python_min("Python 3.11.9"));
+        assert!(meets_python_min("Python 3.12.0"));
+        assert!(meets_python_min("Python 4.0.0"));
+        assert!(!meets_python_min("Python 3.10.13"));
+        assert!(!meets_python_min("Python 3.9.25"));
+        assert!(!meets_python_min("Python 2.7.18"));
+        // Gasta al final con basura: gana la primera versión (3.10 → viejo).
+        assert!(!meets_python_min("Python 3.10.13\r\nWarning: algo"));
+        // Imposible de parsear → no bloquear (la sonda de deps dice el problema).
+        assert!(meets_python_min(""));
+        assert!(meets_python_min("command not found"));
+    }
+
+    #[test]
+    fn u55_redact_error_no_paths_no_tokens_300() {
+        let raw = "ModuleNotFoundError: no module named mcp server at C:\\Users\\FoRJa\\secret\\guilds\\core\\websearch.py token abcdef0123456789abcdef0123456789abcdef01 y /home/user/x privado";
+        let out = redact_error(raw);
+        assert!(!out.contains("C:\\"), "ruta Windows no debe sobrevivir: {out}");
+        assert!(!out.contains("FoRJa"), "ruta de usuario no debe sobrevivir: {out}");
+        assert!(!out.contains("/home/user"), "ruta Unix no debe sobrevivir: {out}");
+        assert!(!out.contains("abcdef0123456789"), "token no debe sobrevivir: {out}");
+        assert!(out.contains("<path>") && out.contains("<token>"), "deben quedar marcadores: {out}");
+        assert_eq!(out.lines().count(), 1, "solo la primera línea: {out}");
+        let long = "x".repeat(500);
+        assert!(redact_error(&long).chars().count() <= 300, "tope ~300 chars");
+    }
+
+    #[test]
+    fn u55_down_reason_closed_set_snake_case() {
+        assert_eq!(serde_json::to_string(&DownReason::Crash).unwrap(), "\"crash\"");
+        assert_eq!(serde_json::to_string(&DownReason::SpawnFailed).unwrap(), "\"spawn_failed\"");
+        assert_eq!(serde_json::to_string(&DownReason::DepsMissing).unwrap(), "\"deps_missing\"");
+        assert_eq!(serde_json::to_string(&DownReason::PythonTooOld).unwrap(), "\"python_too_old\"");
+    }
+
+    #[test]
+    fn u55_summary_json_exposes_last_error_and_reason() {
+        let mut guild = GuildProcess::new(
+            "test",
+            GuildLauncher::Python { module_path: "m".to_string() },
+            false,
+            None,
+            3,
+        );
+        guild.set_last_error("boom at C:\\Users\\x\\y.py");
+        guild.down_reason = Some(DownReason::PythonTooOld);
+        let json = crate::registry::actor::guild_summary_json(&guild);
+        assert_eq!(json["down_reason"], serde_json::json!("python_too_old"));
+        let txt = json["last_error"].as_str().unwrap();
+        assert!(!txt.contains("C:\\"), "el texto de /api/v1/guilds sale redactado: {txt}");
+        assert!(txt.contains("<path>"), "la ruta queda como <path>: {txt}");
+    }
+
+    #[test]
+    fn u55_health_down_list_has_no_free_text() {
+        let statuses = vec![
+            GuildStatus {
+                name: "down1".to_string(), running: false, always_on: false, tools_count: 0,
+                idle_seconds: 0, restarts_5m: 2, total_calls: 0, last_latency_ms: None,
+                launcher_type: "python".to_string(), capabilities: None, agent_roles: vec![],
+                down_reason: Some(DownReason::DepsMissing), crash_backoff: true,
+            },
+            GuildStatus {
+                name: "up1".to_string(), running: true, always_on: false, tools_count: 3,
+                idle_seconds: 0, restarts_5m: 0, total_calls: 5, last_latency_ms: Some(10),
+                launcher_type: "python".to_string(), capabilities: None, agent_roles: vec![],
+                down_reason: None, crash_backoff: false,
+            },
+        ];
+        let down = crate::transport::http::guilds_down_summary(&statuses);
+        assert_eq!(down.len(), 1, "solo los guilds no corriendo");
+        let entry = &down[0];
+        assert_eq!(entry["name"], serde_json::json!("down1"));
+        assert_eq!(entry["reason_code"], serde_json::json!("deps_missing"));
+        assert_eq!(entry["restarts_5m"], serde_json::json!(2));
+        assert_eq!(entry["crash_backoff"], serde_json::json!(true));
+        assert!(entry.get("last_error").is_none(), "/health NO expone texto libre");
+        let s = serde_json::to_string(&down).unwrap();
+        assert!(!s.contains("C:\\") && !s.contains("/home"), "sin rutas en /health down: {s}");
+    }
+
+    /// U55b: helpers SÍNCRONOS que fijan/limpian el intérprete falso. Toman
+    /// `serial()` dentro (gate D4984: «delegar en un wrapper que la toma»), así
+    /// el test async no sostiene un MutexGuard a través de un await
+    /// (clippy await_holding_lock). TYLLUAN_PYTHON_OVERRIDE solo lo toca el
+    /// test u55b, así que los helpers no se pisan entre sí.
+    fn set_fake_python_override(path: &std::path::Path) {
+        let _lock = crate::test_env::serial();
+        // SAFETY (set_var): edition-2024, guarded por la cerradura de arriba.
+        unsafe { std::env::set_var("TYLLUAN_PYTHON_OVERRIDE", path) };
+    }
+
+    fn clear_fake_python_override() {
+        let _lock = crate::test_env::serial();
+        // SAFETY (remove_var): edition-2024, guarded por la cerradura de arriba.
+        unsafe { std::env::remove_var("TYLLUAN_PYTHON_OVERRIDE") };
+    }
+
+    /// U55b (GO T6674): el gate de versión queda cubierto EN EL PUNTO DE LLAMADA.
+    /// La mutación del TL «if false && !meets_python_min» en el spawn hace Fallar
+    /// este test: sin gate, el intérprete falso 3.10 se lanza y la razón
+    /// `PythonTooOld` no llega a registrarse.
+    #[tokio::test]
+    async fn u55b_spawn_gate_bloquea_python_viejo_en_el_punto_de_llamada() {
+        let tmp = std::env::temp_dir().join(format!("u55b_fake_py_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Intérprete falso que reporta Python 3.10.13 (bajo el piso 3.11).
+        // cfg de COMPILACIÓN (no cfg! runtime): la rama unix no compila en Windows.
+        #[cfg(windows)]
+        let fake = {
+            let p = tmp.join("fake_python.bat");
+            std::fs::write(&p, "@echo off\r\necho Python 3.10.13\r\n").unwrap();
+            p
+        };
+        #[cfg(unix)]
+        let fake = {
+            let p = tmp.join("fake_python.sh");
+            std::fs::write(&p, "#!/bin/sh\necho Python 3.10.13\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        // El helper toma la cerradura dentro (gate D4984: «delegar en un wrapper
+        // que la toma»), así este fn async no sostiene un MutexGuard en un await.
+        set_fake_python_override(&fake);
+
+        let guilds_dir = tmp.join("repo");
+        std::fs::create_dir_all(&guilds_dir).unwrap();
+        let mut guild = GuildProcess::new(
+            "u55b_guild",
+            GuildLauncher::Python { module_path: "modulo.inexistente".to_string() },
+            false,
+            None,
+            3,
+        );
+        // handshake_secs: 1 — si la mutación del TL desactiva el gate, el spawn
+        // sigue hasta el proxy y falla rápido en vez de colgarse un handshake entero.
+        let timeouts = crate::config::TimeoutsConfig {
+            handshake_secs: 1,
+            ..Default::default()
+        };
+
+        let res = guild.spawn(&guilds_dir, &timeouts).await;
+
+        clear_fake_python_override();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(res.is_err(), "el gate debe bloquear el spawn con intérprete viejo");
+        assert_eq!(
+            guild.down_reason,
+            Some(DownReason::PythonTooOld),
+            "la razón se registra EN EL PUNTO DE LLAMADA — la mutación «if false && !meets_python_min» debe hacer fallar este assert"
+        );
+        let err_msg = res.unwrap_err().to_string();
+        assert!(err_msg.contains("3.11"), "el error dice el piso: {err_msg}");
+        assert!(guild.last_error.is_some(), "last_error existe (redactado por set_last_error)");
+    }
 
     /// P1 installer: el instalador crea `<DataDir>/.venv`, que vive junto a los
     /// binarios y NO en el cwd del operador. `find_python()` busca tambien

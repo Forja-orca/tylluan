@@ -746,6 +746,10 @@ pub fn guild_summary_json(g: &GuildProcess) -> serde_json::Value {
         // D212: un guild en backoff T13 no está "caído sin más";
         // /health lo cuenta para decidir `degraded`.
         "crash_backoff": g.in_crash_backoff(),
+        // U55 (T6646): el texto del error SOLO vive en esta ruta autenticada
+        // (ya redactado por set_last_error); /health solo lleva el reason_code.
+        "down_reason": g.down_reason,
+        "last_error": g.last_error,
     })
 }
 

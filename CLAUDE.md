@@ -142,7 +142,7 @@ Medido en vivo la noche del 2026-08-30: `tylluan-nexus.exe` consumiendo ~4257% C
 
 ## Estado actual — v0.17.4 (publicada 2026-11-23; la anterior es v0.17.3; v0.17.0 tagged 2026-08-23; v0.17.2 corta el cierre a los ~66 s del v0.17.1, los guards Origin/Host y los arreglos de instalador y guilds del 2026-10-26/27)
 
-**Tests:** 2048 kernel lib + 76 link lib + 12 fsrs = 2136 en verde — la cifra la valida `scripts/check_test_count.sh` sobre `README.md` y `AGENTS.md` (2039 en 81a10607); **ningún gate vigila este fichero**, así que al actualizar una cifra hay que actualizar las tres. La anterior (1726+75+12=1813) llevaba días falsa mientras `AGENTS.md` y `README.md` decían otra cosa. Verifica con `cargo test -p tylluan-kernel --lib` antes de fiarte de cualquier cifra escrita aquí.
+**Tests:** 2054 kernel lib + 76 link lib + 12 fsrs = 2142 en verde — la cifra la valida `scripts/check_test_count.sh` sobre `README.md` y `AGENTS.md` (2039 en 81a10607); **ningún gate vigila este fichero**, así que al actualizar una cifra hay que actualizar las tres. La anterior (1726+75+12=1813) llevaba días falsa mientras `AGENTS.md` y `README.md` decían otra cosa. Verifica con `cargo test -p tylluan-kernel --lib` antes de fiarte de cualquier cifra escrita aquí.
 **Cargo.toml:** `version = "0.17.4"`, Rust edition 2024, toolchain 1.99.1 (`rust-toolchain.toml`, fijado también en los workflows y en `verify.sh`).
 
 ### Cerrado en v0.17.0 (2026-08-24; trabajo del 2026-08-11 al 2026-08-14):
