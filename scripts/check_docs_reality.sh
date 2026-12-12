@@ -482,11 +482,11 @@ if [ -d guilds ] && [ -f crates/tylluan-kernel/src/router/catalog.rs ]; then
             # STATUS.md carries dated history ("claimed 49 guilds when the real
             # catalog had 46"): only judge its current-state bullets there.
             if [ "$gdoc" = "STATUS.md" ]; then
-                grep -noE '^- (\*\*)?[0-9]+ guilds' "$gdoc" || true
+                grep -noE '^- (\*\*)?[0-9]+ guilds|^- \*\*Guilds:\*\* [0-9]+ m[oó]dulos' "$gdoc" || true
             else
                 # T-DSH-20: QUICKSTART phrases it as "45 default routable guilds";
                 # README/README.es use "45 guilds" / "(6 tools)" parentheticals.
-                grep -noE '[0-9]+ (Python )?[Gg]uilds( de Python)?|\([0-9]+ (tools|herramientas)\)|[0-9]+ default routable guilds' "$gdoc" || true
+                grep -noE '[0-9]+ (Python )?(FastMCP )?"?[Gg]uilds"?( de Python)?|\([0-9]+ (tools|herramientas)\)|[0-9]+ default routable guilds|[0-9]+ (tool programs|programas de herramientas)' "$gdoc" || true
             fi
         )
     done

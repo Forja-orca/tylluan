@@ -123,7 +123,7 @@ Desde un cliente MCP no llamas a estos endpoints. Le pides a tu agente que recue
 
 ## Las seis herramientas
 
-Con la configuración por defecto de la rama `main` actual, cada cliente conectado ve exactamente estas seis herramientas, por muchos gremios que haya debajo. La release publicada v0.17.1 expone cinco: `tylluan_decide` llegó después de esa etiqueta.
+Con la configuración por defecto de la rama `main` actual, cada cliente conectado ve exactamente estas seis herramientas, por muchos gremios que haya debajo. Todas las releases publicadas desde v0.17.2 exponen exactamente estas seis; la v0.17.1 tenía cinco, sin `tylluan_decide`.
 
 | Herramienta | Qué hace |
 |-------------|----------|
@@ -203,7 +203,7 @@ Dos o más instancias de Tylluan pueden sincronizar memorias con pares que aprue
 |---|---|
 | [Quickstart](docs/getting-started/QUICKSTART.md) | Configuración, autenticación, resolución de problemas, compilar desde el código |
 | [Arquitectura](docs/concepts/ARCHITECTURE.md) | Cómo encajan las piezas |
-| [Guilds](guilds/README.md) | Los 45 programas de herramientas detrás de `tylluan_do` |
+| [Guilds](guilds/README.md) | Los 46 programas de herramientas detrás de `tylluan_do` |
 | [Decisiones de arquitectura](docs/reference/adr/) | Por qué las cosas son como son |
 | [Contribuir](CONTRIBUTING.md) | Cómo ayudar |
 
