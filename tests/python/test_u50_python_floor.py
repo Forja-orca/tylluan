@@ -34,8 +34,14 @@ def test_install_sh_floor_is_311():
 
 def test_install_sh_has_no_stale_312_claims():
     text = _install_sh()
-    assert "3.12" not in text, (
-        "install.sh still mentions 3.12 (floor or messages); U50 sets the floor at 3.11"
+    # U50 v2 (12-dic): "3.12" aparece de forma legitima (candidato python3.12 y el CPython
+    # portable 3.12.11 de --download-python). Lo que no puede haber es declarar 3.12 como MINIMO.
+    stale = [
+        pat for pat in (r"3\.12\+", r"3\.12 or newer", r"3\.12 o superior", r">= \(3, 12\)", r"Python 3\.12 (is )?required")
+        if re.search(pat, text)
+    ]
+    assert not stale, (
+        f"install.sh declares 3.12 as the floor ({stale}); U50 sets the floor at 3.11"
     )
 
 
