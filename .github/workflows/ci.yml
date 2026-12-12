@@ -576,7 +576,8 @@ jobs:
             --test s01_enrollment \
             --test s04_dev_bypass_peer \
             --test s02_static_gate_config_write \
-            --test s02_config_write_atomic
+            --test s02_config_write_atomic \
+            --test u67b_startup_no_sse
 
   desktop-tauri-check:
     name: Desktop — Tauri shell check
