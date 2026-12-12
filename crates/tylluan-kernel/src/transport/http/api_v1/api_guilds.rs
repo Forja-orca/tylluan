@@ -67,7 +67,7 @@ pub async fn guild_reset_backoff_handler(State(state): State<Arc<HttpState>>, Pa
 
 /// C3: only `bash` and `filesystem` require the operator class on the direct
 /// HTTP guild endpoint. Other guilds keep their agent-class behavior.
-fn is_operator_only_guild(guild: &str) -> bool {
+pub(crate) fn is_operator_only_guild(guild: &str) -> bool {
     matches!(guild, "bash" | "filesystem")
 }
 

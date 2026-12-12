@@ -31,6 +31,8 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/guilds/{name}/reset-backoff", post(guild_reset_backoff_handler))
         .route("/api/v1/guilds/{guild_name}/tools/{tool_name}", post(guild_tool_call_handler))
         .route("/api/v1/doctor", get(doctor_diagnose_handler))
+        // U-DEBUG Fase 1 (ADR-035): diagnostico unificado, solo lectura.
+        .route("/api/v1/diagnosticar", get(api_diagnosticar::diagnosticar_handler))
         .route("/api/v1/doctor/repair", post(doctor_repair_handler))
         .route("/api/v1/silva/stats", get(silva_stats_handler))
         .route("/api/v1/silva/recent", get(silva_recent_handler))

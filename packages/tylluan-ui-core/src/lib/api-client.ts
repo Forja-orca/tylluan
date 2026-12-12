@@ -392,7 +392,7 @@ export interface AutoResearchSummary {
 export class NexusBridge {
   private baseUrl: string;
   private token: string;
-  private eventSource: EventSource | null = null;
+  private sseController: AbortController | null = null;
   private reconnectAttempts = 0;
   private maxReconnectDelay = 60000;
   private reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -511,38 +511,82 @@ export class NexusBridge {
   }
 
   connectEvents() {
-    if (this.eventSource) this.eventSource.close();
+    // U-SSE-FIX v2 (option A): fetch-stream instead of EventSource. EventSource cannot send
+    // headers, so the old code leaked the token into the query string (?token=), which the
+    // kernel now rejects (401 {"error":"query_token_rejected"}, auth.rs U67f). fetch() CAN
+    // send the Authorization: Bearer header (the same one fetch() already uses below), so the
+    // secret never travels in the URL again.
+    //
+    // Backoff preserved across retries (codex CAMBIOS T6777): we abort the previous stream
+    // here WITHOUT resetting reconnectAttempts; attempts is reset to 0 only after a successful
+    // connection (below) and incremented in the catch. (v1 called disconnect() here, which
+    // reset attempts on every retry and pinned the delay at 1.5 s.)
+    if (this.sseController) { this.sseController.abort(); this.sseController = null; }
+    if (this.reconnectTimeout) { clearTimeout(this.reconnectTimeout); this.reconnectTimeout = null; }
 
-    const sseUrl = this.token
-      ? `${this.baseUrl}/api/v1/events?token=${encodeURIComponent(this.token)}`
-      : `${this.baseUrl}/api/v1/events`;
-    this.eventSource = new EventSource(sseUrl);
+    const controller = new AbortController();
+    this.sseController = controller;
 
-    this.eventSource.onopen = () => {
-      this.reconnectAttempts = 0;
-      this.onStatusCallback(true, 0);
-    };
+    const headers: Record<string, string> = { Accept: 'text/event-stream' };
+    if (this.token) {
+      headers['Authorization'] = `Bearer ${this.token}`;
+    }
 
-    this.eventSource.onerror = () => {
-      this.reconnectAttempts++;
-      this.onStatusCallback(false, this.reconnectAttempts);
-
-      const delay = Math.min(1000 * Math.pow(1.5, this.reconnectAttempts), this.maxReconnectDelay);
-
-      if (this.eventSource) this.eventSource.close();
-      if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
-      this.reconnectTimeout = setTimeout(() => this.connectEvents(), delay);
-    };
-
-    this.eventSource.addEventListener('nexus', (e) => {
+    const run = async () => {
       try {
-        const raw = JSON.parse(e.data);
-        const normalized = this.normalizeEvent(raw);
-        this.onEventCallback(normalized);
+        const resp = await fetch(`${this.baseUrl}/api/v1/events`, {
+          headers,
+          signal: controller.signal,
+        });
+        if (!resp.ok || !resp.body) {
+          throw new Error(`SSE HTTP ${resp.status}`);
+        }
+
+        this.reconnectAttempts = 0; // successful connection -> reset backoff
+        this.onStatusCallback(true, 0);
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          // SSE frames are separated by a blank line.
+          let sep: number;
+          while ((sep = buffer.indexOf('\n\n')) !== -1) {
+            const frame = buffer.slice(0, sep);
+            buffer = buffer.slice(sep + 2);
+            this.handleSseFrame(frame);
+          }
+        }
+        throw new Error('SSE stream ended');
       } catch (err) {
-        console.error("🚨 [SSE] Malformed Event:", err);
+        if (controller.signal.aborted) return; // intentional disconnect()
+        this.reconnectAttempts++;
+        this.onStatusCallback(false, this.reconnectAttempts);
+        const delay = Math.min(1000 * Math.pow(1.5, this.reconnectAttempts), this.maxReconnectDelay);
+        if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
+        this.reconnectTimeout = setTimeout(() => this.connectEvents(), delay);
       }
-    });
+    };
+    void run();
+  }
+
+  private handleSseFrame(frame: string) {
+    let event = 'message';
+    const dataLines: string[] = [];
+    for (const line of frame.split('\n')) {
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+    }
+    if (event !== 'nexus' || dataLines.length === 0) return;
+    try {
+      const raw = JSON.parse(dataLines.join('\n'));
+      this.onEventCallback(this.normalizeEvent(raw));
+    } catch (err) {
+      console.error('🚨 [SSE] Malformed Event:', err);
+    }
   }
 
   private normalizeEvent(raw: any): NexusEvent {
@@ -570,9 +614,9 @@ export class NexusBridge {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
     }
-    if (this.eventSource) {
-      this.eventSource.close();
-      this.eventSource = null;
+    if (this.sseController) {
+      this.sseController.abort();
+      this.sseController = null;
     }
     this.reconnectAttempts = 0;
   }
