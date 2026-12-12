@@ -17,6 +17,7 @@ err() { printf "\033[1;31m%s\033[0m\n" "$*" >&2; exit 1; }
 NO_START=0
 SKIP_GUILD_DEPS=0
 ALLOW_UNHASHED_DEPS=0
+DOWNLOAD_PYTHON=0
 INSTANCE="default"
 UPGRADE=0
 while [ "$#" -gt 0 ]; do
@@ -29,12 +30,15 @@ while [ "$#" -gt 0 ]; do
     # P1 (TL T3907): installing guild deps WITHOUT the hash lock is opt-in.
     # Default is fail-closed: no requirements-hashes.txt means no pip run.
     --allow-unhashed-deps) ALLOW_UNHASHED_DEPS=1 ;;
+    # U50 (T6608): descargar CPython portable si no hay Python valido (3.11-3.14).
+    # Opt-in con flag explicito: la descarga solo con permiso (decision de Jose 1-dic).
+    --download-python) DOWNLOAD_PYTHON=1 ;;
     # D192: instancia con nombre en vez de `default` (ver bloque de instancias).
     --instance) [ "$#" -ge 2 ] || err "--instance necesita un nombre"; INSTANCE="$2"; shift ;;
     --instance=*) INSTANCE="${1#--instance=}" ;;
     # D192: reinstalar encima de una instancia YA declarada es explicito.
     --upgrade) UPGRADE=1 ;;
-    *) err "Unknown option: $1. Usage: install.sh [--no-start] [--skip-guild-deps] [--allow-unhashed-deps] [--instance <nombre>] [--upgrade]" ;;
+    *) err "Unknown option: $1. Usage: install.sh [--no-start] [--skip-guild-deps] [--allow-unhashed-deps] [--download-python] [--instance <nombre>] [--upgrade]" ;;
   esac
   shift
 done
@@ -378,6 +382,71 @@ guild_deps_hint() {
   fi
 }
 
+# U50 (T6608): CPython portable (python-build-standalone) cuando --download-python.
+# Descarga SOLO con permiso: flag explicito (decision de Jose 1-dic; regla de flota
+# "descargas solo con permiso"). Linux x86_64/aarch64. Verifica SHA256 contra el
+# SHA256SUMS del propio release (TLS + mismo origen). TAG/version FIJADOS:
+# actualizar a proposito tras verificar el release (aqui no hubo red para verificarlo).
+download_python() {
+  local PBS_TAG="20250604" PBS_VER="3.12.11" arch file url sums d pyhome
+  case "$OS" in
+    linux) case "$ARCH" in
+             x86_64) arch="x86_64" ;;
+             aarch64|arm64) arch="aarch64" ;;
+             *) arch="" ;;
+           esac ;;
+    *) arch="" ;;
+  esac
+  if [ -z "$arch" ]; then
+    warn "  --download-python: ${OS}/${ARCH} no soportado; se omite la descarga."
+    return 1
+  fi
+  pyhome="${TYLLUAN_HOME}/python/${PBS_VER}-${arch}"
+  if [ -x "${pyhome}/bin/python3" ]; then
+    GUILD_PY="${pyhome}/bin/python3"
+    say "  --download-python: reutilizando ${pyhome}/bin/python3 ($("$GUILD_PY" --version 2>&1))."
+    return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    warn "  --download-python: curl no encontrado; se omite la descarga."
+    return 1
+  fi
+  file="cpython-${PBS_VER}+${PBS_TAG}-${arch}-unknown-linux-gnu-install_only.tar.gz"
+  url="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_TAG}/${file}"
+  sums="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_TAG}/SHA256SUMS"
+  # U50-v2 (T6627): descargar a $d/$file (mktemp -d + el nombre que figura en
+  # SHA256SUMS): sha256sum -c abre el fichero por nombre desde el cwd; con un
+  # mktemp de otro nombre la verificacion nunca pasaba (TL lo reprodujo:
+  # «FAILED open or read» -> --download-python abortaba siempre).
+  d=$(mktemp -d) || { warn "  --download-python: mktemp fallo."; return 1; }
+  say "  --download-python: descargando CPython portable ${PBS_VER} (${arch})..."
+  if ! curl_github -fsL "$url" -o "$d/$file"; then
+    warn "  --download-python: fallo la descarga: ${url}"
+    warn "  (TAG ${PBS_TAG} fijado sin verificacion de red; si da 404, actualizar el TAG)"
+    rm -rf "$d"
+    return 1
+  fi
+  if ! ( cd "$d" && curl_github -fsL "$sums" 2>/dev/null | grep -F " ${file}" | sha256sum -c - >/dev/null 2>&1 ); then
+    warn "  --download-python: verificacion SHA256 fallida para ${file}; no se usa."
+    rm -rf "$d"
+    return 1
+  fi
+  mkdir -p "$pyhome" || { warn "  --download-python: no puedo crear ${pyhome}."; rm -rf "$d"; return 1; }
+  if ! tar -xzf "$d/$file" -C "$pyhome" --strip-components=1; then
+    warn "  --download-python: fallo la extraccion."
+    rm -rf "$d"
+    return 1
+  fi
+  rm -rf "$d"
+  if [ -x "${pyhome}/bin/python3" ]; then
+    GUILD_PY="${pyhome}/bin/python3"
+    say "  --download-python: CPython portable listo: $("$GUILD_PY" --version 2>&1)"
+    return 0
+  fi
+  warn "  --download-python: ${pyhome}/bin/python3 no existe tras extraer."
+  return 1
+}
+
 if [ "$SKIP_GUILD_DEPS" -eq 1 ]; then
   info "  Skipped (--skip-guild-deps)."
   guild_deps_hint
@@ -388,24 +457,28 @@ elif [ -x "${VENV_PY}" ] && "${VENV_PY}" -c 'from mcp.server.fastmcp import Fast
   say "  guild deps OK in ${VENV_DIR}"
 else
   GUILD_PY=""
-  for c in python3 python; do
+  PY_TOOLD=""
+  # U50 (T6608): sondea intérpretes versionados 3.14..3.11 antes que los genéricos.
+  # Con varios Python en el sistema (p. ej. python3=3.10 y python3.12 presente) el
+  # bucle viejo elegía el equivocado y saltaba los guilds. Rango soportado:
+  # 3.11-3.14 (decisión de José 1-dic); >=3.15 se acepta con aviso de "sin probar".
+  for c in python3.14 python3.13 python3.12 python3.11 python3 python; do
     if command -v "$c" >/dev/null 2>&1; then
-      GUILD_PY="$c"
-      break
+      if "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+        GUILD_PY="$c"
+        break
+      fi
+      [ -n "$PY_TOOLD" ] || PY_TOOLD="$c"
     fi
   done
-  if [ -z "$GUILD_PY" ]; then
-    info "  Python 3.11+ not found — Python guilds won't run (kernel + MCP memory unaffected)."
-    info "  Install Python 3.11+: https://www.python.org/downloads/"
-    [ -x "${VENV_PY}" ] && guild_deps_hint || true
-    U54_GUILD_DEPS_SKIPPED=1
-  elif ! "$GUILD_PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
-    info "  $("$GUILD_PY" --version 2>&1) found — guilds need Python 3.11+."
-    info "  Upgrade: https://www.python.org/downloads/"
-    # U-SMOKE (T6589): Python < 3.11 (p. ej. ubuntu-22.04 trae 3.10) -> no se
-    # crea .venv y los guilds quedaran abajo; el gate U54 acepta con aviso.
-    U54_GUILD_DEPS_SKIPPED=1
-  elif ! "$GUILD_PY" -c 'import venv, ensurepip' >/dev/null 2>&1; then
+  if [ -n "$GUILD_PY" ] && ! "$GUILD_PY" -c 'import sys; sys.exit(0 if sys.version_info < (3, 15) else 1)' >/dev/null 2>&1; then
+    warn "  $("$GUILD_PY" --version 2>&1) es mas reciente que el rango probado (3.11-3.14): se continua, sin probar."
+  fi
+  if [ -z "$GUILD_PY" ] && [ "$DOWNLOAD_PYTHON" -eq 1 ]; then
+    # U50: no hay Python valido y el operador dio permiso (--download-python).
+    download_python || true
+  fi
+  if [ -n "$GUILD_PY" ] && ! "$GUILD_PY" -c 'import venv, ensurepip' >/dev/null 2>&1; then
     # U53: Debian/Ubuntu ship python3 without the venv module (python3-venv is a
     # separate package). `-m venv` failed and `|| true` hid it, so the guilds were
     # left down with a vague message. Say what is missing and the exact command.
@@ -417,6 +490,19 @@ else
       info "  Instalalo y repite el instalador: sudo apt install python3-venv"
     fi
     guild_deps_hint
+    U54_GUILD_DEPS_SKIPPED=1
+  elif [ -z "$GUILD_PY" ] && [ -n "$PY_TOOLD" ]; then
+    info "  $("$PY_TOOLD" --version 2>&1) found — guilds need Python 3.11+."
+    info "  Upgrade: https://www.python.org/downloads/"
+    info "  O repite con --download-python (CPython portable 3.12)."
+    # U-SMOKE (T6589): Python < 3.11 (p. ej. ubuntu-22.04 trae 3.10) -> no se
+    # crea .venv y los guilds quedaran abajo; el gate U54 acepta con aviso.
+    U54_GUILD_DEPS_SKIPPED=1
+  elif [ -z "$GUILD_PY" ]; then
+    info "  Python 3.11+ not found — Python guilds won't run (kernel + MCP memory unaffected)."
+    info "  Install Python 3.11+: https://www.python.org/downloads/"
+    info "  O repite con --download-python (CPython portable 3.12)."
+    [ -x "${VENV_PY}" ] && guild_deps_hint || true
     U54_GUILD_DEPS_SKIPPED=1
   else
     if [ ! -x "${VENV_PY}" ]; then

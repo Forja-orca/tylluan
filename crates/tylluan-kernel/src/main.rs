@@ -1839,7 +1839,7 @@ async fn main() -> anyhow::Result<()> {
         let port = config.nexus.port;
         let _ = host.clone(); // used by mDNS and sharing policy below
 
-        info!("🌐 UNIVERSAL GATEWAY: Initializing HTTP/SSE transport...");
+        info!("🌐 UNIVERSAL GATEWAY: Initializing HTTP transport (Streamable HTTP: /mcp)...");
         info!("   📍 Standard Endpoints: /health, /mcp (Streamable HTTP), /api/v1, /discovery");
         info!("   ⚠️  El transporte SSE heredado no se recomienda a clientes nuevos: usa /mcp y manda la credencial por la cabecera Authorization, nunca por la URL");
         
