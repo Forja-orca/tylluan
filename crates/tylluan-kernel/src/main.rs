@@ -830,6 +830,13 @@ async fn main() -> anyhow::Result<()> {
         Ok(_) => {}
         Err(e) => tracing::warn!("Startup cleanup: failed to purge legacy nested GraphRAG nodes: {e}"),
     }
+    // U-SINTESIS-HUERFANA: repara en el arranque las síntesis protegidas que
+    // citan fuentes ya borradas (hallado por buffy en U-COHERENCIA, T6805).
+    match silva.sweep_orphan_syntheses().await {
+        Ok(n) if n > 0 => info!("🧹 Startup cleanup: {n} synthesis nodes unprotected for citing deleted sources"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("Startup cleanup: orphan-synthesis sweep failed: {e}"),
+    }
     mailbox.init().await?;
 
     // ─── T-DSH-55: cargar las 3 sesiones ONNX en PARALELO (spawn_blocking) ──

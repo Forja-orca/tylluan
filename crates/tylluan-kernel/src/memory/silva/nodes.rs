@@ -1338,6 +1338,106 @@ impl super::SilvaDB {
         Ok(())
     }
 
+    /// U-SINTESIS-HUERFANA (buffy U-COHERENCIA, TL T6805): invariant — a
+    /// `synthesis` node may stay `protected = 1` only while EVERY id in
+    /// `metadata.sources` still exists in `nodes`. Deleting a source used to
+    /// leave the citation stale: the synthesis kept protected=1, its reinforced
+    /// weight and a dead id in `sources`, and `verified_coherent` had no consumer.
+    ///
+    /// This sweep strips dead ids from `metadata.sources`, records them in
+    /// `metadata.orphaned_sources`, sets `verified_coherent=false` and unprotects
+    /// the node so normal decay can reclaim it. Call it on a `&Connection` INSIDE
+    /// the deletion transaction so the existence checks see the post-delete state
+    /// (`rusqlite::Transaction` derefs to `Connection`). Metadata is indexed in
+    /// nodes_fts, so each updated row refreshes its FTS entry in the same tx.
+    /// Returns the number of synthesis nodes repaired.
+    pub(crate) fn sweep_orphan_syntheses_tx(conn: &rusqlite::Connection) -> Result<usize> {
+        let mut stmt = conn.prepare(
+            "SELECT id, rowid, content, COALESCE(metadata, '{}') FROM nodes WHERE type = 'synthesis'",
+        )?;
+        let rows: Vec<(String, i64, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        let mut repaired = 0usize;
+        for (id, rowid, content, old_metadata) in rows {
+            let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(&old_metadata) else {
+                continue; // metadata ilegible: no tocar
+            };
+            if !meta.is_object() {
+                continue;
+            }
+            let Some(sources) = meta.get("sources").and_then(|s| s.as_array()).cloned() else {
+                continue;
+            };
+            let mut alive: Vec<serde_json::Value> = Vec::new();
+            let mut dead: Vec<String> = Vec::new();
+            for s in &sources {
+                match s.as_str() {
+                    Some(sid) => {
+                        let exists = conn
+                            .query_row("SELECT 1 FROM nodes WHERE id = ?1", params![sid], |r| r.get::<_, i64>(0))
+                            .optional()?
+                            .is_some();
+                        if exists {
+                            alive.push(s.clone());
+                        } else {
+                            dead.push(sid.to_string());
+                        }
+                    }
+                    None => alive.push(s.clone()),
+                }
+            }
+            if dead.is_empty() {
+                continue;
+            }
+            {
+                let obj = meta.as_object_mut().unwrap();
+                obj.insert("sources".to_string(), serde_json::Value::Array(alive));
+                let orph = obj
+                    .entry("orphaned_sources".to_string())
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                if let Some(arr) = orph.as_array_mut() {
+                    for d in &dead {
+                        let v = serde_json::Value::String(d.clone());
+                        if !arr.contains(&v) {
+                            arr.push(v);
+                        }
+                    }
+                }
+                obj.insert("verified_coherent".to_string(), serde_json::Value::Bool(false));
+            }
+            let new_metadata = serde_json::to_string(&meta)?;
+            conn.execute(
+                "UPDATE nodes SET metadata = ?1, protected = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
+                params![new_metadata, id],
+            )?;
+            super::fts::fts_refresh_row(conn, rowid, &id, &content, &old_metadata)?;
+            repaired += 1;
+            warn!(
+                "U-SINTESIS-HUERFANA: synthesis '{}' citaba {} fuente(s) borrada(s) {:?}: limpiada de metadata.sources, desprotegida y marcada unverified",
+                id,
+                dead.len(),
+                dead
+            );
+        }
+        Ok(repaired)
+    }
+
+    /// U-SINTESIS-HUERFANA: public transactional wrapper, called at boot
+    /// (main.rs) to repair syntheses orphaned before this fix existed.
+    pub async fn sweep_orphan_syntheses(&self) -> Result<usize> {
+        tokio::task::block_in_place(|| {
+            let conn = self.conn.blocking_lock();
+            let tx = conn.unchecked_transaction()?;
+            let n = Self::sweep_orphan_syntheses_tx(&tx)?;
+            tx.commit()?;
+            Ok(n)
+        })
+    }
+
     /// Delete a node and all its edges/traces/embeddings. Returns false if protected.
     pub async fn delete_node(&self, id: &str) -> Result<bool> {
         tokio::task::block_in_place(|| {
@@ -1390,6 +1490,8 @@ impl super::SilvaDB {
                 super::fts::fts_delete_rowids(&tx, &[rid])?;
             }
             let deleted = tx.execute("DELETE FROM nodes WHERE id = ?1", params![id])?;
+            // U-SINTESIS-HUERFANA: repair syntheses that cited this node (same tx).
+            Self::sweep_orphan_syntheses_tx(&tx)?;
             tx.commit()?;
             Ok(deleted > 0)
         })
@@ -1684,6 +1786,9 @@ impl super::SilvaDB {
                 "DELETE FROM edges WHERE source NOT IN (SELECT id FROM nodes) OR target NOT IN (SELECT id FROM nodes)",
                 [],
             )?;
+            // U-SINTESIS-HUERFANA: right-to-be-forgotten also orphans syntheses
+            // citing the removed agent nodes (same tx, post-delete state).
+            Self::sweep_orphan_syntheses_tx(&tx)?;
             tx.commit()?;
             info!("SilvaDB: Right to be forgotten. Agent '{}' removed {} nodes.", agent_id, deleted);
             Ok(deleted)
@@ -2445,6 +2550,159 @@ mod tests {
 
     /// T-DSH-79: si la comprobación de `protected` falla (columna rota), el
     /// borrado es fail-closed (no se borra) y deja warn.
+    /// U-SINTESIS-HUERFANA: deleting a source node must unprotect the
+    /// synthesis that cites it and strip the dead id from metadata.sources.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_node_unprotects_synthesis_citing_deleted_source() {
+        let db = crate::memory::silva::SilvaDB::in_memory().await.unwrap();
+        db.upsert_node("src:1", "note", "contenido fuente", "{}").await.unwrap();
+        let meta = r#"{"type":"synthesis","sources":["src:1"],"verified_coherent":true}"#;
+        db.upsert_node_with_validity(
+            "syn:1",
+            "synthesis",
+            "Synthesized Knowledge (1 sources):\n- [src:1] contenido fuente\n",
+            meta,
+            super::NodeWriteOptions::new("agent_generated").drift_allowed(true),
+        )
+        .await
+        .unwrap();
+        db.set_protected("syn:1", true).await.unwrap();
+
+        assert!(db.delete_node("src:1").await.unwrap());
+
+        let syn = db.get_node("syn:1").await.unwrap().expect("synthesis node survives");
+        assert!(!syn.protected, "synthesis citing a deleted source must be unprotected");
+        let m: serde_json::Value = serde_json::from_str(&syn.metadata).unwrap();
+        assert_eq!(m["sources"].as_array().unwrap().len(), 0, "dead source must be stripped: {}", syn.metadata);
+        assert_eq!(m["orphaned_sources"][0].as_str().unwrap(), "src:1");
+        assert_eq!(m["verified_coherent"], serde_json::Value::Bool(false));
+        // FTS must stay in sync after the metadata UPDATE
+        let desync = tokio::task::block_in_place(|| {
+            let conn = db.conn.blocking_lock();
+            crate::memory::silva::fts::fts_desync_counts(&conn).unwrap()
+        });
+        assert_eq!(desync.orphan, 0, "fts orphan desync");
+        assert_eq!(desync.missing, 0, "fts missing desync");
+    }
+
+    /// U-SINTESIS-HUERFANA: with two sources, deleting one keeps the alive id
+    /// in sources but still unprotects (protected => ALL sources alive).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_node_keeps_alive_sources_and_unprotects_on_any_dead_source() {
+        let db = crate::memory::silva::SilvaDB::in_memory().await.unwrap();
+        db.upsert_node("src:a", "note", "fuente a", "{}").await.unwrap();
+        db.upsert_node("src:b", "note", "fuente b", "{}").await.unwrap();
+        let meta = r#"{"type":"synthesis","sources":["src:a","src:b"],"verified_coherent":true}"#;
+        db.upsert_node_with_validity(
+            "syn:2",
+            "synthesis",
+            "Synthesized Knowledge (2 sources)",
+            meta,
+            super::NodeWriteOptions::new("agent_generated").drift_allowed(true),
+        )
+        .await
+        .unwrap();
+        db.set_protected("syn:2", true).await.unwrap();
+
+        assert!(db.delete_node("src:a").await.unwrap());
+
+        let syn = db.get_node("syn:2").await.unwrap().unwrap();
+        assert!(!syn.protected);
+        let m: serde_json::Value = serde_json::from_str(&syn.metadata).unwrap();
+        let sources: Vec<&str> = m["sources"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(sources, vec!["src:b"], "alive source must remain: {}", syn.metadata);
+        assert_eq!(m["orphaned_sources"][0].as_str().unwrap(), "src:a");
+    }
+
+    /// U-SINTESIS-HUERFANA: a protected source cannot be deleted, so the
+    /// synthesis citing it must stay protected and untouched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_node_protected_source_leaves_synthesis_protected() {
+        let db = crate::memory::silva::SilvaDB::in_memory().await.unwrap();
+        db.upsert_node("src:p", "note", "fuente protegida", "{}").await.unwrap();
+        db.set_protected("src:p", true).await.unwrap();
+        let meta = r#"{"type":"synthesis","sources":["src:p"],"verified_coherent":true}"#;
+        db.upsert_node_with_validity(
+            "syn:p",
+            "synthesis",
+            "Synthesized Knowledge (1 sources)",
+            meta,
+            super::NodeWriteOptions::new("agent_generated").drift_allowed(true),
+        )
+        .await
+        .unwrap();
+        db.set_protected("syn:p", true).await.unwrap();
+
+        assert!(!db.delete_node("src:p").await.unwrap(), "protected source must not be deleted");
+
+        let syn = db.get_node("syn:p").await.unwrap().unwrap();
+        assert!(syn.protected, "synthesis must stay protected while its source exists");
+        let m: serde_json::Value = serde_json::from_str(&syn.metadata).unwrap();
+        assert_eq!(m["sources"].as_array().unwrap().len(), 1);
+        assert!(m.get("orphaned_sources").is_none(), "no orphaned_sources when nothing was deleted: {}", syn.metadata);
+    }
+
+    /// U-SINTESIS-HUERFANA: right-to-be-forgotten removes the agent node; the
+    /// synthesis citing it must be unprotected and its sources cleaned.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forget_agent_unprotects_synthesis_citing_agent_node() {
+        let db = crate::memory::silva::SilvaDB::in_memory().await.unwrap();
+        db.upsert_node("agent_memory:dsh:abc123", "agent_memory", "memoria de dsh", r#"{"agent":"dsh"}"#)
+            .await
+            .unwrap();
+        let meta = r#"{"type":"synthesis","sources":["agent_memory:dsh:abc123"],"verified_coherent":true}"#;
+        db.upsert_node_with_validity(
+            "syn:fa",
+            "synthesis",
+            "Synthesized Knowledge (1 sources)",
+            meta,
+            super::NodeWriteOptions::new("agent_generated").drift_allowed(true),
+        )
+        .await
+        .unwrap();
+        db.set_protected("syn:fa", true).await.unwrap();
+
+        let deleted = db.forget_agent("dsh").await.unwrap();
+        assert_eq!(deleted, 1);
+
+        let syn = db.get_node("syn:fa").await.unwrap().unwrap();
+        assert!(!syn.protected, "synthesis citing the forgotten agent node must be unprotected");
+        let m: serde_json::Value = serde_json::from_str(&syn.metadata).unwrap();
+        assert_eq!(m["sources"].as_array().unwrap().len(), 0);
+        assert_eq!(m["orphaned_sources"][0].as_str().unwrap(), "agent_memory:dsh:abc123");
+    }
+
+    /// U-SINTESIS-HUERFANA: the boot-time public sweep repairs pre-existing
+    /// orphans (e.g. the live sync_semantic_cluster_memory node buffy found)
+    /// and is idempotent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sweep_orphan_syntheses_repairs_preexisting_orphan_and_is_idempotent() {
+        let db = crate::memory::silva::SilvaDB::in_memory().await.unwrap();
+        let meta = r#"{"type":"synthesis","sources":["ghost:1"],"verified_coherent":true}"#;
+        db.upsert_node_with_validity(
+            "syn:ghost",
+            "synthesis",
+            "Synthesized Knowledge (1 sources)",
+            meta,
+            super::NodeWriteOptions::new("agent_generated").drift_allowed(true),
+        )
+        .await
+        .unwrap();
+        db.set_protected("syn:ghost", true).await.unwrap();
+
+        let n = db.sweep_orphan_syntheses().await.unwrap();
+        assert_eq!(n, 1, "one orphan synthesis must be repaired");
+
+        let syn = db.get_node("syn:ghost").await.unwrap().unwrap();
+        assert!(!syn.protected);
+        let m: serde_json::Value = serde_json::from_str(&syn.metadata).unwrap();
+        assert_eq!(m["sources"].as_array().unwrap().len(), 0);
+        assert_eq!(m["orphaned_sources"][0].as_str().unwrap(), "ghost:1");
+        assert_eq!(m["verified_coherent"], serde_json::Value::Bool(false));
+
+        assert_eq!(db.sweep_orphan_syntheses().await.unwrap(), 0, "second sweep must be a no-op");
+    }
+
     #[test]
     fn delete_node_protected_check_failure_is_fail_closed_and_warns() {
         let runtime = tokio::runtime::Runtime::new().expect("runtime multi-thread");

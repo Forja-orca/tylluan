@@ -531,6 +531,8 @@ impl super::SilvaDB {
                 "DELETE FROM node_sparse_embeddings WHERE node_id NOT IN (SELECT id FROM nodes)",
                 [],
             )?;
+            // U-SINTESIS-HUERFANA: pruned sources must not stay cited by protected syntheses.
+            crate::memory::silva::SilvaDB::sweep_orphan_syntheses_tx(&conn)?;
             if deleted > 0 {
                 info!("🌲 prune_dead_nodes: removed {} nodes below weight {}", deleted, min_weight);
             }
@@ -561,6 +563,8 @@ impl super::SilvaDB {
                 "DELETE FROM node_sparse_embeddings WHERE node_id NOT IN (SELECT id FROM nodes)",
                 [],
             )?;
+            // U-SINTESIS-HUERFANA: same invariant for the lesson purge.
+            crate::memory::silva::SilvaDB::sweep_orphan_syntheses_tx(&conn)?;
             if deleted > 0 {
                 info!("🧹 Purged {} contaminated lesson nodes", deleted);
             }

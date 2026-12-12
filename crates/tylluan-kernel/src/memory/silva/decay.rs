@@ -789,6 +789,8 @@ impl super::SilvaDB {
                     tx.execute("DELETE FROM node_sparse_embeddings WHERE node_id = ?1", params![id])?;
                     tx.execute("DELETE FROM nodes WHERE id = ?1", params![id])?;
                 }
+                // U-SINTESIS-HUERFANA: decayed sources must not stay cited by protected syntheses.
+                crate::memory::silva::SilvaDB::sweep_orphan_syntheses_tx(&tx)?;
                 tx.commit()?;
                 tracing::info!("🧹 pruned {} nodes with salience < {}", count, threshold);
             }
@@ -840,6 +842,8 @@ impl super::SilvaDB {
                     tx.execute("DELETE FROM node_traces WHERE node_id = ?1", params![id])?;
                     tx.execute("DELETE FROM nodes WHERE id = ?1", params![id])?;
                 }
+                // U-SINTESIS-HUERFANA: same invariant for weight-based pruning.
+                crate::memory::silva::SilvaDB::sweep_orphan_syntheses_tx(&tx)?;
                 tx.commit()?;
             }
             
