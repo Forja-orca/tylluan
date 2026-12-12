@@ -1842,6 +1842,23 @@ pub struct HealthResponse {
     pub python: Option<String>,
 }
 
+/// U55 (T6646): lista `down` para /health?verbose — name, restarts_5m,
+/// crash_backoff y reason_code del conjunto CERRADO. Sin texto libre: el
+/// texto (last_error) vive solo en /api/v1/guilds (ruta autenticada, clase A).
+pub fn guilds_down_summary(
+    all: &[crate::registry::guild_process::GuildStatus],
+) -> Vec<serde_json::Value> {
+    all.iter()
+        .filter(|g| !g.running)
+        .map(|g| serde_json::json!({
+            "name": g.name,
+            "restarts_5m": g.restarts_5m,
+            "crash_backoff": g.crash_backoff,
+            "reason_code": g.down_reason,
+        }))
+        .collect()
+}
+
 async fn health_handler(
     State(state): State<Arc<HttpState>>,
     Query(query): Query<HealthQuery>,
@@ -1894,6 +1911,17 @@ async fn health_handler(
             else if embeddings_loaded || active_guilds > 0 { "degraded" }
             else { "critical" };
 
+        // U55 (T6646): /health?verbose dice POR QUÉ está caído cada guild —
+        // reason_code del conjunto cerrado, sin texto libre (superficie clase A).
+        let guilds_status = registro_con_limite(
+            state.registry.status_all(),
+            REGISTRO_TIMEOUT,
+            "health/guilds_down",
+        )
+        .await
+        .unwrap_or_default();
+        let guilds_down = guilds_down_summary(&guilds_status);
+
         return (StatusCode::OK, Json(serde_json::json!({
             "status": overall,
             "version": env!("CARGO_PKG_VERSION"),
@@ -1914,7 +1942,7 @@ async fn health_handler(
                 "embeddings": { "ok": embeddings_loaded, "model": embedding_model },
                 "reranker":   { "ok": reranker_loaded, "model": "jina-reranker-v1-turbo-en" },
                 "silva":      { "ok": node_count > 0, "nodes": node_count, "edges": edge_count },
-                "guilds":     { "ok": active_guilds > 0, "active": active_guilds, "total": total_guilds },
+                "guilds":     { "ok": active_guilds > 0, "active": active_guilds, "total": total_guilds, "down": guilds_down },
                 "mesh":       { "ok": p2p_sessions > 0 || dht_peers > 0,
                                 "p2p_sessions": p2p_sessions, "dht_peers": dht_peers },
                 "sovereign_tools": {
