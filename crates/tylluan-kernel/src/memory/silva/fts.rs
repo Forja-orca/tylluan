@@ -555,8 +555,8 @@ mod desync_paths {
         );
         assert_eq!(
             nodes.matches("UPDATE nodes SET metadata = ?1").count(),
-            1,
-            "solo update_node_metadata reescribe metadata completa: debe refrescar nodes_fts en la misma transacción"
+            2,
+            "update_node_metadata y sweep_orphan_syntheses_tx (U-SINTESIS-HUERFANA) reescriben metadata completa: ambos deben refrescar nodes_fts en la misma transacción"
         );
         assert_eq!(
             nodes
@@ -582,8 +582,8 @@ mod desync_paths {
         );
         assert_eq!(
             nodes.matches("fts_refresh_row").count(),
-            3,
-            "cada UPDATE json_set de metadata debe llamar a fts_refresh_row en la misma transaccion (T-DSH-164)"
+            4,
+            "cada UPDATE de metadata (json_set o reescritura completa) debe llamar a fts_refresh_row en la misma transaccion (T-DSH-164; el 4º es sweep_orphan_syntheses_tx, U-SINTESIS-HUERFANA)"
         );
     }
 
