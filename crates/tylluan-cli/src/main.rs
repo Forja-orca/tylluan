@@ -460,6 +460,12 @@ fn start_preflight_guard(port: u16) -> Result<(), PortOccupied> {
     Ok(())
 }
 
+/// Ejecuta la closure de arranque solo si el puerto pasa el pre-vuelo.
+fn preflight_then_spawn<T>(port: u16, spawn: impl FnOnce() -> T) -> Result<T, PortOccupied> {
+    start_preflight_guard(port)?;
+    Ok(spawn())
+}
+
 /// U65, capa 2: vigila al hijo que lanzamos. Resuelve en cuanto el proceso
 /// termina; si no se puede vigilar (`try_wait` erróneo), no resuelve nunca —
 /// en el `select!` del caller decide entonces `wait_for_health`, igual que
@@ -1028,6 +1034,7 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Install { profile, dir, force, no_start, port } => {
+            let install_port = port.unwrap_or(inst_port);
             let install_dir = dir.unwrap_or_else(|| {
                 let home = std::env::var_os("HOME")
                     .or_else(|| std::env::var_os("USERPROFILE"))
@@ -1049,7 +1056,7 @@ async fn main() -> Result<()> {
 
             // D192: el config de una instancia declara SU puerto. El valor por
             // defecto sigue siendo el de la instancia del CLI (47004 para `default`).
-            let toml = generate_config(profile, port.unwrap_or(inst_port));
+            let toml = generate_config(profile, install_port);
             std::fs::write(&config_path, &toml)
                 .with_context(|| format!("Failed to write {}", config_path.display()))?;
 
@@ -1080,14 +1087,26 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
-            println!("🚀 Starting Tylluan kernel...");
             let original_dir = std::env::current_dir()?;
             std::env::set_current_dir(&install_dir)?;
 
             let exe_path = find_kernel_exe()?;
-            let child = Command::new(&exe_path)
-                .spawn()
-                .with_context(|| format!("Failed to launch kernel at {}", exe_path.display()))?;
+            let child = match preflight_then_spawn(install_port, || {
+                println!("🚀 Starting Tylluan kernel...");
+                Command::new(&exe_path).spawn()
+            }) {
+                Ok(child) => child
+                    .with_context(|| format!("Failed to launch kernel at {}", exe_path.display()))?,
+                Err(occupied) => {
+                    eprintln!(
+                        "❌ El puerto {} ya está ocupado por otro proceso: no se lanza el kernel. \
+                         Si es un Tylluan ya en marcha, `tylluan-cli status` lo confirma; \
+                         si es otro programa, ciérralo o cambia [nexus].port / usa `--port`.",
+                        occupied.port
+                    );
+                    std::process::exit(occupied.exit_code);
+                }
+            };
 
             println!("✅ Kernel started with PID: {}", child.id());
 
@@ -3134,6 +3153,43 @@ mod startup_wait_tests {
         assert_ne!(
             ocupado.exit_code, 0,
             "el código de salida tiene que ser distinto de 0"
+        );
+    }
+
+    /// **U65c**: Install debe aplicar el pre-vuelo antes de su spawn.
+    /// El listener ocupa un puerto efímero; al rechazarlo, la closure de spawn
+    /// no debe ejecutarse. La comprobación estructural mantiene el cableado de
+    /// Install al helper por delante de `.spawn()`.
+    #[test]
+    fn u65c_install_no_spawnea_si_el_puerto_esta_ocupado() {
+        let ocupante = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = ocupante.local_addr().unwrap().port();
+        assert_ne!(puerto, 47004, "el fixture nunca puede usar el puerto real");
+
+        let mut spawn_invocado = false;
+        let resultado = preflight_then_spawn(puerto, || {
+            spawn_invocado = true;
+        });
+        let ocupado =
+            resultado.expect_err("un puerto ocupado debe bloquear el arranque de Install");
+        assert_eq!(ocupado.port, puerto);
+        assert!(
+            !spawn_invocado,
+            "Install no debe invocar spawn si el puerto está ocupado"
+        );
+
+        let source = include_str!("main.rs");
+        let install = source
+            .find("Commands::Install { profile, dir, force, no_start, port } => {")
+            .expect("el brazo Install debe existir");
+        let install_source = &source[install..];
+        let guard = install_source.find("preflight_then_spawn(");
+        let spawn = install_source
+            .find(".spawn()")
+            .expect("el brazo Install debe lanzar el kernel");
+        assert!(
+            guard.is_some_and(|guard| guard < spawn),
+            "Install debe rechazar el puerto ocupado antes de hacer spawn"
         );
     }
 
