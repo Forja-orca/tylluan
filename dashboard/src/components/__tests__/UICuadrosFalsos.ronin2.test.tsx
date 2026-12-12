@@ -1,5 +1,5 @@
 // Tests de ronin-2 para U-UI-CUADROS-FALSOS (T6876): cada test falla si deshaces el cambio correspondiente.
-import React from 'react';
+import React, { type ComponentProps } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import App from '../../App';
@@ -32,7 +32,7 @@ const fetchRaw = vi.fn().mockImplementation((url: string) => {
   return Promise.resolve({});
 });
 
-(HTMLCanvasElement.prototype as unknown as Record<string, unknown>).getContext = vi.fn().mockReturnValue({ fillRect: vi.fn(), fill: vi.fn(), strokeRect: vi.fn(), arc: vi.fn(), beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), closePath: vi.fn(), fillText: vi.fn(), measureText: vi.fn(() => ({ width: 0 })), clearRect: vi.fn(), clearRect: vi.fn(), getImageData: vi.fn(), putImageData: vi.fn(), createImageData: vi.fn(), setTransform: vi.fn(), drawImage: vi.fn(), save: vi.fn(), fillText: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), closePath: vi.fn(), stroke: vi.fn(), translate: vi.fn(), scale: vi.fn() });
+(HTMLCanvasElement.prototype as unknown as Record<string, unknown>).getContext = vi.fn().mockReturnValue({ fillRect: vi.fn(), fill: vi.fn(), strokeRect: vi.fn(), arc: vi.fn(), beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), closePath: vi.fn(), fillText: vi.fn(), measureText: vi.fn(() => ({ width: 0 })), clearRect: vi.fn(), getImageData: vi.fn(), putImageData: vi.fn(), createImageData: vi.fn(), setTransform: vi.fn(), drawImage: vi.fn(), save: vi.fn(), restore: vi.fn(), stroke: vi.fn(), translate: vi.fn(), scale: vi.fn() });
 
 const mockBridge = {
   fetchRaw,
@@ -127,7 +127,7 @@ describe('U-UI-CUADROS-FALSOS (ronin-2)', () => {
       draft: '', setDraft: vi.fn(), posting: false, postMessage: vi.fn(), handleFileUpload: vi.fn(),
       bridge: null, fetchThread: vi.fn(), hasMoreOlder: false, loadingOlder: false,
     };
-    render(<ColoquioMessagesPanel {...(props as never)} />);
+    render(<ColoquioMessagesPanel {...(props as unknown as ComponentProps<typeof ColoquioMessagesPanel>)} />);
     expect(await screen.findByText('3 de 6736 mensajes')).toBeInTheDocument();
   });
 });
