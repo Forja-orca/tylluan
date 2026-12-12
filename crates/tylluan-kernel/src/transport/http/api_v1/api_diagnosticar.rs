@@ -43,6 +43,9 @@ pub fn clamp_limit(raw: Option<&str>) -> usize {
 }
 
 /// Redacciona secretos de una linea antes de devolverla: el token maestro en
+/// claro, Bearer de >=16 chars y — U-DEBUG-FUGAS-RUTAS (deep2 T6840) — cualquier
+/// token con barra invertida (ruta Windows C:\Users\X\..., UNC \\server\share,
+/// MAQUINA\\usuario).
 /// claro y cualquier `Bearer <token de >=16 chars>`. Funcion pura, testeable.
 pub fn redact_secrets(line: &str, master_token: Option<&str>) -> String {
     let mut out = line.to_string();
@@ -51,7 +54,32 @@ pub fn redact_secrets(line: &str, master_token: Option<&str>) -> String {
     }
     let re = regex::Regex::new(r"Bearer\s+[A-Za-z0-9_.\-]{16,}").expect("regex valida");
     out = re.replace_all(&out, "Bearer ***").to_string();
+    // U-DEBUG-FUGAS-RUTAS: token sin espacios que contenga '\' -> '***'
+    // (cubre C:\Users\X\..., \\server\share y MAQUINA\\usuario).
+    let re_paths = regex::Regex::new(r#"[^\s"']*\\[^\s"']*"#).expect("regex valida");
+    out = re_paths.replace_all(&out, "***").to_string();
     out
+}
+
+/// U-DEBUG-FUGAS-RUTAS (deep2 T6840, hallazgo 2): el campo doctor se
+/// serializaba sin redactar. Recorre el Value y redacta CADA string hoja con
+/// redact_secrets (paths absolutos de parent.display(), texto libre de
+/// warnings/issues/suggestions).
+fn redact_json_strings(v: &mut serde_json::Value, master_token: Option<&str>) {
+    match v {
+        serde_json::Value::String(s) => *s = redact_secrets(s, master_token),
+        serde_json::Value::Array(a) => {
+            for x in a.iter_mut() {
+                redact_json_strings(x, master_token);
+            }
+        }
+        serde_json::Value::Object(m) => {
+            for (_k, x) in m.iter_mut() {
+                redact_json_strings(x, master_token);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// T6626 (1): el filtro casa por TOKEN delimitado, no por subcadena:
@@ -253,6 +281,71 @@ fn audit_de_guild(
     (errores, patrones)
 }
 
+/// U-DEBUG-FUGAS-RUTAS v2 (TL T6876, mutaciones M2/M3): la composicion de la
+/// respuesta target=guild como funcion pura testeable. El handler solo junta
+/// inputs y llama aqui, de modo que quitar la redaccion de siguiente_paso
+/// (mutacion M3) hace fallar un test.
+struct GuildRespuesta<'a> {
+    name: &'a str,
+    hora_utc: &'a str,
+    estado: &'a str,
+    guild_status: serde_json::Value,
+    patrones: &'a [(String, String, i64)],
+    ultimos_errores: Vec<serde_json::Value>,
+    siguiente_paso: String,
+    token: Option<&'a str>,
+}
+
+fn build_guild_response(r: GuildRespuesta<'_>) -> serde_json::Value {
+    serde_json::json!({
+        "target": "guild",
+        "name": r.name,
+        "hora_utc": r.hora_utc,
+        "estado": r.estado,
+        "guild_status": r.guild_status,
+        "patrones_24h": r.patrones.iter().map(|(t, i, n)| serde_json::json!({"tool": t, "intent": i, "fallos": n})).collect::<Vec<_>>(),
+        "ultimos_errores": r.ultimos_errores,
+        // M3: siguiente_paso puede traer texto libre; pasa por redact_secrets.
+        "siguiente_paso": redact_secrets(&r.siguiente_paso, r.token),
+    })
+}
+
+/// U-DEBUG-FUGAS-RUTAS v2 (TL T6876, mutacion M2): la composicion de la
+/// respuesta target=servidor como funcion pura testeable. El campo doctor se
+/// redacta entero (cada string hoja) DENTRO del builder; si se quita la
+/// llamada a redact_json_strings, el test build_servidor_response_redacta_doctor falla.
+fn build_servidor_response(
+    report_val: serde_json::Value,
+    version: &str,
+    hora_utc: &str,
+    ultimos_errores: Vec<serde_json::Value>,
+    token: Option<&str>,
+) -> serde_json::Value {
+    let mut report_val = report_val;
+    // M2: el report de doctor lleva paths absolutos y texto libre.
+    redact_json_strings(&mut report_val, token);
+    let n_issues = report_val
+        .get("issues")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let siguiente = if n_issues > 0 {
+        format!("doctor reporta {n_issues} issue(s); ver campo 'doctor' (issues + suggestions)")
+    } else {
+        "servidor sin issues en doctor; ver ultimos ERROR/WARN de kernel.log".to_string()
+    };
+    serde_json::json!({
+        "target": "servidor",
+        "name": serde_json::Value::Null,
+        "hora_utc": hora_utc,
+        "estado": report_val.get("status").cloned().unwrap_or(serde_json::Value::String("unknown".into())),
+        "version": version,
+        "doctor": report_val,
+        "ultimos_errores": ultimos_errores,
+        "siguiente_paso": siguiente,
+    })
+}
+
 pub async fn diagnosticar_handler(
     State(state): State<Arc<HttpState>>,
     Query(params): Query<std::collections::HashMap<String, String>>,
@@ -306,42 +399,31 @@ pub async fn diagnosticar_handler(
             for l in lineas_log_recientes(Some(name), limit, token.as_deref(), allow_operator) {
                 ultimos_errores.push(l);
             }
-            let siguiente = siguiente_paso_guild(name, running, restarts_5m, &patrones);
-            Json(serde_json::json!({
-                "target": "guild",
-                "name": name,
-                "hora_utc": hora_utc,
-                "estado": estado,
-                "guild_status": status.map(|s| serde_json::to_value(s).unwrap_or_default()),
-                "patrones_24h": patrones.iter().map(|(t, i, n)| serde_json::json!({"tool": t, "intent": i, "fallos": n})).collect::<Vec<_>>(),
-                "ultimos_errores": ultimos_errores,
-                "siguiente_paso": siguiente,
+            let siguiente_raw = siguiente_paso_guild(name, running, restarts_5m, &patrones);
+            Json(build_guild_response(GuildRespuesta {
+                name,
+                hora_utc: &hora_utc,
+                estado,
+                guild_status: status
+                    .map(|s| serde_json::to_value(s).unwrap_or_default())
+                    .unwrap_or(serde_json::Value::Null),
+                patrones: &patrones,
+                ultimos_errores,
+                siguiente_paso: siguiente_raw,
+                token: token.as_deref(),
             }))
             .into_response()
         }
         "servidor" => {
             let report = state.doctor.diagnose().await;
             let report_val = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
-            let n_issues = report_val
-                .get("issues")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            let siguiente = if n_issues > 0 {
-                format!("doctor reporta {n_issues} issue(s); ver campo 'doctor' (issues + suggestions)")
-            } else {
-                "servidor sin issues en doctor; ver ultimos ERROR/WARN de kernel.log".to_string()
-            };
-            Json(serde_json::json!({
-                "target": "servidor",
-                "name": serde_json::Value::Null,
-                "hora_utc": hora_utc,
-                "estado": report_val.get("status").cloned().unwrap_or(serde_json::Value::String("unknown".into())),
-                "version": state.version,
-                "doctor": report_val,
-                "ultimos_errores": lineas_log_recientes(None, limit, token.as_deref(), allow_operator),
-                "siguiente_paso": siguiente,
-            }))
+            Json(build_servidor_response(
+                report_val,
+                &state.version,
+                &hora_utc,
+                lineas_log_recientes(None, limit, token.as_deref(), allow_operator),
+                token.as_deref(),
+            ))
             .into_response()
         }
         _ => err_json(
@@ -429,6 +511,96 @@ mod udebug_tests {
     }
 
     // ---- T6626 (3): la cola lee como mucho max_bytes ----
+    /// U-DEBUG-FUGAS-RUTAS v2 (TL T6876, mutacion M2): el builder del target
+    /// servidor debe redactar el campo doctor entero; si se elimina la llamada
+    /// a redact_json_strings, este test falla.
+    #[test]
+    fn build_servidor_response_redacta_doctor() {
+        let report = serde_json::json!({
+            "status": "degraded",
+            "issues": [{"msg": "no abre C:\\Users\\X\\silva.db"}],
+            "suggestions": ["mirar PC\\X\\logs"]
+        });
+        let resp = build_servidor_response(report, "0.17.4", "2026-12-12T00:00:00Z", vec![], None);
+        let s = resp.to_string();
+        assert!(!s.contains(r"C:\Users\X"), "doctor debe ir redactado: {s}");
+        assert!(!s.contains(r"PC\X"), "doctor sin MAQUINA\\usuario: {s}");
+        assert!(resp["doctor"].to_string().contains("***"));
+        assert_eq!(resp["estado"], "degraded");
+        assert!(resp["siguiente_paso"].as_str().unwrap().contains("1 issue"));
+    }
+
+    /// U-DEBUG-FUGAS-RUTAS v2 (TL T6876, mutacion M3): siguiente_paso del
+    /// target=guild pasa por redact_secrets dentro del builder.
+    #[test]
+    fn build_guild_response_redacta_siguiente_paso() {
+        let resp = build_guild_response(GuildRespuesta {
+            name: "git",
+            hora_utc: "2026-12-12T00:00:00Z",
+            estado: "running",
+            guild_status: serde_json::json!({"name": "git"}),
+            patrones: &[],
+            ultimos_errores: vec![],
+            siguiente_paso: "fallo al abrir C:\\Users\\X\\repo por PC\\X".to_string(),
+            token: None,
+        });
+        let sig = resp["siguiente_paso"].as_str().unwrap();
+        assert!(!sig.contains(r"C:\Users\X"), "siguiente_paso sin ruta: {sig}");
+        assert!(!sig.contains(r"PC\X"), "siguiente_paso sin MAQUINA\\usuario: {sig}");
+        assert_eq!(resp["target"], "guild");
+        assert_eq!(resp["name"], "git");
+    }
+
+    /// U-DEBUG-FUGAS-RUTAS (TL T6841/T6852, deep2 T6840): redact_secrets tapa
+    /// rutas Windows (C:\Users\X\...), UNC y MAQUINA\\usuario (PC\X).
+    #[test]
+    fn redact_secrets_tapa_rutas_y_maquina_usuario() {
+        let line = r#"2026-12-12T00:00:00Z WARN kernel: failed to load C:\Users\X\.forja\onnxruntime\bin\x.dll on PC\X (crates\k\m.rs:10)"#;
+        let out = redact_secrets(line, None);
+        assert!(!out.contains(r"C:\Users\X"), "drive path filtrada: {out}");
+        assert!(!out.contains(r"PC\X"), "MAQUINA\\usuario filtrada: {out}");
+        assert!(out.contains("***"), "debe quedar marca de redacción: {out}");
+        let master = "tyll-abc123def456ghi789";
+        let out2 = redact_secrets(r#"fallo con tyll-abc123def456ghi789 en C:\Users\X\db.sqlite por PC\X"#, Some(master));
+        assert!(!out2.contains(master), "token maestro filtrado: {out2}");
+        assert!(!out2.contains(r"C:\Users\X"), "ruta filtrada: {out2}");
+        assert!(!out2.contains(r"PC\X"), "maquina\\usuario filtrada: {out2}");
+        let out3 = redact_secrets("2026-12-12 ERROR kernel: fallo al abrir la base", None);
+        assert!(out3.contains("fallo al abrir la base"), "texto sin rutas intacto: {out3}");
+    }
+
+    /// U-DEBUG-FUGAS-RUTAS: el helper recursivo redacta cada string hoja de un
+    /// Value (caso doctor: issues/suggestions con paths absolutos).
+    #[test]
+    fn redact_json_strings_redacta_cada_hoja() {
+        let mut v = serde_json::json!({
+            "status": "ok",
+            "issues": [{"msg": "cannot open C:\\Users\\X\\silva.db"}],
+            "suggestions": ["revisar PC\\X\\repo\\tylluan.toml"],
+            "counts": {"n": 3}
+        });
+        redact_json_strings(&mut v, None);
+        let s = v.to_string();
+        assert!(!s.contains(r"C:\Users\X"), "path en issues filtrada: {s}");
+        assert!(!s.contains(r"PC\X"), "maquina\\usuario en suggestions filtrada: {s}");
+        assert!(s.contains("***"));
+        assert_eq!(v["counts"]["n"], 3, "los valores no-string quedan intactos");
+        assert_eq!(v["status"], "ok");
+    }
+
+    /// U-DEBUG-FUGAS-RUTAS: end-to-end del filtro de log — una línea ERROR con
+    /// ruta de usuario debe salir con el preview ya redactado.
+    #[test]
+    fn filtrar_lineas_preview_redacta_rutas() {
+        let content = "2026-12-12T00:00:00Z ERROR tylluan_kernel::router: boom al cargar C:\\Users\\X\\model.dll en PC\\X\n".to_string();
+        let out = filtrar_lineas(&content, None, 10, None, false);
+        assert_eq!(out.len(), 1);
+        let prev = out[0]["preview"].as_str().unwrap();
+        assert!(!prev.contains(r"C:\Users\X"), "preview sin ruta: {prev}");
+        assert!(!prev.contains(r"PC\X"), "preview sin MAQUINA\\usuario: {prev}");
+        assert!(prev.contains("boom al cargar"), "resto del mensaje legible: {prev}");
+    }
+
     /// U-DEBUG-REV (T6742/codex T6739): /api/v1/diagnosticar NO es ruta publica de
     /// bypass -> el middleware bearer responde 401 sin token (sondeo empirico real
     /// en tests/b20_auth_route_matrix.rs, que recorre TODAS las rutas registradas).

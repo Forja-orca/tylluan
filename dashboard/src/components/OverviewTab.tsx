@@ -88,6 +88,7 @@ export function OverviewTab({
     activeAgents: number; broadcastsLastHour: number; graphNodes: number;
   } | null>(null);
   const [blackboard, setBlackboard] = useState<BlackboardData | null>(null);
+  const [presenceCount, setPresenceCount] = useState<number>(0);
   const [collectivePulse, setCollectivePulse] = useState<CollectivePulse | null>(null);
   const [interoceptionData, setInteroceptionData] = useState<Interoception | null>(null);
   const [prevSilvaCount, setPrevSilvaCount] = useState<number>(0);
@@ -278,6 +279,26 @@ export function OverviewTab({
       setMemHistory(snapshots.map((s) => s.mem));
     } catch {}
   }, { interval: 'fast', enabled: !!bridge });
+  const fetchPresence = useCallback(async () => {
+    if (!bridge) return;
+    try {
+      const d = await bridge.fetchRaw('/api/v1/coloquio/channels/general/messages?limit=50', {}) as { messages?: Array<{ author_id: string; created_at: number }> };
+      const lastSeen = new Map<string, number>();
+      (d.messages ?? []).forEach(m => {
+        if ((lastSeen.get(m.author_id) ?? 0) < m.created_at) lastSeen.set(m.author_id, m.created_at);
+      });
+      const nowSecs = Date.now() / 1000;
+      setPresenceCount(Array.from(lastSeen.values()).filter(ts => nowSecs - ts < 1800).length);
+    } catch {}
+  }, [bridge]);
+
+  useEffect(() => { fetchPresence(); }, [fetchPresence]);
+
+  usePolling('overview-presence', fetchPresence, {
+    interval: 'medium',
+    enabled: !!bridge && online,
+  });
+
   usePolling('overview-static', async () => {
     if (!bridge) return;
     try {
@@ -376,7 +397,7 @@ export function OverviewTab({
   }
 
   // Derive human-readable status from real data
-  const activeAgentCount = blackboard?.active_agents?.length || 0;
+  const activeAgentCount = presenceCount;
   const recentEvents = events.filter(e => (Date.now() / 1000 - e.ts) < 300);
   const recentToolCalls = recentEvents.filter(e => e.type === 'tool_call');
   const recentMemoryOps = recentEvents.filter(e => e.type.startsWith('memory'));
