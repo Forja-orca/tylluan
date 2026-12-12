@@ -16,6 +16,7 @@ use crate::transport::http::{
 use crate::memory::mailbox::BlackboardMessage;
 
 pub mod api_guilds;
+pub mod api_diagnosticar;
 pub mod api_outputs;
 pub mod api_admin;
 pub mod config_safe;
@@ -1816,7 +1817,7 @@ async fn nodes_unregister_handler(
 
 /// D-53: el endpoint de lectura debe resolver la misma DB que escribe el
 /// kernel (`TYLLUAN_AUDIT_DB` incluido), no una ruta hardcodeada.
-fn audit_read_db_path() -> std::path::PathBuf {
+pub(crate) fn audit_read_db_path() -> std::path::PathBuf {
     crate::transport::server::handler_do::audit::guild_audit_db_path()
 }
 
