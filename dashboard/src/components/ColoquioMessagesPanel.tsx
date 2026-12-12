@@ -557,7 +557,7 @@ export function ColoquioMessagesPanel({
         )}
         <Hash className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
         <span className="text-xs font-bold text-foreground truncate min-w-0">{selectedChannel?.name ?? selectedId}</span>
-        <span className="text-[11px] text-muted-foreground font-mono hidden sm:inline shrink-0">{allMessages.length} mensajes</span>
+        <span className="text-[11px] text-muted-foreground font-mono hidden sm:inline shrink-0">{allMessages.length} de {selectedChannel?.message_count ?? allMessages.length} mensajes</span>
         <button
           type="button"
           onClick={() => setCompactMode(v => !v)}

@@ -42,6 +42,7 @@ export function GeneralSettingsPanel({ bridge, notify }: GeneralSettingsPanelPro
   const [config, setConfig] = useState<Record<string, unknown> | null>(null);
   const [schemaFields, setSchemaFields] = useState<Record<string, SchemaFieldMeta>>({});
   const [health, setHealth] = useState<HealthData | null>(null);
+  const [sysUptimeSecs, setSysUptimeSecs] = useState<number | undefined>(undefined);
   const [loading, setLoading] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -67,10 +68,11 @@ export function GeneralSettingsPanel({ bridge, notify }: GeneralSettingsPanelPro
     setError(null);
 
     try {
-      const [cfgRes, schemaRes, healthRes] = await Promise.all([
+      const [cfgRes, schemaRes, healthRes, sysRes] = await Promise.all([
         bridge.fetchRaw('/api/v1/config', { signal: controller.signal }) as Promise<Record<string, unknown>>,
         bridge.fetchRaw('/api/v1/config/schema', { signal: controller.signal }) as Promise<{ fields?: SchemaFieldMeta[] }>,
         (bridge.fetchRaw('/health', { signal: controller.signal }) as Promise<HealthData>).catch(() => null),
+        (bridge.fetchRaw('/api/v1/system/status', { signal: controller.signal }) as Promise<{ uptime_secs?: number }>).catch(() => null),
       ]);
 
       if (cfgRes) {
@@ -89,6 +91,10 @@ export function GeneralSettingsPanel({ bridge, notify }: GeneralSettingsPanelPro
 
       if (healthRes) {
         setHealth(healthRes);
+      }
+
+      if (sysRes?.uptime_secs !== undefined) {
+        setSysUptimeSecs(sysRes.uptime_secs);
       }
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') return;
@@ -288,7 +294,7 @@ export function GeneralSettingsPanel({ bridge, notify }: GeneralSettingsPanelPro
               <div>
                 <span className="text-[11px] text-muted-foreground block">Tiempo en Marcha</span>
                 <span className="font-mono text-foreground">
-                  {formatUptime(health?.uptime_secs)}
+                  {formatUptime(sysUptimeSecs ?? health?.uptime_secs)}
                 </span>
               </div>
               <div>

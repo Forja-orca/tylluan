@@ -281,7 +281,7 @@ function App() {
           <div className="hidden lg:flex items-center gap-4 text-[11px] font-mono text-muted-foreground">
              <div className="flex flex-col items-end">
                <span className="opacity-70 text-[11px]">Activo</span>
-               <span className="text-foreground">{online ? formatUptime(kernelUptime) : '—'}</span>
+               <span className="text-foreground">{online ? formatUptime(((sysStatus as unknown as { uptime_secs?: number } | null)?.uptime_secs) ?? kernelUptime) : '—'}</span>
              </div>
              <div className="h-6 w-px bg-border" />
              <div className="flex flex-col items-end">
