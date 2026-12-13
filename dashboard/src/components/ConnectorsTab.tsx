@@ -21,6 +21,7 @@ import {
 import { useNexus } from '../hooks/useNexus';
 import type { McpSession } from '../lib/nexus-bridge';
 import { cn, relativeTime } from '../lib/utils';
+import { useT } from '../i18n';
 
 export interface ToolCollision {
   name: string;
@@ -108,6 +109,7 @@ export type ConnectorSubTab = 'sessions' | 'external' | 'catalog' | 'guides';
 
 export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' | 'error') => void }) {
   const { bridge, sessions: globalSessions, loading: globalLoading, refreshData } = useNexus();
+  const { t } = useT();
   const [capabilities, setCapabilities] = useState<CapabilitiesData | null>(null);
   const [externalServers, setExternalServers] = useState<ExternalMcpServer[]>([]);
   const [localLoading, setLocalLoading] = useState(false);
@@ -332,8 +334,8 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               <Link2 className="w-5 h-5 text-primary" />
             </div>
             <div>
-              <h1 className="text-xl font-bold font-sans text-foreground tracking-tight">Connectors & Discovery</h1>
-              <p className="text-xs text-muted-foreground font-mono">Milestone M24 Sovereign Integrations</p>
+              <h1 className="text-xl font-bold font-sans text-foreground tracking-tight">{t('conectores.header.titulo')}</h1>
+              <p className="text-xs text-muted-foreground font-mono">{t('conectores.header.subtitulo')}</p>
             </div>
           </div>
           <p className="text-xs text-muted-foreground max-w-xl leading-relaxed">
@@ -350,13 +352,13 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
             className="flex items-center gap-1.5 px-3 py-1.5 bg-muted/60 hover:bg-muted border border-border rounded-md text-xs font-semibold text-foreground shadow-sm transition-colors disabled:opacity-50 cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
           >
             <RefreshCw className={cn("w-3.5 h-3.5 text-primary", (globalLoading || localLoading) && "animate-spin")} />
-            <span>Actualizar Estado</span>
+            <span>{t('conectores.header.actualizar')}</span>
           </button>
         </div>
       </div>
 
       {/* Tabs Selector */}
-      <div role="tablist" aria-label="Secciones de conectores" className="flex flex-wrap border-b border-border pb-2 gap-1.5">
+      <div role="tablist" aria-label={t('conectores.header.secciones_aria')} className="flex flex-wrap border-b border-border pb-2 gap-1.5">
         <button 
           ref={(el) => { subTabRefs.current.sessions = el; }}
           type="button"
@@ -374,7 +376,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
         >
           <div className="flex items-center gap-1.5">
             <Users className="w-3.5 h-3.5 text-primary" aria-hidden="true" />
-            <span>Sesiones Activas</span>
+            <span>{t('conectores.sesiones.titulo')}</span>
             {activeSessions.length > 0 && (
               <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-[10px] font-mono text-emerald-700 dark:text-emerald-400 border border-emerald-500/30">
                 {activeSessions.length}
@@ -400,7 +402,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
         >
           <div className="flex items-center gap-1.5">
             <Plug className="w-3.5 h-3.5 text-primary" aria-hidden="true" />
-            <span>Servidores MCP Externos</span>
+            <span>{t('conectores.mcp.titulo')}</span>
             {externalServers.length > 0 && (
               <span className="px-1.5 py-0.5 rounded-md bg-purple-500/15 text-[10px] font-mono text-purple-700 dark:text-purple-400 border border-purple-500/30">
                 {externalServers.length}
@@ -426,7 +428,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
         >
           <div className="flex items-center gap-1.5">
             <Cpu className="w-3.5 h-3.5 text-primary" aria-hidden="true" />
-            <span>Catálogo de Capacidades</span>
+            <span>{t('conectores.capacidades.titulo')}</span>
             {capabilities && (
               <span className="px-1.5 py-0.5 rounded-md bg-blue-500/15 text-[10px] font-mono text-blue-700 dark:text-blue-400 border border-blue-500/30">
                 {capabilities.guilds.length} Guilds
@@ -452,7 +454,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
         >
           <div className="flex items-center gap-1.5">
             <BookOpen className="w-3.5 h-3.5 text-primary" aria-hidden="true" />
-            <span>Guías de Configuración</span>
+            <span>{t('conectores.guias.titulo')}</span>
           </div>
         </button>
       </div>
@@ -465,12 +467,12 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               <table className="w-full text-left border-collapse text-xs font-sans">
                 <thead>
                   <tr className="bg-muted/60 border-b border-border text-foreground font-semibold">
-                    <th className="px-3.5 py-2.5 border-r border-border/60">Cliente / Proceso</th>
-                    <th className="px-3.5 py-2.5 border-r border-border/60">Identificación del Agente</th>
-                    <th className="px-3.5 py-2.5 text-center border-r border-border/60">Herramientas Invocadas</th>
-                    <th className="px-3.5 py-2.5 border-r border-border/60">Guild Activo</th>
-                    <th className="px-3.5 py-2.5 border-r border-border/60">Última Actividad</th>
-                    <th className="px-3.5 py-2.5 text-right">Revocar Acceso</th>
+                    <th className="px-3.5 py-2.5 border-r border-border/60">{t('conectores.sesiones.col_cliente')}</th>
+                    <th className="px-3.5 py-2.5 border-r border-border/60">{t('conectores.sesiones.col_agente')}</th>
+                    <th className="px-3.5 py-2.5 text-center border-r border-border/60">{t('conectores.sesiones.col_herramientas')}</th>
+                    <th className="px-3.5 py-2.5 border-r border-border/60">{t('conectores.sesiones.col_guild')}</th>
+                    <th className="px-3.5 py-2.5 border-r border-border/60">{t('conectores.sesiones.col_ultima_actividad')}</th>
+                    <th className="px-3.5 py-2.5 text-right">{t('conectores.sesiones.col_revocar')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
@@ -496,7 +498,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                             </span>
                           </div>
                         ) : (
-                          <span className="text-xs text-muted-foreground italic">Unidentified agent</span>
+                          <span className="text-xs text-muted-foreground italic">{t('conectores.sesiones.agente_desconocido')}</span>
                         )}
                       </td>
                       <td className="px-4 py-3 text-center">
@@ -525,7 +527,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                       <td className="px-4 py-3 text-right">
                         <button
                           type="button"
-                          aria-label={`Revocar sesión ${session.id.slice(0, 8)}`}
+                          aria-label={`${t('conectores.sesiones.revocar_aria')} ${session.id.slice(0, 8)}`}
                           onClick={() => handleRevoke(session.id)}
                           disabled={revokingIds.has(session.id)}
                           className={cn(
@@ -534,7 +536,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                               ? "bg-muted border-border cursor-not-allowed text-muted-foreground" 
                               : "bg-rose-500/10 hover:bg-rose-500/25 text-rose-700 dark:text-rose-400 border-rose-500/20 hover:border-rose-500/40"
                           )}
-                          title="Revocar token de cliente y desconectar"
+                          title={t('conectores.sesiones.revocar_title')}
                         >
                           {revokingIds.has(session.id) ? (
                             <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -551,9 +553,9 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               {activeSessions.length === 0 && (
                 <div className="py-12 flex flex-col items-center justify-center text-center p-4">
                   <Plug className="w-8 h-8 mb-2 opacity-40 text-primary" />
-                  <p className="text-xs font-bold text-foreground">Sin sesiones de clientes activas</p>
+                  <p className="text-xs font-bold text-foreground">{t('conectores.sesiones.vacio')}</p>
                   <p className="text-xs text-muted-foreground max-w-sm mt-1">
-                    Conecte un cliente externo compatible con MCP (Claude Desktop, Cursor, Code) para interactuar con las herramientas soberanas del microkernel.
+                    {t('conectores.sesiones.vacio_desc')}
                   </p>
                 </div>
               )}
@@ -566,10 +568,10 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                   <div>
                     <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
                       <Shield className="w-4 h-4 text-primary" />
-                      <span>Tokens de Acceso (ACL)</span>
+                      <span>{t('conectores.acl.titulo')}</span>
                     </h3>
                     <p className="text-xs text-muted-foreground mt-0.5">
-                      Metadatos de <code>GET /api/v1/acl/tokens</code>. El valor del token nunca se muestra en el dashboard.
+                      {t('conectores.acl.endpoint_pre')} <code>{t('conectores.acl.endpoint')}</code>{t('conectores.acl.endpoint_post')}
                     </p>
                   </div>
                   <span className="px-2.5 py-1 rounded bg-muted text-xs font-mono text-muted-foreground border border-border">
@@ -577,42 +579,42 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                   </span>
                 </div>
                 {aclTokens.length === 0 ? (
-                  <p className="py-6 text-center text-xs text-muted-foreground">Sin tokens ACL configurados en <code>[security.acl.tokens]</code>.</p>
+                  <p className="py-6 text-center text-xs text-muted-foreground">{t('conectores.acl.vacio_fragmento')} <code>[security.acl.tokens]</code>.</p>
                 ) : (
                   <div className="overflow-x-auto mt-3">
                     <table className="w-full text-left border-collapse text-xs font-sans">
                       <thead>
                         <tr className="bg-muted/60 border-b border-border text-foreground font-semibold">
                           <th className="px-3.5 py-2.5 border-r border-border/60">ID</th>
-                          <th className="px-3.5 py-2.5 border-r border-border/60">Agente</th>
+                          <th className="px-3.5 py-2.5 border-r border-border/60">{t('conectores.acl.col_agente')}</th>
                           <th className="px-3.5 py-2.5 border-r border-border/60">Scope</th>
-                          <th className="px-3.5 py-2.5 border-r border-border/60">Herramientas denegadas</th>
-                          <th className="px-3.5 py-2.5">Almacenamiento</th>
+                          <th className="px-3.5 py-2.5 border-r border-border/60">{t('conectores.acl.herramientas_denegadas')}</th>
+                          <th className="px-3.5 py-2.5">{t('conectores.acl.col_almacenamiento')}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border">
-                        {aclTokens.map((t) => (
-                          <tr key={`${t.agent_id}:${t.id}`} className="hover:bg-muted/30 transition-colors">
-                            <td className="px-4 py-3 font-mono text-[11px] text-foreground" title={t.id}>
-                              {t.id.length > 24 ? `${t.id.slice(0, 24)}…` : t.id}
+                        {aclTokens.map((tok) => (
+                          <tr key={`${tok.agent_id}:${tok.id}`} className="hover:bg-muted/30 transition-colors">
+                            <td className="px-4 py-3 font-mono text-[11px] text-foreground" title={tok.id}>
+                              {tok.id.length > 24 ? `${tok.id.slice(0, 24)}…` : tok.id}
                             </td>
                             <td className="px-4 py-3">
                               <span className="text-xs font-mono text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-md border border-emerald-500/20">
-                                {t.agent_id}
+                                {tok.agent_id}
                               </span>
                             </td>
-                            <td className="px-4 py-3 font-mono text-[11px] text-muted-foreground">{t.scope}</td>
+                            <td className="px-4 py-3 font-mono text-[11px] text-muted-foreground">{tok.scope}</td>
                             <td className="px-4 py-3 font-mono text-[11px] text-muted-foreground">
-                              {t.denied_tools.length > 0 ? t.denied_tools.join(', ') : '—'}
+                              {tok.denied_tools.length > 0 ? tok.denied_tools.join(', ') : '—'}
                             </td>
                             <td className="px-4 py-3">
-                              {t.plaintext_stored ? (
+                              {tok.plaintext_stored ? (
                                 <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30 text-[11px]">
-                                  valor en claro en config (solo se marca)
+                                  {t('conectores.acl.plaintext')}
                                 </span>
                               ) : (
                                 <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30 text-[11px]">
-                                  solo hash sha256
+                                  {t('conectores.acl.hash')}
                                 </span>
                               )}
                             </td>
@@ -626,7 +628,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
             )}
             {aclTokensDenied && (
               <div className="p-3 rounded-md border border-border bg-muted/40 text-xs text-muted-foreground">
-                La lista de tokens ACL requiere token de operador (clase Operador). En local (127.0.0.1) no hace falta token.
+                {t('conectores.acl.denegado')}
               </div>
             )}
           </div>
@@ -639,18 +641,18 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               <div role="alert" className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-lg text-amber-900 dark:text-amber-200 space-y-2">
                 <div className="flex items-center gap-2 font-bold text-xs">
                   <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                  <span>Colisiones de Herramientas MCP Detectadas ({capabilities.tool_collisions.length})</span>
+                  <span>{t('conectores.colisiones.titulo')} ({capabilities.tool_collisions.length})</span>
                 </div>
                 <p className="text-[11px] text-muted-foreground leading-relaxed">
-                  Múltiples guilds o servidores MCP declaran herramientas con el mismo nombre. Tylluan aplica precedencia determinista en orden alfabético: el primer servidor retiene la herramienta activa y los restantes quedan enmascarados.
+                  {t('conectores.colisiones.desc_external')}
                 </p>
                 <div className="overflow-x-auto mt-2">
                   <table className="w-full text-left text-xs border-collapse">
                     <thead>
                       <tr className="border-b border-border/60 text-muted-foreground font-semibold">
                         <th className="py-1 px-2.5">Herramienta</th>
-                        <th className="py-1 px-2.5">Servidor Activo (Retenido)</th>
-                        <th className="py-1 px-2.5">Servidores Enmascarados</th>
+                        <th className="py-1 px-2.5">{t('conectores.mcp.servidor_activo')}</th>
+                        <th className="py-1 px-2.5">{t('conectores.mcp.servidores_enmascarados')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-border/40 font-mono">
@@ -678,7 +680,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
             {capabilities?.tool_collisions && capabilities.tool_collisions.length === 0 && (
               <div className="flex items-center gap-2 p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-md text-emerald-800 dark:text-emerald-300 text-xs font-mono">
                 <Check className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                <span>Sin colisiones de herramientas en los conectores MCP registrados</span>
+                <span>{t('conectores.mcp.sin_colisiones')}</span>
               </div>
             )}
 
@@ -687,16 +689,16 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                 <div>
                   <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
                     <Plug className="w-4 h-4 text-primary" />
-                    <span>Servidores MCP Externos Configurados</span>
+                    <span>{t('conectores.mcp.configurados')}</span>
                   </h3>
                   <p className="text-xs text-muted-foreground mt-0.5">
-                    Procesos stdio y servicios remotos integrados mediante el protocolo MCP. Sanitización A0 activa en variables de entorno y cabeceras.
+                    {t('conectores.mcp.descripcion')}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="px-2.5 py-1 rounded bg-muted text-xs font-mono text-muted-foreground border border-border flex items-center gap-1.5">
                     <Shield className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                    <span>A0 Sanitizado</span>
+                    <span>{t('conectores.mcp.a0_sanitizado')}</span>
                   </span>
                 </div>
               </div>
@@ -704,9 +706,9 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               {externalServers.length === 0 ? (
                 <div className="py-12 flex flex-col items-center justify-center text-center p-4">
                   <Plug className="w-8 h-8 mb-2 opacity-40 text-primary" />
-                  <p className="text-xs font-bold text-foreground">Sin servidores MCP externos registrados</p>
+                  <p className="text-xs font-bold text-foreground">{t('conectores.mcp.vacio')}</p>
                   <p className="text-xs text-muted-foreground max-w-sm mt-1">
-                    Puede registrar servidores externos en <code>tylluan.toml</code> bajo la sección <code>[[external_mcp]]</code> o importarlos mediante la API administrativa.
+                    {t('conectores.mcp.vacio_pre')} <code>tylluan.toml</code> {t('conectores.mcp.vacio_fragmento')} <code>[[external_mcp]]</code> {t('conectores.mcp.vacio_post')}
                   </p>
                 </div>
               ) : (
@@ -737,21 +739,21 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                               ? "bg-blue-500/15 text-blue-700 dark:text-blue-400 border-blue-500/30"
                               : "bg-muted text-muted-foreground border-border"
                           )}>
-                            {server.running ? 'En Ejecución' : 'Detenido'}
+                            {server.running ? t('conectores.mcp.en_ejecucion') : t('conectores.mcp.detenido')}
                           </span>
                         </div>
                       </div>
 
                       {server.command && (
                         <div className="p-2.5 bg-card border border-border rounded text-xs font-mono text-foreground break-all">
-                          <div className="text-[10px] text-muted-foreground mb-1 uppercase font-semibold">Comando Stdio</div>
+                          <div className="text-[10px] text-muted-foreground mb-1 uppercase font-semibold">{t('conectores.mcp.detalle_comando_stdio')}</div>
                           <code>{server.command} {server.args?.join(' ')}</code>
                         </div>
                       )}
 
                       {(server.url || server.sse_url) && (
                         <div className="p-2.5 bg-card border border-border rounded text-xs font-mono text-muted-foreground break-all">
-                          <div className="text-[10px] uppercase font-semibold text-muted-foreground mb-1">URL Remota</div>
+                          <div className="text-[10px] uppercase font-semibold text-muted-foreground mb-1">{t('conectores.mcp.detalle_url_remota')}</div>
                           <code>{server.url || server.sse_url}</code>
                         </div>
                       )}
@@ -759,7 +761,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                       {server.env && Object.keys(server.env).length > 0 && (
                         <div className="space-y-1.5">
                           <div className="text-[10px] uppercase font-semibold text-muted-foreground flex items-center justify-between">
-                            <span>Variables de Entorno (Redactadas)</span>
+                            <span>{t('conectores.mcp.detalle_env')}</span>
                             <span className="text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
                               <Shield className="w-3 h-3" /> Protegido A0
                             </span>
@@ -792,7 +794,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                       {server.tools && server.tools.length > 0 && (
                         <div className="space-y-1 pt-1 border-t border-border/60">
                           <div className="text-[10px] uppercase font-semibold text-muted-foreground">
-                            Herramientas Expuestas ({server.tools.length})
+                            {t('conectores.mcp.herramientas_expuestas')} ({server.tools.length})
                           </div>
                           <div className="flex flex-wrap gap-1">
                             {server.tools.map((t) => (
@@ -817,10 +819,10 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               <div role="alert" className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-lg text-amber-900 dark:text-amber-200 space-y-2">
                 <div className="flex items-center gap-2 font-bold text-xs">
                   <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                  <span>Colisiones de Herramientas MCP Detectadas ({capabilities.tool_collisions.length})</span>
+                  <span>{t('conectores.colisiones.titulo')} ({capabilities.tool_collisions.length})</span>
                 </div>
                 <p className="text-[11px] text-muted-foreground leading-relaxed">
-                  Múltiples guilds declaran herramientas con el mismo nombre. Se aplica precedencia determinista en orden alfabético: el servidor retenido ejecuta las llamadas y los demás quedan enmascarados.
+                  {t('conectores.colisiones.desc_catalog')}
                 </p>
               </div>
             )}
@@ -829,10 +831,10 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
             <div className="space-y-4">
               <fieldset className="p-4 bg-card border border-border rounded-lg shadow-sm">
                 <legend className="text-xs font-bold text-primary px-1">
-                  Contrato Soberano (6 Herramientas)
+                  {t('conectores.catalogo.contrato_titulo')}
                 </legend>
                 <p className="text-xs text-muted-foreground leading-normal mb-3">
-                  CONTRACT-01 garantiza que los clientes expongan exactamente estas 6 herramientas soberanas. El trabajo especializado se canaliza a través de ellas evitando la saturación de contexto.
+                  {t('conectores.catalogo.contrato_desc')}
                 </p>
 
                 <div className="space-y-2.5">
@@ -842,7 +844,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                       <div className="text-[11px] text-muted-foreground leading-normal">{t.description}</div>
                     </div>
                   )) ?? (
-                    <div className="text-xs text-muted-foreground italic">Sin herramientas soberanas cargadas</div>
+                    <div className="text-xs text-muted-foreground italic">{t('conectores.capacidades.vacio')}</div>
                   )}
                 </div>
               </fieldset>
@@ -850,11 +852,11 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               {/* MCP Handshake Catalog */}
               <fieldset className="p-4 bg-card border border-border rounded-lg shadow-sm space-y-2.5">
                 <legend className="text-xs font-bold text-primary px-1">
-                  Registro de Descubrimiento MCP
+                  {t('conectores.catalogo.registro_titulo')}
                 </legend>
                 <div className="space-y-3">
                   <div>
-                    <div className="text-xs font-bold text-foreground mb-1.5">Catálogo de Plantillas (Prompts)</div>
+                    <div className="text-xs font-bold text-foreground mb-1.5">{t('conectores.capacidades.plantillas')}</div>
                     {capabilities?.mcp.prompts.map((p) => (
                       <div key={p.name} className="p-2.5 bg-muted/40 border border-border rounded-md space-y-0.5">
                         <div className="text-xs font-mono font-bold text-primary">{p.name}</div>
@@ -863,7 +865,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                     ))}
                   </div>
                   <div>
-                    <div className="text-xs font-bold text-foreground mb-1.5">Catálogo de Recursos (Resources)</div>
+                    <div className="text-xs font-bold text-foreground mb-1.5">{t('conectores.capacidades.recursos')}</div>
                     {capabilities?.mcp.resources.map((r) => (
                       <div key={r.uri} className="p-2.5 bg-muted/40 border border-border rounded-md space-y-0.5">
                         <div className="text-xs font-mono font-bold text-primary truncate">{r.uri}</div>
@@ -880,10 +882,10 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
             <div className="lg:col-span-2 space-y-4">
               <fieldset className="p-4 bg-card border border-border rounded-lg shadow-sm">
                 <legend className="text-xs font-bold text-primary px-1">
-                  Módulos de Guilds Activos
+                  {t('conectores.catalogo.guilds_titulo')}
                 </legend>
                 <div className="flex items-center justify-between mb-3">
-                  <span className="text-xs text-muted-foreground font-mono">Total de herramientas subyacentes: {capabilities?.all_guild_tools.length ?? 0}</span>
+                  <span className="text-xs text-muted-foreground font-mono">{t('conectores.catalogo.total_herramientas')} {capabilities?.all_guild_tools.length ?? 0}</span>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -919,20 +921,20 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                       </div>
 
                       <div className="flex justify-between items-center text-xs text-muted-foreground">
-                        <span>Herramientas expuestas:</span>
+                        <span>{t('conectores.guilds.herramientas_expuestas')}</span>
                         <span className="font-mono font-bold text-foreground bg-card px-2 py-0.5 rounded-md border border-border">
                           {g.tools_count}
                         </span>
                       </div>
                     </div>
                   )) ?? (
-                    <div className="col-span-2 py-10 text-center text-xs text-muted-foreground italic">Sin módulos de guilds cargados</div>
+                    <div className="col-span-2 py-10 text-center text-xs text-muted-foreground italic">{t('conectores.guilds.vacio')}</div>
                   )}
                 </div>
 
                 {/* Guild tools index */}
                 <div className="mt-5 space-y-3">
-                  <div className="text-xs font-bold text-foreground border-b border-border pb-2">Esquemas de Habilidades Expuestas</div>
+                  <div className="text-xs font-bold text-foreground border-b border-border pb-2">{t('conectores.guilds.esquemas')}</div>
                   <div className="max-h-[350px] overflow-y-auto space-y-2 pr-2 custom-scrollbar">
                     {capabilities?.all_guild_tools.map((t) => (
                       <div key={t.name} className="p-3 bg-muted/40 border border-border rounded-md hover:border-primary/30 transition-colors">
@@ -954,7 +956,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
         {activeSubTab === 'guides' && (
           <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
             {/* Guide Tabs */}
-            <div role="tablist" aria-label="Guías de configuración de clientes" aria-orientation="vertical" className="space-y-2">
+            <div role="tablist" aria-label={t('conectores.guias.clientes_aria')} aria-orientation="vertical" className="space-y-2">
               <button 
                 ref={(el) => { guideTabRefs.current.cursor = el; }}
                 type="button"
@@ -970,7 +972,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                     : "bg-slate-900/30 border-slate-800/80 text-slate-400 hover:text-slate-200 hover:bg-slate-850/30"
                 )}
               >
-                <span>Cursor Setup</span>
+                <span>{t('conectores.guias.cursor_titulo')}</span>
                 <ExternalLink className="w-3.5 h-3.5 opacity-50" />
               </button>
 
@@ -989,7 +991,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                     : "bg-slate-900/30 border-slate-800/80 text-slate-400 hover:text-slate-200 hover:bg-slate-850/30"
                 )}
               >
-                <span>VS Code (Cline / Roo)</span>
+                <span>{t('conectores.guias.vscode_tab')}</span>
                 <ExternalLink className="w-3.5 h-3.5 opacity-50" />
               </button>
 
@@ -1008,7 +1010,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                     : "bg-slate-900/30 border-slate-800/80 text-slate-400 hover:text-slate-200 hover:bg-slate-850/30"
                 )}
               >
-                <span>Claude Desktop</span>
+                <span>{t('conectores.guias.claude_desktop_tab')}</span>
                 <ExternalLink className="w-3.5 h-3.5 opacity-50" />
               </button>
 
@@ -1027,7 +1029,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                     : "bg-slate-900/30 border-slate-800/80 text-slate-400 hover:text-slate-200 hover:bg-slate-850/30"
                 )}
               >
-                <span>Custom API Client</span>
+                <span>{t('conectores.guias.custom_tab')}</span>
                 <Terminal className="w-3.5 h-3.5 opacity-50" />
               </button>
             </div>
@@ -1037,27 +1039,27 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               {guideTab === 'cursor' && (
                 <div className="space-y-4">
                   <div className="space-y-1">
-                    <h3 className="text-base font-bold font-sans text-slate-50 tracking-tight">Integración MCP para Cursor</h3>
-                    <p className="text-xs text-slate-400">Configure Cursor para conectarse al concentrador soberano de Tylluan mediante cliente MCP Stdio estándar.</p>
+                    <h3 className="text-base font-bold font-sans text-slate-50 tracking-tight">{t('conectores.guias.cursor_intro')}</h3>
+                    <p className="text-xs text-slate-400">{t('conectores.guias.cursor_desc')}</p>
                   </div>
 
                   <div className="p-4 rounded bg-amber-500/5 border border-amber-500/10 flex gap-3 text-xs text-slate-400 leading-normal">
                     <Info className="w-4 h-4 text-amber-500/80 shrink-0 mt-0.5" />
                     <div>
-                      <span className="font-bold text-amber-400">Clave de Seguridad:</span> En local (127.0.0.1) no hace falta token. En acceso remoto use el Bearer definido en la variable de entorno <code>TYLLUAN_TOKEN</code> (o en <code>.tylluan-token</code>); el valor nunca se muestra en el dashboard.
+                      <span className="font-bold text-amber-400">{t('conectores.guias.cursor_clave_seguridad')}</span> {t('conectores.guias.cursor_token_local')} <code>TYLLUAN_TOKEN</code> {t('conectores.guias.cursor_o_en')} <code>.tylluan-token</code>{t('conectores.guias.cursor_post')}
                     </div>
                   </div>
 
                   <div className="space-y-2">
                     <div className="flex justify-between items-center text-xs text-slate-400">
-                      <span>Añada esta entrada en <code>project.json</code> o en la configuración global de Cursor:</span>
+                      <span>{t('conectores.guias.cursor_anada_entrada')} <code>project.json</code> {t('conectores.guias.cursor_o_global')}</span>
                       <button 
                         type="button"
                         onClick={() => handleCopy(cursorConfig, 'Configuración de Cursor')}
                         className="flex items-center gap-1 hover:text-slate-50 transition-colors cursor-pointer rounded px-1.5 py-0.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
                       >
                         {copiedText === 'Configuración de Cursor' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>Copiar Código</span>
+                        <span>{t('conectores.guias.copiar_codigo')}</span>
                       </button>
                     </div>
                     <pre className="p-4 rounded bg-slate-950 border border-slate-850 text-xs font-mono text-slate-300 overflow-x-auto">
@@ -1066,7 +1068,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                   </div>
 
                   <div className="text-xs text-slate-500 leading-relaxed">
-                    <span className="font-bold text-slate-400">Descubrimiento Automático:</span> Al iniciar, el agente de Cursor obtiene automáticamente el catálogo de plantillas y recursos de Tylluan. El agente leerá <code>tylluan://metadata/guilds</code> y lo cargará directamente en su contexto, conociendo exactamente los comandos a invocar mediante <code>tylluan_do</code>.
+                    <span className="font-bold text-slate-400">{t('conectores.guias.cursor_descubrimiento')}</span> {t('conectores.guias.cursor_desc_fragmento1')} <code>tylluan://metadata/guilds</code> {t('conectores.guias.cursor_desc_fragmento2')} <code>tylluan_do</code>.
                   </div>
                 </div>
               )}
@@ -1074,20 +1076,20 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               {guideTab === 'vscode' && (
                 <div className="space-y-4">
                   <div className="space-y-1">
-                    <h3 className="text-base font-bold font-sans text-slate-50 tracking-tight">Configuración para VS Code (Cline / Roo Code)</h3>
-                    <p className="text-xs text-slate-400">Añada TylluanNexus como servidor MCP personalizado en la configuración de Cline o Roo Code.</p>
+                    <h3 className="text-base font-bold font-sans text-slate-50 tracking-tight">{t('conectores.guias.vscode_config_titulo')}</h3>
+                    <p className="text-xs text-slate-400">{t('conectores.guias.vscode_desc')}</p>
                   </div>
 
                   <div className="space-y-2">
                     <div className="flex justify-between items-center text-xs text-slate-400">
-                      <span>Añada esta configuración a su archivo <code>cline_mcp_settings.json</code>:</span>
+                      <span>{t('conectores.guias.vscode_anada_archivo')} <code>cline_mcp_settings.json</code>:</span>
                       <button 
                         type="button"
                         onClick={() => handleCopy(clineConfig, 'Configuración de VS Code')}
                         className="flex items-center gap-1 hover:text-slate-50 transition-colors cursor-pointer rounded px-1.5 py-0.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
                       >
                         {copiedText === 'Configuración de VS Code' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>Copiar Código</span>
+                        <span>{t('conectores.guias.copiar_codigo')}</span>
                       </button>
                     </div>
                     <pre className="p-4 rounded bg-slate-950 border border-slate-850 text-xs font-mono text-slate-300 overflow-x-auto">
@@ -1097,10 +1099,10 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
 
                   <div className="text-xs text-slate-500 leading-relaxed space-y-2">
                     <p>
-                      El puente de conexión cliente (<code className="font-mono">tylluan_mcp_client.js</code>) orquesta el mapeo de transporte stdio hacia los endpoints HTTP REST de Tylluan.
+                      {t('conectores.guias.vscode_puente_pre')}<code className="font-mono">tylluan_mcp_client.js</code>{t('conectores.guias.vscode_puente_post')}
                     </p>
                     <p>
-                      <span className="font-bold text-slate-400">CONTRATO SOBERANO:</span> El agente Cline verá exactamente 6 herramientas soberanas. Llamará a <code>tylluan_recall</code> o <code>tylluan_graph</code> para indexación de memoria, y enrutará acciones de archivos, git y terminal mediante <code>tylluan_do</code>.
+                      <span className="font-bold text-slate-400">{t('conectores.guias.vscode_contrato')}</span> {t('conectores.guias.vscode_contrato_f1')} <code>tylluan_recall</code> {t('conectores.guias.vscode_contrato_o')} <code>tylluan_graph</code> {t('conectores.guias.vscode_contrato_f2')} <code>tylluan_do</code>.
                     </p>
                   </div>
                 </div>
@@ -1109,20 +1111,20 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               {guideTab === 'claude' && (
                 <div className="space-y-4">
                   <div className="space-y-1">
-                    <h3 className="text-base font-bold font-sans text-slate-50 tracking-tight">Integración con Claude Desktop</h3>
-                    <p className="text-xs text-slate-400">Integre TylluanNexus en el cliente oficial Claude Desktop de Anthropic.</p>
+                    <h3 className="text-base font-bold font-sans text-slate-50 tracking-tight">{t('conectores.guias.claude_titulo')}</h3>
+                    <p className="text-xs text-slate-400">{t('conectores.guias.claude_desc')}</p>
                   </div>
 
                   <div className="space-y-2">
                     <div className="flex justify-between items-center text-xs text-slate-400">
-                      <span>Añada esta entrada de servidor dentro de <code>claude_desktop_config.json</code>:</span>
+                      <span>{t('conectores.guias.claude_anada_entrada')} <code>claude_desktop_config.json</code>:</span>
                       <button 
                         type="button"
                         onClick={() => handleCopy(claudeConfig, 'Configuración de Claude Desktop')}
                         className="flex items-center gap-1 hover:text-slate-50 transition-colors cursor-pointer rounded px-1.5 py-0.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
                       >
                         {copiedText === 'Configuración de Claude Desktop' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>Copiar Código</span>
+                        <span>{t('conectores.guias.copiar_codigo')}</span>
                       </button>
                     </div>
                     <pre className="p-4 rounded bg-slate-950 border border-slate-850 text-xs font-mono text-slate-300 overflow-x-auto">
@@ -1135,20 +1137,20 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               {guideTab === 'custom' && (
                 <div className="space-y-4">
                   <div className="space-y-1">
-                    <h3 className="text-base font-bold font-sans text-slate-50 tracking-tight">Integración mediante Cliente REST Personalizado</h3>
-                    <p className="text-xs text-slate-400">Invoque TylluanNexus directamente vía API HTTP REST desde scripts de shell, programas en Python o peticiones fetch.</p>
+                    <h3 className="text-base font-bold font-sans text-slate-50 tracking-tight">{t('conectores.guias.rest_titulo')}</h3>
+                    <p className="text-xs text-slate-400">{t('conectores.guias.rest_desc')}</p>
                   </div>
 
                   <div className="space-y-2">
                     <div className="flex justify-between items-center text-xs text-slate-400">
-                      <span>Ejemplo de petición cURL para ejecutar una intención:</span>
+                      <span>{t('conectores.guias.rest_curl_ejemplo')}</span>
                       <button 
                         type="button"
                         onClick={() => handleCopy(restCurl, 'Comando cURL')}
                         className="flex items-center gap-1 hover:text-slate-50 transition-colors cursor-pointer rounded px-1.5 py-0.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
                       >
                         {copiedText === 'Comando cURL' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>Copiar Código</span>
+                        <span>{t('conectores.guias.copiar_codigo')}</span>
                       </button>
                     </div>
                     <pre className="p-4 rounded bg-slate-950 border border-slate-850 text-xs font-mono text-slate-300 overflow-x-auto">
@@ -1157,10 +1159,10 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                   </div>
 
                   <div className="p-4 rounded bg-slate-950 border border-slate-850 space-y-2.5">
-                    <div className="text-xs font-bold text-slate-400">Cabeceras HTTP Requeridas:</div>
+                    <div className="text-xs font-bold text-slate-400">{t('conectores.guias.rest_cabeceras')}</div>
                     <div className="grid grid-cols-3 gap-2 text-xs font-mono">
                       <div className="text-slate-500 font-bold">Authorization</div>
-                      <div className="col-span-2 text-emerald-400">Bearer $TYLLUAN_TOKEN <span className="text-slate-500">(en local no hace falta)</span></div>
+                      <div className="col-span-2 text-emerald-400">{t('conectores.guias.rest_bearer')} <span className="text-slate-500">{t('conectores.guias.rest_bearer_nota')}</span></div>
 
                       <div className="text-slate-500 font-bold">Content-Type</div>
                       <div className="col-span-2 text-slate-300">application/json</div>

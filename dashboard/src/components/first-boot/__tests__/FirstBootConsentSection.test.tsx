@@ -163,7 +163,7 @@ describe('FirstBootConsentSection — Consentimiento de Descarga de Modelos (T38
 
     const progressbar = await screen.findByRole('progressbar');
     expect(progressbar).toBeInTheDocument();
-    expect(progressbar).toHaveAttribute('aria-valuenow', '45');
+    await waitFor(() => expect(progressbar).toHaveAttribute('aria-valuenow', '45'));
 
     const cancelBtn = screen.getByRole('button', { name: /Cancelar Descarga/i });
     fireEvent.click(cancelBtn);
