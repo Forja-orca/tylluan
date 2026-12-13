@@ -100,6 +100,9 @@ async fn test_state() -> Arc<HttpState> {
         health_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         journal: Arc::new(tylluan_kernel::transport::http::api_v1::api_journal::JournalDb::open(":memory:").unwrap()),
         agent_registry: tylluan_kernel::transport::http::api_v1::api_agents::AgentRegistry::new(7200),
+        agent_cards: Arc::new(tylluan_kernel::agent_cards::AgentCardStore::new(
+            std::env::temp_dir().join(format!("tylluan_agent_cards_it_{}_{}.db", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0))).to_str().unwrap(),
+        ).expect("test agent_cards store")),
         contract_registry: tylluan_kernel::transport::http::api_v1::api_contracts::ContractRegistry::new(),
         contract_db: Arc::new(tylluan_kernel::transport::http::api_v1::api_contracts::ContractDb::open(":memory:").unwrap()),
         peer_db: Arc::new(tylluan_kernel::federation::PeerDb::open(":memory:").unwrap()),

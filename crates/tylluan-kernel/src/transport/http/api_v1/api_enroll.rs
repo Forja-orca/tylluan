@@ -46,6 +46,8 @@ enum Outcome {
 
 struct Pending {
     client_name: String,
+    /// U-RT-ALTA: nombre pedido para la card (lo ve el operador al aprobar).
+    card_name: Option<String>,
     code: String,
     claim_hash: String,
     created: Instant,
@@ -117,6 +119,9 @@ fn clean_agent_id(id: &str) -> Option<String> {
 pub struct EnrollRequestBody {
     #[serde(default)]
     pub client_name: String,
+    /// U-RT-ALTA: nombre pedido para la card (si no, se usa el agent_id).
+    #[serde(default)]
+    pub card_name: Option<String>,
 }
 
 /// `POST /api/v1/acl/enroll` — ask to join. Grants nothing by itself.
@@ -128,6 +133,20 @@ pub async fn enroll_request_handler(
     if let Some(refusal) = refuse_caller(&peer, &headers) {
         return refusal;
     }
+    // U-RT-ALTA: el nombre de la card, si se pide, con la misma higiene que client_name.
+    let card_name = match &body.card_name {
+        None => None,
+        Some(raw) => match clean_client_name(raw) {
+            Some(n) => Some(n),
+            None => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_card_name",
+                    "card_name: 1-40 letters, digits, spaces, '.', '_' or '-'",
+                );
+            }
+        },
+    };
     let Some(client_name) = clean_client_name(&body.client_name) else {
         return error(
             StatusCode::BAD_REQUEST,
@@ -151,6 +170,7 @@ pub async fn enroll_request_handler(
         request_id.clone(),
         Pending {
             client_name,
+            card_name,
             code: code.clone(),
             claim_hash: acl_token_sha256(&claim_secret),
             created: Instant::now(),
@@ -195,10 +215,10 @@ pub async fn enroll_claim_handler(
         .filter(|p| p.claim_hash == hash)
         .map(|p| match &p.outcome {
             Outcome::Waiting => None,
-            Outcome::Approved { agent_id, role } => Some(Some((agent_id.clone(), role.clone()))),
+            Outcome::Approved { agent_id, role } => Some(Some((agent_id.clone(), role.clone(), p.client_name.clone(), p.card_name.clone()))),
             Outcome::Rejected => Some(None),
         });
-    let (agent_id, role) = match found {
+    let (agent_id, role, client_name, card_name) = match found {
         None => {
             return error(StatusCode::NOT_FOUND, "unknown_request", "unknown or expired request")
                 .into_response();
@@ -219,6 +239,36 @@ pub async fn enroll_claim_handler(
         Err(refusal) => return refusal.into_response(),
     };
     pending().remove(&body.request_id);
+
+    // U-RT-ALTA: al completarse el claim, el kernel crea o reutiliza la card del
+    // reclamante (arnes = client_name declarado, nombre = card_name o agent_id).
+    // Un fallo aqui NO rompe el claim: el token ya se emitio; queda en el log.
+    {
+        let card_name = card_name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| agent_id.clone());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        match state.agent_cards.enroll(crate::agent_cards::EnrollParams {
+                harness: &client_name,
+                name: &card_name,
+                context_where: "",
+                context_intent: "",
+                owner_agent_id: &agent_id,
+                is_operator: false,
+                now_unix: now,
+            }) {
+            Ok(out) => {
+                let _ = state.agent_cards.attach_agent(&out.card_id, &agent_id, now);
+            }
+            Err(e) => {
+                tracing::warn!("U-RT-ALTA: no se pudo crear/reutilizar la card del enrolado: {e:?}");
+            }
+        }
+    }
+
     let body = serde_json::json!({
         "ok": true,
         "status": "approved",
@@ -291,6 +341,7 @@ pub async fn enroll_pending_handler() -> impl IntoResponse {
             serde_json::json!({
                 "request_id": id,
                 "client_name": p.client_name,
+                "card_name": p.card_name,
                 "code": p.code,
                 "age_secs": p.created.elapsed().as_secs(),
             })

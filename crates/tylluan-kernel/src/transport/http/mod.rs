@@ -125,6 +125,8 @@ pub struct HttpState {
     pub node_router: Arc<crate::memory::agent_nodes::AgentNodeRouter>,
     pub journal: Arc<crate::transport::http::api_v1::api_journal::JournalDb>,
     pub agent_registry: crate::transport::http::api_v1::api_agents::AgentRegistry,
+    /// RUNTIME-CARDS: cards de agente + sesiones acumuladas + puestos del flujo.
+    pub agent_cards: Arc<crate::agent_cards::AgentCardStore>,
     pub contract_registry: crate::transport::http::api_v1::api_contracts::ContractRegistry,
     pub contract_db: Arc<crate::transport::http::api_v1::api_contracts::ContractDb>,
     pub task_context: Arc<crate::memory::task_context::TaskContextStore>,
@@ -678,6 +680,12 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                 .expect("journal.db init failed")
         ),
         agent_registry: crate::transport::http::api_v1::api_agents::AgentRegistry::new(7200),
+        agent_cards: Arc::new(
+            crate::agent_cards::AgentCardStore::new(
+                &crate::config::data_file("agent_cards.db").to_string_lossy(),
+            )
+                .expect("agent_cards.db init failed"),
+        ),
         contract_registry: crate::transport::http::api_v1::api_contracts::ContractRegistry::new(),
         contract_db: Arc::new(
             crate::transport::http::api_v1::api_contracts::ContractDb::open(

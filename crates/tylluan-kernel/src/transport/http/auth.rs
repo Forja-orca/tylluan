@@ -352,6 +352,9 @@ pub fn operator_class_required(method: &str, path: &str) -> bool {
         // (GET list/get) pasa a agent-class para que el guild `repo_import`
         // (token agent-class, D-34) pueda consultar misiones; POST sigue Operador.
         || (m != "GET" && path.starts_with("/api/v1/repo-import"))
+        // RUNTIME-CARDS F4: escribir un puesto del flujo (PUT /runtime/posts/{id}) es solo operador;
+        // el handler lo repite (defensa en profundidad).
+        || (m == "PUT" && path.starts_with("/api/v1/runtime/posts/"))
     {
         return true;
     }
@@ -1856,6 +1859,10 @@ mod fase1_operator_tests {
             // nothing without operator approval; covered by tests/s01_enrollment.rs.
             "/api/v1/acl/enroll",
             "/api/v1/acl/enroll/claim",
+            // RUNTIME-CARDS: alta/renombrado de card = clase agente; el control de dueno
+            // (403 si la card es de otro, owner vacio/operator solo operador) esta en el handler.
+            "/api/v1/agent-cards/enroll",
+            "/api/v1/agent-cards/{card_id}",
             "/api/v1/do",
             "/api/v1/decide",
             "/api/v1/guilds/{guild_name}/tools/{tool_name}",

@@ -113,6 +113,14 @@ async fn build_state(identity_tag: &str, auth_token: Option<String>, dev_mode: b
     let oauth_operator = auth_token.clone();
 
     Arc::new(HttpState {
+        agent_cards: Arc::new(
+            tylluan_kernel::agent_cards::AgentCardStore::new(
+                &std::env::temp_dir()
+                    .join(format!("tylluan_agent_cards_test_{}_{}.db", std::process::id(), test_counter_next()))
+                    .to_string_lossy(),
+            )
+            .expect("agent_cards test db"),
+        ),
         task_context: Arc::new(tylluan_kernel::memory::task_context::TaskContextStore::in_memory().unwrap()),
         version: "test".to_string(),
         auth_token,
