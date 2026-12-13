@@ -27,6 +27,7 @@ import { useColoquioMentions } from './hooks/useColoquioMentions'
 import { useSSEBridgeEvents } from './hooks/useSSEBridgeEvents'
 import { useAppStore } from './stores/useAppStore'
 import { cn } from './lib/utils'
+import { useT } from './i18n'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { AuthModal } from './components/ui/AuthModal'
 import { HeaderInstanceBadge } from './components/ui/HeaderInstanceBadge'
@@ -53,6 +54,8 @@ function App() {
   }, [setTab])
 
   const { theme, setTheme } = useThemeManager()
+
+  const { t, lang, setLang } = useT()
 
   const {
     online, events, guilds, stats, memoryStats, approvals,
@@ -246,20 +249,20 @@ function App() {
       icon: React.ComponentType<{ className?: string }>;
       badge?: number | null;
     }> = [
-      { id: 'overview', name: 'Estado y Salud', icon: LayoutDashboard },
-      { id: 'control-room', name: 'Sala de Control', icon: Activity },
-      { id: 'coloquio', name: 'Coloquio', icon: MessageSquare, badge: coloquioUnread > 0 ? coloquioUnread : null },
-      { id: 'approvals', name: 'Aprobaciones', icon: ShieldCheck, badge: approvals.length > 0 ? approvals.length : null },
-      { id: 'memory', name: 'Memoria', icon: Database },
-      { id: 'settings', name: 'Ajustes', icon: Settings },
+      { id: 'overview', name: t('app.tabs.overview'), icon: LayoutDashboard },
+      { id: 'control-room', name: t('app.tabs.control_room'), icon: Activity },
+      { id: 'coloquio', name: t('app.tabs.coloquio'), icon: MessageSquare, badge: coloquioUnread > 0 ? coloquioUnread : null },
+      { id: 'approvals', name: t('app.tabs.approvals'), icon: ShieldCheck, badge: approvals.length > 0 ? approvals.length : null },
+      { id: 'memory', name: t('app.tabs.memory'), icon: Database },
+      { id: 'settings', name: t('app.tabs.settings'), icon: Settings },
     ];
 
     if (devMode) {
-      baseTabs.push({ id: 'diagnostic', name: 'Diagnóstico', icon: Beaker });
+      baseTabs.push({ id: 'diagnostic', name: t('diagnostic.title'), icon: Beaker });
     }
 
     return baseTabs;
-  }, [coloquioUnread, approvals.length, devMode]);
+  }, [coloquioUnread, approvals.length, devMode, t]);
 
   return (
     <div className="min-h-screen bg-background text-foreground font-sans selection:bg-primary/20 overflow-x-hidden">
@@ -268,7 +271,7 @@ function App() {
         <div className="flex items-center gap-4">
           <button
             type="button"
-            aria-label="Ir a Estado y Salud"
+            aria-label={`Ir a ${t('app.tabs.overview')}`}
             className="flex items-center gap-2 group cursor-pointer rounded focus-visible:ring-1 focus-visible:ring-primary focus-visible:outline-none"
             onClick={() => handleTabChange('overview')}
           >
@@ -474,8 +477,27 @@ function App() {
             title="Configurar o copiar Bearer Token"
           >
             <Key className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline">Token</span>
+            <span className="hidden sm:inline">{t('app.header.token')}</span>
           </button>
+
+          {/* Language Selector */}
+
+          <div role="group" aria-label={t('app.language.label')} className="hidden sm:flex items-center gap-1 bg-muted/60 border border-border rounded p-0.5">
+            <button
+              type="button"
+              aria-pressed={lang === 'es'}
+              onClick={() => setLang('es')}
+              className={cn("p-1.5 rounded transition-colors cursor-pointer", lang === 'es' ? "bg-card text-primary border border-border" : "text-muted-foreground hover:text-foreground")}
+              title={t('app.language.es')}
+            >{t('app.language.es')}</button>
+            <button
+              type="button"
+              aria-pressed={lang === 'en'}
+              onClick={() => setLang('en')}
+              className={cn("p-1.5 rounded transition-colors cursor-pointer", lang === 'en' ? "bg-card text-primary border border-border" : "text-muted-foreground hover:text-foreground")}
+              title={t('app.language.en')}
+            >{t('app.language.en')}</button>
+          </div>
 
           {/* Integrated Reload / Sync Button (Replaces legacy #tylluan-desktop-reload-btn JS injection) */}
           <button
