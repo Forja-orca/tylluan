@@ -577,6 +577,7 @@ jobs:
             --test s04_dev_bypass_peer \
             --test s02_static_gate_config_write \
             --test s02_config_write_atomic \
+            --test agent_cards \
             --test u67b_startup_no_sse
 
   desktop-tauri-check:
