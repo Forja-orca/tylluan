@@ -21,6 +21,7 @@ import {
 import { NexusBridge } from '../lib/nexus-bridge';
 import { cn } from '../lib/utils';
 import { withTimeout } from '../lib/timeout';
+import { useT } from '../i18n';
 
 interface PeerInfo {
  name: string;
@@ -77,6 +78,7 @@ interface FederationTabProps {
 }
 
 export function FederationTab({ bridge, notify }: FederationTabProps) {
+  const { t } = useT();
  const [peers, setPeers] = useState<PeerInfo[]>([]);
  const [peerStatuses, setPeerStatuses] = useState<Record<string, PeerStatus>>({});
  const [meshPeers, setMeshPeers] = useState<MeshPeerEntry[]>([]);
@@ -242,7 +244,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  setMeshEndpointStatus('ready');
  } catch (err: unknown) {
  if (err instanceof Error && err.name === 'AbortError') {
- setMeshError('Consulta Mesh cancelada por el usuario.');
+ setMeshError('federacion.mesh.error_cancelado');
  setMeshEndpointStatus('error');
  setMeshPeers([]);
  setMeshStatus(null);
@@ -251,10 +253,10 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  const msg = err instanceof Error ? err.message : String(err || '');
  if (msg.includes('403') || msg.includes('401') || msg.toLowerCase().includes('forbidden') || msg.toLowerCase().includes('unauthorized')) {
  setMeshEndpointStatus('forbidden');
- setMeshError('Requiere credencial de operador (HTTP 403). Token maestro requerido para inspeccionar DHT routing table.');
+ setMeshError('federacion.mesh.error_credencial_token');
  } else if (msg.includes('timed out') || msg.includes('timeout')) {
  setMeshEndpointStatus('error');
- setMeshError('Request timed out after 10s. La consulta a /api/v1/mesh/peers excedió el tiempo límite.');
+ setMeshError('federacion.mesh.error_timeout');
  } else {
  setMeshEndpointStatus('error');
  setMeshError(msg || 'Error al consultar /api/v1/mesh/peers en el kernel');
@@ -295,7 +297,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  setFedNodesEndpointStatus('ready');
  } catch (err: unknown) {
  if (err instanceof Error && err.name === 'AbortError') {
- setFedNodesError('Consulta de nodos cancelada por el usuario.');
+ setFedNodesError('federacion.nodos.error_cancelado');
  setFedNodesEndpointStatus('error');
  setFedNodes([]);
  setFedNodesCount(0);
@@ -304,10 +306,10 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  const msg = err instanceof Error ? err.message : String(err || '');
  if (msg.includes('403') || msg.includes('401') || msg.toLowerCase().includes('forbidden') || msg.toLowerCase().includes('unauthorized')) {
  setFedNodesEndpointStatus('forbidden');
- setFedNodesError('Requiere credencial de operador (HTTP 403). Token maestro requerido para consultar nodos de federación.');
+ setFedNodesError('federacion.nodos.error_credencial_token');
  } else if (msg.includes('timed out') || msg.includes('timeout')) {
  setFedNodesEndpointStatus('error');
- setFedNodesError('Request timed out after 10s. La consulta a /api/v1/federation/nodes excedió el tiempo límite.');
+ setFedNodesError('federacion.nodos.error_timeout');
  } else {
  setFedNodesEndpointStatus('error');
  setFedNodesError(msg || 'Error al consultar /api/v1/federation/nodes en el kernel');
@@ -507,8 +509,8 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  STUN NAT Mesh
  </span>
  </div>
- <h2 className="text-xl font-semibold font-sans text-slate-100 tracking-tight">Cognitive Federation Mesh</h2>
- <p className="text-xs text-slate-400 mt-0.5">ChaCha20-Poly1305 encrypted peer sync &amp; Noise XK Session Pool telemetry</p>
+ <h2 className="text-xl font-semibold font-sans text-slate-100 tracking-tight">{t('federacion.header.titulo')}</h2>
+ <p className="text-xs text-slate-400 mt-0.5">{t('federacion.header.subtitulo')}</p>
  </div>
  </div>
 
@@ -518,7 +520,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  onClick={handleRefreshAll}
  disabled={peersLoading || nodesLoading}
  className="p-2.5 rounded bg-slate-900/60 hover:bg-slate-800 text-slate-300 transition-all active:scale-95 disabled:opacity-50 cursor-pointer focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:outline-none"
- title="Refresh details"
+ title={t('federacion.header.refrescar')}
  >
  <RefreshCw className={cn("w-4 h-4 text-amber-400", (peersLoading || nodesLoading) && "animate-spin")} />
  </button>
@@ -560,7 +562,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  </div>
  <div>
  <div className="flex items-center gap-2 flex-wrap">
- <h3 className="text-sm font-medium text-slate-300">Sharing Policy</h3>
+ <h3 className="text-sm font-medium text-slate-300">{t('federacion.policy.titulo')}</h3>
  <span className={cn(
  "px-2.5 py-0.5 rounded text-[11px] font-medium border border-border",
  sharingStatus.enabled 
@@ -570,7 +572,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  {sharingStatus.enabled ? "SHARING ON" : "SHARING OFF (kill-switch activo)"}
  </span>
  </div>
- <p className="text-xs text-slate-400 mt-1">Configure automatic federation rules and access constraints</p>
+ <p className="text-xs text-slate-400 mt-1">{t('federacion.policy.desc')}</p>
  </div>
  </div>
 
@@ -677,7 +679,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-855 hover:bg-slate-800 text-[11px] text-slate-300 transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none"
  >
  <RefreshCw className={cn("w-3 h-3 text-amber-400", peersLoading && "animate-spin")} />
- <span>Retry Mesh</span>
+ <span>{t('federacion.mesh.reintentar')}</span>
  </button>
  {peersLoading && (
  <button
@@ -688,7 +690,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  meshAbortRef.current = null;
  }
  setPeersLoading(false);
- setMeshError('Consulta Mesh cancelada por el usuario.');
+ setMeshError('federacion.mesh.error_cancelado');
  setMeshEndpointStatus('error');
  }}
  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-rose-500/10 hover:bg-rose-500/20 text-[11px] text-rose-300 border border-rose-500/20 cursor-pointer focus-visible:ring-2 focus-visible:ring-rose-400 focus-visible:outline-none"
@@ -702,8 +704,8 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  {meshEndpointStatus === 'forbidden' ? (
  <div className="p-6 border border-rose-500/30 bg-rose-950/20 rounded text-center space-y-2">
  <ShieldAlert className="w-6 h-6 text-rose-400 mx-auto" />
- <p className="text-xs font-semibold text-rose-300">Requiere credencial de operador (HTTP 403)</p>
- <p className="text-[11px] text-slate-400 max-w-md mx-auto">{meshError}</p>
+ <p className="text-xs font-semibold text-rose-300">{t('federacion.mesh.error_credencial')}</p>
+ <p className="text-[11px] text-slate-400 max-w-md mx-auto">{typeof meshError === 'string' && meshError.startsWith('federacion.') ? t(meshError) : meshError}</p>
  <button
  type="button"
  onClick={() => fetchMeshPeers(false)}
@@ -716,8 +718,8 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  ) : meshEndpointStatus === 'error' ? (
  <div className="p-6 border border-red-500/30 bg-red-950/20 rounded text-center space-y-2">
  <WifiOff className="w-6 h-6 text-red-400 mx-auto" />
- <p className="text-xs font-semibold text-red-300">Error en telemetría Mesh</p>
- <p className="text-[11px] text-slate-400 max-w-md mx-auto">{meshError}</p>
+ <p className="text-xs font-semibold text-red-300">{t('federacion.mesh.error_telemetria')}</p>
+ <p className="text-[11px] text-slate-400 max-w-md mx-auto">{typeof meshError === 'string' && meshError.startsWith('federacion.') ? t(meshError) : meshError}</p>
  <button
  type="button"
  onClick={() => fetchMeshPeers(false)}
@@ -729,24 +731,24 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  </div>
  ) : meshPeers.length === 0 ? (
  <div className="p-6 border-2 border-dashed border-slate-800/80 bg-slate-900/10 rounded text-center space-y-1">
- <p className="text-xs text-slate-400">No active DHT mesh peers discovered in local routing table.</p>
- <p className="text-[11px] text-slate-500">Peers appear here when discovered via mDNS LAN or DHT bootstrap.</p>
+ <p className="text-xs text-slate-400">{t('federacion.mesh.vacio')}</p>
+ <p className="text-[11px] text-slate-500">{t('federacion.mesh.vacio_nota')}</p>
  </div>
  ) : (
  <div className="bg-slate-900/20 rounded overflow-hidden ">
  <div
  tabIndex={0}
  role="region"
- aria-label="Tabla de pares DHT de la malla"
+ aria-label={t('federacion.mesh.tabla_aria')}
  className="overflow-x-auto focus-visible:ring-1 focus-visible:ring-emerald-500 focus-visible:outline-none"
  >
  <table className="w-full text-left border-collapse">
  <thead>
  <tr className="border-b border-slate-800/80 text-[11px] text-slate-400 font-medium bg-slate-950/60">
- <th className="py-2.5 px-4">Node ID</th>
- <th className="py-2.5 px-4">Socket Address</th>
+ <th className="py-2.5 px-4">{t('federacion.mesh.col_node_id')}</th>
+ <th className="py-2.5 px-4">{t('federacion.mesh.col_socket')}</th>
  <th className="py-2.5 px-4">Capabilities</th>
- <th className="py-2.5 px-4 text-right">Last Seen</th>
+ <th className="py-2.5 px-4 text-right">{t('federacion.mesh.col_last_seen')}</th>
  </tr>
  </thead>
  <tbody className="divide-y divide-slate-850 text-xs font-mono">
@@ -794,37 +796,37 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-850 hover:bg-slate-800 text-[11px] text-slate-300 transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none"
  >
  <RefreshCw className="w-3 h-3 text-emerald-400" />
- <span>Reintentar Peers</span>
+ <span>{t('federacion.mesh.reintentar_pares')}</span>
  </button>
  </div>
 
  {peersLoading && peers.length === 0 ? (
  <div className="flex flex-col items-center justify-center py-12 text-slate-500 bg-slate-900/10 rounded">
  <RefreshCw className="w-8 h-8 animate-spin text-emerald-500/40 mb-3" />
- <p className="text-xs">Querying network topology...</p>
+ <p className="text-xs">{t('federacion.mesh.cargando')}</p>
  </div>
  ) : peers.length === 0 ? (
  <div className="p-8 border-2 border-dashed border-slate-800/80 bg-slate-900/10 rounded text-center flex flex-col items-center justify-center gap-2">
  <WifiOff className="w-8 h-8 text-slate-600" />
- <p className="text-xs text-slate-500">No peer nodes currently configured.</p>
- <p className="text-[11px] text-slate-600">Register a peer node on the right to begin federation.</p>
+ <p className="text-xs text-slate-500">{t('federacion.pares.vacio')}</p>
+ <p className="text-[11px] text-slate-600">{t('federacion.pares.vacio_nota')}</p>
  </div>
  ) : (
  <div className="bg-slate-900/20 rounded overflow-hidden ">
  <div
  tabIndex={0}
  role="region"
- aria-label="Tabla de nodos pares configurados"
+ aria-label={t('federacion.pares.tabla_aria')}
  className="overflow-x-auto focus-visible:ring-1 focus-visible:ring-emerald-500 focus-visible:outline-none"
  >
  <table className="w-full text-left border-collapse">
  <thead>
  <tr className="border-b border-slate-800/80 text-[11px] text-slate-400 font-medium bg-slate-950/60">
- <th className="py-3.5 px-5">Node Identity</th>
- <th className="py-3.5 px-5">Endpoint Address</th>
+ <th className="py-3.5 px-5">{t('federacion.pares.col_identidad')}</th>
+ <th className="py-3.5 px-5">{t('federacion.pares.col_endpoint')}</th>
  <th className="py-3.5 px-4 text-center">Status</th>
- <th className="py-3.5 px-4 text-center">Synced Nodes</th>
- <th className="py-3.5 px-5">Last Sync</th>
+ <th className="py-3.5 px-4 text-center">{t('federacion.pares.col_sincronizados')}</th>
+ <th className="py-3.5 px-5">{t('federacion.pares.col_last_sync')}</th>
  <th className="py-3.5 px-5 text-right">Action</th>
  </tr>
  </thead>
@@ -919,7 +921,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  type="button"
  onClick={() => setConfirmDeletePeer(peer.name)}
  className="p-2 text-slate-500 hover:text-red-400 bg-slate-950 hover:bg-red-500/10 rounded transition-all active:scale-95 focus-visible:ring-2 focus-visible:ring-red-400 focus-visible:outline-none cursor-pointer"
- title="Remove peer node"
+ title={t('federacion.pares.quitar_title')}
  >
  <Trash2 className="w-3.5 h-3.5" />
  </button>
@@ -949,11 +951,11 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  <form onSubmit={handleAddPeer} className="space-y-4">
  {/* Peer Alias */}
  <div className="space-y-1.5">
- <label className="block text-[11px] font-medium text-slate-400">Peer Name / Alias</label>
+ <label className="block text-[11px] font-medium text-slate-400">{t('federacion.form.nombre_label')}</label>
  <input
  type="text"
  required
- placeholder="e.g., node-tokyo"
+ placeholder={t('federacion.form.nombre_placeholder')}
  value={peerName}
  onChange={(e) => setPeerName(e.target.value)}
  className="w-full px-3.5 py-2 rounded bg-slate-950 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 focus:outline-none text-sm text-slate-200 transition-all placeholder:text-slate-600"
@@ -962,11 +964,11 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
 
  {/* Peer Endpoint URL */}
  <div className="space-y-1.5">
- <label className="block text-[11px] font-medium text-slate-400">Endpoint URL</label>
+ <label className="block text-[11px] font-medium text-slate-400">{t('federacion.form.endpoint_label')}</label>
  <input
  type="url"
  required
- placeholder="e.g., http://localhost:3032"
+ placeholder={t('federacion.form.endpoint_placeholder')}
  value={peerUrl}
  onChange={(e) => setPeerUrl(e.target.value)}
  className="w-full px-3.5 py-2 rounded bg-slate-950 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 focus:outline-none text-sm text-slate-200 transition-all placeholder:text-slate-600"
@@ -979,12 +981,12 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  <label className="block text-[11px] font-medium text-slate-400 flex items-center gap-1">
  <Key className="w-3 h-3 text-slate-500" /> Connection Token
  </label>
- <span className="text-[11px] text-slate-500 font-mono">Use "mdns-auto" for discovery badge</span>
+ <span className="text-[11px] text-slate-500 font-mono">{t('federacion.form.endpoint_mdns_nota')}</span>
  </div>
  <input
  type="password"
  required
- placeholder="Paste security key or 'mdns-auto'"
+ placeholder={t('federacion.form.security_placeholder_fragmento')}
  value={peerToken}
  onChange={(e) => setPeerToken(e.target.value)}
  className="w-full px-3.5 py-2 rounded bg-slate-950 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 focus:outline-none text-sm text-slate-200 transition-all placeholder:text-slate-600"
@@ -1021,7 +1023,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  (source: {fedNodesSource})
  </span>
  </h3>
- <p className="text-[11px] text-slate-500 mt-0.5">Federated memory candidates queried from /api/v1/federation/nodes across peer connections.</p>
+ <p className="text-[11px] text-slate-500 mt-0.5">{t('federacion.nodos.desc')}</p>
  </div>
  <div className="flex items-center gap-1.5">
  <button
@@ -1030,7 +1032,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-850 hover:bg-slate-800 text-[11px] text-slate-300 transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:outline-none"
  >
  <RefreshCw className={cn("w-3 h-3 text-violet-400", nodesLoading && "animate-spin")} />
- <span>Retry Nodes</span>
+ <span>{t('federacion.nodos.reintentar')}</span>
  </button>
  {nodesLoading && (
  <button
@@ -1041,7 +1043,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  nodesAbortRef.current = null;
  }
  setNodesLoading(false);
- setFedNodesError('Consulta de nodos cancelada por el usuario.');
+ setFedNodesError('federacion.nodos.error_cancelado');
  setFedNodesEndpointStatus('error');
  }}
  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-rose-500/10 hover:bg-rose-500/20 text-[11px] text-rose-300 border border-rose-500/20 cursor-pointer focus-visible:ring-2 focus-visible:ring-rose-400 focus-visible:outline-none"
@@ -1055,8 +1057,8 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  {fedNodesEndpointStatus === 'forbidden' ? (
  <div className="p-8 border border-rose-500/30 bg-rose-950/20 rounded text-center space-y-2">
  <ShieldAlert className="w-8 h-8 text-rose-400 mx-auto" />
- <p className="text-sm font-semibold text-rose-300">Requiere credencial de operador (HTTP 403)</p>
- <p className="text-xs text-slate-400 max-w-md mx-auto">{fedNodesError}</p>
+ <p className="text-sm font-semibold text-rose-300">{t('federacion.mesh.error_credencial')}</p>
+ <p className="text-xs text-slate-400 max-w-md mx-auto">{typeof fedNodesError === 'string' && fedNodesError.startsWith('federacion.') ? t(fedNodesError) : fedNodesError}</p>
  <button
  type="button"
  onClick={() => fetchNodes(false)}
@@ -1069,8 +1071,8 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  ) : fedNodesEndpointStatus === 'error' ? (
  <div className="p-8 border border-red-500/30 bg-red-950/20 rounded text-center space-y-2">
  <WifiOff className="w-8 h-8 text-red-400 mx-auto" />
- <p className="text-sm font-semibold text-red-300">Error al cargar nodos de federación</p>
- <p className="text-xs text-slate-400 max-w-md mx-auto">{fedNodesError}</p>
+ <p className="text-sm font-semibold text-red-300">{t('federacion.nodos.error_carga')}</p>
+ <p className="text-xs text-slate-400 max-w-md mx-auto">{typeof fedNodesError === 'string' && fedNodesError.startsWith('federacion.') ? t(fedNodesError) : fedNodesError}</p>
  <button
  type="button"
  onClick={() => fetchNodes(false)}
@@ -1083,11 +1085,11 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  ) : nodesLoading && fedNodes.length === 0 ? (
  <div className="flex flex-col items-center justify-center py-16 text-slate-500 bg-slate-900/10 rounded">
  <RefreshCw className="w-8 h-8 animate-spin text-violet-500/40 mb-3" />
- <p className="text-xs">Loading SilvaDB nodes...</p>
+ <p className="text-xs">{t('federacion.nodos.cargando')}</p>
  </div>
  ) : fedNodes.length === 0 ? (
  <div className="p-10 border-2 border-dashed border-slate-800/80 bg-slate-900/10 rounded text-center space-y-2">
- <p className="text-xs text-slate-500">No nodes found in SilvaDB.</p>
+ <p className="text-xs text-slate-500">{t('federacion.nodos.vacio')}</p>
  <button
  type="button"
  onClick={() => fetchNodes(false)}
@@ -1102,16 +1104,16 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  <div
  tabIndex={0}
  role="region"
- aria-label="Tabla de nodos de memoria federada"
+ aria-label={t('federacion.nodos.tabla_aria')}
  className="overflow-x-auto max-h-[400px] focus-visible:ring-1 focus-visible:ring-emerald-500 focus-visible:outline-none"
  >
  <table className="w-full text-left border-collapse">
  <thead>
  <tr className="border-b border-slate-800/80 text-[11px] text-slate-400 font-medium bg-slate-950/60 sticky top-0 z-10 ">
- <th className="py-3 px-5">Node ID / Type</th>
- <th className="py-3 px-5">Memory Content</th>
+ <th className="py-3 px-5">{t('federacion.nodos.col_node')}</th>
+ <th className="py-3 px-5">{t('federacion.nodos.col_contenido')}</th>
  <th className="py-3 px-5 text-center">Weight</th>
- <th className="py-3 px-5 text-center">Sharing Status</th>
+ <th className="py-3 px-5 text-center">{t('federacion.nodos.col_estado')}</th>
  </tr>
  </thead>
  <tbody className="divide-y divide-slate-850 text-sm">
@@ -1136,7 +1138,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  </div>
  </td>
  <td className="py-4 px-5 text-xs text-slate-400 font-sans max-w-[480px] break-words line-clamp-2">
- {node.content || <span className="italic text-slate-500">No content snippet</span>}
+ {node.content || <span className="italic text-slate-500">{t('federacion.nodos.sin_fragmento')}</span>}
  </td>
  <td className="py-4 px-5 text-center font-mono text-xs text-slate-400">
  {typeof node.weight === 'number'
