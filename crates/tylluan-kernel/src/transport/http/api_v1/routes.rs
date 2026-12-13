@@ -389,5 +389,8 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/workspace/claims", get(api_workspace::workspace_claims_handler))
         .route("/api/v1/workspace/agents", get(api_workspace::workspace_agents_handler))
         .route("/api/v1/workspace/events", get(api_workspace::workspace_events_handler))
+        .route("/api/v1/silva/graph/summary", get(silva_graph_summary_handler))
+        .route("/api/v1/silva/node/{id}", get(silva_node_detail_handler))
+        .route("/api/v1/agent-cards/{card_id}/nodes", get(agent_card_nodes_handler))
 }
 

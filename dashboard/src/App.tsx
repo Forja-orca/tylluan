@@ -25,6 +25,7 @@ import { useThemeManager } from './hooks/useThemeManager'
 import { useHitlGrants } from './hooks/useHitlGrants'
 import { useColoquioMentions } from './hooks/useColoquioMentions'
 import { useSSEBridgeEvents } from './hooks/useSSEBridgeEvents'
+import { RuntimeTab } from './components/runtime/RuntimeTab'
 import { useAppStore } from './stores/useAppStore'
 import { cn } from './lib/utils'
 import { useT } from './i18n'
@@ -255,6 +256,7 @@ function App() {
       { id: 'approvals', name: t('app.tabs.approvals'), icon: ShieldCheck, badge: approvals.length > 0 ? approvals.length : null },
       { id: 'memory', name: t('app.tabs.memory'), icon: Database },
       { id: 'settings', name: t('app.tabs.settings'), icon: Settings },
+      { id: 'runtime', name: t('app.tabs.runtime'), icon: Radio },
     ];
 
     if (devMode) {
@@ -619,7 +621,7 @@ function App() {
 
           {/* Consolidated View Panels */}
           <Suspense fallback={<div className="flex-1 flex items-center justify-center font-mono text-xs text-slate-400">Cargando vista...</div>}>
-            <div className={cn("flex-1 min-h-0 flex flex-col", (activeTab === 'overview' || activeTab === 'control-room' || activeTab === 'approvals' || activeTab === 'audit' || activeTab === 'settings' || activeTab === 'diagnostic') ? "overflow-y-auto p-3 sm:p-6" : "p-3 sm:p-6")}>
+            <div className={cn("flex-1 min-h-0 flex flex-col", (activeTab === 'overview' || activeTab === 'control-room' || activeTab === 'approvals' || activeTab === 'audit' || activeTab === 'settings' || activeTab === 'diagnostic' || activeTab === 'runtime') ? "overflow-y-auto p-3 sm:p-6" : "p-3 sm:p-6")}>
               {/* 1. Estado y Salud */}
               {activeTab === 'overview' && (
                 <ErrorBoundary>
@@ -672,6 +674,11 @@ function App() {
                     onOpenAuthModal={() => setAuthModalOpen(true)}
                   />
                 </ErrorBoundary>
+              )}
+
+              {/* 3b. Pestana Runtime (ronin-2, U-UI-RUNTIME) */}
+              {activeTab === 'runtime' && (
+                <RuntimeTab bridge={bridge} />
               )}
 
               {/* 4. Memoria SilvaDB */}

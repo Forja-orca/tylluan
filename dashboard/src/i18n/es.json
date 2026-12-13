@@ -356,5 +356,6 @@
   "runtime.node.open_card": "Ver card del agente",
   "runtime.node.sin_permiso": "Sin permiso para ver este nodo",
   "runtime.node.title": "Nodo de memoria",
-  "runtime.node.truncado": "Contenido truncado a {max} caracteres"
+  "runtime.node.truncado": "Contenido truncado a {max} caracteres",
+  "app.tabs.runtime": "Runtime"
 }

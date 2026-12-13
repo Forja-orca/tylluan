@@ -770,6 +770,15 @@ impl GuildProcess {
             return Ok(());
         }
 
+        // U55b (TL T7075): contar CADA intento de spawn (éxito o fallo) para que
+        // restarts_5m refleje también los fallos de spawn, no solo los stdio exitosos.
+        // Antes el push solo existía tras un spawn stdio correcto (rama final), así que
+        // el bail D230, el gate de versión de Python, McpProxy::spawn y list_tools
+        // fallidos no sumaban. Se registra al inicio del intento, tras la guarda
+        // is_running (un guild ya en marcha no suma otro intento). Efecto lateral honesto: los
+        // éxitos HTTP/SSE ahora también cuentan (antes nunca lo hacían).
+        self.restarts.push(Instant::now());
+
         // HTTP Streamable MCP: no subprocess — connect via POST /messages
         let http_info = match &self.launcher {
             GuildLauncher::Http { url, headers, timeout_ms } => {
@@ -1001,7 +1010,8 @@ GuildLauncher::Python { module_path } => {
 
         self.proxy = Some(Arc::new(ProxyKind::Stdio(proxy)));
         self.last_access = Instant::now();
-        self.restarts.push(Instant::now());
+        // U55b: el restarts.push se movió al inicio de spawn() para contar también
+        // los intentos fallidos (ver comentario allí). Aquí no se duplica.
         Ok(())
     }
 
@@ -2982,6 +2992,66 @@ mod tests {
         let err_msg = res.unwrap_err().to_string();
         assert!(err_msg.contains("3.11"), "el error dice el piso: {err_msg}");
         assert!(guild.last_error.is_some(), "last_error existe (redactado por set_last_error)");
+    }
+
+    /// U55b (TL T7075): `restarts_5m` debe contar también los intentos de spawn
+    /// FALLIDOS, no solo los exitosos. Usa el gate de versión (intérprete falso
+    /// 3.10) como fallo determinista que no depende de un proceso real. Mutación:
+    /// quitar el `restarts.push` del inicio de spawn() hace fallar este test
+    /// (`restarts` se queda vacío cuando el spawn da error).
+    #[tokio::test]
+    async fn u55b_restarts_5m_counts_spawn_failures() {
+        let tmp = std::env::temp_dir().join(format!("u55b_restarts_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Intérprete falso que reporta Python 3.10.13 (bajo el piso 3.11): el gate
+        // de versión aborta el spawn de forma determinista. cfg de COMPILACIÓN.
+        #[cfg(windows)]
+        let fake = {
+            let p = tmp.join("fake_python.bat");
+            std::fs::write(&p, "@echo off\r\necho Python 3.10.13\r\n").unwrap();
+            p
+        };
+        #[cfg(unix)]
+        let fake = {
+            let p = tmp.join("fake_python.sh");
+            std::fs::write(&p, "#!/bin/sh\necho Python 3.10.13\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        set_fake_python_override(&fake);
+
+        let guilds_dir = tmp.join("repo");
+        std::fs::create_dir_all(&guilds_dir).unwrap();
+        let mut guild = GuildProcess::new(
+            "u55b_restarts",
+            GuildLauncher::Python { module_path: "modulo.inexistente".to_string() },
+            false,
+            None,
+            3,
+        );
+        let timeouts = crate::config::TimeoutsConfig {
+            handshake_secs: 1,
+            ..Default::default()
+        };
+
+        assert!(guild.restarts.is_empty(), "antes del spawn no hay restarts que contar");
+        let res = guild.spawn(&guilds_dir, &timeouts).await;
+
+        clear_fake_python_override();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(res.is_err(), "el spawn debe fallar en el gate de versión");
+        assert_eq!(guild.down_reason, Some(DownReason::PythonTooOld));
+        // U55b: el intento de spawn fallido cuenta en restarts (=> restarts_5m).
+        assert_eq!(
+            guild.restarts.len(),
+            1,
+            "un intento de spawn fallido debe contar en restarts (U55b); quitar el push del inicio de spawn() debe hacer fallar este assert"
+        );
     }
 
     /// P1 installer: el instalador crea `<DataDir>/.venv`, que vive junto a los
