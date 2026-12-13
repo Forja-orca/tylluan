@@ -297,12 +297,18 @@ struct GuildRespuesta<'a> {
 }
 
 fn build_guild_response(r: GuildRespuesta<'_>) -> serde_json::Value {
+    // U-DEBUG-FUGAS-RUTAS v3 (codex T6913 foco 1, dsh T6923): guild_status puede
+    // traer rutas (capabilities.filesystem_scope de la guild; p.ej. vision.py
+    // declara ["/"]). Se redacta entero como el doctor; si no, una ruta declarada
+    // en capabilities filtraria en claro en /api/v1/diagnosticar.
+    let mut guild_status = r.guild_status;
+    redact_json_strings(&mut guild_status, r.token);
     serde_json::json!({
         "target": "guild",
         "name": r.name,
         "hora_utc": r.hora_utc,
         "estado": r.estado,
-        "guild_status": r.guild_status,
+        "guild_status": guild_status,
         "patrones_24h": r.patrones.iter().map(|(t, i, n)| serde_json::json!({"tool": t, "intent": i, "fallos": n})).collect::<Vec<_>>(),
         "ultimos_errores": r.ultimos_errores,
         // M3: siguiente_paso puede traer texto libre; pasa por redact_secrets.
@@ -549,6 +555,33 @@ mod udebug_tests {
         assert!(!sig.contains(r"PC\X"), "siguiente_paso sin MAQUINA\\usuario: {sig}");
         assert_eq!(resp["target"], "guild");
         assert_eq!(resp["name"], "git");
+    }
+
+    /// U-DEBUG-FUGAS-RUTAS v3 (codex T6913 foco 1, dsh T6923, TL T6916): guild_status
+    /// puede llevar rutas (capabilities.filesystem_scope). FALLA si se quita la
+    /// llamada a redact_json_strings sobre guild_status en build_guild_response.
+    #[test]
+    fn build_guild_response_redacta_rutas_en_guild_status() {
+        let resp = build_guild_response(GuildRespuesta {
+            name: "vision",
+            hora_utc: "2026-12-12T00:00:00Z",
+            estado: "running",
+            guild_status: serde_json::json!({
+                "name": "vision",
+                "launcher_type": "python",
+                "capabilities": {
+                    "filesystem_scope": ["C:\\Users\\X\\proyectos\\secreto"],
+                    "network_hosts": []
+                }
+            }),
+            patrones: &[],
+            ultimos_errores: vec![],
+            siguiente_paso: "sano".to_string(),
+            token: None,
+        });
+        let s = resp["guild_status"].to_string();
+        assert!(!s.contains(r"C:\Users\X"), "guild_status.capabilities filtra la ruta: {s}");
+        assert!(s.contains("***"), "la ruta debe quedar tapada: {s}");
     }
 
     /// U-DEBUG-FUGAS-RUTAS (TL T6841/T6852, deep2 T6840): redact_secrets tapa
