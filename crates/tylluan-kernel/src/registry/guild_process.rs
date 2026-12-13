@@ -2919,6 +2919,12 @@ mod tests {
     /// el test async no sostiene un MutexGuard a través de un await
     /// (clippy await_holding_lock). TYLLUAN_PYTHON_OVERRIDE solo lo toca el
     /// test u55b, así que los helpers no se pisan entre sí.
+    /// U55b: los dos tests u55b comparten la variable global TYLLUAN_PYTHON_OVERRIDE; la cerradura de
+    /// `serial()` solo cubre set/clear, no el spawn entero, y en el CI (Linux, tests en paralelo) el
+    /// `clear` de uno pisaba el spawn del otro (DepsMissing en vez de PythonTooOld). Esta cerradura
+    /// tokio se mantiene durante todo el test (sin MutexGuard std a traves de un await).
+    static U55B_PYTHON_OVERRIDE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn set_fake_python_override(path: &std::path::Path) {
         let _lock = crate::test_env::serial();
         // SAFETY (set_var): edition-2024, guarded por la cerradura de arriba.
@@ -2937,6 +2943,7 @@ mod tests {
     /// `PythonTooOld` no llega a registrarse.
     #[tokio::test]
     async fn u55b_spawn_gate_bloquea_python_viejo_en_el_punto_de_llamada() {
+        let _py_override_guard = U55B_PYTHON_OVERRIDE_TEST_LOCK.lock().await;
         let tmp = std::env::temp_dir().join(format!("u55b_fake_py_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
@@ -3001,6 +3008,7 @@ mod tests {
     /// (`restarts` se queda vacío cuando el spawn da error).
     #[tokio::test]
     async fn u55b_restarts_5m_counts_spawn_failures() {
+        let _py_override_guard = U55B_PYTHON_OVERRIDE_TEST_LOCK.lock().await;
         let tmp = std::env::temp_dir().join(format!("u55b_restarts_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
