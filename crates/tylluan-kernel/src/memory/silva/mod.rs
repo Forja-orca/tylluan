@@ -35,6 +35,7 @@ pub mod query_cache;
 pub mod recall_feedback;
 pub mod schema;
 pub mod sharing;
+pub mod runtime_nodes;
 
 pub use nodes::NodeWriteOptions;
 

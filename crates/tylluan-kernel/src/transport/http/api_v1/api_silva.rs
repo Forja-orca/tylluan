@@ -1,5 +1,6 @@
 use axum::{
     Json,
+    extract::{Path, Query},
     extract::State,
     http::StatusCode,
     response::IntoResponse,
@@ -434,3 +435,122 @@ mod stigmergy_zones_tests {
     }
 }
 
+
+// ===================== U-RT-NODOS (pieza 2 RUNTIME, T7121) =====================
+// Nodos reales para la pestaña Runtime: summary con conteos SQL (sin cargar el
+// grafo), detalle de nodo con content truncado y nodos de una card. Contrato
+// fijo: PLAN_RUNTIME_CARDS.md. La logica vive en memory/silva/runtime_nodes.rs.
+
+/// GET /api/v1/silva/graph/summary -> {nodes_total, edges_total, per_root} reales
+pub async fn silva_graph_summary_handler(
+    State(state): State<Arc<HttpState>>,
+) -> impl IntoResponse {
+    match state.silva.runtime_graph_summary().await {
+        Ok(s) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "nodes_total": s.nodes_total,
+                "edges_total": s.edges_total,
+                "per_root": s.per_root,
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!("U-RT-NODOS silva_graph_summary: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "error interno" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// GET /api/v1/silva/node/{id} -> detalle de nodo (content truncado, edges_count)
+pub async fn silva_node_detail_handler(
+    State(state): State<Arc<HttpState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.silva.runtime_node_detail(&id).await {
+        Ok(Some(d)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "id": d.id,
+                "kind": d.kind,
+                "label": d.label,
+                "content": d.content,
+                "content_truncated": d.content_truncated,
+                "created_at": d.created_at,
+                "weight": d.weight,
+                "author": d.author,
+                "agent_card_id": d.agent_card_id,
+                "edges_count": d.edges_count,
+            })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "nodo no encontrado" })),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!("U-RT-NODOS silva_node_detail: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "error interno" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct CardNodesQuery {
+    pub limit: Option<u32>,
+    pub offset: Option<u32>,
+}
+
+/// GET /api/v1/agent-cards/{card_id}/nodes?limit&offset -> [{id, kind, label, weight}]
+/// 404 si la card no existe (o la pieza 1 aun no creo sus tablas).
+pub async fn agent_card_nodes_handler(
+    State(state): State<Arc<HttpState>>,
+    Path(card_id): Path<String>,
+    Query(q): Query<CardNodesQuery>,
+) -> impl IntoResponse {
+    if !matches!(
+        state.silva.runtime_card_exists(&card_id).await,
+        Ok(true)
+    ) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "card no encontrada" })),
+        )
+            .into_response();
+    }
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0);
+    match state.silva.runtime_nodes_for_card(&card_id, limit, offset).await {
+        Ok(nodes) => {
+            let items: Vec<serde_json::Value> = nodes
+                .iter()
+                .map(|n| {
+                    serde_json::json!({
+                        "id": n.id,
+                        "kind": n.kind,
+                        "label": n.label,
+                        "weight": n.weight,
+                    })
+                })
+                .collect();
+            (StatusCode::OK, Json(serde_json::json!(items))).into_response()
+        }
+        Err(e) => {
+            tracing::error!("U-RT-NODOS agent_card_nodes: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "error interno" })),
+            )
+                .into_response()
+        }
+    }
+}
