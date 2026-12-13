@@ -635,13 +635,16 @@ mod udebug_tests {
         let sql = concat!(
             "INSERT INTO ",
             "guild_audit_log (timestamp,guild,tool_name,agent_id,intent,status,result_preview,hash) ",
-            "VALUES ('2026-12-12T00:00:00Z','git','commit','agent-x',?1,'error','preview','h')"
+            "VALUES (?2,'git','commit','agent-x',?1,'error','preview','h')"
         );
+        // La consulta de patrones mira solo las ultimas 24 h: la marca de tiempo tiene que ser
+        // la de ahora, no una fecha fija (con una fija el test caduca a las 24 h y rompe el CI).
+        let ahora = chrono::Utc::now().to_rfc3339();
         // 2 filas con el mismo intent: el gate de patrones exige COUNT(*) >= 2
         for _ in 0..2 {
             conn.execute(
                 sql,
-                rusqlite::params![format!("commit with token {master} and Bearer {master}")],
+                rusqlite::params![format!("commit with token {master} and Bearer {master}"), ahora],
             )
             .unwrap();
         }
