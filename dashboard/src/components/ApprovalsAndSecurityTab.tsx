@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import type { Approval, NexusBridge } from '../lib/nexus-bridge';
 import { ShieldCheck, Clock, RefreshCw, AlertTriangle } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { useT } from '../i18n';
 import { useAppStore } from '../stores/useAppStore';
 import { TrustConsoleTab } from './TrustConsoleTab';
 import { QuarantinePanel } from './QuarantinePanel';
@@ -45,6 +46,8 @@ export function ApprovalsAndSecurityTab({
   approvals = [],
   onOpenAuthModal,
 }: ApprovalsAndSecurityTabProps) {
+  const { t } = useT();
+
   const [activeSection, setActiveSection] = useState<SubSection>('all');
   const [remoteApprovals, setRemoteApprovals] = useState<UnifiedApprovalItem[] | null>(null);
   const [judgement, setJudgement] = useState<{ held?: number; withdrawn?: number } | null>(null);
@@ -189,7 +192,7 @@ export function ApprovalsAndSecurityTab({
           {[
             { id: 'all' as SubSection, label: 'Vista Completa' },
             { id: 'trust' as SubSection, label: 'Consola de Confianza' },
-            { id: 'quarantine' as SubSection, label: 'Cuarentena' },
+            { id: 'quarantine' as SubSection, label: t('approvals.quarantine.title') },
             { id: 'audit' as SubSection, label: 'Registro de Auditoría' },
             { id: 'decision' as SubSection, label: 'Servicio de Decisión' },
           ].map((tab) => {
@@ -355,7 +358,7 @@ export function ApprovalsAndSecurityTab({
                           onClick={() => void runAction(a.id, 'approve')}
                           className="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer disabled:opacity-50"
                         >
-                          Aprobar
+                          {t('approvals.grant')}
                         </button>
                       )}
                       {a.can_hold && (

@@ -254,6 +254,29 @@ fn resolve_sources_from(
             sources.push(candidate);
         }
     }
+    // U56: el backup debe cubrir TODAS las .db del DATA_DIR, no solo la lista
+    // fija DATA_DBS. Antes, cualquier base que el kernel o un guild creara fuera
+    // de DATA_DBS (forja.db, scheduler.db, scheduler_confusion.db,
+    // coloquio_digest.db, summarizer*.db, ...) se omitia EN SILENCIO: nunca se
+    // anadia a `sources`, asi que `backup_files` ni la copiaba ni avisaba.
+    // Enumeramos el directorio para que cualquier .db presente se copie; los
+    // sidecars (-wal/-shm) y los no-.db quedan fuera, y `backup_files` ya salta
+    // con aviso lo que no sea SQLite plano. Las de DATA_DBS se deduplican.
+    if let Ok(rd) = std::fs::read_dir(&data_dir) {
+        let mut db_files: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("db"))
+            })
+            .collect();
+        db_files.sort();
+        for candidate in db_files {
+            if !sources.contains(&candidate) {
+                sources.push(candidate);
+            }
+        }
+    }
     for extra in extras {
         let p = PathBuf::from(extra);
         let resolved =

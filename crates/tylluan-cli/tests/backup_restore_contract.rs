@@ -463,3 +463,46 @@ fn data_dbs_inventory_is_complete_or_the_drill_fails() {
         REQUIRED.len()
     );
 }
+
+/// U56: el backup sin argumentos debe copiar TODAS las .db del DATA_DIR,
+/// incluidas las que el kernel o los guilds crean fuera de DATA_DBS (forja,
+/// scheduler, scheduler_confusion, coloquio_digest, summarizer...). Antes se
+/// omitian en silencio: `resolve_sources` solo recorria la lista fija DATA_DBS.
+/// Este test FALLA en codigo sin arreglar (las 6 extra no se copian) y PASA con
+/// el arreglo que enumera las .db del DATA_DIR.
+#[test]
+fn backup_covers_every_db_file_in_data_dir() {
+    let setup = Setup::new();
+    // Bases que existen en el DATA_DIR pero NO estan en DATA_DBS.
+    let extras = [
+        "forja.db",
+        "scheduler.db",
+        "scheduler_confusion.db",
+        "coloquio_digest.db",
+        "summarizer.db",
+        "summarizer_worker.db",
+    ];
+    for name in &extras {
+        make_db(&setup.data().join(name), "extra");
+    }
+    let backup = setup.root.path().join("backup");
+    let out = setup.run(&["backup", backup.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "backup fallo: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let names = names_of(&manifest_of(&backup));
+    let missing: Vec<&str> = extras
+        .iter()
+        .copied()
+        .filter(|db| !names.iter().any(|n| n == db))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "U56: bases .db del DATA_DIR no copiadas por el backup ({}/{} extra copiadas): {missing:?}",
+        extras.len() - missing.len(),
+        extras.len()
+    );
+}
