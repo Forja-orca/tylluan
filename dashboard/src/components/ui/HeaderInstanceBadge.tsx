@@ -3,8 +3,6 @@ import { AlertTriangle } from 'lucide-react';
 import type { NexusBridge } from '../../lib/nexus-bridge';
 import { cn } from '../../lib/utils';
 
-declare const __DASHBOARD_COMMIT__: string | undefined;
-
 interface HealthCommitPayload {
   commit?: string;
   version?: string;
@@ -46,7 +44,7 @@ function commitsMatch(a: string, b: string): boolean {
  */
 export function HeaderInstanceBadge({
   bridge,
-  buildCommit = typeof __DASHBOARD_COMMIT__ !== 'undefined' ? __DASHBOARD_COMMIT__ : '',
+  buildCommit = '',
   locationHref = typeof window !== 'undefined' ? window.location.href : '',
 }: HeaderInstanceBadgeProps) {
   const [kernelCommit, setKernelCommit] = useState<string>('');

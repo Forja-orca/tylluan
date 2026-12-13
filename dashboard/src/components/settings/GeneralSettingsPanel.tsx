@@ -288,7 +288,7 @@ export function GeneralSettingsPanel({ bridge, notify }: GeneralSettingsPanelPro
               <div>
                 <span className="text-[11px] text-muted-foreground block">Commit Activo</span>
                 <span className="font-mono font-semibold text-primary">
-                  {health?.commit || 'e62ddb46'}
+                  {health?.commit || '—'}
                 </span>
               </div>
               <div>
