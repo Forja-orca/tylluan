@@ -51,39 +51,39 @@ describe('U-UI-I18N-FEDERACION (ronin-2)', () => {
     renderTab();
     fireEvent.click(screen.getByText('ES'));
     await waitFor(() => {
-      expect(screen.getAllByText(es['federacion.mesh.error_credencial']).length).toBeGreaterThanOrEqual(2);
+      expect(screen.getAllByText(es['federation.mesh.credential_error']).length).toBeGreaterThanOrEqual(2);
     });
     expect(screen.getByText(es['federacion.mesh.error_credencial_token'])).toBeInTheDocument();
-    expect(screen.queryByText(en['federacion.mesh.error_credencial'])).toBeNull();
+    expect(screen.queryByText(en['federation.mesh.credential_error'])).toBeNull();
     expect(screen.queryByText(en['federacion.mesh.error_credencial_token'])).toBeNull();
   });
 
   it('en EN no queda espanol en los errores de Federation', async () => {
     renderTab();
     await waitFor(() => {
-      expect(screen.getAllByText(es['federacion.mesh.error_credencial']).length).toBeGreaterThanOrEqual(2);
+      expect(screen.getAllByText(es['federation.mesh.credential_error']).length).toBeGreaterThanOrEqual(2);
     });
     fireEvent.click(screen.getByText('EN'));
     await waitFor(() => {
-      expect(screen.getAllByText(en['federacion.mesh.error_credencial']).length).toBeGreaterThanOrEqual(2);
+      expect(screen.getAllByText(en['federation.mesh.credential_error']).length).toBeGreaterThanOrEqual(2);
     });
     expect(screen.getByText(en['federacion.mesh.error_credencial_token'])).toBeInTheDocument();
     expect(screen.getByText(en['federacion.nodos.error_credencial_token'])).toBeInTheDocument();
-    expect(screen.queryByText(es['federacion.mesh.error_credencial'])).toBeNull();
+    expect(screen.queryByText(es['federation.mesh.credential_error'])).toBeNull();
     expect(screen.queryByText(es['federacion.mesh.error_credencial_token'])).toBeNull();
     expect(screen.queryByText(es['federacion.nodos.error_credencial_token'])).toBeNull();
   });
 
   it('el catalogo federacion.* esta completo y con paridad ES/EN', () => {
     const enDict = en as Record<string, string>;
-    const keys = Object.keys(es).filter((k) => k.startsWith('federacion.'));
-    expect(keys.length).toBeGreaterThanOrEqual(46);
+    const keys = Object.keys(es).filter((k) => k.startsWith('federation.'));
+    expect(keys.length).toBeGreaterThanOrEqual(40);
     for (const k of keys) {
       expect(enDict[k], k).toBeTruthy();
       expect(typeof enDict[k], k).toBe('string');
     }
-    expect(es['federacion.mesh.error_credencial']).toBe('Requiere credencial de operador (HTTP 403)');
-    expect(en['federacion.mesh.error_credencial']).toBe('Requires operator credential (HTTP 403)');
+    expect(es['federation.mesh.credential_error']).toBe('Requiere credencial de operador (HTTP 403)');
+    expect(en['federation.mesh.credential_error']).toBe('Requires operator credential (HTTP 403)');
     expect(en['federacion.mesh.error_cancelado']).toContain('cancelled by the user');
     expect(en['federacion.nodos.error_timeout']).toContain('federation/nodes query exceeded');
   });

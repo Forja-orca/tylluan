@@ -198,6 +198,33 @@ pub async fn agent_session_start_handler(
         }))).into_response();
     }
 
+    // RUNTIME-CARDS + U-RT-ALTA (T7150): el owner se valida ANTES de crear la
+    // sesion (si no, un intento denegado dejaria una sesion huerfana insertada).
+    let caller = super::api_agent_cards::caller_identity();
+    if caller.bound_agent_id.is_empty() && !caller.is_operator {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({
+            "error": "this token has no ACL agent identity for card writes"
+        }))).into_response();
+    }
+    // F2 (deep2): un token de agente solo abre sesion para SI MISMO.
+    if !caller.is_operator && !caller.bound_agent_id.is_empty() && req.agent_id != caller.bound_agent_id {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+            "error": "session agent_id must match the token identity"
+        }))).into_response();
+    }
+    let card_link = state.agent_cards.card_for_agent(&req.agent_id).ok().flatten();
+    if !caller.is_operator
+        && let Some(card_id) = &card_link
+    {
+        let owner = state.agent_cards.owner_of(card_id).ok().flatten().unwrap_or_default();
+        let forbidden = owner.is_empty() || owner == "operator" || owner != caller.bound_agent_id;
+        if forbidden {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                "error": "this card belongs to another owner"
+            }))).into_response();
+        }
+    }
+
     if state.agent_registry.sessions.contains_key(&req.agent_id) {
         return (StatusCode::CONFLICT, Json(serde_json::json!({
             "error": format!("session already exists for agent '{}'", req.agent_id)
@@ -224,6 +251,11 @@ pub async fn agent_session_start_handler(
     // T-DSH-152: persistir para sobrevivir al reinicio del kernel.
     state.agent_registry.persist_session(&session).await;
 
+    // RUNTIME-CARDS: la sesion se apunta en la card (el dueño ya se valido ANTES).
+    if let Some(card_id) = card_link {
+        let _ = state.agent_cards.open_session(&card_id, &req.agent_id, &req.agent_id, now, None, None);
+    }
+
     (StatusCode::OK, Json(serde_json::json!({
         "session_id": req.agent_id.clone(),
         "agent_id": req.agent_id,
@@ -238,6 +270,29 @@ pub async fn agent_session_stop_handler(
     State(state): State<Arc<HttpState>>,
     Json(req): Json<StopSessionRequest>,
 ) -> axum::response::Response {
+    // F3 (deep2): stop con las mismas reglas que start (401/F2/owner).
+    let caller = super::api_agent_cards::caller_identity();
+    if caller.bound_agent_id.is_empty() && !caller.is_operator {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({
+            "error": "this token has no ACL agent identity for card writes"
+        }))).into_response();
+    }
+    if !caller.is_operator && !caller.bound_agent_id.is_empty() && req.agent_id != caller.bound_agent_id {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+            "error": "session agent_id must match the token identity"
+        }))).into_response();
+    }
+    if !caller.is_operator
+        && let Ok(Some(card_id)) = state.agent_cards.card_for_agent(&req.agent_id)
+    {
+        let owner = state.agent_cards.owner_of(&card_id).ok().flatten().unwrap_or_default();
+        let forbidden = owner.is_empty() || owner == "operator" || owner != caller.bound_agent_id;
+        if forbidden {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                "error": "this card belongs to another owner"
+            }))).into_response();
+        }
+    }
     let mut entry = match state.agent_registry.sessions.get_mut(&req.agent_id) {
         Some(e) => e,
         None => return (StatusCode::NOT_FOUND, Json(serde_json::json!({
@@ -255,6 +310,15 @@ pub async fn agent_session_stop_handler(
     }
     // T-DSH-152: persistir el estado "stopped".
     state.agent_registry.persist_session(&persisted).await;
+
+    // RUNTIME-CARDS: al desconectar, cierra la sesion en su card.
+    let stop_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Ok(Some(card_id)) = state.agent_cards.card_for_agent(&req.agent_id) {
+        let _ = state.agent_cards.close_session(&card_id, &req.agent_id, stop_now);
+    }
 
     (StatusCode::OK, Json(serde_json::json!({
         "status": "stopped",

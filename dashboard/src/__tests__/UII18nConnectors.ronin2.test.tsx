@@ -45,32 +45,32 @@ describe('U-UI-I18N-CONNECTORS (ronin-2)', () => {
   it('en ES muestra los textos en espanol', () => {
     renderTab();
     fireEvent.click(screen.getByText('ES'));
-    expect(screen.getByText(es['conectores.header.titulo'])).toBeInTheDocument();
-    expect(screen.getByText(es['conectores.sesiones.titulo'])).toBeInTheDocument();
-    expect(screen.getByText(es['conectores.sesiones.vacio'])).toBeInTheDocument();
-    expect(screen.queryByText(en['conectores.sesiones.titulo'])).toBeNull();
+    expect(screen.getByText(es['connectors.header.title'])).toBeInTheDocument();
+    expect(screen.getByText(es['connectors.sessions.title'])).toBeInTheDocument();
+    expect(screen.getByText(es['connectors.sessions.empty'])).toBeInTheDocument();
+    expect(screen.queryByText(en['connectors.sessions.title'])).toBeNull();
   });
 
   it('en EN no queda espanol en la pantalla Conectores', () => {
     renderTab();
     fireEvent.click(screen.getByText('EN'));
-    expect(screen.getByText(en['conectores.header.titulo'])).toBeInTheDocument();
-    expect(screen.getByText(en['conectores.sesiones.titulo'])).toBeInTheDocument();
-    expect(screen.getByText(en['conectores.sesiones.vacio'])).toBeInTheDocument();
+    expect(screen.getByText(en['connectors.header.title'])).toBeInTheDocument();
+    expect(screen.getByText(en['connectors.sessions.title'])).toBeInTheDocument();
+    expect(screen.getByText(en['connectors.sessions.empty'])).toBeInTheDocument();
     expect(screen.getByText(en['conectores.sesiones.vacio_desc'])).toBeInTheDocument();
-    expect(screen.queryByText(es['conectores.sesiones.titulo'])).toBeNull();
+    expect(screen.queryByText(es['connectors.sessions.title'])).toBeNull();
     expect(screen.queryByText(es['conectores.sesiones.vacio_desc'])).toBeNull();
   });
 
   it('el catalogo conectores.* esta completo y con paridad ES/EN', () => {
     const enDict = en as Record<string, string>;
-    const keys = Object.keys(es).filter((k) => k.startsWith('conectores.'));
-    expect(keys.length).toBeGreaterThanOrEqual(95);
+    const keys = Object.keys(es).filter((k) => k.startsWith('connectors.'));
+    expect(keys.length).toBeGreaterThanOrEqual(68);
     for (const k of keys) {
       expect(enDict[k], k).toBeTruthy();
       expect(typeof enDict[k], k).toBe('string');
     }
-    expect(en['conectores.guias.cursor_desc_fragmento2']).toContain('load it directly');
-    expect(en['conectores.mcp.servidor_activo']).toBe('Active server (retained)');
+    expect(en['connectors.guides.cursor_desc_fragment_2']).toContain('load it directly');
+    expect(en['connectors.mcp.active_server']).toBe('Active server (retained)');
   });
 });

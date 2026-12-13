@@ -95,6 +95,8 @@ keyring = "3"
 
 # OAuth 2.0 + PKCE local server
 sha2 = "0.10"
+# RUNTIME-CARDS: card_id = BLAKE3(arnes|nombre); puro Rust (sin runtime C)
+blake3 = { version = "1", default-features = false }
 base64 = "0.22"
 hmac = "0.12"
 chacha20poly1305 = "0.10"

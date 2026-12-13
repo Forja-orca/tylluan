@@ -129,6 +129,9 @@ async fn try_build_state(dir: &Path, tag: &str) -> anyhow::Result<Arc<HttpState>
             tylluan_kernel::transport::http::api_v1::api_journal::JournalDb::open(&p(dir, "journal.db"))?,
         ),
         agent_registry: tylluan_kernel::transport::http::api_v1::api_agents::AgentRegistry::new(7200),
+        agent_cards: Arc::new(tylluan_kernel::agent_cards::AgentCardStore::new(
+            std::env::temp_dir().join(format!("tylluan_agent_cards_it_{}_{}.db", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0))).to_str().unwrap(),
+        ).expect("test agent_cards store")),
         contract_registry: tylluan_kernel::transport::http::api_v1::api_contracts::ContractRegistry::new(),
         contract_db: Arc::new(
             tylluan_kernel::transport::http::api_v1::api_contracts::ContractDb::open(&p(dir, "contracts.db"))?,
