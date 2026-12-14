@@ -139,7 +139,8 @@ export function ApprovalsAndSecurityTab({
       await bridge.fetchRaw(`/api/v1/approvals/${encodeURIComponent(id)}/${action}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: body ? JSON.stringify(body) : undefined,
+        // El kernel exige un cuerpo JSON aunque este vacio (sin el, 400 "EOF while parsing").
+        body: JSON.stringify(body ?? {}),
       });
       if (action === 'hold') {
         setHoldTargetId(null);
