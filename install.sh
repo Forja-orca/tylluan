@@ -476,7 +476,13 @@ else
   fi
   if [ -z "$GUILD_PY" ] && [ "$DOWNLOAD_PYTHON" -eq 1 ]; then
     # U50: no hay Python valido y el operador dio permiso (--download-python).
-    download_python || true
+    # 3.5/U-AUD-EMPAQUETADO (TL T7429): un fallo de descarga NO puede acabar en
+    # exito silencioso. El `|| true` viejo se lo tragaba, el flujo caia en
+    # "Python 3.11+ not found" (engañoso: el operador pidio --download-python)
+    # y marcaba U54_GUILD_DEPS_SKIPPED=1 => el gate U54 aceptaba => exit 0.
+    if ! download_python; then
+      err "download_python fallo (U50): CPython portable no descargado/extraido; instalacion abortada. Repite con --skip-guild-deps (kernel sin guilds) o instala Python 3.11+ a mano."
+    fi
   fi
   if [ -n "$GUILD_PY" ] && ! "$GUILD_PY" -c 'import venv, ensurepip' >/dev/null 2>&1; then
     # U53: Debian/Ubuntu ship python3 without the venv module (python3-venv is a
@@ -507,7 +513,12 @@ else
   else
     if [ ! -x "${VENV_PY}" ]; then
       info "  Creating ${VENV_DIR} with $("$GUILD_PY" --version 2>&1)..."
-      "$GUILD_PY" -m venv "${VENV_DIR}" || true
+      # 3.5/U-AUD-EMPAQUETADO (TL T7429): error especifico del fallo concreto.
+      # La deteccion de abajo sigue decidiendo; sin U54_GUILD_DEPS_SKIPPED el
+      # gate U54 termina la instalacion con error (dependencia rota => no exit 0).
+      if ! "$GUILD_PY" -m venv "${VENV_DIR}"; then
+        info "  Error especifico: '${GUILD_PY} -m venv ${VENV_DIR}' ha fallado."
+      fi
     fi
     if [ ! -x "${VENV_PY}" ]; then
       info "  Could not create ${VENV_DIR}."
@@ -515,12 +526,23 @@ else
       guild_deps_hint
     else
       info "  Installing guild dependencies into ${VENV_DIR} (one time, this can take a few minutes)..."
+      # 3.5/U-AUD-EMPAQUETADO (TL T7429): capturar el rc de pip y decir que
+      # fallo exactamente. El fallo deja de ser silencioso: mensaje especifico,
+      # y la comprobacion de abajo + el gate U54 (sin U54_GUILD_DEPS_SKIPPED)
+      # terminan la instalacion con error.
+      PIP_RC=0
       if [ -f "${REQ_HASHES}" ]; then
-        "${VENV_PY}" -m pip install --require-hashes --disable-pip-version-check -r "${REQ_HASHES}" || true
+        "${VENV_PY}" -m pip install --require-hashes --disable-pip-version-check -r "${REQ_HASHES}" || PIP_RC=$?
+        if [ "$PIP_RC" -ne 0 ]; then
+          info "  Error especifico: pip install --require-hashes ha fallado (rc=${PIP_RC})."
+        fi
       elif [ "$ALLOW_UNHASHED_DEPS" -eq 1 ]; then
         warn "  AVISO: SIN VERIFICACION DE HASHES (el release no trae requirements-hashes.txt)."
         warn "  Sigues con --allow-unhashed-deps: se instalan rangos sin comprobar."
-        "${VENV_PY}" -m pip install --disable-pip-version-check -r "${REQ_PLAIN}" || true
+        "${VENV_PY}" -m pip install --disable-pip-version-check -r "${REQ_PLAIN}" || PIP_RC=$?
+        if [ "$PIP_RC" -ne 0 ]; then
+          info "  Error especifico: pip install (sin hashes) ha fallado (rc=${PIP_RC})."
+        fi
       else
         warn "  SIN VERIFICACION DE HASHES: el release no trae requirements-hashes.txt."
         warn "  NO instalo dependencias Python sin hashes (falla cerrado)."

@@ -31,7 +31,7 @@ CHECKS = [
     ),
     (
         "install.sh",
-        '-m venv "${VENV_DIR}" || true',
+        'if ! "$GUILD_PY" -m venv "${VENV_DIR}"',
         [
             ("instalar el perfil portable", "install --profile portable"),
         ],

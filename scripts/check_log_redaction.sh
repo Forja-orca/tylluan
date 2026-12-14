@@ -9,8 +9,14 @@ cd "$(dirname "$0")/.."
 
 fail=0
 check_absent() {
-    local pat="$1" why="$2" hits
-    hits=$(grep -rnF --include='*.rs' -- "$pat" crates/tylluan-kernel/src || true)
+    local pat="$1" why="$2" hits rc
+    hits=$(grep -rnF --include='*.rs' -- "$pat" crates/tylluan-kernel/src)
+    rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+        echo "ERROR: grep rc=$rc escaneando '$pat' (${why}): el gate no certifica un escaneo fallido." >&2
+        fail=2
+        return 0
+    fi
     if [ -n "$hits" ]; then
         echo "DRIFT: '$pat' ha vuelto (${why}):"
         echo "$hits"
