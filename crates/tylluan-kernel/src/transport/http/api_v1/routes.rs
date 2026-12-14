@@ -397,5 +397,12 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/agent-cards/{card_id}/nodes", get(api_agent_cards::card_nodes_handler))
         .route("/api/v1/runtime/posts", get(api_runtime_posts::posts_handler))
         .route("/api/v1/runtime/posts/{post_id}", put(api_runtime_posts::assign_post_handler))
+        // U-SILVA-SUMMARY-RUTA (ronin-2, TL T7381): registra el GET
+        // /api/v1/silva/graph/summary. El handler silva_graph_summary_handler
+        // (U-RT-NODOS pieza 2) existia en api_silva.rs sin ruta -> 404
+        // (hallazgo codex U-RT-E2E v2). GET solo lectura, conteos SQL;
+        // clase default (agent-class), no esta en operator_class_required;
+        // sin tool MCP nueva (CONTRACT-01 intacto).
+        .route("/api/v1/silva/graph/summary", get(silva_graph_summary_handler))
 }
 
