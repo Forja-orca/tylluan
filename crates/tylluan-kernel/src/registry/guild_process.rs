@@ -2272,6 +2272,16 @@ impl GuildRegistry {
     }
 
     /// Kill idle non-core guilds that exceeded the timeout.
+    ///
+    /// U-AUD-GUILDPROC F1: the reaper used to call `guild.kill()` directly,
+    /// without the semaphore guard the rest of this module applies. `touch()`
+    /// only happens at call START (handler_do/prepare.rs), so a lazy guild
+    /// running a call LONGER than `lazy_load_timeout_secs` (300 s) still
+    /// looks idle while its permit is held — the old code yanked the proxy
+    /// out from under that in-flight call, the call died as a transport
+    /// failure and D-110 counted it as a crash (arming T13 backoff). Same
+    /// discipline as `kill_guild_if_idle`: only reap when ALL permits are
+    /// free; an InFlight guild survives for a later pass.
     pub async fn reap_idle_guilds(&mut self) {
         let idle_names: Vec<String> = self
             .guilds
@@ -2280,14 +2290,21 @@ impl GuildRegistry {
             .map(|g| g.name.clone())
             .collect();
 
+        let mut killed_any = false;
         for name in &idle_names {
-            if let Some(guild) = self.guilds.get_mut(name) {
-                warn!("⏱️  Auto-unloading idle guild '{}'", name);
-                guild.kill().await.ok();
+            match self.kill_guild_if_idle(name).await {
+                GuardedKill::Killed => {
+                    warn!("⏱️  Auto-unloading idle guild '{}'", name);
+                    killed_any = true;
+                }
+                GuardedKill::InFlight => {
+                    debug!("⏱️  Guild '{}' idle pero con llamada en vuelo — no se reapaea (U-AUD-GUILDPROC F1)", name);
+                }
+                _ => {}
             }
         }
 
-        if !idle_names.is_empty() {
+        if killed_any {
             self.rebuild_tool_index();
         }
     }
@@ -4027,6 +4044,45 @@ mod tests {
     async fn test_reap_idle_with_no_guilds() {
         let mut registry = GuildRegistry::new(PathBuf::from("."), 1, TimeoutsConfig::default(), 3);
         registry.reap_idle_guilds().await;
+    }
+
+    #[tokio::test]
+    async fn reap_idle_guilds_skips_guild_with_call_in_flight() {
+        // U-AUD-GUILDPROC F1: touch() solo ocurre al INICIO de la llamada, asi
+        // que una llamada mas larga que timeout_secs deja idle_seconds() por
+        // encima del umbral con el permit retenido. El reaper debe aplicar la
+        // misma disciplina GuardedKill que kill_guild_if_idle: con un permit
+        // en vuelo NO mata; sin el, recolecta el guild idle normal.
+        let mut registry = GuildRegistry::new(
+            PathBuf::from("."),
+            300,
+            TimeoutsConfig::default(),
+            3,
+        );
+        let launcher = GuildLauncher::Python { module_path: "test.module".to_string() };
+        let mut guild = GuildProcess::new("lazy-idle", launcher, false, None, 3);
+        guild.proxy = Some(std::sync::Arc::new(ProxyKind::Http(HttpMcpProxy::for_test("reap-f1"))));
+        guild.last_access = std::time::Instant::now() - std::time::Duration::from_secs(400);
+        registry.guilds.insert("lazy-idle".to_string(), guild);
+        assert!(registry.guilds["lazy-idle"].is_running());
+
+        // Llamada "en vuelo": un permit retenido; idle (400 s) ya supera el
+        // timeout (300 s). El reaper NO debe segar la llamada.
+        let semaphore = registry.guilds["lazy-idle"].get_semaphore();
+        let in_flight = semaphore.acquire().await.expect("semaphore is open");
+        registry.reap_idle_guilds().await;
+        assert!(
+            registry.guilds["lazy-idle"].is_running(),
+            "F1: el reaper no debe matar un guild con llamada en vuelo aunque idle > timeout"
+        );
+
+        // Sin la llamada en vuelo: el reaper SI recolecta el guild idle.
+        drop(in_flight);
+        registry.reap_idle_guilds().await;
+        assert!(
+            !registry.guilds["lazy-idle"].is_running(),
+            "el reaper debe seguir recolectando guilds idle sin llamadas"
+        );
     }
 
     #[tokio::test]
