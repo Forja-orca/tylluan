@@ -23,8 +23,8 @@ interface Props {
 const REFRESCO_METRICAS_MS = 3000;
 const REFRESCO_GRAFO_MS = 30000;
 const MAX_NODOS = 60;
-const FPS_MAX = 30;
-const SUAVIZADO = 0.035;
+// Tiempo de asentamiento de los niveles (s): el crecimiento depende del reloj, no del numero de cuadros.
+const TAU_NIVELES = 1.1;
 const FOCAL = 900;
 const GIRO_AUTO = 0.07; // rad/s
 const COLOR_HALO = '63,244,255';
@@ -145,7 +145,9 @@ export function RaicesTylluan3D({ bridge, resaltado = null, onSelectNode }: Prop
 
     const cuadro = (ahora: number) => {
       raf = requestAnimationFrame(cuadro);
-      if (document.hidden || ahora - ultimo < 1000 / FPS_MAX) return;
+      if (document.hidden) { ultimo = 0; return; }
+      // Un cuadro por refresco de pantalla: un tope de 30 fps con comparacion estricta saltaba cuadros de 16 ms y
+      // dejaba pasos irregulares de 33 y 50 ms (el movimiento a tirones).
       const dt = Math.min(0.1, (ahora - (ultimo || ahora)) / 1000);
       ultimo = ahora;
       const t = (ahora - t0) / 1000;
@@ -153,9 +155,10 @@ export function RaicesTylluan3D({ bridge, resaltado = null, onSelectNode }: Prop
       const c = ctx!;
 
       // Niveles: crecen y decrecen suave (sin transición si el sistema pide menos movimiento).
+      const paso = 1 - Math.exp(-dt / TAU_NIVELES);
       for (const [k, obj] of Object.entries(objetivosRef.current)) {
         const act = v.niveles[k] ?? 0.02;
-        v.niveles[k] = quieto ? obj : act + (obj - act) * SUAVIZADO;
+        v.niveles[k] = quieto ? obj : act + (obj - act) * paso;
       }
       const f = fraccionesVisibles(ramas, v.niveles);
       const carga = troncos.length ? troncos.reduce((s, k) => s + (v.niveles[k] ?? 0), 0) / troncos.length : 0;
@@ -181,12 +184,16 @@ export function RaicesTylluan3D({ bridge, resaltado = null, onSelectNode }: Prop
       const vivas: Array<{ i: number; pts: Array<[number, number, number]>; z: number }> = [];
       ramas.forEach((r, i) => {
         if (f[i] <= 0.002) return;
-        const n = r.pts.length - 1, hasta = Math.max(1, Math.round(n * f[i]));
+        const n = r.pts.length - 1, largo = Math.max(1, n * f[i]);
+        const hasta = Math.min(n, Math.ceil(largo));
         const pts: Array<[number, number, number]> = [];
         let z = 0;
         for (let j = 0; j <= hasta; j++) {
-          const s = j / n, osc = Math.sin(t * (0.7 + carga) + r.fase + j * 0.35) * vaiven * (r.prof + 1) * s * s;
-          const p = r.pts[j];
+          // La punta no salta de vertice en vertice: el ultimo tramo se recorta a la fraccion exacta.
+          const a = Math.min(j, largo), j0 = Math.floor(a), fr = a - j0, j1 = Math.min(n, j0 + 1);
+          const s = a / n, osc = Math.sin(t * (0.7 + carga) + r.fase + a * 0.35) * vaiven * (r.prof + 1) * s * s;
+          const p0 = r.pts[j0], p1 = r.pts[j1];
+          const p: Vec3 = [p0[0] + (p1[0] - p0[0]) * fr, p0[1] + (p1[1] - p0[1]) * fr, p0[2] + (p1[2] - p0[2]) * fr];
           const q = proyectar([p[0] + r.perp[0] * osc, p[1] + r.perp[1] * osc, p[2] + r.perp[2] * osc]);
           pts.push(q);
           z += q[2];
@@ -227,7 +234,8 @@ export function RaicesTylluan3D({ bridge, resaltado = null, onSelectNode }: Prop
           ch.u += ch.vel * dt;
           const pts = porRama.get(ch.rama);
           if (!pts || ch.u >= 1 || savia.length > quiero + 8) { savia.splice(s, 1); continue; }
-          const p = pts[Math.min(pts.length - 1, Math.floor(ch.u * (pts.length - 1)))];
+          const pos = Math.min(pts.length - 1, ch.u * (pts.length - 1)), k0 = Math.floor(pos), k1 = Math.min(pts.length - 1, k0 + 1), kf = pos - k0;
+          const p: [number, number, number] = [pts[k0][0] + (pts[k1][0] - pts[k0][0]) * kf, pts[k0][1] + (pts[k1][1] - pts[k0][1]) * kf, pts[k0][2] + (pts[k1][2] - pts[k0][2]) * kf];
           c.fillStyle = `rgba(232,254,255,${Math.sin(ch.u * Math.PI).toFixed(2)})`;
           c.beginPath();
           c.arc(p[0], p[1], ch.tam * p[2], 0, Math.PI * 2);
@@ -253,7 +261,9 @@ export function RaicesTylluan3D({ bridge, resaltado = null, onSelectNode }: Prop
         while (ramas[ri].padre >= 0 && f[ri] <= 0.002) ri = ramas[ri].padre;
         const r = ramas[ri];
         const fr = Math.max(0.06, f[ri] || 0);
-        const p = r.pts[Math.min(r.pts.length - 1, Math.round(n.u * fr * (r.pts.length - 1)))];
+        const pos = Math.min(r.pts.length - 1, n.u * fr * (r.pts.length - 1)), k0 = Math.floor(pos), k1 = Math.min(r.pts.length - 1, k0 + 1), kf = pos - k0;
+        const p0 = r.pts[k0], p1 = r.pts[k1];
+        const p: Vec3 = [p0[0] + (p1[0] - p0[0]) * kf, p0[1] + (p1[1] - p0[1]) * kf, p0[2] + (p1[2] - p0[2]) * kf];
         return proyectar([p[0] + n.desvio[0], p[1] + n.desvio[1], p[2] + n.desvio[2]]);
       });
       v.proy = proy;
