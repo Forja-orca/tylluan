@@ -4,9 +4,17 @@ use tracing::{info, warn};
 use crate::memory::silva::{SilvaDB, jaccard_similarity};
 use crate::config::TylluanConfig;
 
+/// U-KERNEL-COLGADO-R2 (deep2, 14-dic): techo de comparaciones por pares del
+/// dedup (fase 2, bucle O(n^2) sobre hasta 1000 nodos). El pase de las 11:55 hizo
+/// 200732 pares en 67 s; con la unica conexion SQLite ya saturada por el resto de
+/// fases del arranque, ese bucle sostiene la inanicion. El tope corta el pase y
+/// el resto lo cubre el ciclo siguiente.
+pub const DEDUP_MAX_PAIR_COMPARISONS: usize = 250_000;
+
 pub struct DreamCycle {
     pub silva: Arc<SilvaDB>,
     config: Option<Arc<TylluanConfig>>,
+    max_pairs: usize,
 }
 
 #[derive(Debug, Default)]
@@ -25,11 +33,17 @@ pub struct DreamCycleReport {
 
 impl DreamCycle {
     pub fn new(silva: Arc<SilvaDB>) -> Self {
-        Self { silva, config: None }
+        Self { silva, config: None, max_pairs: DEDUP_MAX_PAIR_COMPARISONS }
+    }
+
+    /// U-KERNEL-COLGADO-R2: variante con tope propio de pares (para tests).
+    pub fn with_max_pairs(mut self, cap: usize) -> Self {
+        self.max_pairs = cap;
+        self
     }
 
     pub fn with_config(silva: Arc<SilvaDB>, config: Arc<TylluanConfig>) -> Self {
-        Self { silva, config: Some(config) }
+        Self { silva, config: Some(config), max_pairs: DEDUP_MAX_PAIR_COMPARISONS }
     }
 
     pub fn start_background_scheduler(&self) {
@@ -131,7 +145,8 @@ impl DreamCycle {
         }
 
         // Phase 2: cosine-similarity dedup for non-identical but similar nodes
-        for i in 0..nodes.len() {
+        // U-KERNEL-COLGADO-R2: techo de pares (ver DEDUP_MAX_PAIR_COMPARISONS).
+        'fase2: for i in 0..nodes.len() {
             if skip_ids.contains(&nodes[i].id) { continue; }
             if nodes[i].protected || nodes[i].node_type == "identity" { continue; }
 
@@ -139,6 +154,10 @@ impl DreamCycle {
                 if skip_ids.contains(&nodes[j].id) { continue; }
                 if nodes[j].protected || nodes[j].node_type == "identity" { continue; }
                 if nodes[i].node_type != nodes[j].node_type { continue; }
+                if report.pair_comparisons >= self.max_pairs {
+                    warn!("🌙 DreamCycle dedup: tope de {} comparaciones de pares alcanzado ({} nodos); el resto lo cubre el ciclo siguiente", self.max_pairs, nodes.len());
+                    break 'fase2;
+                }
                 report.pair_comparisons += 1;
 
                 // Jaccard on content words as fast pre-filter before embedding cosine
@@ -363,6 +382,32 @@ mod tests {
         // If topic_key was extracted correctly, we get 1 cluster
         // (this may be 0 if topic_key wasn't populated — let's check)
         assert!(count == 0 || count == 1, "should consolidate at most 1 cluster, got {count}");
+    }
+
+    // ── U-KERNEL-COLGADO-R2: el tope de pares corta el dedup ──
+    // MUTACION: quitar el chequeo del tope en la fase 2 deja este test en rojo
+    // (30 nodos sin tope => 435 comparaciones, muy por encima del tope 10).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn el_tope_de_pares_corta_el_dedup() {
+        use std::sync::Arc;
+        let silva = Arc::new(crate::memory::silva::SilvaDB::in_memory().await.unwrap());
+        for i in 0..30 {
+            silva.upsert_node_with_provenance(
+                &format!("cap{i}"), "lesson",
+                &format!("contenido totalmente distinto numero {i}: {} {} {}", i * 7, i * 13, i * 29),
+                "{}", "agent_generated",
+            ).await.unwrap();
+        }
+        // get_nodes_limited(1000, 0.1) filtra por peso: subir todas a 1.0 por SQL.
+        {
+            let cerrojo = silva.conn_lock();
+            let c = cerrojo.lock().await;
+            c.execute("UPDATE nodes SET weight = 1.0", []).unwrap();
+        }
+        let mut rep = DreamCycleReport::default();
+        let dc = DreamCycle::new(silva).with_max_pairs(10);
+        let _merged = dc.deduplicate(&mut rep).await;
+        assert_eq!(rep.pair_comparisons, 10, "el tope debe cortar exactamente en 10");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -5,8 +5,20 @@ use crate::memory::cosine::cosine_similarity;
 use crate::memory::silva::SilvaDB;
 use crate::router::embeddings::EmbeddingEngine;
 
+/// U-KERNEL-COLGADO-R2 (deep2, 14-dic): tope de aristas nuevas por pasada de las
+/// fases de referencias y tamano de lote de insercion. Antes: una adquisicion del
+/// cerrojo POR ARISTA (hasta ~225k + ~50k candidatas sobre la unica conexion
+/// SQLite) => minutos/horas de inanicion para todo endpoint silva. Ahora:
+/// candidatos acotados + lotes de 500 con UN cerrojo y una transaccion por lote.
+/// El pase sano de las 11:55 creo 1138 aristas.
+pub const REF_EDGES_MAX_PER_PASS: usize = 10_000;
+pub const EDGE_BATCH_SIZE: usize = 500;
+
 pub struct AutoLinker {
     pub silva: Arc<SilvaDB>,
+    /// U-KERNEL-COLGADO-R2: tope de aristas nuevas por pasada de cada fase de
+    /// referencias (FILE_REFS y TOOL_REFS).
+    edge_cap: usize,
 }
 
 #[derive(Debug, Default)]
@@ -25,7 +37,13 @@ pub struct AutoLinkReport {
 
 impl AutoLinker {
     pub fn new(silva: Arc<SilvaDB>) -> Self {
-        Self { silva }
+        Self { silva, edge_cap: REF_EDGES_MAX_PER_PASS }
+    }
+
+    /// U-KERNEL-COLGADO-R2: variante con tope propio (para tests).
+    pub fn with_edge_cap(mut self, cap: usize) -> Self {
+        self.edge_cap = cap;
+        self
     }
 
     pub async fn run(&self, engine: Option<&EmbeddingEngine>) -> AutoLinkReport {
@@ -84,8 +102,10 @@ impl AutoLinker {
         ];
         let known_lower: Vec<String> = known_files.iter().map(|f| f.to_lowercase()).collect();
 
-        let mut count = 0usize;
-        for node in &nodes {
+        // U-KERNEL-COLGADO-R2: candidatos acotados + insercion por lotes (UN
+        // cerrojo por lote en vez de uno por arista).
+        let mut candidatas: Vec<(String, String, String, f64, String)> = Vec::new();
+        'candidatos: for node in &nodes {
             let src_stem = match source_file_map.get(&node.id) {
                 Some(s) => s.clone(),
                 None => continue,
@@ -98,13 +118,17 @@ impl AutoLinker {
                 // Found a reference — link to up to 5 nodes from target file
                 if let Some(targets) = file_index.get(stem) {
                     for target_id in targets.iter().take(5) {
-                        if let Err(e) = self.silva.add_edge(&node.id, target_id, "references", 0.6, "{\"method\":\"file_ref\"}").await {
-                            warn!("[AutoLink] file_ref edge failed: {}", e);
-                        } else {
-                            count += 1;
-                        }
+                        candidatas.push((node.id.clone(), target_id.clone(), "references".to_string(), 0.6, "{\"method\":\"file_ref\"}".to_string()));
+                        if candidatas.len() >= self.edge_cap { break 'candidatos; }
                     }
                 }
+            }
+        }
+        let mut count = 0usize;
+        for chunk in candidatas.chunks(EDGE_BATCH_SIZE) {
+            match self.silva.add_edges_batch(chunk).await {
+                Ok(n) => count += n,
+                Err(e) => warn!("[AutoLink] file_ref lote fallo: {}", e),
             }
         }
         info!("[AutoLink] file_references: {} edges created", count);
@@ -132,16 +156,21 @@ impl AutoLinker {
             Err(e) => { warn!("[AutoLink] get_nodes failed: {}", e); return 0; }
         };
 
-        let mut count = 0usize;
-        for node in &nodes {
+        // U-KERNEL-COLGADO-R2: candidatos acotados + insercion por lotes.
+        let mut candidatas: Vec<(String, String, String, f64, String)> = Vec::new();
+        'candidatos: for node in &nodes {
             let lower = node.content.to_lowercase();
             for (keyword, tool_id) in &tool_names {
                 if !lower.contains(keyword) { continue; }
-                if let Err(e) = self.silva.add_edge(&node.id, tool_id, "uses_tool", 0.5, "{\"method\":\"tool_ref\"}").await {
-                    warn!("[AutoLink] tool_ref edge failed: {}", e);
-                } else {
-                    count += 1;
-                }
+                candidatas.push((node.id.clone(), tool_id.to_string(), "uses_tool".to_string(), 0.5, "{\"method\":\"tool_ref\"}".to_string()));
+                if candidatas.len() >= self.edge_cap { break 'candidatos; }
+            }
+        }
+        let mut count = 0usize;
+        for chunk in candidatas.chunks(EDGE_BATCH_SIZE) {
+            match self.silva.add_edges_batch(chunk).await {
+                Ok(n) => count += n,
+                Err(e) => warn!("[AutoLink] tool_ref lote fallo: {}", e),
             }
         }
         info!("[AutoLink] tool_references: {} edges created", count);
@@ -422,6 +451,39 @@ impl AutoLinker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── U-KERNEL-COLGADO-R2: tope por pasada + insercion por lote ──
+    // MUTACION: quitar el break 'candidatos (el tope) deja este test en rojo
+    // (30 nodos con la palabra crearian 30 aristas > tope 10).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn el_tope_de_aristas_corta_tool_references() {
+        let silva = Arc::new(SilvaDB::in_memory().await.unwrap());
+        silva.init().await.unwrap();
+        for i in 0..30 {
+            silva.upsert_node(&format!("t{i}"), "lesson", &format!("llamamos a tylluan_do numero {i}"), "{}").await.unwrap();
+        }
+        let linker = AutoLinker::new(silva.clone()).with_edge_cap(10);
+        let created = linker.link_tool_references().await;
+        assert_eq!(created, 10, "el tope debe cortar en 10 aristas");
+        let edges = silva.get_all_edges().await.unwrap();
+        assert_eq!(edges.len(), 10, "sin duplicados: una arista por candidato");
+    }
+
+    // MUTACION: hacer que add_edges_batch ignore aristas (p.ej. return Ok(0)
+    // temprano) deja este test en rojo (insertaria 0 de 7).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn el_lote_inserta_todas_las_aristas_de_un_candado() {
+        let silva = Arc::new(SilvaDB::in_memory().await.unwrap());
+        silva.init().await.unwrap();
+        silva.upsert_node("n1", "lesson", "usa tylluan_do", "{}").await.unwrap();
+        let lote: Vec<(String, String, String, f64, String)> = (0..7).map(|i| {
+            ("n1".to_string(), format!("tool{i}"), "uses_tool".to_string(), 0.5, "{}".to_string())
+        }).collect();
+        let n = silva.add_edges_batch(&lote).await.unwrap();
+        assert_eq!(n, 7);
+        let edges = silva.get_all_edges().await.unwrap();
+        assert_eq!(edges.len(), 7);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_link_tool_references_includes_tylluan_decide() {

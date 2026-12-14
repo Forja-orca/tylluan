@@ -43,6 +43,15 @@ pub use slm_society_phase::SlmSocietyPhase;
 /// Guaranteed rest after any cycle ends, even if `night_config.interval_secs` is set lower.
 pub const MIN_NIGHT_CONSOLIDATION_REPOSE_SECS: u64 = 60;
 
+/// U-KERNEL-COLGADO-R2 (deep2, 14-dic): retardo del PRIMER ciclo tras el boot.
+/// El bucle antiguo ejecutaba run_all() en el segundo 0: las ~11 fases compitieron
+/// por la UNICA conexion SQLite con el resto del arranque (la restauracion de
+/// sesiones perdio su intento unico 12 ms despues del boot en produccion,
+/// log 15:26:10.119/.131), AutoLink quedo >=88 min sin pasar de tool_references
+/// y el kernel quedo colgado del todo a las 18:01. Mismo patron que ya usa el
+/// reindexer (interval_at +600s, main.rs ~2203).
+pub const FIRST_CYCLE_DELAY_SECS: u64 = 600;
+
 /// Executes the NightConsolidation loop.
 ///
 /// Crucial architectural invariant (AG-9): To avoid continuous, unyielding CPU contention
@@ -53,8 +62,14 @@ pub const MIN_NIGHT_CONSOLIDATION_REPOSE_SECS: u64 = 60;
 pub async fn run_night_consolidation_loop_with_repose(
     orchestrator: PhaseOrchestrator,
     ctx: PhaseContext,
+    initial_delay: std::time::Duration,
     repose: std::time::Duration,
 ) {
+    // U-KERNEL-COLGADO-R2: el primer ciclo NO dispara en el segundo 0 del boot
+    // (ver FIRST_CYCLE_DELAY_SECS). Con retardo 0 (tests) no duerme nada.
+    if !initial_delay.is_zero() {
+        tokio::time::sleep(initial_delay).await;
+    }
     loop {
         orchestrator.run_all(&ctx).await;
         tokio::time::sleep(repose).await;
@@ -587,6 +602,46 @@ mod tests {
 
     // ── AutoLinkPhase ───────────────────────────────────────────────
 
+    // ── U-KERNEL-COLGADO-R2: el primer ciclo respeta el retardo inicial ──
+    // MUTACION: quitar el sleep(initial_delay) de run_night_consolidation_loop_
+    // with_repose deja este test en rojo (el primer ciclo correria en t=0).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn el_primer_ciclo_night_respeta_el_retardo_inicial() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Contador {
+            n: std::sync::Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl super::Phase for Contador {
+            fn name(&self) -> &'static str { "contador" }
+            async fn run(&self, _ctx: &super::PhaseContext) -> super::PhaseReport {
+                self.n.fetch_add(1, Ordering::SeqCst);
+                super::PhaseReport { name: self.name(), duration_ms: 0, ok: true, detail: "ok".to_string() }
+            }
+        }
+
+        let ctx = test_phase_context().await;
+        let n = std::sync::Arc::new(AtomicUsize::new(0));
+        let orch = super::PhaseOrchestrator::new(
+            vec![Box::new(Contador { n: std::sync::Arc::clone(&n) })],
+            Some(1),
+        );
+        // Retardo de prueba 150 ms: a t=50 ms NADA debe haber corrido y a
+        // t=350 ms el primer ciclo ya debe haber pasado (el repose de 10 s evita
+        // un segundo ciclo dentro del test). Tiempo real: sin test-util.
+        let h = tokio::spawn(super::run_night_consolidation_loop_with_repose(
+            orch,
+            ctx,
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_secs(10_000),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(n.load(Ordering::SeqCst), 0, "nada debe correr antes del retardo inicial");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(n.load(Ordering::SeqCst), 1, "el primer ciclo corre al vencer el retardo");
+        h.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn autolink_phase_runs_on_empty_db() {
         let ctx = test_phase_context().await;
@@ -942,6 +997,7 @@ mod tests {
         let loop_handle = tokio::spawn(run_night_consolidation_loop_with_repose(
             orch,
             ctx,
+            Duration::from_millis(0),
             Duration::from_millis(400),
         ));
 

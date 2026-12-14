@@ -4,7 +4,7 @@ use rusqlite::params;
 use serde_json;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{GraphNode, SilvaStats, DURABLE_SUMMARY_EXCLUSION};
 use crate::transport::http::McpSession;
@@ -364,6 +364,31 @@ impl super::SilvaDB {
         }
         info!("🌲 SilvaDB: Loaded {} persistent sessions (sin espera).", sessions.len());
         Ok(sessions)
+    }
+
+    /// U-KERNEL-COLGADO-R2 (deep2, 14-dic): reintento ACOTADO de la restauracion
+    /// de sesiones. En produccion la variante sin espera perdio la carrera contra
+    /// el primer ciclo de NightConsolidation 12 ms tras el boot (log 15:26:10):
+    /// Sessions restored: 0. Esta variante reintenta `retries` veces con `delay`
+    /// usando SIEMPRE load_sessions_if_free: nunca queda una tarea bloqueada
+    /// sosteniendo el candado (invariante D5009b intacta).
+    pub async fn load_sessions_if_free_with_retry(
+        &self,
+        retries: u32,
+        delay: std::time::Duration,
+    ) -> Result<HashMap<String, McpSession>> {
+        let mut intento = 0u32;
+        loop {
+            match self.load_sessions_if_free().await {
+                Ok(s) => return Ok(s),
+                Err(e) if intento < retries => {
+                    intento += 1;
+                    warn!("🌲 SilvaDB: {e}; reintento {intento}/{retries} en {delay:?}");
+                    tokio::time::sleep(delay).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
     pub async fn get_detailed_stats(&self) -> Result<serde_json::Value> {
         tokio::task::block_in_place(|| {
@@ -872,6 +897,32 @@ mod d5009b_tests {
     /// D5009b / H-HER-H-01: con la conexión compartida tomada (como la tendría otro task del
     /// arranque), la variante "if_free" debe **contestar ya**, no esperar. Si alguien la
     /// "arregla" volviendo a `blocking_lock()`, este test se cae (timeout de 500 ms).
+    // ── U-KERNEL-COLGADO-R2: reintento acotado de sesiones ──
+    // MUTACION: forzar el guard del reintento a `false` deja este test en rojo
+    // (no habria reintento y devolveria Err con el candado ocupado).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn el_reintento_de_sesiones_recupera_el_candado_libre() {
+        let db = std::sync::Arc::new(SilvaDB::open(":memory:").expect("db en memoria"));
+        {
+            let c = db.conn.lock().await;
+            c.execute_batch(
+                "CREATE TABLE mcp_sessions (id TEXT PRIMARY KEY, agent_id TEXT, client_name TEXT,                  last_active_unix INTEGER, tool_count INTEGER, last_intent TEXT, last_guild TEXT, created_unix INTEGER)",
+            ).unwrap();
+        }
+        let candado = std::sync::Arc::clone(&db.conn).lock_owned().await; // lo tiene "otro task"
+        let db2 = std::sync::Arc::clone(&db);
+        let h = tokio::spawn(async move {
+            db2.load_sessions_if_free_with_retry(2, std::time::Duration::from_millis(100)).await
+        });
+        // t≈120ms: los intentos 1 (t0) y 2 (t100) caen con el candado ocupado;
+        // al soltarlo, el intento 3 (t≈200ms) prospera.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        drop(candado);
+        let r = h.await.expect("la tarea de restauracion no debe paniquear");
+        assert!(r.is_ok(), "el reintento debe prosperar al liberarse el candado: {:?}", r.err());
+        assert!(r.unwrap().is_empty(), "base recien creada: sin sesiones");
+    }
+
     #[tokio::test]
     async fn d5009b_no_espera_si_la_conexion_esta_ocupada() {
         let db = std::sync::Arc::new(SilvaDB::open(":memory:").expect("db en memoria"));
