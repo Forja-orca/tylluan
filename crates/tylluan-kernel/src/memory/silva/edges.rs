@@ -48,6 +48,40 @@ impl super::SilvaDB {
         Ok(())
     }
 
+    /// U-KERNEL-COLGADO-R2 (deep2): insercion POR LOTE con UNA adquisicion del
+    /// cerrojo y una transaccion. La via individual hace blocking_lock por
+    /// arista; AutoLink planteaba cientos de miles contra la unica conexion.
+    /// Mismas columnas y conflict-sql que add_edge_with_validity (valid_from/
+    /// valid_until NULL).
+    pub async fn add_edges_batch(
+        &self,
+        edges: &[(String, String, String, f64, String)],
+    ) -> Result<usize> {
+        if edges.is_empty() {
+            return Ok(0);
+        }
+        tokio::task::block_in_place(|| {
+            let mut conn = self.conn.blocking_lock();
+            let tx = conn.transaction()?;
+            let mut n = 0usize;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO edges (source, target, type, weight, metadata, valid_from, valid_until)
+                     VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
+                     ON CONFLICT(source, target, type) DO UPDATE SET
+                        weight = excluded.weight,
+                        metadata = excluded.metadata",
+                )?;
+                for (source, target, edge_type, weight, metadata) in edges {
+                    stmt.execute(rusqlite::params![source, target, edge_type, weight, metadata])?;
+                    n += 1;
+                }
+            }
+            tx.commit()?;
+            Ok(n)
+        })
+    }
+
     /// Increment weight of an existing edge (Hebbian reinforcement).
     /// Returns `true` if the edge existed and was strengthened, `false` if no matching edge was found.
     pub async fn strengthen_edge(&self, source: &str, target: &str, edge_type: &str, delta: f64) -> Result<bool> {

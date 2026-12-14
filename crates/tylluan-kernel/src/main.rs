@@ -1583,6 +1583,26 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // U-BACKUP-AUTO (T7474): backup_all tenia definicion pero NINGUN call site
+    // (hallazgo ronin-2: por eso no habia nada que restaurar en data/backups).
+    // Programado cada 24h: un slot por dia de la semana (rotacion de 7 dias ya
+    // existente); el primer tick se salta para no correr VACUUM INTO al arrancar.
+    {
+        let backup_mgr = tylluan_kernel::memory::backup::BackupManager::new();
+        bg_spawn!(background_tasks, "backup-interval", "Memoria", tylluan_kernel::runtime::shutdown::WaitPolicy::Skip, async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(24 * 3600));
+            tylluan_kernel::runtime::tasks::global().set_interval("backup-interval", 86400);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                tylluan_kernel::runtime::tasks::global().beat("backup-interval");
+                if let Err(e) = backup_mgr.backup_all().await {
+                    tracing::warn!("⚠️ Scheduled backup failed: {}", e);
+                }
+            }
+        });
+    }
+
     // Shared health signal: false → /health returns warming_up, true → ok
     let health_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -2620,9 +2640,15 @@ async fn run_night_consolidation_loop(
     let repose = Duration::from_secs(
         night_config.interval_secs.max(tylluan_kernel::memory::night::MIN_NIGHT_CONSOLIDATION_REPOSE_SECS)
     );
+    // U-KERNEL-COLGADO-R2 (deep2, 14-dic): retardo del primer ciclo tras el boot
+    // (ver FIRST_CYCLE_DELAY_SECS en memory/night). Sin el, el ciclo arranco en el
+    // segundo 0 del arranque del 14-dic y sus fases retuvieron la unica conexion
+    // SQLite (log 15:26:10.119 NightConsolidation starting; .131 sesiones perdidas;
+    // cuelgue total a las 18:01 tras ~1h40m de degradacion).
     tylluan_kernel::memory::night::run_night_consolidation_loop_with_repose(
         orchestrator,
         ctx,
+        std::time::Duration::from_secs(tylluan_kernel::memory::night::FIRST_CYCLE_DELAY_SECS),
         repose,
     ).await;
 }

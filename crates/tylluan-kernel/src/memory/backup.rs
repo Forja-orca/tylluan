@@ -81,10 +81,7 @@ impl BackupManager {
             };
 
             if !vacuum_success {
-                match fs::copy(src_path, &target_path) {
-                    Ok(_) => debug!("✅ [BackupManager] Copy backup created for {}: {}", label, target_path.display()),
-                    Err(e) => warn!("⚠️ [BackupManager] Failed to backup {}: {}", label, e),
-                }
+                BackupManager::fallback_backup(label, src_path, &target_path).await;
             }
         }
 
@@ -121,7 +118,31 @@ impl BackupManager {
             Ok(false)
         }
     }
-}
+
+
+    /// U-BACKUP-AUTO (T7474, guard H3 de ronin-2): fallback de copia directa
+    /// cuando VACUUM INTO no llego a hacerse. Lo tipico es que la fuente este
+    /// CORRUPTA, y el fallback antiguo machacaba el slot del dia con esos bytes,
+    /// destruyendo la mejor copia disponible. Fail-closed: solo se copia si la
+    /// fuente pasa PRAGMA integrity_check; si esta corrupta (Ok(false)) o no se
+    /// puede verificar (Err), se conserva el slot previo y se registra.
+    async fn fallback_backup(label: &str, src_path: &Path, target_path: &Path) {
+        let fuente_sana = BackupManager::check_integrity(&src_path.to_string_lossy())
+            .await
+            .unwrap_or(false);
+        if fuente_sana {
+            match fs::copy(src_path, target_path) {
+                Ok(_) => debug!("✅ [BackupManager] Copy backup created for {}: {}", label, target_path.display()),
+                Err(e) => warn!("⚠️ [BackupManager] Failed to backup {}: {}", label, e),
+            }
+        } else {
+            error!(
+                "🛑 [BackupManager] Fuente de {} NO pasa integrity_check: NO se machaca el slot del dia {} (se conserva la copia previa)",
+                label,
+                target_path.display()
+            );
+        }
+    }}
 
 /// Bases que se copian y su etiqueta, resueltas contra el **DATA_DIR efectivo**
 /// (D4986). Antes eran literales `"data/..."` relativos al cwd, así que una
@@ -224,4 +245,49 @@ mod tests {
             "la carpeta de copias tambien: {}",
             backup_dir.display()
         );
-    }}
+    }
+
+    /// U-BACKUP-AUTO (T7474, guard H3): el fallback NO machaca el slot del dia
+    /// si la fuente esta corrupta. MUTACION: dentro de fallback_backup, cambiar
+    /// fuente_sana por true (copiar siempre, como el fallback antiguo) deja este
+    /// test en rojo: el slot quedaria con los bytes corruptos de la fuente.
+    #[tokio::test]
+    async fn el_fallback_no_machaca_el_slot_del_dia_si_la_fuente_esta_corrupta() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let slot = temp_dir.path().join("silva_1.db.bak");
+        fs::write(&slot, b"COPIA_BUENA_PREVIA").unwrap();
+        let fuente = temp_dir.path().join("silva.db");
+        fs::write(&fuente, b"no-es-una-base-sqlite").unwrap();
+
+        BackupManager::fallback_backup("silva", &fuente, &slot).await;
+
+        let tras = fs::read(&slot).unwrap();
+        assert_eq!(
+            tras,
+            b"COPIA_BUENA_PREVIA",
+            "el slot del dia debe conservarse intacto (guard H3)"
+        );
+    }
+
+    /// Camino sano del fallback: si la fuente pasa integrity_check, SI se copia.
+    #[tokio::test]
+    async fn el_fallback_copia_cuando_la_fuente_esta_sana() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let slot = temp_dir.path().join("tylluan_3.db.bak");
+        fs::write(&slot, b"VIEJA").unwrap();
+        let fuente = temp_dir.path().join("fuente_sana.db");
+        {
+            let conn = crate::config::open_db(&fuente).unwrap();
+            conn.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('FILA_SANA_123');").unwrap();
+        }
+
+        BackupManager::fallback_backup("tylluan", &fuente, &slot).await;
+
+        let tras = fs::read(&slot).unwrap();
+        assert!(
+            String::from_utf8_lossy(&tras).contains("FILA_SANA_123"),
+            "el slot debe contener la copia de la fuente sana ({} bytes)",
+            tras.len()
+        );
+    }
+}

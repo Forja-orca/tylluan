@@ -404,5 +404,11 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         // clase default (agent-class), no esta en operator_class_required;
         // sin tool MCP nueva (CONTRACT-01 intacto).
         .route("/api/v1/silva/graph/summary", get(silva_graph_summary_handler))
+        // U-RT-NODOS (T7439; rebasado a b38e62ff para el lote 49, T7467): detalle
+        // de nodo Silva para la card lateral. Solo lectura (GET, no mutante: no
+        // entra en route_inventory de mutantes). El handler ya existia en
+        // api_silva.rs pero la ruta NUNCA se registro: el GET devolvia 404 de
+        // router (ultimo fallo del E2E v4 de codex, 22/23 -> 23/23 con esto).
+        .route("/api/v1/silva/node/{id}", get(api_silva::silva_node_detail_handler))
 }
 
