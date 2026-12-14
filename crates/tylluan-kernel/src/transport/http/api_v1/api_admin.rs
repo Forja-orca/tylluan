@@ -9,7 +9,6 @@ use std::fs;
 use std::collections::HashMap;
 use serde::Deserialize;
 use crate::transport::http::{HttpState, SaveConfigRequest};
-use rmcp::model::CallToolRequestParam;
 
 /// D-161 (Hermes T3739): el `response_snippet` lo escribe el **upstream**, no
 /// nosotros. Puede traer de vuelta la cabecera `Authorization` (proxies y
@@ -459,7 +458,7 @@ pub async fn set_inference_device_handler(Json(req): Json<SetDeviceRequest>) -> 
 /// via the in-process guild registry (same path `guild_tool_call_handler`
 /// uses) and reports per-guild real vs configured provider. If a guild is
 /// unreachable, that guild's entry is honestly `null` — never faked as CPU.
-pub async fn device_status_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
+pub async fn device_status_handler(State(_state): State<Arc<HttpState>>) -> impl IntoResponse {
     let configured_device = match crate::config::TylluanConfig::load_cached() {
         Ok(cfg_lock) => match cfg_lock.try_read() {
             Ok(cfg) => Some(format!("{:?}", cfg.inference.device).to_lowercase()),
@@ -472,30 +471,13 @@ pub async fn device_status_handler(State(state): State<Arc<HttpState>>) -> impl 
     // more guilds gain their own onnxruntime sessions.
     const INFERENCE_GUILDS: &[(&str, &str)] = &[("vision", "vision_device_status")];
 
+    // U-KERNEL-COLGADO (TL T7421 opcion 1): NO arrancar la guild vision para un simple
+    // estado del dispositivo. La entrada de la guild es null honesto (no se consulta,
+    // nunca faked as CPU) + el estado configurado. Esto evita el bucle de arranque/
+    // descarga de la guild vision cada ~6 min que retenia el cerrojo del registro.
     let mut guilds = serde_json::Map::new();
-    for (guild, tool) in INFERENCE_GUILDS {
-        let params = CallToolRequestParam { name: (*tool).into(), arguments: None };
-        let entry = match state.registry.call_tool(guild, params).await {
-            Ok(res) => {
-                let mut parsed_any: Option<serde_json::Value> = None;
-                for c in res.content {
-                    if let Some(text) = c.as_text()
-                        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text.text) {
-                            parsed_any = Some(parsed);
-                            break;
-                        }
-                }
-                parsed_any.unwrap_or_else(|| serde_json::json!({
-                    "status": "error",
-                    "error": "guild returned no parseable status"
-                }))
-            }
-            Err(e) => serde_json::json!({
-                "status": "error",
-                "error": format!("guild '{guild}' unreachable: {e}")
-            }),
-        };
-        guilds.insert((*guild).to_string(), entry);
+    for (guild, _tool) in INFERENCE_GUILDS {
+        guilds.insert((*guild).to_string(), serde_json::Value::Null);
     }
 
     (StatusCode::OK, Json(serde_json::json!({
