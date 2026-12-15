@@ -732,10 +732,19 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
     // T-DSH-152: enlazar el registro de sesiones de agente con SilvaDB y
     // recargar las sesiones persistidas (sobreviven al reinicio del kernel).
     state.agent_registry.set_silva(silva.clone());
-    match state.agent_registry.rehydrate().await {
+    // U-KERNEL-COLGADO-R3 (a, lote 51): rehidratacion ACOTADA en sitio. Antes:
+    // rehydrate().await esperaba sin tope el candado unico de silva (hueco de
+    // 88-95 s, D5009b). Ahora: patron if_free_with_retry con reintentos acotados
+    // (max ~120 s) — acota el hueco SIN moverla tras el bind, porque moverla
+    // rompia 3 tests de agent_session_persistence (401s: las sesiones no cargaban
+    // cuando los tests posteaban; detectado en la tanda del 15-dic).
+    match state.agent_registry.rehydrate_if_free_with_retry(
+        api_v1::api_agents::REHYDRATE_REINTENTOS,
+        std::time::Duration::from_millis(api_v1::api_agents::REHYDRATE_ESPERA_MS),
+    ).await {
         Ok(n) if n > 0 => info!("T-DSH-152: {n} sesiones de agente recuperadas de silva.db"),
         Ok(_) => {}
-        Err(e) => tracing::warn!("T-DSH-152: no se pudieron recuperar sesiones de agente: {e}"),
+        Err(e) => tracing::warn!("T-DSH-152: sesiones de agente no recuperadas tras reintentos acotados: {e}"),
     }
 
     info!("🗺️  Repo map: building in background (the HTTP port opens first)");

@@ -10,6 +10,7 @@ impl Phase for DreamPhase {
     }
 
     async fn run(&self, ctx: &PhaseContext) -> PhaseReport {
+        ctx.silva.set_op_label("night:DreamCycle");
         let dream = DreamCycle::new(ctx.silva.clone());
         let dr = dream.run().await;
         let detail = format!(

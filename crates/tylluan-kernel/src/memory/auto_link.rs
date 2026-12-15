@@ -47,6 +47,7 @@ impl AutoLinker {
     }
 
     pub async fn run(&self, engine: Option<&EmbeddingEngine>) -> AutoLinkReport {
+        self.silva.set_op_label("night:AutoLink");
         let mut report = AutoLinkReport {
             edges_before: self.silva.edge_count().await.unwrap_or(0) as usize,
             nodes_total: self.silva.node_count().await.unwrap_or(0),

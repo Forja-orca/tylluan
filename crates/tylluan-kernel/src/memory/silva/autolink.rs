@@ -9,6 +9,9 @@ fn is_fatal_extract_error(msg: &str) -> bool {
 }
 
 impl super::SilvaDB {
+    /// Tope de contenido de un nodo para el auto-enlace (U-KERNEL-COLGADO-R3).
+    pub const LINK_MAX_CONTENT_BYTES: usize = 16 * 1024;
+
     /// Link a new node to similar existing nodes using keyword overlap (Jaccard similarity).
     /// Returns number of edges created.
     pub async fn auto_link_similar(
@@ -18,6 +21,10 @@ impl super::SilvaDB {
         max_links: usize,
         min_score: f32,
     ) -> Result<usize> {
+        // U-KERNEL-COLGADO-R3 (TL): no se enlaza el contenido de un nodo gigante (sintesis de
+        // 18 MB medidas en produccion); `search` ya acota la consulta, pero ademas el calculo
+        // de palabras de abajo recorreria millones de ellas.
+        if content.len() > Self::LINK_MAX_CONTENT_BYTES { return Ok(0); }
         let candidates = self.search(content, 20, None).await?;
         let query_lower = content.to_lowercase();
         let query_words: std::collections::HashSet<&str> =
@@ -29,6 +36,7 @@ impl super::SilvaDB {
                 continue;
             }
             if node.node_type == "routing_anchor" { continue; }
+            if node.content.len() > Self::LINK_MAX_CONTENT_BYTES { continue; }
             let node_lower = node.content.to_lowercase();
             let content_words: std::collections::HashSet<&str> =
                 node_lower.split_whitespace().collect();
@@ -160,6 +168,7 @@ impl super::SilvaDB {
         for node in &all {
             if processed >= max_nodes { break; }
             if node.node_type == "routing_anchor" { continue; }
+            if node.content.len() > Self::LINK_MAX_CONTENT_BYTES { continue; }
 
             let is_orphan: bool = tokio::task::block_in_place(|| {
                 let conn = self.conn.blocking_lock();
