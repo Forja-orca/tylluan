@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.es.md">Español</a> · <a href="README.zh.md">中文</a> <sub>(pending native review)</sub>
+  <strong>English</strong> · <a href="README.es.md">Español</a>
 </p>
 
 ---
