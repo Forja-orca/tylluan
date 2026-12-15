@@ -22,6 +22,14 @@ use tracing::{info, warn};
 /// actually about what it claims to be about" across the codebase.
 const SYNTHESIS_COHERENCE_THRESHOLD: f32 = 0.85;
 
+/// U-KERNEL-COLGADO-R3 (TL, medido en silva.db de produccion): `apply_synthesis`
+/// concatenaba el contenido COMPLETO de cada fuente, incluidas sintesis anteriores
+/// del mismo cluster, de modo que cada vuelta anidaba a la anterior sin tope y
+/// llegaron a existir 6 nodos de 18 689 406 caracteres (14-dic 03:45-12:34Z).
+/// Topes: por fuente y total de la sintesis.
+const SYNTH_MAX_SOURCE_CHARS: usize = 2_000;
+const SYNTH_MAX_TOTAL_CHARS: usize = 64_000;
+
 /// Average cosine similarity of `target` against each vector in `sources`.
 /// `None` when `sources` is empty — "no data to compare against", not "0.0 similarity".
 fn average_cosine_to_sources(target: &[f32], sources: &[Vec<f32>]) -> Option<f32> {
@@ -237,8 +245,18 @@ impl ConsensusEngine {
 
         // Build synthesized content (initially: technical concatenation)
         let mut unified_content = format!("Synthesized Knowledge ({} sources):\n", nodes.len());
+        let mut omitidas = 0usize;
         for node in nodes {
-            unified_content.push_str(&format!("- [{}] {}\n", node.id, node.content));
+            if unified_content.chars().count() >= SYNTH_MAX_TOTAL_CHARS {
+                omitidas += 1;
+                continue;
+            }
+            let fuente: String = node.content.chars().take(SYNTH_MAX_SOURCE_CHARS).collect();
+            let recortada = if node.content.chars().count() > SYNTH_MAX_SOURCE_CHARS { " [...]" } else { "" };
+            unified_content.push_str(&format!("- [{}] {}{}\n", node.id, fuente, recortada));
+        }
+        if omitidas > 0 {
+            unified_content.push_str(&format!("(+{omitidas} fuentes omitidas por el tope de {SYNTH_MAX_TOTAL_CHARS} caracteres)\n"));
         }
 
         let coherence = self.verify_synthesis_coherence(&unified_content, nodes, embedding_engine).await;
@@ -352,6 +370,26 @@ mod tests {
     /// in this module (get_agent_trust always 1.0, get_evidence_bonus 1.0 iff
     /// metadata.verified == true), so weight is the only free variable available
     /// to callers to steer win_percent deterministically in these tests.
+    /// U-KERNEL-COLGADO-R3: una sintesis NO puede crecer sin tope aunque las fuentes
+    /// sean enormes (o sean sintesis anteriores). MUTACION: quitar el .take(SYNTH_MAX_SOURCE_CHARS)
+    /// y el tope total deja la sintesis en ~600 000 caracteres -> rojo.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn apply_synthesis_acota_el_contenido_aunque_las_fuentes_sean_enormes() {
+        let silva = std::sync::Arc::new(SilvaDB::in_memory().await.unwrap());
+        let enorme = "palabra ".repeat(40_000); // 320 000 caracteres por fuente
+        for id in ["g1", "g2", "g3"] {
+            silva.upsert_node_with_validity(id, "synthesis", &enorme, "{}", crate::memory::silva::NodeWriteOptions::new("agent_generated").drift_allowed(true)).await.unwrap();
+        }
+        let mut nodos = Vec::new();
+        for id in ["g1", "g2", "g3"] { nodos.push(silva.get_node(id).await.unwrap().unwrap()); }
+        let engine = ConsensusEngine::new(silva.clone());
+        let synth_id = engine.apply_synthesis("t", &nodos, "tx-test", None).await.unwrap();
+        let synth = silva.get_node(&synth_id).await.unwrap().unwrap();
+        let n = synth.content.chars().count();
+        assert!(n <= SYNTH_MAX_TOTAL_CHARS + 1_000, "la sintesis crecio sin tope: {n} caracteres");
+        assert!(synth.content.contains("[...]"), "las fuentes recortadas deben marcarse");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_consolidate_clear_winner_reinforces_and_decays_loser() {
         let silva = setup("topic_a", &[("a", 1.0, false), ("b", 2.0, false)]).await;

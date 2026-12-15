@@ -183,6 +183,10 @@ pub struct ExpectedEmbedding {
 /// The SilvaDB knowledge graph engine.
 pub struct SilvaDB {
     pub(crate) conn: Arc<Mutex<Connection>>,
+    /// U-KERNEL-COLGADO-R3 (b, lote 51): etiqueta del ULTIMO camino que pidio el
+    /// candado unico (+ instante). El perro guardian la lee cuando el candado
+    /// lleva una racha ocupada, para responder QUIEN retiene la conexion.
+    pub(crate) last_op: std::sync::Mutex<(&'static str, std::time::Instant)>,
     pub(crate) cb_vector: CircuitBreaker,
     /// Memory-mapped int8 quantized embedding store (loaded on init if .fjv1 exists)
     pub(crate) mmap_store: Arc<RwLock<Option<crate::memory::mmap_store::MmapEmbeddingStore>>>,
@@ -257,6 +261,22 @@ pub struct SilvaDB {
 
 impl SilvaDB {
     /// Access to the internal connection for testing/advanced manipulation.
+    /// U-KERNEL-COLGADO-R3 (b, lote 51): etiqueta del ultimo camino que va a
+    /// pedir el candado unico. Llamar ANTES de la primera adquisicion del bloque.
+    pub fn set_op_label(&self, op: &'static str) {
+        if let Ok(mut g) = self.last_op.lock() {
+            *g = (op, std::time::Instant::now());
+        }
+    }
+
+    /// (candado_libre, etiqueta_del_ultimo_op, instante_de_la_etiqueta)
+    /// No bloquea: usa try_lock, valido para un perro guardian.
+    pub fn probe_conn(&self) -> (bool, &'static str, std::time::Instant) {
+        let libre = self.conn.try_lock().is_ok();
+        let (op, desde) = self.last_op.lock().map(|g| *g).unwrap_or(("desconocida", std::time::Instant::now()));
+        (libre, op, desde)
+    }
+
     pub fn conn_lock(&self) -> Arc<Mutex<Connection>> {
         Arc::clone(&self.conn)
     }
@@ -305,6 +325,7 @@ impl SilvaDB {
             .with_context(|| format!("Failed to open SilvaDB: {db_path}"))?;
 
         let db = Self {
+            last_op: std::sync::Mutex::new(("desconocida", std::time::Instant::now())),
             conn: Arc::new(Mutex::new(conn)),
             cb_vector: CircuitBreaker::new(),
             mmap_store: Arc::new(RwLock::new(None)),
@@ -488,6 +509,7 @@ impl SilvaDB {
     pub async fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         let db = Self {
+            last_op: std::sync::Mutex::new(("desconocida", std::time::Instant::now())),
             conn: Arc::new(Mutex::new(conn)),
             cb_vector: CircuitBreaker::new(),
             mmap_store: Arc::new(RwLock::new(None)),
@@ -541,6 +563,7 @@ impl SilvaDB {
     /// Load the HNSW index from the hnsw_index table.
     /// Silently returns None if no index is stored or count < threshold.
     pub async fn load_hnsw_from_db(&self) {
+        self.set_op_label("hnsw_load");
         let result: Option<crate::memory::silva::hnsw::HnswIndex> = tokio::task::block_in_place(|| -> Option<crate::memory::silva::hnsw::HnswIndex> {
             let conn = self.conn.blocking_lock();
             let row: (Vec<u8>, i32) = conn.query_row(

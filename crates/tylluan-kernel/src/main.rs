@@ -818,6 +818,37 @@ async fn main() -> anyhow::Result<()> {
     let coloquio_for_shutdown = coloquio.clone();
 
     silva.init().await?;
+
+    // U-KERNEL-COLGADO-R3 (b, lote 51): perro guardian del candado unico de silva.
+    // Cada segundo sondea con try_lock (no bloquea nada); si el candado lleva una
+    // racha ocupada >= 5 s avisa con la etiqueta del ultimo ops que lo pidio.
+    // Responde QUIEN y CUANTO en la proxima degradacion (causa medida del 14-dic:
+    // SilvaDB::search con LIKE de respaldo = 2,8-3,1 s por llamada reteniendo el candado).
+    {
+        let silva_watch = std::sync::Arc::clone(&silva);
+        bg_spawn!(background_tasks, "silva-conn-watchdog", "Memoria", tylluan_kernel::runtime::shutdown::WaitPolicy::Skip, async move {
+            let mut racha: Option<std::time::Instant> = None;
+            let mut ultimo_aviso = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let (libre, op, desde) = silva_watch.probe_conn();
+                if libre {
+                    if let Some(t) = racha.take() {
+                        info!("🌲 silva-conn-watchdog: candado liberado tras {:?} (ultimo op: {})", t.elapsed(), op);
+                    }
+                } else {
+                    if racha.is_none() { racha = Some(std::time::Instant::now()); }
+                    if let Some(t) = racha {
+                        let e = t.elapsed();
+                        if e >= std::time::Duration::from_secs(5) && ultimo_aviso.elapsed() >= std::time::Duration::from_secs(5) {
+                            ultimo_aviso = std::time::Instant::now();
+                            warn!("🌲 silva-conn-watchdog: candado OCUPADO {:?} — ultimo op: {} (etiqueta puesta hace {:?})", e, op, desde.elapsed());
+                        }
+                    }
+                }
+            }
+        });
+    }
     // No direct test coverage for this call site — main()'s boot sequence
     // isn't unit-testable in this codebase's existing patterns. A future
     // refactor of the boot sequence must preserve this call (2026-09-26
@@ -2223,6 +2254,7 @@ async fn main() -> anyhow::Result<()> {
             let Some(_bg) = budget_reindex.acquire().await else { continue };
             let task_registry = tylluan_kernel::runtime::tasks::global();
             task_registry.mark_running("reindexer");
+            silva_reindex.set_op_label("reindexer");
 
             let silva_inner = silva_reindex.clone();
             let matcher_inner = matcher_reindex.clone();
