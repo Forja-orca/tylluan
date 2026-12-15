@@ -26,4 +26,14 @@ Pillow>=10.0.0
 # ── Browser guild ─────────────────────────────────────────────────────────────
 # playwright>=1.40.0    # after install run: playwright install chromium
 
+# ── Builders guild (formatter plugin) ──────────────────────────────────────────
+# formatter.py shells out to `ruff format`; without ruff the formatter plugin fails.
+ruff>=0.17.0
+
+# ── Vision / Night guilds (ONNX inference + array ops) ─────────────────────────
+# vision.py and night_reasoner.py import onnxruntime and numpy; without them the
+# vision guild and nightly reasoning fail. Verified installable on Python 3.14.
+onnxruntime>=1.32.0
+numpy>=2.5.0
+
 # ── Web search guild ──────────────────────────────────────────────────────────

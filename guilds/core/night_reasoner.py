@@ -263,9 +263,15 @@ def analyze_feedback(min_age_secs: int = 300) -> str:
     Args:
         min_age_secs: Minimum age of feedback rows to consider (default 5min).
     """
-    data_dir = Path("data")
-    silva = sqlite3.connect(str(data_dir / "silva.db"))
-    audit = sqlite3.connect(str(data_dir / "audit.db"))
+    # Relative Path("data") opened an empty/other DB -> "no such table: recall_feedback"
+    # (L-007/L-019). Resolve like pdf.py (H-HER-M-05): TYLLUAN_DATA_DIR, else
+    # TYLLUAN_ROOT/data, else this module's repo root (guilds/core/.. -> <repo>/data).
+    data_dir = os.environ.get("TYLLUAN_DATA_DIR", "").strip()
+    if not data_dir:
+        root = os.environ.get("TYLLUAN_ROOT", "").strip()
+        data_dir = str(Path(root) / "data") if root else str(Path(__file__).resolve().parents[2] / "data")
+    silva = sqlite3.connect(str(Path(data_dir) / "silva.db"))
+    audit = sqlite3.connect(str(Path(data_dir) / "audit.db"))
 
     cur = silva.cursor()
     cur.execute("""
