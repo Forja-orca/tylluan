@@ -1620,7 +1620,11 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
             auth::validate_mcp_origin_host_middleware,
         ))
         .layer(middleware::from_fn(force_utf8_middleware))
-        .layer(axum::extract::DefaultBodyLimit::max(50 * 1024 * 1024))
+        // H-14: limite global de cuerpo 16 MiB (antes 50). La unica ruta que
+        // necesita mas es la subida multipart de ingest (100 MiB, capa propia
+        // en api_v1/routes.rs). Sin timeout global: mataria SSE, canvas WS y
+        // llamadas largas a guilds; los timeouts viven en cada handler/guild.
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
 }
 

@@ -12,6 +12,33 @@ use crate::transport::http::HttpState;
 use rmcp::model::CallToolRequestParam;
 use uuid;
 
+/// H-14: tope de la descarga de ingest por URL (25 MiB).
+pub const INGEST_URL_MAX_BYTES: usize = 25 * 1024 * 1024;
+
+/// Acumula un chunk respetando el tope; `Err` en cuanto se supera.
+fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> Result<(), String> {
+    if buf.len().saturating_add(chunk.len()) > cap {
+        return Err(format!("response body exceeds {cap} bytes"));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn read_url_body_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length()
+        && len > cap as u64 {
+            return Err(format!("response body exceeds {cap} bytes"));
+        }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        push_capped(&mut buf, &chunk, cap)?;
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Validate a URL for SSRF safety: must be http/https, must not resolve to
 /// a private/loopback/link-local IP. Returns Ok(()) if safe.
 /// True for any address an ingest fetch must never reach: loopback,
@@ -373,7 +400,9 @@ pub async fn ingest_handler(
             match client.get(url_str).send().await {
                 Ok(resp) => {
                     if resp.status().is_success() {
-                        match resp.text().await {
+                        // H-14: lectura en streaming con tope (antes
+                        // `resp.text().await` sin limite de memoria).
+                        match read_url_body_capped(resp, INGEST_URL_MAX_BYTES).await {
                             Ok(body_text) => {
                                 text_content = Some(body_text);
                                 file_name = url_str.to_string();
@@ -617,6 +646,16 @@ pub async fn ingest_handler(
 
 #[cfg(test)]
 mod tests {
+    use super::push_capped;
+
+    #[test]
+    fn h14_descarga_por_url_tiene_tope() {
+        let mut buf = Vec::new();
+        assert!(push_capped(&mut buf, b"12345", 10).is_ok());
+        assert!(push_capped(&mut buf, b"12345", 10).is_ok());
+        assert!(push_capped(&mut buf, b"x", 10).is_err(), "superar el tope corta");
+        assert_eq!(buf.len(), 10, "el chunk rechazado no se acumula");
+    }
     use super::*;
 
     #[test]
