@@ -15,7 +15,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
+
+/// Conexiones P2P de entrada atendidas a la vez. Pasado el tope, el socket nuevo se cierra al
+/// instante: sin tope, un peer podia abrir miles de conexiones mudas (una tarea y un socket cada
+/// una) y agotar los recursos del kernel (U-P2P-ACCEPT-LIMITES, auditoria T7487, verificada 15-dic).
+pub const MAX_INBOUND_CONNECTIONS: usize = 64;
+/// Tiempo maximo para completar el handshake Noise de una conexion de entrada.
+pub const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Tiempo maximo para recibir la peticion tras un handshake aprobado.
+pub const INBOUND_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub enum DispatchError {
@@ -175,22 +185,59 @@ pub async fn start_p2p_listener_noise(
     handler: P2pHandlerFn,
     approved_x25519: ApprovedPeersFn,
 ) -> tokio::io::Result<(tokio::task::JoinHandle<()>, SocketAddr)> {
+    start_p2p_listener_noise_with_limits(
+        addr,
+        identity,
+        handler,
+        approved_x25519,
+        MAX_INBOUND_CONNECTIONS,
+        INBOUND_HANDSHAKE_TIMEOUT,
+        INBOUND_REQUEST_READ_TIMEOUT,
+    )
+    .await
+}
+
+/// Igual que [`start_p2p_listener_noise`] pero con los limites de entrada explicitos (los tests
+/// usan valores pequenos): conexiones simultaneas, tiempo de handshake y tiempo de lectura de la peticion.
+pub async fn start_p2p_listener_noise_with_limits(
+    addr: SocketAddr,
+    identity: Arc<NodeIdentity>,
+    handler: P2pHandlerFn,
+    approved_x25519: ApprovedPeersFn,
+    max_connections: usize,
+    handshake_timeout: Duration,
+    request_read_timeout: Duration,
+) -> tokio::io::Result<(tokio::task::JoinHandle<()>, SocketAddr)> {
     let listener = TcpListener::bind(addr).await?;
     let bound_addr = listener.local_addr()?;
+    let slots = Arc::new(Semaphore::new(max_connections));
 
     let handle = tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((mut stream, peer_addr)) => {
+                    // Sin hueco libre: se cierra el socket sin gastar una tarea.
+                    let permit = match slots.clone().try_acquire_owned() {
+                        Ok(p) => p,
+                        Err(_) => {
+                            tracing::warn!("P2P inbound limit ({}) reached, dropping {}", max_connections, peer_addr);
+                            continue;
+                        }
+                    };
                     let id = identity.clone();
                     let h = handler.clone();
                     let approved = approved_x25519.clone();
                     tokio::spawn(async move {
-                        // Perform Noise XK handshake
-                        let pipe = match noise_accept(&mut stream, &id).await {
-                            Ok(p) => p,
-                            Err(e) => {
+                        let _permit = permit; // se libera al terminar la conexion
+                        // Perform Noise XK handshake (con tiempo maximo)
+                        let pipe = match timeout(handshake_timeout, noise_accept(&mut stream, &id)).await {
+                            Ok(Ok(p)) => p,
+                            Ok(Err(e)) => {
                                 tracing::warn!("noise_accept failed from {}: {}", peer_addr, e);
+                                return;
+                            }
+                            Err(_) => {
+                                tracing::warn!("noise_accept timed out from {}", peer_addr);
                                 return;
                             }
                         };
@@ -232,10 +279,14 @@ pub async fn start_p2p_listener_noise(
                         };
 
                         // Read GuildDispatchRequest
-                        let req_bytes = match session.noise.async_decrypt_read(&mut session.read).await {
-                            Ok(b) => b,
-                            Err(e) => {
+                        let req_bytes = match timeout(request_read_timeout, session.noise.async_decrypt_read(&mut session.read)).await {
+                            Ok(Ok(b)) => b,
+                            Ok(Err(e)) => {
                                 tracing::warn!("decrypt read failed from {}: {}", peer_addr, e);
+                                return;
+                            }
+                            Err(_) => {
+                                tracing::warn!("request read timed out from {}", peer_addr);
                                 return;
                             }
                         };
@@ -455,5 +506,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&server_dir);
         let _ = std::fs::remove_dir_all(&approved_dir);
         let _ = std::fs::remove_dir_all(&intruder_dir);
+    }
+}
+
+#[cfg(test)]
+mod inbound_limits_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    fn test_identity_dir(label: &str) -> (Arc<NodeIdentity>, std::path::PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("tylluan_p2p_lim_{label}_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let identity = Arc::new(NodeIdentity::load_or_create(&dir.join("identity.key")).expect("identity"));
+        (identity, dir)
+    }
+
+    fn noop_handler() -> P2pHandlerFn {
+        Arc::new(|req: GuildDispatchRequest, _caller: String| {
+            Box::pin(async move {
+                GuildDispatchResponse {
+                    request_id: req.request_id,
+                    success: true,
+                    result: serde_json::Value::Null,
+                    error: None,
+                    executor_id: "local".to_string(),
+                    duration_ms: 0,
+                }
+            })
+        })
+    }
+
+    /// true si el otro lado cierra la conexion (EOF o error) dentro de `within`.
+    async fn closed_within(stream: &mut TcpStream, within: Duration) -> bool {
+        let mut buf = [0u8; 1];
+        matches!(timeout(within, stream.read(&mut buf)).await, Ok(Ok(0)) | Ok(Err(_)))
+    }
+
+    // U-P2P-ACCEPT-LIMITES. MUTACION: quitar el Semaphore (acquire siempre) deja en rojo la
+    // comprobacion de que la conexion N+1 se cierra al instante; quitar el timeout del handshake
+    // deja en rojo la de que las conexiones mudas acaban cerradas.
+    #[tokio::test]
+    async fn el_listener_de_entrada_limita_conexiones_y_cierra_las_mudas() {
+        let (server, dir) = test_identity_dir("srv");
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let none: ApprovedPeersFn = Arc::new(Vec::new);
+        let (handle, bound) = start_p2p_listener_noise_with_limits(
+            addr,
+            server,
+            noop_handler(),
+            none,
+            2,                          // max_connections
+            Duration::from_millis(1500), // handshake_timeout
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+
+        // Dos conexiones mudas ocupan los dos huecos.
+        let mut a = TcpStream::connect(bound).await.unwrap();
+        let mut b = TcpStream::connect(bound).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // La tercera supera el tope: el listener la cierra enseguida.
+        let mut c = TcpStream::connect(bound).await.unwrap();
+        assert!(
+            closed_within(&mut c, Duration::from_millis(700)).await,
+            "la conexion por encima del tope debe cerrarse al instante"
+        );
+        // Mientras tanto, las dos primeras siguen abiertas (aun no vence el handshake).
+        assert!(!closed_within(&mut a, Duration::from_millis(200)).await, "a no debe cerrarse todavia");
+
+        // Vence el timeout del handshake: las mudas se cierran y liberan los huecos.
+        assert!(closed_within(&mut a, Duration::from_secs(4)).await, "a (muda) debe cerrarse por timeout");
+        assert!(closed_within(&mut b, Duration::from_secs(4)).await, "b (muda) debe cerrarse por timeout");
+
+        // Con huecos libres, una conexion nueva se acepta (no se cierra al instante).
+        let mut d = TcpStream::connect(bound).await.unwrap();
+        assert!(
+            !closed_within(&mut d, Duration::from_millis(500)).await,
+            "con huecos libres la conexion nueva debe aceptarse"
+        );
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

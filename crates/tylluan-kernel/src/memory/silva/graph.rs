@@ -517,15 +517,38 @@ impl super::SilvaDB {
     ///
     /// Returns IvfBuildResult with skipped=true if conditions are not met.
     pub async fn consolidate_ivf_index(&self) -> anyhow::Result<IvfBuildResult> {
-        use crate::memory::ivf_index::{kmeans_plus_plus, IVFOptions};
+        self.consolidate_ivf_index_with(|vectors, nlist| {
+            crate::memory::ivf_index::kmeans_plus_plus(vectors, nlist, 10)
+        })
+        .await
+    }
+
+    /// Igual que [`Self::consolidate_ivf_index`] con el calculo de centroides inyectable (los tests lo
+    /// ralentizan para comprobar que la conexion NO esta retenida mientras se calcula).
+    ///
+    /// Tres fases: (1) bajo el candado de la conexion, decidir si hace falta reconstruir y leer los
+    /// vectores; (2) SIN candado, el k-means (en produccion el 15-dic 12:57Z tardo 156 s con 19.000
+    /// vectores y, retenida la conexion unica de silva, el servidor no contesto 160 s); (3) bajo el
+    /// candado, guardar centroides y contador. El almacen mmap se escribe sin candado.
+    pub(crate) async fn consolidate_ivf_index_with<F>(&self, compute: F) -> anyhow::Result<IvfBuildResult>
+    where
+        F: FnOnce(&[Vec<f32>], u32) -> (Vec<Vec<f32>>, Vec<u32>) + Send,
+    {
+        use crate::memory::ivf_index::IVFOptions;
+
+        enum Loaded {
+            Skip(IvfBuildResult),
+            Vectors(Vec<String>, Vec<Vec<f32>>),
+        }
 
         let start = std::time::Instant::now();
         const IVF_MIN_VECTORS: usize = 50;
 
-        tokio::task::block_in_place(|| {
+        // FASE 1 (con candado, corta): decidir y leer los vectores.
+        let loaded = tokio::task::block_in_place(|| -> anyhow::Result<Loaded> {
             let conn = self.conn.blocking_lock();
 
-            // 1. Check if centroids already exist AND .fjv1 file already exists → skip
+            // 1. Check if centroids already exist AND .fjv1 file already exists -> skip
             let centroid_count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM cluster_centroids",
                 [],
@@ -554,11 +577,11 @@ impl super::SilvaDB {
                     || current_embeddings < last_build_count - (last_build_count / 3);
 
                 if !is_stale {
-                    return Ok(IvfBuildResult {
+                    return Ok(Loaded::Skip(IvfBuildResult {
                         n_centroids: centroid_count as usize,
                         elapsed_ms: start.elapsed().as_millis() as u64,
                         skipped: true,
-                    });
+                    }));
                 }
 
                 info!("🔬 IVF stale: {} embeddings vs {} at last build — forcing rebuild",
@@ -596,25 +619,31 @@ impl super::SilvaDB {
             }
 
             if vectors.len() < IVF_MIN_VECTORS {
-                return Ok(IvfBuildResult {
+                return Ok(Loaded::Skip(IvfBuildResult {
                     n_centroids: 0,
                     elapsed_ms: start.elapsed().as_millis() as u64,
                     skipped: true,
-                });
+                }));
             }
+            Ok(Loaded::Vectors(node_ids, vectors))
+        })?;
+        let (node_ids, vectors) = match loaded {
+            Loaded::Skip(result) => return Ok(result),
+            Loaded::Vectors(ids, vecs) => (ids, vecs),
+        };
 
-            // 3. Run K-Means++ to compute centroids
-            let opts = IVFOptions::default();
-            // nlist = sqrt(n_vectors), capped at default nlist and at n_vectors
-            let nlist = ((vectors.len() as f64).sqrt() as u32)
-                .min(opts.nlist)
-                .min(vectors.len() as u32)
-                .max(1);
-            let (centroids, assignments) = kmeans_plus_plus(&vectors, nlist, 10);
+        // FASE 2 (SIN candado): K-Means++. nlist = sqrt(n_vectors), acotado por el defecto y por n_vectors.
+        let opts = IVFOptions::default();
+        let nlist = ((vectors.len() as f64).sqrt() as u32)
+            .min(opts.nlist)
+            .min(vectors.len() as u32)
+            .max(1);
+        let (centroids, assignments) = tokio::task::block_in_place(|| compute(&vectors, nlist));
+        let n_centroids = centroids.len();
 
-            let n_centroids = centroids.len();
-
-            // 4. Persist centroids
+        // FASE 3 (con candado, corta): persistir centroides y contador.
+        tokio::task::block_in_place(|| -> anyhow::Result<()> {
+            let conn = self.conn.blocking_lock();
             let mut insert_stmt = conn.prepare(
                 "INSERT OR REPLACE INTO cluster_centroids (cluster_id, centroid_vector, model_id) VALUES (?1, ?2, ?3)"
             )?;
@@ -628,47 +657,47 @@ impl super::SilvaDB {
                     "bge-m3"
                 ])?;
             }
-
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            info!("🔬 IVF Autobuild complete: {} centroids from {} vectors in {}ms",
-                  n_centroids, vectors.len(), elapsed_ms);
-
             let _ = conn.execute(
                 "INSERT OR REPLACE INTO silva_kv (key, value) VALUES ('ivf_last_build_count', ?1)",
                 params![vectors.len().to_string()],
             );
+            Ok(())
+        })?;
 
-            // 5. Create .fjv1 mmap file and populate in-memory store + IVF searcher
-            if let Some(ref mmap_path) = self.mmap_path {
-                let dim = vectors[0].len();
-                match crate::memory::mmap_store::MmapEmbeddingStore::create(
-                    mmap_path,
-                    &node_ids,
-                    &vectors,
-                    dim,
-                    nlist,
-                    &centroids,
-                    &assignments,
-                ) {
-                    Ok(store) => {
-                        let searcher = crate::memory::ivf_index::IVFSearcher::new(
-                            store.centroids().to_vec(),
-                            store.assignments(),
-                            10,
-                        );
-                        *self.mmap_store.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(store);
-                        *self.ivf_searcher.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(searcher);
-                        info!("🔬 IVF mmap store written to {}", mmap_path.display());
-                    }
-                    Err(e) => warn!("🔬 Failed to create IVF mmap store: {}", e),
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        info!("🔬 IVF Autobuild complete: {} centroids from {} vectors in {}ms",
+              n_centroids, vectors.len(), elapsed_ms);
+
+        // 5. Create .fjv1 mmap file and populate in-memory store + IVF searcher (sin candado de la conexion)
+        if let Some(ref mmap_path) = self.mmap_path {
+            let dim = vectors[0].len();
+            match crate::memory::mmap_store::MmapEmbeddingStore::create(
+                mmap_path,
+                &node_ids,
+                &vectors,
+                dim,
+                nlist,
+                &centroids,
+                &assignments,
+            ) {
+                Ok(store) => {
+                    let searcher = crate::memory::ivf_index::IVFSearcher::new(
+                        store.centroids().to_vec(),
+                        store.assignments(),
+                        10,
+                    );
+                    *self.mmap_store.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(store);
+                    *self.ivf_searcher.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(searcher);
+                    info!("🔬 IVF mmap store written to {}", mmap_path.display());
                 }
+                Err(e) => warn!("🔬 Failed to create IVF mmap store: {}", e),
             }
+        }
 
-            Ok(IvfBuildResult {
-                n_centroids,
-                elapsed_ms,
-                skipped: false,
-            })
+        Ok(IvfBuildResult {
+            n_centroids,
+            elapsed_ms,
+            skipped: false,
         })
     }
 
@@ -894,6 +923,52 @@ mod tests {
         assert!(
             elapsed.as_secs() < time_limit_secs,
             "warm-up excede {}s: {}ms", time_limit_secs, elapsed.as_millis()
+        );
+    }
+
+    // Corte de produccion del 15-dic 12:57Z: el rebuild periodico del IVF retuvo la conexion unica de
+    // silva durante todo el k-means (156 s) y el servidor no contesto. El calculo de centroides debe
+    // hacerse SIN el candado de la conexion. MUTACION: tomar `self.conn` alrededor de `compute(...)`
+    // deja este test en rojo (la conexion no se puede tomar en 500 ms durante el calculo de 1,5 s).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn el_kmeans_del_ivf_no_retiene_la_conexion_de_silva() {
+        use std::time::Duration;
+        let db = std::sync::Arc::new(SilvaDB::in_memory().await.unwrap());
+        for i in 0..60usize {
+            let node_id = format!("lock_node_{i}");
+            db.upsert_node(&node_id, "locktest", &format!("lock test {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 64];
+            emb[i % 64] = 1.0;
+            let emb_bytes: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+            tokio::task::block_in_place(|| {
+                let conn = db.conn.blocking_lock();
+                conn.execute(
+                    "INSERT OR REPLACE INTO node_embeddings (node_id, embedding, model_id) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![node_id, emb_bytes, "test-64"],
+                ).unwrap();
+            });
+        }
+
+        let observer_db = db.clone();
+        let observer = tokio::spawn(async move {
+            // A los 400 ms el calculo lento (1,5 s) ya esta en marcha.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::timeout(Duration::from_millis(500), observer_db.conn.lock()).await.is_ok()
+        });
+
+        let result = db
+            .consolidate_ivf_index_with(|vectors, nlist| {
+                std::thread::sleep(Duration::from_millis(1500));
+                crate::memory::ivf_index::kmeans_plus_plus(vectors, nlist, 10)
+            })
+            .await
+            .unwrap();
+
+        assert!(!result.skipped, "con 60 embeddings debe construir");
+        assert!(result.n_centroids > 0);
+        assert!(
+            observer.await.unwrap(),
+            "la conexion de silva debe poder tomarse mientras se calculan los centroides"
         );
     }
 
