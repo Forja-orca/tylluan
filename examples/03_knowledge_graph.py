@@ -7,7 +7,7 @@ Demonstrates Tylluan's graph capabilities via the sovereign REST API:
   3. Use tylluan_think to reason over connections
 
 Prerequisites:
-  - Tylluan kernel running (default port resolved from data/active_port.json, env TYLLUAN_PORT, or 3030)
+  - Tylluan kernel running (default port resolved from data/active_port.json, env TYLLUAN_PORT, or 47004)
 
 Usage:
   python examples/03_knowledge_graph.py
@@ -34,14 +34,29 @@ def resolve_port(host: str, user_port: int = None) -> int:
     if port_file.exists():
         try:
             data = json.loads(port_file.read_text())
-            return int(data.get("port", 3030))
+            return int(data.get("port", 47004))
         except Exception:
             pass
-    return 3030
+    return 47004
+
+def load_token() -> str:
+    tok = os.environ.get("TYLLUAN_TOKEN")
+    if tok:
+        return tok.strip()
+    for candidate in (Path(".tylluan-token"), Path.home() / ".tylluan" / ".tylluan-token"):
+        if candidate.exists():
+            return candidate.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def auth_headers() -> dict:
+    tok = load_token()
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
 
 def api_post(url: str, payload: dict):
     data = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **auth_headers()})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read())
@@ -51,7 +66,7 @@ def api_post(url: str, payload: dict):
 def main():
     parser = argparse.ArgumentParser(description="Tylluan Knowledge Graph Example")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=None, help="Kernel port (default: auto-detected or 3030)")
+    parser.add_argument("--port", type=int, default=None, help="Kernel port (default: auto-detected or 47004)")
     args = parser.parse_args()
 
     port = resolve_port(args.host, args.port)

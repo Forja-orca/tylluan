@@ -1,9 +1,11 @@
 # Configuration for OpenClaw / Hermes Agent
-# TylluanNexus must be running: .\tylluan-mcp.bat
+# TylluanNexus must be running: .\\tylluan-mcp.bat
 # NEVER use --host 0.0.0.0 with dev_mode=true (LAN RCE risk)
 
 mcp:
   servers:
     - name: "tylluan"
-      url: "http://127.0.0.1:47004/sse"
-      type: "sse"
+      url: "http://127.0.0.1:47004/mcp"
+      type: "http"
+      headers:
+        Authorization: "Bearer ${TYLLUAN_TOKEN}"

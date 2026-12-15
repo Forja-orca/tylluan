@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>Español</strong> · <a href="README.zh.md">中文</a> <sub>(pendiente de revisión nativa)</sub>
+  <a href="README.md">English</a> · <strong>Español</strong>
 </p>
 
 ---
@@ -47,7 +47,7 @@ Tú pones el modelo y el cliente (Claude Code, Cursor, VS Code, …). Tylluan no
 | Linux x86_64 | `tylluan-x86_64-unknown-linux-gnu.tar.gz` |
 | Windows x86_64 | `tylluan-x86_64-pc-windows-msvc.tar.gz` |
 
-Estas son las dos únicas plataformas que Tylluan prueba y soporta: **Windows x86_64 y Linux x86_64 (WSL incluido)**. Las releases publicadas hasta la 0.17.x incluyen además binarios para macOS (Apple Silicon) y Linux ARM64: siguen disponibles en la [página de releases](https://github.com/forja-orca/tylluan/releases), pero desde ahora no se prueban ni se soportan.
+Estas son las dos únicas plataformas que Tylluan prueba y soporta: **Windows x86_64 y Linux x86_64 (WSL incluido)**. Las releases anteriores a la 0.17.4 incluyeron binarios para macOS (Apple Silicon) y Linux ARM64; desde la 0.17.4 solo se publican los dos de la tabla.
 
 ```bash
 # Linux (WSL incluido)
@@ -76,7 +76,7 @@ Si nunca has usado una terminal, esto es todo lo que hay. Abre **PowerShell** (m
 
 Esto deja `tylluan-nexus` (el kernel) y `tylluan-cli` en `~/.tylluan/bin/` y los añade al `PATH`. Abre una terminal nueva después.
 
-El kernel no necesita Rust, Python ni Node. Los 46 guilds que hay detrás de `tylluan_do` son programas Python y necesitan **Python 3.11 o posterior (CI prueba 3.12) y FastMCP** instalados aparte (`pip install -r guilds/requirements.txt`; el fichero viene en el archivo de la release y en este repositorio); sin ellos esos guilds no arrancan y `/api/v1/doctor` informa `degraded`. La memoria y la búsqueda funcionan sin Python.
+El kernel no necesita Rust, Python ni Node. Los 46 guilds que hay detrás de `tylluan_do` son programas Python y necesitan **Python 3.11 o posterior (CI prueba 3.12) y FastMCP**. Los instaladores crean `~/.tylluan/.venv` e instalan ahí esas dependencias desde el `guilds/requirements-hashes.txt` (con hashes, una sola vez, necesita red y no toca tu Python del sistema); el kernel prefiere ese intérprete. `--skip-guild-deps` / `-SkipGuildDeps` se salta el paso, y si una release llegara sin el fichero de hashes el instalador se niega a instalar nada con pip. Sin esas dependencias los guilds no arrancan y `/api/v1/doctor` informa `degraded`. La memoria y la búsqueda funcionan sin Python.
 
 Para compilar desde el código fuente, consulta [docs/getting-started/QUICKSTART.md](docs/getting-started/QUICKSTART.md).
 
@@ -163,7 +163,7 @@ Para cambiar de perfil, para primero el kernel y ejecuta `tylluan-cli install --
 **Por qué no**
 
 - Mem0, Letta, Zep, Cognee y otros llevan años en producción y tienen comunidades más grandes. Tylluan es joven; v0.17.4 es su última release.
-- No es un servicio alojado. No hay panel de equipo, ni copias de seguridad gestionadas, ni soporte. Existe un dashboard en React en `dashboard/`, pero los binarios publicados no lo incluyen: compila desde el código con `--features bundled-dashboard` para servirlo desde el kernel.
+- No es un servicio alojado. No hay panel de equipo, ni copias de seguridad gestionadas, ni soporte. Los binarios publicados incluyen el panel en React (el build de release activa `bundled-dashboard`): abre http://127.0.0.1:47004/ tras arrancar el kernel.
 - No está endurecido para redes hostiles. Mantenlo en `127.0.0.1`.
 - Varios gremios necesitan Python 3.11 o posterior, y algunos (la búsqueda web, por ejemplo) salen a internet cuando se lo pides.
 
@@ -195,7 +195,7 @@ Dos o más instancias de Tylluan pueden sincronizar memorias con pares que aprue
 - **Última release:** v0.17.4 (2026-11-23). El trabajo posterior vive en `main`; consulta [CHANGELOG.md](CHANGELOG.md).
 - **Tests:** 2194 tests entre el kernel de Rust (lib), `tylluan-link` y `tylluan-fsrs`, que CI ejecuta en cada push junto con clippy, `cargo-deny`, el lint de Python y la suite de auditoría de seguridad.
 - **Qué está planificado y qué no:** [ROADMAP.md](ROADMAP.md). Estado actual de cada afirmación: [STATUS.md](STATUS.md).
-- **Plataformas:** Windows x86_64 y Linux x86_64 (WSL incluido) — las dos únicas que probamos y soportamos. CI ejecuta los tests en Linux x86_64 y el workflow de release sigue construyendo también los destinos antiguos de macOS y Linux ARM64, hasta que se limpien los workflows. La medición de arranque de arriba se tomó en Windows x86_64.
+- **Plataformas:** Windows x86_64 y Linux x86_64 (WSL incluido) — las dos únicas que probamos y soportamos. CI ejecuta los tests en Linux x86_64 y el workflow de release construye solo esos dos destinos. La medición de arranque de arriba se tomó en Windows x86_64.
 
 ## Documentación
 

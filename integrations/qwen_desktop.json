@@ -1,9 +1,12 @@
 {
   "mcpServers": {
     "tylluan": {
-      "type": "sse",
-      "url": "http://127.0.0.1:47004/sse",
-      "description": "TylluanNexus o3 — Sovereign cognitive kernel"
+      "type": "http",
+      "url": "http://127.0.0.1:47004/mcp",
+      "description": "TylluanNexus o3 — Sovereign cognitive kernel",
+      "headers": {
+        "Authorization": "Bearer ${TYLLUAN_TOKEN}"
+      }
     }
   }
 }
