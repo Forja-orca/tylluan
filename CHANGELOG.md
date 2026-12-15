@@ -17,6 +17,8 @@ All notable changes to Tylluan are documented here.
 - `POST /api/v1/config` only changes the keys marked editable, and the local `dev_mode` shortcut applies only to
   connections from this machine (`e5a0f179`, `ed3a3cad`).
 - Background phases read the audit table where it is actually written (`81c088f7`, U32).
+- `snow` (the Noise handshake used by federation) moves to the patched 0.9.7 line: RUSTSEC-2026-0626, a failed
+  handshake message could leave the cipher state changed. 0.10.3 also fixes it but pulls a whole new crypto stack.
 
 ### Runtime and panel
 - Background loops expose cadence and heartbeat in `/runtime/tasks` (`0d518aa9`, U25).
@@ -34,16 +36,12 @@ All notable changes to Tylluan are documented here.
   incluido el rechazo de 127.0.0.1:47004). No hace falta linea de CI: `.github/workflows/ci.yml` ejecuta
   `pytest tests/python/` completo. La rama tl/u35-busqueda queda obsoleta (no aplica sobre main).
 
-### Security
-- `snow` (the Noise handshake used by federation) moves to the patched 0.9.7 line: RUSTSEC-2026-0626, a failed
-  handshake message could leave the cipher state changed. 0.10.3 also fixes it but pulls a whole new crypto stack.
-
 ### Fixed — connection instructions that did not connect (U67)
 - The Linux and Windows installers printed an SSE configuration with no token, which fails now that authentication is
   on by default (checked with Claude Code on a clean v0.17.4 install). They now print a Streamable HTTP command for
   `/mcp` that reads the token from its file without printing it. `QUICKSTART.md`, `README.zh.md` and
-  `integrations/claude_code.json` follow. Still using SSE: the dashboard's copy-paste snippets, the message printed by
-  `tylluan-cli start` and the other files in `integrations/`.
+  `integrations/claude_code.json` follow, and every file in `integrations/` now uses `/mcp` with the token header
+  (`TYLLUAN_TOKEN`). Still using SSE: the dashboard's copy-paste snippets and the message printed by `tylluan-cli start`.
 
 **Fixed (security)**
 - Las escrituras de `tylluan.toml` pasan por un único camino: temporal propio, candado entre hebras y procesos y
@@ -105,7 +103,7 @@ All notable changes to Tylluan are documented here.
   `--config` si en el cwd no hay ninguno, y solo viaja con el binario que lo acompano al instalar
   (no se toma el de otra instancia). No cierra el hueco del `data/` huerfano en el cwd: el
   `DATA_DIR` del kernel sigue siendo `TYLLUAN_DATA_DIR` o `./data` respecto al cwd, y el config
-  generado no fija esa ruta (`D5017`) (sin commitear, Deep)
+  generado no fija esa ruta (`D5017`)
 
 ## [0.17.4] — 2026-11-23
 

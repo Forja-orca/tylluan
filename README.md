@@ -163,7 +163,7 @@ To change profile, stop the kernel first, then run `tylluan-cli install --profil
 **Why not**
 
 - Mem0, Letta, Zep, Cognee and others have years of production use and larger communities. Tylluan is young; v0.17.4 is its latest release.
-- It is not a hosted service. There is no team dashboard, no managed backup and no support. A React dashboard exists in `dashboard/`, but the published binaries do not embed it: build from source with `--features bundled-dashboard` to serve it from the kernel.
+- It is not a hosted service. There is no team dashboard, no managed backup and no support. The published binaries embed a React dashboard (the release build enables `--features bundled-dashboard`): open http://127.0.0.1:47004/ after starting the kernel.
 - It is not hardened for hostile networks. Keep it on `127.0.0.1`.
 - Several guilds need Python 3.11 or newer, and some (web search, for example) reach the internet when you ask them to.
 

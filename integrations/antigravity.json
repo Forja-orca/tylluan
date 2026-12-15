@@ -1,7 +1,10 @@
 {
   "mcpServers": {
     "tylluan": {
-      "serverUrl": "http://127.0.0.1:47004/messages"
+      "serverUrl": "http://127.0.0.1:47004/mcp",
+      "headers": {
+        "Authorization": "Bearer ${TYLLUAN_TOKEN}"
+      }
     }
   }
 }
