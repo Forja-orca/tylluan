@@ -26,6 +26,9 @@
 
 > **⚠️ 翻译草稿：** 本文档是英文版 [README.md](README.md) 的中文翻译（初稿），尚未经过母语者审校 —— 审校与发布状态见 [ROADMAP.md](ROADMAP.md)。如中英文之间出现任何歧义或冲突，**一律以英文版为准**。
 
+
+> **⚠️ 本文档已过时（outdated）。** 它描述的是较早版本的 Tylluan：平台支持、安装命令、连接端点与令牌路径可能与当前版本（v0.17.4，仅 Windows/Linux x86_64，Streamable HTTP `/mcp`，令牌在 `~/.tylluan/.tylluan-token`）不符。请以英文版 [README.md](README.md) 为准；本译文在完成母语审校与事实同步之前不作为安装依据。
+
 ---
 
 ## 为什么会有 Tylluan

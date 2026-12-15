@@ -7,7 +7,8 @@ Demonstrates Tylluan's core memory loop using the sovereign REST API:
   3. Reason over it with tylluan_think (/api/v1/do)
 
 Prerequisites:
-  - Tylluan kernel running (default port resolved from data/active_port.json, env TYLLUAN_PORT, or 3030)
+  - Tylluan kernel running with auth on: token from $TYLLUAN_TOKEN or ~/.tylluan/.tylluan-token
+    (default port resolved from data/active_port.json, env TYLLUAN_PORT, or 47004)
 
 Usage:
   python examples/01_memory_basics.py
@@ -34,14 +35,25 @@ def resolve_port(host: str, user_port: int = None) -> int:
     if port_file.exists():
         try:
             data = json.loads(port_file.read_text())
-            return int(data.get("port", 3030))
+            return int(data.get("port", 47004))
         except Exception:
             pass
-    return 3030
+    return 47004
+
+
+def resolve_token() -> str:
+    """Bearer token: $TYLLUAN_TOKEN, else ~/.tylluan/.tylluan-token (installer location)."""
+    token = os.environ.get("TYLLUAN_TOKEN", "").strip()
+    if token:
+        return token
+    token_file = Path.home() / ".tylluan" / ".tylluan-token"
+    if token_file.exists():
+        return token_file.read_text().strip()
+    return ""
 
 def api_post(url: str, payload: dict):
     data = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", "Authorization": f"Bearer {resolve_token()}"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read())
@@ -51,7 +63,7 @@ def api_post(url: str, payload: dict):
 def main():
     parser = argparse.ArgumentParser(description="Tylluan Memory Basics Example")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=None, help="Kernel port (default: auto-detected or 3030)")
+    parser.add_argument("--port", type=int, default=None, help="Kernel port (default: auto-detected or 47004)")
     args = parser.parse_args()
 
     port = resolve_port(args.host, args.port)
@@ -72,7 +84,7 @@ def main():
         "Tylluan is a sovereign cognitive substrate for AI agents",
         "The kernel is written in Rust using tokio and axum",
         "SilvaDB stores memories as a knowledge graph with BGE-M3 vector embeddings (1024D)",
-        "There are 42 Python guilds that provide tools like bash, git, and filesystem",
+        "There are 46 Python guilds that provide tools like bash, git, and filesystem",
         "The memory pipeline uses BM25 + FTS5 + BGE-M3 vector hybrid search with RRF fusion",
     ]
 

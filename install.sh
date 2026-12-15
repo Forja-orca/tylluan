@@ -46,22 +46,20 @@ done
 ARCH=$(uname -m)
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 
+# H-20: las releases solo construyen Windows x86_64 y Linux x86_64 (D221).
+# macOS y ARM64 se rechazan aqui, con el motivo, en vez de intentar descargar
+# un artefacto que la release ya no produce y fallar como si fuera la red.
 case "$OS" in
   linux)
     case "$ARCH" in
-      aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
       x86_64)        TARGET="x86_64-unknown-linux-gnu" ;;
-      *)             err "Unsupported Linux architecture: $ARCH. Tylluan supports x86_64 and aarch64." ;;
+      *)             err "Arquitectura Linux no soportada: $ARCH. Las releases de Tylluan solo publican Linux x86_64 (macOS y ARM64 se retiraron); compila desde el codigo: docs/getting-started/QUICKSTART.md" ;;
     esac
     ;;
   darwin)
-    case "$ARCH" in
-      arm64|aarch64) TARGET="aarch64-apple-darwin" ;;
-      x86_64)        err "macOS Intel (x86_64) is not supported by the published releases yet. Use an Apple Silicon Mac or build from source: docs/getting-started/QUICKSTART.md" ;;
-      *)             err "Unsupported macOS architecture: $ARCH. Tylluan releases support Apple Silicon only." ;;
-    esac
+    err "macOS no esta soportado por las releases actuales de Tylluan (solo Windows x86_64 y Linux x86_64, WSL incluido). Compila desde el codigo: docs/getting-started/QUICKSTART.md"
     ;;
-  *) err "Unsupported OS: $OS. Tylluan supports Linux, macOS, and Windows." ;;
+  *) err "Sistema no soportado: $OS. Tylluan publica releases para Linux x86_64 (este instalador) y Windows x86_64 (install.ps1)." ;;
 esac
 
 info "Tylluan Installer"
@@ -90,6 +88,65 @@ curl_github() {
     curl "$@"
   fi
 }
+
+# -- Verificacion de la release ANTES de extraer (H-06) ----------------------
+# El checksums.txt que viaja DENTRO del tarball solo detecta corrupcion: quien
+# sustituya el tarball sustituye tambien sus sumas. La autenticidad viene del
+# manifiesto EXTERNO que la release publica como asset aparte (checksums.txt
+# con el SHA-256 de cada tarball, ver .github/workflows/release.yml) y de su
+# atestacion de procedencia. Este instalador descarga ese manifiesto, verifica
+# el tarball contra el y solo entonces valida miembros y extrae.
+# Salidas explicitas (nunca silenciosas):
+#   TYLLUAN_EXPECTED_SHA256=<hex>     huella esperada, sin descargar manifiesto
+#   TYLLUAN_ALLOW_UNVERIFIED_ARCHIVE=1  instala sin verificacion externa (avisa)
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+# TAR-VALIDATION-BEGIN
+# validate_tar_members <archivo.tar.gz>
+# Rechaza, sin extraer nada: rutas absolutas, componentes "..", barras
+# invertidas, enlaces (symlink/hardlink), dispositivos/FIFO y cualquier
+# miembro fuera de la lista blanca de la release. Devuelve 1 con el motivo
+# en stderr. La lista blanca es lo que release.yml mete en el tarball:
+# binarios, checksums.txt, README, LICENSE, guilds/ y dashboard/.
+validate_tar_members() {
+  _archive="$1"
+  _listing="$(tar tzf "$_archive" 2>/dev/null)" || { echo "no es un tar.gz legible" >&2; return 1; }
+  _verbose="$(tar tvzf "$_archive" 2>/dev/null)" || { echo "no se pudo listar el tarball" >&2; return 1; }
+  # Tipos peligrosos: l=symlink h=hardlink c/b=dispositivo p=FIFO.
+  if printf '%s\n' "$_verbose" | grep -Eq '^[lhcbp]'; then
+    echo "el tarball contiene enlaces o dispositivos; rechazado" >&2
+    return 1
+  fi
+  _bad="$(printf '%s\n' "$_listing" | awk '
+    {
+      name = $0
+      sub(/^\.\//, "", name)
+      if (name == "") next
+      if (name ~ /^\//) { print "ruta absoluta: " $0; next }
+      if (name ~ /\\/) { print "barra invertida: " $0; next }
+      n = split(name, parts, "/")
+      for (i = 1; i <= n; i++) {
+        if (parts[i] == "..") { print "componente .. : " $0; next }
+      }
+      top = parts[1]
+      if (top == "tylluan-nexus" || top == "tylluan-cli" || top == "checksums.txt" || top == "README.md" || top == "LICENSE" || top == "guilds" || top == "dashboard") next
+      print "fuera de la lista blanca: " $0
+    }')"
+  if [ -n "$_bad" ]; then
+    printf '%s\n' "$_bad" >&2
+    return 1
+  fi
+  return 0
+}
+# TAR-VALIDATION-END
 
 LATEST=""
 if [ -n "${TYLLUAN_DOWNLOAD_URL:-}" ]; then
@@ -138,8 +195,50 @@ if ! tar tzf "$TMP_ARCHIVE" >/dev/null 2>&1; then
   rm -f "$TMP_ARCHIVE"
   err "Downloaded file is corrupted (not a valid archive). Try again."
 fi
+
+# H-06: verificar el tarball contra el manifiesto EXTERNO antes de extraer.
+EXPECTED_SHA256="${TYLLUAN_EXPECTED_SHA256:-}"
+if [ -z "$EXPECTED_SHA256" ] && [ "${TYLLUAN_ALLOW_UNVERIFIED_ARCHIVE:-}" != "1" ]; then
+  case "$URL" in
+    https://github.com/${REPO}/releases/download/*/${ARCHIVE}|https://github.com/${REPO}/releases/latest/download/${ARCHIVE})
+      CHECKSUMS_URL="${URL%/${ARCHIVE}}/checksums.txt"
+      TMP_MANIFEST=$(mktemp) || err "Failed to create temp file"
+      if is_github_url "$CHECKSUMS_URL"; then
+        curl_github -fsL "$CHECKSUMS_URL" -o "$TMP_MANIFEST" || { rm -f "$TMP_MANIFEST" "$TMP_ARCHIVE"; err "No pude descargar el manifiesto externo de sumas ($CHECKSUMS_URL); no instalo sin verificar. Si tu release es antigua y no lo publica, fija TYLLUAN_EXPECTED_SHA256 con la huella de la pagina de la release."; }
+      else
+        curl -fsL "$CHECKSUMS_URL" -o "$TMP_MANIFEST" || { rm -f "$TMP_MANIFEST" "$TMP_ARCHIVE"; err "No pude descargar el manifiesto externo de sumas ($CHECKSUMS_URL); no instalo sin verificar."; }
+      fi
+      EXPECTED_SHA256="$(awk -v a="$ARCHIVE" '$2 == a || $2 == "*" a {print $1}' "$TMP_MANIFEST" | head -1)"
+      rm -f "$TMP_MANIFEST"
+      if [ -z "$EXPECTED_SHA256" ]; then
+        rm -f "$TMP_ARCHIVE"
+        err "El manifiesto externo de la release no trae la huella de ${ARCHIVE}; no instalo sin verificar."
+      fi
+      ;;
+    *)
+      rm -f "$TMP_ARCHIVE"
+      err "URL de descarga no estandar sin huella esperada: fija TYLLUAN_EXPECTED_SHA256=<sha256 del tarball> o, solo si sabes lo que haces, TYLLUAN_ALLOW_UNVERIFIED_ARCHIVE=1."
+      ;;
+  esac
+fi
+if [ -n "$EXPECTED_SHA256" ]; then
+  ACTUAL_SHA256="$(sha256_of "$TMP_ARCHIVE")" || { rm -f "$TMP_ARCHIVE"; err "No hay sha256sum/shasum para verificar la release."; }
+  if [ "$(printf '%s' "$ACTUAL_SHA256" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')" ]; then
+    rm -f "$TMP_ARCHIVE"
+    err "SHA-256 del tarball no coincide con el manifiesto externo de la release; no instalo. Esperado: ${EXPECTED_SHA256} Obtenido: ${ACTUAL_SHA256}"
+  fi
+  say "SHA-256 del tarball verificado contra el manifiesto externo de la release."
+else
+  warn "AVISO: instalando SIN verificacion externa del tarball (TYLLUAN_ALLOW_UNVERIFIED_ARCHIVE=1)."
+fi
+
+# H-06: validar miembros (rutas, enlaces, lista blanca) antes de extraer.
+if ! validate_tar_members "$TMP_ARCHIVE"; then
+  rm -f "$TMP_ARCHIVE"
+  err "El tarball no paso la validacion de miembros; no se extrajo nada."
+fi
 TMP_STAGE=$(mktemp -d) || { rm -f "$TMP_ARCHIVE"; err "Failed to create staging directory"; }
-if ! tar xzf "$TMP_ARCHIVE" -C "$TMP_STAGE" --strip-components=1; then
+if ! tar xzf "$TMP_ARCHIVE" -C "$TMP_STAGE" --strip-components=1 --no-same-owner --no-same-permissions; then
   rm -rf "$TMP_STAGE" "$TMP_ARCHIVE"
   err "Extraction failed"
 fi
@@ -162,7 +261,16 @@ else
   rm -rf "$TMP_STAGE" "$TMP_ARCHIVE"
   err "No sha256sum/shasum available; cannot verify the release checksum."
 fi
-cp -R "$TMP_STAGE"/. "$BIN_DIR"/
+# H-06: copiar solo la lista blanca verificada, nunca "todo lo que traiga".
+for _item in tylluan-nexus tylluan-cli checksums.txt README.md LICENSE guilds dashboard; do
+  if [ -e "$TMP_STAGE/$_item" ]; then
+    cp -R "$TMP_STAGE/$_item" "$BIN_DIR/"
+  fi
+done
+if [ ! -f "$BIN_DIR/tylluan-nexus" ] || [ ! -f "$BIN_DIR/tylluan-cli" ]; then
+  rm -rf "$TMP_STAGE"
+  err "La release no trae los binarios tylluan-nexus/tylluan-cli; instalacion abortada."
+fi
 rm -rf "$TMP_STAGE"
 rm -f "$TMP_ARCHIVE"
 trap - EXIT
