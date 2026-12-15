@@ -330,7 +330,7 @@ describe('AuditTrailPanel (D3)', () => {
       expect(screen.getByText(/All 128 audit log entries passed HMAC verification/i)).toBeDefined();
       expect(screen.getByText('CLEAN — VERIFIED')).toBeDefined();
       expect(screen.getByText('SAMPLED (42)')).toBeDefined();
-      expect(screen.getByText('HEALTHY — NOMINAL')).toBeDefined();
+      expect(screen.getByText('FUNCIONANDO')).toBeDefined();
       expect(screen.getByText('45 ms')).toBeDefined();
       expect(screen.getByText('@claude-code')).toBeDefined();
     });
@@ -375,7 +375,7 @@ describe('AuditTrailPanel (D3)', () => {
     await waitFor(() => {
       expect(screen.getByText('TAMPERED — BROKEN')).toBeDefined();
       expect(screen.getByText('EMPTY — 0 SAMPLES')).toBeDefined();
-      expect(screen.getByText('DEGRADED — WARNING')).toBeDefined();
+      expect(screen.getByText('CON AVISOS')).toBeDefined();
       expect(screen.getByText('[browser] Guild process exited')).toBeDefined();
     });
   });
