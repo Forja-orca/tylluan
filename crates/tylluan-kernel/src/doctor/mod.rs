@@ -102,6 +102,7 @@ impl Doctor {
         let mut suggestions = Vec::new();
 
         // 1. Check Config Validity
+        self.silva.set_op_label("doctor");
         let config_valid = self.check_config_valid(&mut issues, &mut suggestions);
 
         // 2. Check Guilds

@@ -120,6 +120,7 @@ memmap2 = "0.9"
 rust-embed = { version = "8", features = ["mime_guess"], optional = true }
 mime_guess = { version = "2", optional = true }
 instant-distance = "0.6"
+rayon = "1"  # pool acotado para la reconstruccion del HNSW (ya en el arbol via instant-distance)
 bincode = "1"
 lru = "0.18.2"
 

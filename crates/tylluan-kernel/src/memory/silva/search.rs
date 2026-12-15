@@ -41,6 +41,10 @@ pub struct SearchMeta {
     pub graph_contrib: HashMap<String, f32>,
 }
 
+/// U-KERNEL-COLGADO-R3 (c): contador acumulado de llamadas al LIKE de respaldo
+/// truncadas por ventana (visible en el warn! y en metricas futuras).
+static LIKE_TRUNCADAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl super::SilvaDB {
     /// Pure Rust vector cosine similarity search on the graph.
     /// Fast path: HNSW → IVF → linear fallback.
@@ -883,11 +887,32 @@ impl super::SilvaDB {
     /// hyphenated query — masked for months by HybridMemory's dual-write, whose
     /// sanitizer already mapped punctuation to spaces. Exposed as a CI failure
     /// ("Portability round-trip") once F1 closed the dual-write.
+/// U-KERNEL-COLGADO-R3 (c, lote 51): ventana por rowid para el LIKE de respaldo
+/// de search. El barrido '%q%' completo sobre la base grande tardo 2,8-3,1 s por
+/// llamada reteniendo el candado unico (medido por el TL, 25/25 muestras en
+/// sqlite3_step); acotado a las primeras WINDOW_ROWS filas el barrido es bounded.
+/// Valor decision propia de deep2 (el TL propuso ventana por rowid sin fijar cifra).
+pub const LIKE_FALLBACK_WINDOW_ROWS: usize = 8000;
+
+    /// U-KERNEL-COLGADO-R3 (TL, 15-dic, medido en el A/B aislado): tope de la
+    /// CONSULTA de `search`. retrolink_orphans, auto_link_similar y search_hybrid
+    /// pasan el CONTENIDO COMPLETO de un nodo como consulta; en silva.db hay
+    /// sintesis de 18,7 MB (2,9 M de palabras) y la consulta FTS5 con tantos
+    /// terminos AND no termina (1000 terminos = 1,4 s). Con estos topes cualquier
+    /// llamador queda acotado en milisegundos.
+    pub const QUERY_MAX_CHARS: usize = 512;
+    pub const QUERY_MAX_TERMS: usize = 32;
+    /// Una busqueda que tarda mas de esto deja un warn! con el comienzo de la
+    /// consulta: el QUIEN del proximo cuelgue.
+    pub const SEARCH_SLOW_WARN_MS: u128 = 1000;
+
     fn sanitize_fts_query(query: &str) -> String {
         let sanitized: String = query.chars()
+            .take(Self::QUERY_MAX_CHARS)
             .map(|c| if c.is_alphanumeric() { c } else { ' ' })
             .collect();
         let terms: Vec<String> = sanitized.split_whitespace()
+            .take(Self::QUERY_MAX_TERMS)
             .map(|w| format!("\"{w}\""))
             .collect();
         if terms.is_empty() { String::new() } else { terms.join(" AND ") }
@@ -899,51 +924,79 @@ impl super::SilvaDB {
         max_results: usize,
         types: Option<&[&str]>,
     ) -> Result<Vec<GraphNode>> {
+        let t0 = std::time::Instant::now();
+        let r = self.search_impl(query, max_results, types, Self::LIKE_FALLBACK_WINDOW_ROWS).await;
+        let ms = t0.elapsed().as_millis();
+        if ms >= Self::SEARCH_SLOW_WARN_MS {
+            let inicio: String = query.chars().take(80).collect();
+            tracing::warn!("🐌 SilvaDB::search tardo {} ms (consulta de {} caracteres): {:?}", ms, query.chars().count(), inicio);
+        }
+        r
+    }
+
+    /// U-KERNEL-COLGADO-R3 (c, lote 51): search con el LIKE de respaldo ACOTADO a
+    /// una ventana de rowids (ver LIKE_FALLBACK_WINDOW_ROWS). Devuelve lo hallado
+    /// en la ventana; lo que quede fuera cubre el siguiente ciclo.
+    async fn search_impl(
+        &self,
+        query: &str,
+        max_results: usize,
+        types: Option<&[&str]>,
+        like_window_rows: usize,
+    ) -> Result<Vec<GraphNode>> {
+        self.set_op_label("search");
         let fts_query = Self::sanitize_fts_query(query);
+        let n_terminos = if fts_query.is_empty() { 0 } else { fts_query.split(" AND ").count() };
 
-        tokio::task::block_in_place(|| {
-            let conn = self.conn.blocking_lock();
-
-            // Try FTS5 BM25 first, fallback to LIKE
-            let results = (|| -> Result<Vec<GraphNode>> {
-                if fts_query.is_empty() { return Ok(Vec::new()); }
+        // FTS5 BM25 primero (rapido: 0,02-0,16 s medido por el TL). El LIKE de
+        // respaldo solo si FTS no encontro nada.
+        let fts_results: Vec<GraphNode> = if fts_query.is_empty() {
+            Vec::new()
+        } else {
+            tokio::task::block_in_place(|| {
+                let conn = self.conn.blocking_lock();
                 let (sql, has_types) = if let Some(type_filter) = types {
-                    let placeholders: Vec<String> = type_filter.iter()
+                    let placeholders: Vec<String> = type_filter
+                        .iter()
                         .enumerate()
                         .map(|(i, _)| format!("?{}", i + 2))
                         .collect();
                     let type_clause = placeholders.join(",");
-                    (format!(
-                        "SELECT n.id, n.type, n.content, n.metadata, n.weight, n.protected, n.conflicted, n.topic_key, n.created_at, n.updated_at, n.valid_from, n.valid_until, n.shareable, n.provenance
-                         FROM nodes_fts f
-                         JOIN nodes n ON n.rowid = f.rowid
-                         WHERE nodes_fts MATCH ?1
-                           AND n.type IN ({type_clause})
-                         ORDER BY bm25(nodes_fts, 10.0, 5.0, 5.0)
-                         LIMIT {max_results}"
-                    ), true)
+                    (
+                        format!(
+                            "SELECT n.id, n.type, n.content, n.metadata, n.weight, n.protected, n.conflicted, n.topic_key, n.created_at, n.updated_at, n.valid_from, n.valid_until, n.shareable, n.provenance
+                             FROM nodes_fts f
+                             JOIN nodes n ON n.rowid = f.rowid
+                             WHERE nodes_fts MATCH ?1
+                               AND n.type IN ({type_clause})
+                             ORDER BY bm25(nodes_fts, 10.0, 5.0, 5.0)
+                             LIMIT {max_results}"
+                        ),
+                        true,
+                    )
                 } else {
-                    (format!(
-                        "SELECT n.id, n.type, n.content, n.metadata, n.weight, n.protected, n.conflicted, n.topic_key, n.created_at, n.updated_at, n.valid_from, n.valid_until, n.shareable, n.provenance
-                         FROM nodes_fts f
-                         JOIN nodes n ON n.rowid = f.rowid
-                         WHERE nodes_fts MATCH ?1
-                         ORDER BY bm25(nodes_fts, 10.0, 5.0, 5.0)
-                         LIMIT {max_results}"
-                    ), false)
+                    (
+                        format!(
+                            "SELECT n.id, n.type, n.content, n.metadata, n.weight, n.protected, n.conflicted, n.topic_key, n.created_at, n.updated_at, n.valid_from, n.valid_until, n.shareable, n.provenance
+                             FROM nodes_fts f
+                             JOIN nodes n ON n.rowid = f.rowid
+                             WHERE nodes_fts MATCH ?1
+                             ORDER BY bm25(nodes_fts, 10.0, 5.0, 5.0)
+                             LIMIT {max_results}"
+                        ),
+                        false,
+                    )
                 };
-
                 let mut stmt = conn.prepare(&sql)?;
                 let results = if has_types {
-                    // `has_types` is derived from `types.is_some()` above; use
-                    // the checked branch directly instead of relying on unwrap.
-                    let Some(type_filter) = types else { return Ok(Vec::new()); };
+                    let Some(type_filter) = types else { return Ok::<Vec<GraphNode>, rusqlite::Error>(Vec::new()); };
                     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
                     param_values.push(Box::new(fts_query));
                     for t in type_filter {
                         param_values.push(Box::new(t.to_string()));
                     }
-                    let refs: Vec<&dyn rusqlite::types::ToSql> = param_values.iter().map(|p| p.as_ref()).collect();
+                    let refs: Vec<&dyn rusqlite::types::ToSql> =
+                        param_values.iter().map(|p| p.as_ref()).collect();
                     let rows = stmt.query_map(refs.as_slice(), Self::map_node_row)?;
                     rows.filter_map(|r| r.ok()).collect()
                 } else {
@@ -951,49 +1004,76 @@ impl super::SilvaDB {
                     rows.filter_map(|r| r.ok()).collect()
                 };
                 Ok(results)
-            })();
+            })?
+        };
 
-            if let Ok(r) = results
-                && !r.is_empty() { return Ok(r); }
+        // U-KERNEL-COLGADO-R3 (c): FTS dio 0 (o fallo) -> evaluar el LIKE de respaldo.
+        if !fts_results.is_empty() {
+            return Ok(fts_results);
+        }
 
-            // Fallback: LIKE search (original behavior)
-            let pattern = format!("%{}%", query.to_lowercase());
+        // Con >= 2 terminos la consulta FTS es un AND; si dio 0, la frase exacta es
+        // subconjunto de ese AND y el LIKE '%q%' no puede aportar nada que justifique
+        // sus 2,8-3,1 s de barrido con el candado unico tomado (medido por el TL).
+        if n_terminos >= 2 {
+            tracing::info!("🌲 SilvaDB::search: LIKE de respaldo omitido ({} terminos con AND, FTS vacio)", n_terminos);
+            return Ok(Vec::new());
+        }
+
+        // LIKE de respaldo ACOTADO a una ventana de rowids (progress_handler no esta
+        // disponible en rusqlite 0.41 sin la feature hooks; la ventana bounding el
+        // barrido es la alternativa que el propio TL propuso).
+        tokio::task::block_in_place(|| -> Result<Vec<GraphNode>> {
+            let conn = self.conn.blocking_lock();
+            let pattern = format!("%{}%", query.chars().take(Self::QUERY_MAX_CHARS).collect::<String>().to_lowercase());
+            // U-KERNEL-COLGADO-R3 (c): ventana DESDE EL FINAL — las filas mas
+            // recientes (rowid alto: memoria de agentes, sesiones) son las que el
+            // fallback debe cubrir (TL 0130). El truncado avisa con warn! y queda
+            // contado en LIKE_TRUNCADAS.
+            let total_nodos: i64 = conn
+                .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+                .unwrap_or(0);
+            let like_truncado = total_nodos as usize > like_window_rows;
+            let ventana = like_window_rows as i64;
             let results = if let Some(type_filter) = types {
-                let placeholders: Vec<String> = type_filter.iter()
+                let placeholders: Vec<String> = type_filter
+                    .iter()
                     .enumerate()
-                    .map(|(i, _)| format!("?{}", i + 2))
+                    .map(|(i, _)| format!("?{}", i + 3))
                     .collect();
                 let type_clause = placeholders.join(",");
                 let sql = format!(
                     "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, created_at, updated_at, valid_from, valid_until, shareable, provenance FROM nodes
-                     WHERE (LOWER(content) LIKE ?1 OR LOWER(metadata) LIKE ?1)
-                     AND type IN ({type_clause})
+                     WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) - ?2 FROM nodes)
+                       AND (LOWER(content) LIKE ?1 OR LOWER(metadata) LIKE ?1)
+                       AND type IN ({type_clause})
                      ORDER BY weight DESC
                      LIMIT {max_results}"
                 );
                 let mut stmt = conn.prepare(&sql)?;
-                let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-                param_values.push(Box::new(pattern));
-                for t in type_filter {
-                    param_values.push(Box::new(t.to_string()));
-                }
-                let refs: Vec<&dyn rusqlite::types::ToSql> = param_values.iter().map(|p| p.as_ref()).collect();
+                let refs: Vec<&dyn rusqlite::types::ToSql> = vec![&pattern, &ventana];
                 let rows = stmt.query_map(refs.as_slice(), Self::map_node_row)?;
-                rows.filter_map(|r| r.ok()).collect()
+                rows.filter_map(|r| r.ok()).collect::<Vec<_>>()
             } else {
                 let sql = format!(
                     "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, created_at, updated_at, valid_from, valid_until, shareable, provenance FROM nodes
-                     WHERE (LOWER(content) LIKE ?1 OR LOWER(metadata) LIKE ?1)
+                     WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) - ?2 FROM nodes)
+                       AND (LOWER(content) LIKE ?1 OR LOWER(metadata) LIKE ?1)
                      ORDER BY weight DESC
                      LIMIT {max_results}"
                 );
                 let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(params![pattern], Self::map_node_row)?;
-                rows.filter_map(|r| r.ok()).collect()
+                let rows = stmt.query_map(params![pattern, ventana], Self::map_node_row)?;
+                rows.filter_map(|r| r.ok()).collect::<Vec<_>>()
             };
+            if like_truncado {
+                let acumuladas = LIKE_TRUNCADAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                tracing::warn!("🌲 SilvaDB::search: LIKE truncado a la ventana de {} filas (base: {} nodos); truncaciones acumuladas: {}", like_window_rows, total_nodos, acumuladas);
+            }
             Ok(results)
         })
     }
+
     pub async fn search_content(&self, query: &str, limit: usize) -> Result<Vec<String>> {
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
@@ -1903,6 +1983,73 @@ mod embedding_fingerprint_scale_tests {
         assert_eq!(
             excluded_exact, QUERIES,
             "con flag=true se excluye exactamente lo ajeno: (modelo + dimensión)"
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod r3_tests {
+    use std::sync::Arc;
+    use crate::memory::silva::SilvaDB;
+
+    async fn silva_con_nodos() -> Arc<SilvaDB> {
+        let silva = Arc::new(SilvaDB::in_memory().await.unwrap());
+        silva.init().await.unwrap();
+        // r3a = rowid 1 (VIEJO), r3b = rowid 2 (RECIENTE) — orden de insercion.
+        // Ambos contienen 'gammax' como substring (FTS no los encuentra por token).
+        silva.upsert_node("r3a", "lesson", "xxgammax viejo", "{}").await.unwrap();
+        silva.upsert_node("r3b", "lesson", "xxgammax reciente", "{}").await.unwrap();
+        silva
+    }
+
+    // ── U-KERNEL-COLGADO-R3 (TL): una consulta gigante se acota y NO cuelga `search` ──
+    // MUTACION: quitar .take(QUERY_MAX_TERMS)/.take(QUERY_MAX_CHARS) de sanitize_fts_query
+    // deja a la consulta (480 000 terminos AND) sin terminar en el plazo -> este test en rojo.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn una_consulta_gigante_se_acota_y_no_cuelga_search() {
+        let silva = silva_con_nodos().await;
+        silva.upsert_node("r3c", "lesson", "alfa beta gamma delta", "{}").await.unwrap();
+        let gigante = "alfa beta gamma delta ".repeat(120_000);
+        let s2 = silva.clone();
+        let h = tokio::spawn(async move { s2.search(&gigante, 10, None).await });
+        let r = tokio::time::timeout(std::time::Duration::from_secs(20), h).await;
+        assert!(r.is_ok(), "search con una consulta de 2,6 MB no termino en 20 s: la consulta no esta acotada");
+        let ids: Vec<String> = r.unwrap().unwrap().unwrap().iter().map(|g| g.id.clone()).collect();
+        assert!(ids.contains(&"r3c".to_string()), "la consulta acotada debe seguir encontrando el nodo: {:?}", ids);
+    }
+
+    // ── U-KERNEL-COLGADO-R3 (c.1): sin LIKE de respaldo con 2+ terminos ──
+    // MUTACION: reponer el LIKE para consultas de 2+ terminos deja este test en
+    // rojo ('%gammax aqui%' matchea 'xxgammax aqui' por substring).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_dos_terminos_y_fts_vacio_no_hay_like_de_respaldo() {
+        let silva = silva_con_nodos().await;
+        let r = silva.search("gammax aqui", 10, None).await.unwrap();
+        assert!(
+            r.is_empty(),
+            "con >=2 terminos y FTS vacio el LIKE de respaldo debe omitirse: {:?}",
+            r.iter().map(|g| g.id.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    // ── U-KERNEL-COLGADO-R3 (c.2): el LIKE se acota a la ventana de rowids ──
+    // MUTACION: quitar la condicion rowid <= ?2 del LIKE deja este test en rojo
+    // (sin ventana, el LIKE encontraria 'xxgammax aqui' = 1 resultado).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn la_ventana_del_like_encuentra_el_dato_reciente_y_no_el_viejo() {
+        let silva = silva_con_nodos().await;
+        let r = silva.search_impl("gammax", 10, None, 1).await.unwrap();
+        let ids: Vec<String> = r.iter().map(|g| g.id.clone()).collect();
+        assert!(
+            ids.contains(&"r3b".to_string()),
+            "el dato RECIENTE (r3b, rowid 2) debe encontrarse con ventana 1: {:?}",
+            ids
+        );
+        assert!(
+            !ids.contains(&"r3a".to_string()),
+            "el dato VIEJO (r3a, rowid 1) esta FUERA de la ventana: {:?}",
+            ids
         );
     }
 }

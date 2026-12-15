@@ -11,6 +11,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::transport::http::HttpState;
 use crate::memory::silva::SilvaDB;
 
+/// Reintentos de la rehidratacion de arranque y espera entre ellos (ms); ver
+/// `rehydrate_if_free_with_retry`. 240 x 500 ms = tope de 120 s.
+pub const REHYDRATE_REINTENTOS: u32 = 240;
+pub const REHYDRATE_ESPERA_MS: u64 = 500;
+
+// Comprobaciones en compilacion: la espera entre intentos debe ser corta (el puerto no se
+// abre hasta que acaba la rehidratacion) y el tope total, acotado. Con 4 x 30 s el puerto
+// se abria 30 s tarde y el humo de CI lo cazo; volver a eso ya no compila.
+const _: () = assert!(REHYDRATE_ESPERA_MS <= 1000);
+const _: () = assert!(REHYDRATE_REINTENTOS as u64 * REHYDRATE_ESPERA_MS <= 130_000);
+const _: () = assert!(REHYDRATE_REINTENTOS as u64 * REHYDRATE_ESPERA_MS >= 60_000);
+
 /// An autonomous agent session — one per watcher.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSession {
@@ -96,6 +108,8 @@ impl AgentRegistry {
         let Some(silva) = self.silva_handle() else {
             return Ok(0);
         };
+        // U-KERNEL-COLGADO-R3 (b, lote 51): etiqueta para el perro guardian.
+        silva.set_op_label("rehydrate");
         let loaded: Vec<AgentSession> = {
             let conn = silva.conn.lock().await;
             let mut stmt = conn.prepare(
@@ -125,6 +139,66 @@ impl AgentRegistry {
             self.active.store(true, Ordering::Release);
         }
         Ok(count)
+    }
+
+    /// U-KERNEL-COLGADO-R3 (a, lote 51): rehidratacion ACOTADA. La variante
+    /// rehydrate() espera sin tope el candado unico de silva y, llamada desde la
+    /// construccion de HttpState (http/mod.rs), retrasaba la apertura del puerto
+    /// (arranque fallido del 14-dic: 14 min sin puerto). Esta variante intenta el
+    /// candado sin bloquear y reintenta `retries` veces con `delay`: nunca supera
+    /// ~retries*delay y nunca deja una tarea esperando el candado indefinidamente
+    /// (mismo patron de load_sessions_if_free_with_retry).
+    /// Reintentos y espera entre ellos de la rehidratacion de arranque. El tope total
+    /// (reintentos x espera = 120 s) acota el hueco antes de abrir el puerto, pero la
+    /// espera entre intentos debe ser CORTA: con 4 x 30 s el puerto se abria 30 s tarde
+    /// en cuanto el candado estaba ocupado al primer intento (lo cazo el humo de CI).
+    pub async fn rehydrate_if_free_with_retry(
+        &self,
+        retries: u32,
+        delay: std::time::Duration,
+    ) -> anyhow::Result<usize> {
+        let Some(silva) = self.silva_handle() else {
+            return Ok(0);
+        };
+        silva.set_op_label("rehydrate");
+        let mut intento = 0u32;
+        loop {
+            match silva.conn.try_lock() {
+                Ok(conn) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT agent_id, started_at_unix, last_heartbeat_unix, responses_sent, max_responses, status FROM agent_sessions",
+                    )?;
+                    let rows = stmt.query_map([], |row| {
+                        Ok(AgentSession {
+                            agent_id: row.get(0)?,
+                            started_at_unix: row.get::<_, i64>(1)? as u64,
+                            last_heartbeat_unix: row.get::<_, i64>(2)? as u64,
+                            responses_sent: row.get::<_, i64>(3)? as u32,
+                            max_responses: row.get::<_, i64>(4)? as u32,
+                            status: row.get(5)?,
+                        })
+                    })?;
+                    let loaded: Vec<AgentSession> = rows.collect::<Result<Vec<_>, _>>()?;
+                    let count = loaded.len();
+                    for session in loaded {
+                        self.max_responses.insert(session.agent_id.clone(), session.max_responses);
+                        self.sessions.insert(session.agent_id.clone(), session);
+                    }
+                    if self.sessions.iter().any(|entry| entry.status == "active") {
+                        self.active.store(true, Ordering::Release);
+                    }
+                    return Ok(count);
+                }
+                Err(_ocupado) if intento < retries => {
+                    intento += 1;
+                    tracing::warn!("T-DSH-152: candado de silva ocupado; rehidratacion reintento {intento}/{retries} en {delay:?}");
+                    tokio::time::sleep(delay).await;
+                }
+                Err(_) => {
+                    anyhow::bail!("candado de silva ocupado: rehidratacion de sesiones de agente agotada tras {retries} reintentos");
+                }
+            }
+        }
     }
 
     pub fn is_session_valid(&self, agent_id: &str) -> bool {
@@ -496,3 +570,50 @@ pub async fn whoami_handler(
     }
 }
 
+#[cfg(test)]
+mod r3_tests {
+    use super::*;
+
+    // ── U-KERNEL-COLGADO-R3 (a): reintento de rehydrate ──
+    // MUTACION: anular el guard de reintentos deja este test en rojo
+    // (devolveria Err con el candado ocupado sin esperar).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn el_reintento_de_rehydrate_recupera_el_candado_libre() {
+        let reg = AgentRegistry::new(7200);
+        let silva = std::sync::Arc::new(crate::memory::silva::SilvaDB::open(":memory:").expect("db"));
+        {
+            let c = silva.conn.lock().await;
+            c.execute_batch(
+                "CREATE TABLE agent_sessions (agent_id TEXT PRIMARY KEY, started_at_unix INTEGER, last_heartbeat_unix INTEGER, responses_sent INTEGER, max_responses INTEGER, status TEXT)",
+            ).unwrap();
+        }
+        reg.set_silva(std::sync::Arc::clone(&silva));
+        let candado = std::sync::Arc::clone(&silva.conn).lock_owned().await;
+        let reg2 = std::sync::Arc::new(reg);
+        let h = tokio::spawn(async move {
+            reg2.rehydrate_if_free_with_retry(2, std::time::Duration::from_millis(100)).await
+        });
+        // t≈120ms: los intentos 1 (t0) y 2 (t100) caen con el candado ocupado;
+        // al soltarlo, el intento 3 (t≈200ms) prospera.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        drop(candado);
+        let r = h.await.expect("la tarea de rehidratacion no debe paniquear");
+        assert!(r.is_ok(), "el reintento debe prosperar al liberarse el candado: {:?}", r.err());
+    }
+
+    // ── U-KERNEL-COLGADO-R3 (b): probe_conn ve el candado ocupado y su etiqueta ──
+    // MUTACION: hacer que probe_conn devuelva siempre libre deja este test en rojo.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probe_conn_detecta_el_candado_ocupado_y_su_etiqueta() {
+        let silva = std::sync::Arc::new(crate::memory::silva::SilvaDB::open(":memory:").expect("db"));
+        silva.set_op_label("prueba_x");
+        let (libre_antes, op, _) = silva.probe_conn();
+        assert!(libre_antes, "sin nadie reteniendo, el candado esta libre");
+        assert_eq!(op, "prueba_x");
+        let candado = std::sync::Arc::clone(&silva.conn).lock_owned().await;
+        let (libre, op2, _) = silva.probe_conn();
+        drop(candado);
+        assert!(!libre, "con el candado retenido probe_conn debe verlo ocupado");
+        assert_eq!(op2, "prueba_x");
+    }
+}
