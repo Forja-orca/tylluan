@@ -20,9 +20,18 @@ function readStoredLang(): Lang {
 
 let currentLang: Lang | null = null
 
+function applyDocumentLang(lang: Lang): void {
+  // H-30: el atributo lang del documento sigue al idioma elegido
+  // (lectores de pantalla y correctores dependen de él).
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = lang
+  }
+}
+
 function getInitialLang(): Lang {
   if (currentLang === null) {
     currentLang = readStoredLang()
+    applyDocumentLang(currentLang)
   }
   return currentLang
 }
@@ -42,6 +51,7 @@ function getLangSnapshot(): Lang {
 
 function setLangState(next: Lang): void {
   currentLang = next
+  applyDocumentLang(next)
   try {
     localStorage.setItem(LANG_STORAGE_KEY, next)
   } catch {

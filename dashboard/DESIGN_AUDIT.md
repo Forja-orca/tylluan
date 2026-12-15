@@ -1,4 +1,6 @@
 # Design Audit — Tylluan Dashboard
+
+> **Documento histórico (2026-07-30).** Describe un tema ya reemplazado; no refleja el dashboard actual. Se conserva como registro de aquella auditoría.
 **Date:** 2026-07-30 | **Auditor:** Mimo
 
 ---
