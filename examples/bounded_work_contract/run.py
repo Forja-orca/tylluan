@@ -7,7 +7,7 @@ Shows the full lifecycle: open -> in_progress -> extension request -> done.
 
 Usage:
     python run.py                              # echo mode, no LLM
-    python run.py --kernel http://127.0.0.1:3033
+    python run.py --kernel http://127.0.0.1:47004
     python run.py --budget 3                   # force extension request
 """
 
@@ -239,7 +239,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 def resolve_kernel(user_kernel: str) -> str:
-    if user_kernel and user_kernel != "http://127.0.0.1:3030" and user_kernel != "http://127.0.0.1:3033":
+    if user_kernel and user_kernel != "http://127.0.0.1:47004":
         return user_kernel
     env_port = os.environ.get("TYLLUAN_PORT")
     if env_port:
@@ -248,18 +248,18 @@ def resolve_kernel(user_kernel: str) -> str:
     if port_file.exists():
         try:
             data = json.loads(port_file.read_text())
-            port = data.get("port", 3030)
+            port = data.get("port", 47004)
             return f"http://127.0.0.1:{port}"
         except Exception:
             pass
-    return user_kernel or "http://127.0.0.1:3030"
+    return user_kernel or "http://127.0.0.1:47004"
 
 # -- Main --------------------------------------------------------------------
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="M10 Bounded Work Contract demo")
-    parser.add_argument("--kernel", default="http://127.0.0.1:3030",
-                        help="Tylluan kernel URL (default: auto-detected or http://127.0.0.1:3030)")
+    parser.add_argument("--kernel", default="http://127.0.0.1:47004",
+                        help="Tylluan kernel URL (default: auto-detected or http://127.0.0.1:47004)")
     parser.add_argument("--channel", default="demo-bwc")
     parser.add_argument("--budget", type=int, default=5,
                         help="Total cycle budget (try --budget 3 to force extension)")

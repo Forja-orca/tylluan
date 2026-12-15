@@ -10,7 +10,8 @@ coloquio channels — shared message boards with persistent history.
   4. Both agents see the full conversation
 
 Prerequisites:
-  - Tylluan kernel running (default port resolved from data/active_port.json, env TYLLUAN_PORT, or 3030)
+  - Tylluan kernel running with auth on: token from $TYLLUAN_TOKEN or ~/.tylluan/.tylluan-token
+    (default port resolved from data/active_port.json, env TYLLUAN_PORT, or 47004)
 
 Usage:
   python examples/02_multi_agent_coloquio.py
@@ -37,10 +38,21 @@ def resolve_port(host: str, user_port: int = None) -> int:
     if port_file.exists():
         try:
             data = json.loads(port_file.read_text())
-            return int(data.get("port", 3030))
+            return int(data.get("port", 47004))
         except Exception:
             pass
-    return 3030
+    return 47004
+
+
+def resolve_token() -> str:
+    """Bearer token: $TYLLUAN_TOKEN, else ~/.tylluan/.tylluan-token (installer location)."""
+    token = os.environ.get("TYLLUAN_TOKEN", "").strip()
+    if token:
+        return token
+    token_file = Path.home() / ".tylluan" / ".tylluan-token"
+    if token_file.exists():
+        return token_file.read_text().strip()
+    return ""
 
 def do(host: str, port: int, intent: str, agent_id: str = "unknown", guild: str = None) -> dict:
     payload = {"intent": intent, "agent_id": agent_id}
@@ -48,7 +60,7 @@ def do(host: str, port: int, intent: str, agent_id: str = "unknown", guild: str 
         payload["guild"] = guild
     url = f"http://{host}:{port}/api/v1/do"
     data = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", "Authorization": f"Bearer {resolve_token()}"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read())
@@ -58,7 +70,7 @@ def do(host: str, port: int, intent: str, agent_id: str = "unknown", guild: str 
 def main():
     parser = argparse.ArgumentParser(description="Tylluan Multi-Agent Coloquio Example")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=None, help="Kernel port (default: auto-detected or 3030)")
+    parser.add_argument("--port", type=int, default=None, help="Kernel port (default: auto-detected or 47004)")
     args = parser.parse_args()
 
     port = resolve_port(args.host, args.port)
