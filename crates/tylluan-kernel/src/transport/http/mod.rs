@@ -678,7 +678,10 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
             // cancelable y la tarea quedaría huérfana compitiendo por la conexión. La variante
             // `load_sessions_if_free` no espera NUNCA (un intento de candado), y las sesiones
             // MCP son una caché de 24 h: mejor arrancar sin ellas que no abrir el puerto.
-            let mut s = match silva.load_sessions_if_free_with_retry(2, std::time::Duration::from_secs(30)).await {
+            // Reintentos cortos (3 x 250 ms): con 30 s el gateway tardaba 30 s en
+            // escuchar tras un cierre brusco (medido en la instancia de produccion
+            // 2026-12-15), justo lo contrario de lo que este comentario promete.
+            let mut s = match silva.load_sessions_if_free_with_retry(3, std::time::Duration::from_millis(250)).await {
                 Ok(s) => s,
                 Err(e) => {
                     warn!("🌲 SilvaDB: {e}; arranco sin las sesiones persistidas");

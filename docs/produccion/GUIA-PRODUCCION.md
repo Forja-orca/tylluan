@@ -37,6 +37,11 @@ verificación no puede hacerse, falla cerrado: fija la huella a mano con
 adicional recomendada: `sha256sum -c checksums.txt` y, si tienes `gh`,
 `gh attestation verify` sobre el tarball.
 
+Ojo: copiar solo los binarios no basta para los guilds: el tarball de
+release incluye `guilds/` y el instalador lo deja junto a los binarios;
+`tylluan-cli doctor` avisa («Guilds core: not found») si falta. La memoria
+funciona sin guilds; `tylluan_do` los necesita.
+
 Desde fuente:
 
 ```bash
@@ -71,6 +76,11 @@ embedding_model = "none"  # perfil portable; o el modelo de tu perfil
 
 [mesh.gossip]
 enabled = false           # mesh/P2P/mDNS solo si los necesitas y los entiendes
+
+[guilds.core]
+always_on = []            # guilds perezosos: reposo minimo (medido: 33,5 MB PSS
+                          # sin guilds residentes frente a ~173 MB con 3 always-on).
+                          # Cada guild Python residente suma ~46 MB PSS.
 
 [security.acl]
 default_role = "guest"    # fail-closed: sin guilds
