@@ -10,7 +10,7 @@ use tylluan_link::dispatch::{GuildDispatchRequest, GuildDispatchResponse};
 use crate::transport::http::{
     HttpState, GuildRequest, GuildRegisterRequest,
 };
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 
 pub async fn guilds_list_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
     // D4999: el dashboard sondea este endpoint al arrancar; con el registro retenido se quedaba
@@ -154,7 +154,7 @@ pub async fn guild_tool_call_handler(State(state): State<Arc<HttpState>>, Path((
         }
     }
 
-    let req = CallToolRequestParam { name: tool.into(), arguments: args.as_object().cloned() };
+    let req = { let mut __p = CallToolRequestParams::new(tool); __p.arguments = args.as_object().cloned(); __p };
     let agent_id = args.get("agent_id").and_then(|v| v.as_str()).unwrap_or("unknown");
     let _ = state.silva.touch_node(&format!("agent:{agent_id}"), agent_id, &format!("tool_call:{guild}")).await;
     // Fire-and-forget, matching record_activity_trace/coloquio_post_message's pattern
@@ -239,10 +239,7 @@ pub async fn guild_dispatch_execute_handler(
     let start = std::time::Instant::now();
     let executor_id = state.node_identity.node_id().to_string();
 
-    let tool_req = rmcp::model::CallToolRequestParam {
-        name: req.tool.into(),
-        arguments: Some(req.args.as_object().cloned().unwrap_or_default()),
-    };
+    let tool_req = CallToolRequestParams::new(req.tool).with_arguments(req.args.as_object().cloned().unwrap_or_default());
 
     match state.registry.call_tool(&req.guild, tool_req).await {
         Ok(result) => {

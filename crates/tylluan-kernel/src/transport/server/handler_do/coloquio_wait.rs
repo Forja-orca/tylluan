@@ -99,10 +99,7 @@ pub async fn coloquio_wait_core(
                 "waited_seconds": 0,
                 "timed_out": false,
             });
-            return CallToolResult {
-                content: vec![crate::transport::server::Content::text(serde_json::to_string(&payload).unwrap_or_default())],
-                is_error: Some(false),
-            };
+            return CallToolResult::success(vec![crate::transport::server::ContentBlock::text(serde_json::to_string(&payload).unwrap_or_default())]);
         }
         Ok(_) => {}
         Err(e) => {
@@ -162,10 +159,7 @@ pub async fn coloquio_wait_core(
                     "waited_seconds": timeout_dur.as_secs(),
                     "timed_out": false,
                 });
-                return CallToolResult {
-                    content: vec![crate::transport::server::Content::text(serde_json::to_string(&payload).unwrap_or_default())],
-                    is_error: Some(false),
-                };
+                return CallToolResult::success(vec![crate::transport::server::ContentBlock::text(serde_json::to_string(&payload).unwrap_or_default())]);
             }
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
                 // Missed a burst: recover the batch from SQLite instead of failing.
@@ -180,10 +174,7 @@ pub async fn coloquio_wait_core(
                             "waited_seconds": timeout_dur.as_secs(),
                             "timed_out": false,
                         });
-                        return CallToolResult {
-                            content: vec![crate::transport::server::Content::text(serde_json::to_string(&payload).unwrap_or_default())],
-                            is_error: Some(false),
-                        };
+                        return CallToolResult::success(vec![crate::transport::server::ContentBlock::text(serde_json::to_string(&payload).unwrap_or_default())]);
                     }
                     _ => continue,
                 }
@@ -204,26 +195,20 @@ pub async fn coloquio_wait_core(
         "waited_seconds": timeout_dur.as_secs(),
         "timed_out": true,
     });
-    CallToolResult {
-        content: vec![crate::transport::server::Content::text(serde_json::to_string(&payload).unwrap_or_default())],
-        is_error: Some(false),
-    }
+    CallToolResult::success(vec![crate::transport::server::ContentBlock::text(serde_json::to_string(&payload).unwrap_or_default())])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::memory::coloquio::ColoquioDb;
-    use rmcp::model::RawContent;
+    use rmcp::model::ContentBlock;
     use std::sync::Arc;
 
     fn text_of(r: &CallToolResult) -> String {
         r.content
             .iter()
-            .filter_map(|c| match &c.raw {
-                RawContent::Text(t) => Some(t.text.clone()),
-                _ => None,
-            })
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
             .collect::<Vec<_>>()
             .join("")
     }

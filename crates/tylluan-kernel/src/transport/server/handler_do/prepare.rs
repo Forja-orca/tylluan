@@ -24,7 +24,7 @@ pub(super) struct ResolvedToolCall {
     pub(super) tool_name: String,
     pub(super) tool_args: serde_json::Value,
     pub(super) routing_trace: Vec<String>,
-    pub(super) call_params: CallToolRequestParam,
+    pub(super) call_params: CallToolRequestParams,
 }
 
 /// ADR-033 R1 (D198): qué parte del mapa de `tylluan_do` se valida contra el
@@ -421,10 +421,7 @@ pub(super) async fn resolve_and_prepare_tool_call(
         }
     }
 
-    let call_params = CallToolRequestParam {
-        name: tool_name.clone().into(),
-        arguments: Some(tool_args.as_object().cloned().unwrap_or_default()),
-    };
+    let call_params = CallToolRequestParams::new(tool_name.clone()).with_arguments(tool_args.as_object().cloned().unwrap_or_default());
     info!("🔀 tylluan_do: intent={} → guild='{}' → tool='{}'", crate::logging::redacted("do_prepare", intent), guild_name, tool_name);
 
     Ok(ResolvedToolCall { guild_name, tool_name, tool_args, routing_trace, call_params })
@@ -445,8 +442,8 @@ pub(crate) fn pick_tool_by_keywords(tools: &[rmcp::model::Tool], intent: &str) -
     let tokens = tokenize(intent);
     tools.iter()
         .max_by(|a, b| {
-            let sa = keyword_score(&tokens, a.description.as_ref(), a.name.as_ref());
-            let sb = keyword_score(&tokens, b.description.as_ref(), b.name.as_ref());
+            let sa = keyword_score(&tokens, a.description.as_deref().unwrap_or_default(), a.name.as_ref());
+            let sb = keyword_score(&tokens, b.description.as_deref().unwrap_or_default(), b.name.as_ref());
             sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
         })
         .map(|t| t.name.to_string())
@@ -493,7 +490,7 @@ pub(super) async fn execute_guild_call_with_progress(
     server: &TylluanServer,
     guild_name: &str,
     tool_name: &str,
-    call_params: CallToolRequestParam,
+    call_params: CallToolRequestParams,
     intent: &str,
     agent_id: &Option<String>,
 ) -> (CallToolResult, u64) {

@@ -41,15 +41,9 @@ pub(crate) async fn handle_skill_prefix(
             })
             .collect();
         if project_skills.is_empty() {
-            return Some(Ok(CallToolResult {
-                content: vec![Content::text("No skills saved for this project. Use @skill:save:<name>: <content> to create one.")],
-                is_error: Some(false),
-            }));
+            return Some(Ok(CallToolResult::success(vec![ContentBlock::text("No skills saved for this project. Use @skill:save:<name>: <content> to create one.")])));
         }
-        return Some(Ok(CallToolResult {
-            content: vec![Content::text(format!("Project skills:\n{}", project_skills.join("\n")))],
-            is_error: Some(false),
-        }));
+        return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!("Project skills:\n{}", project_skills.join("\n")))])));
     }
 
     // @skill:delete:<name>
@@ -64,10 +58,7 @@ pub(crate) async fn handle_skill_prefix(
         }
         let skill_id = format!("skill:project:{workspace_hash:x}:{name}");
         match server.silva.delete_node(&skill_id).await {
-            Ok(true) => return Some(Ok(CallToolResult {
-                content: vec![Content::text(format!("Skill '{name}' deleted."))],
-                is_error: Some(false),
-            })),
+            Ok(true) => return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!("Skill '{name}' deleted."))]))),
             Ok(false) => return Some(Ok(error_result(&format!(
                 "Skill '{name}' not found or is protected."
             )))),
@@ -87,13 +78,10 @@ pub(crate) async fn handle_skill_prefix(
         }
         let skill_id = format!("skill:project:{workspace_hash:x}:{name}");
         match server.silva.get_node(&skill_id).await {
-            Ok(Some(node)) => return Some(Ok(CallToolResult {
-                content: vec![Content::text(format!(
+            Ok(Some(node)) => return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                     "Skill '{name}':\n{}",
                     node.content
-                ))],
-                is_error: Some(false),
-            })),
+                ))]))),
             Ok(None) => return Some(Ok(error_result(&format!(
                 "Skill '{name}' not found in this project."
             )))),
@@ -141,10 +129,7 @@ pub(crate) async fn handle_skill_prefix(
                     skill_id.clone(),
                     content.to_string(),
                 );
-                return Some(Ok(CallToolResult {
-                    content: vec![Content::text(format!("Skill '{name}' saved."))],
-                    is_error: Some(false),
-                }));
+                return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!("Skill '{name}' saved."))])));
             }
             Err(e) => return Some(Ok(error_result(&format!("save failed: {e}")))),
         }

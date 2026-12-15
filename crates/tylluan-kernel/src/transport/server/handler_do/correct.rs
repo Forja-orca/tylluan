@@ -142,10 +142,7 @@ pub(crate) async fn handle_correct_prefix(
         tracing::warn!("@correct: failed to add edge {} -> {}: {}", new_id, node_id, e);
     }
 
-    Some(Ok(CallToolResult {
-        content: vec![Content::text(format!(
+    Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Corrected node '{node_id}'. New version created as '{new_id}'. Old version superseded (valid_until set)."
-        ))],
-        is_error: Some(false),
-    }))
+        ))])))
 }

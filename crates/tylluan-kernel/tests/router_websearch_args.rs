@@ -21,7 +21,7 @@
 //! verificables sin el kernel:
 //!   1. **Réplica fiel** del seed de argumentos (`prepare.rs:125-131`, copiado
 //!      literal) + lectura estática de que no hay poda por esquema: el
-//!      `CallToolRequestParam` se construye directamente con ese mapa
+//!      `CallToolRequestParams` se construye directamente con ese mapa
 //!      (`prepare.rs:335-338`) y es el mismo `params` que recibe
 //!      `check_capabilities` (`guild_process.rs:649/662/680`).
 //!   2. **Función real de contención**: `enforce_capabilities` (pública) con las
@@ -35,7 +35,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 use serde_json::Value;
 use tylluan_kernel::registry::guild_process::enforce_capabilities;
 
@@ -58,11 +58,8 @@ fn router_seed_args(intent: &str) -> serde_json::Map<String, Value> {
     .expect("seed es objeto")
 }
 
-fn params(tool: &str, args: &serde_json::Map<String, Value>) -> CallToolRequestParam {
-    CallToolRequestParam {
-        name: tool.to_string().into(),
-        arguments: Some(args.clone()),
-    }
+fn params(tool: &str, args: &serde_json::Map<String, Value>) -> CallToolRequestParams {
+    CallToolRequestParams::new(tool.to_string()).with_arguments(args.clone())
 }
 
 fn lone_command(intent: &str) -> serde_json::Map<String, Value> {
@@ -202,7 +199,7 @@ fn strict_caps(rel: &str) -> Value {
 
 /// **Comportamiento tras D-35b (vivo; antes de D-35b esta medición mostraba el falso bloqueo).** El router siembra `"command": intent` para
 /// TODAS las guilds (`prepare.rs:126`), sin poda posterior por esquema: el mapa
-/// llega tal cual a `CallToolRequestParam` y de ahí a `check_capabilities`.
+/// llega tal cual a `CallToolRequestParams` y de ahí a `check_capabilities`.
 #[test]
 fn router_seed_carries_command_for_web_search_vision_and_bash() {
     let seed = router_seed_args(INTENT);
@@ -235,7 +232,7 @@ fn router_seed_carries_command_for_web_search_vision_and_bash() {
     assert_eq!(
         sent.len(),
         seed.len(),
-        "comportamiento actual esperado: no hay poda por esquema entre el seed y CallToolRequestParam"
+        "comportamiento actual esperado: no hay poda por esquema entre el seed y CallToolRequestParams"
     );
     assert!(sent.contains_key("command"));
 }

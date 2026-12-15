@@ -9,7 +9,7 @@ use axum::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 
 use crate::transport::http::HttpState;
 
@@ -633,7 +633,7 @@ pub async fn mcp_handler(
             }
             let _ = state.broadcast_tx.send(serde_json::json!({ "type": "tool_call", "status": "started", "tool": &tool_name, "intent": &intent, "agent_id": &mcp_agent_id, "ts": chrono::Utc::now().timestamp_millis() }));
             let _ = state.silva.touch_node(&format!("agent:{mcp_agent_id}"), &mcp_agent_id, &format!("tool_call:{tool_name}")).await;
-            let request = CallToolRequestParam { name: tool_name.clone().into(), arguments: Some(arguments.as_object().cloned().unwrap_or_default()) };
+            let request = CallToolRequestParams::new(tool_name.clone()).with_arguments(arguments.as_object().cloned().unwrap_or_default());
             
             // handle_call_internal is a trait method
             let internal_session_id = if stateless { "" } else { session_id.as_deref().unwrap_or_default() };

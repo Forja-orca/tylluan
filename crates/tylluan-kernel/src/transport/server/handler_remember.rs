@@ -517,16 +517,13 @@ pub async fn handle_tylluan_remember(
                                 dcr_policy
                             );
                             let preview = merged.chars().take(120).collect::<String>();
-                            return Ok(CallToolResult {
-                                content: vec![Content::text(format!(
+                            return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                                     "DCR: near-duplicate merged (similarity={:.0}%) into node '{}' — new content appended ({} chars) instead of being discarded.\nMerged: \"{}\"",
                                     sim * 100.0,
                                     existing_node.id,
                                     content.trim().chars().count(),
                                     preview
-                                ))],
-                                is_error: Some(false),
-                            });
+                                ))]));
                         }
                         Err(error) => {
                             tracing::warn!(
@@ -561,13 +558,10 @@ pub async fn handle_tylluan_remember(
                     existing_node.content.clone(),
                 );
                 let preview = existing_node.content.chars().take(100).collect::<String>();
-                return Ok(CallToolResult {
-                    content: vec![Content::text(format!(
+                return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                         "DCR: near-duplicate detected (similarity={:.0}%). Reinforced existing node '{}' instead of creating duplicate.\nExisting: \"{}\"",
                         sim * 100.0, existing_node.id, preview
-                    ))],
-                    is_error: Some(false),
-                });
+                    ))]));
             }
             DcrAction::Link => {
                 tracing::info!(
@@ -747,12 +741,9 @@ pub async fn handle_tylluan_remember(
         // El id del texto es el propuesto — demostrablemente ausente, nunca
         // presentado como guardado.
         tracing::warn!("MEM-2: tylluan_remember responde is_error — el nodo {node_id} no existe tras la escritura");
-        return Ok(CallToolResult {
-            content: vec![Content::text(format!(
+        return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "NOT stored: writing node {node_id} failed — the node does not exist in the graph (see kernel log 'silva graph write failed'). Nothing was saved and no previous state was superseded."
-            ))],
-            is_error: Some(true),
-        });
+            ))]));
     }
 
     // T-DSH-154 (strict): si el DCR no fusionó por política pero había un
@@ -908,10 +899,7 @@ pub async fn handle_tylluan_remember(
         ),
         None => String::new(),
     };
-    Ok(CallToolResult {
-        content: vec![Content::text(format!("Stored node {node_id} (importance={importance:.2}, action={accion}): \"{preview}\"{supersesion}{enlace}"))],
-        is_error: Some(false),
-    })
+    Ok(CallToolResult::success(vec![ContentBlock::text(format!("Stored node {node_id} (importance={importance:.2}, action={accion}): \"{preview}\"{supersesion}{enlace}"))]))
 }
 
 #[cfg(test)]

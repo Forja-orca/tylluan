@@ -9,7 +9,7 @@ use std::fs;
 use std::net::IpAddr;
 //
 use crate::transport::http::HttpState;
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 use uuid;
 
 /// H-14: tope de la descarga de ingest por URL (25 MiB).
@@ -188,22 +188,16 @@ pub async fn ingest_upload_handler(
     }
     tokio::spawn(async move {
         if is_image {
-            let params = CallToolRequestParam {
-                name: "vision_analyze".into(),
-                arguments: Some(serde_json::json!({
+            let params = CallToolRequestParams::new("vision_analyze").with_arguments(serde_json::json!({
                     "image_path": path_str,
                     "prompt": "Describe this image in detail. Extract any text visible (OCR). Identify objects, people, diagrams, or data.",
                     "query": path_str
-                }).as_object().cloned().unwrap_or_default()),
-            };
+                }).as_object().cloned().unwrap_or_default());
             if let Err(e) = reg.call_tool("vision", params).await {
                 tracing::error!("❌ vision ingest failed: {}", e);
             }
         } else {
-            let params = CallToolRequestParam {
-                name: "ingest_file".into(),
-                arguments: Some(serde_json::json!({"path": path_str, "query": path_str}).as_object().cloned().unwrap_or_default()),
-            };
+            let params = CallToolRequestParams::new("ingest_file").with_arguments(serde_json::json!({"path": path_str, "query": path_str}).as_object().cloned().unwrap_or_default());
             if let Err(e) = reg.call_tool("ingest", params).await {
                 tracing::error!("❌ text ingest failed: {}", e);
             }
@@ -569,14 +563,11 @@ pub async fn ingest_handler(
 
     let _ = state.registry.ensure_running("knowledge").await;
     {
-        let params = CallToolRequestParam {
-            name: "extract_triples".into(),
-            arguments: Some(serde_json::json!({
+        let params = CallToolRequestParams::new("extract_triples").with_arguments(serde_json::json!({
                 "text": content.clone(),
                 "context": q.context.clone().unwrap_or_default(),
                 "max_triples": 5
-            }).as_object().cloned().unwrap_or_default()),
-        };
+            }).as_object().cloned().unwrap_or_default());
         if let Ok(res) = state.registry.call_tool("knowledge", params).await {
             for c in res.content {
                 if let Some(text) = c.as_text()
@@ -600,13 +591,10 @@ pub async fn ingest_handler(
     {
         let _ = state.registry.ensure_running("vision").await;
         let img_path = content.trim_start_matches("[IMAGE uploaded: ").trim_end_matches(']');
-        let params = CallToolRequestParam {
-            name: "vision_analyze".into(),
-            arguments: Some(serde_json::json!({
+        let params = CallToolRequestParams::new("vision_analyze").with_arguments(serde_json::json!({
                 "image_path": img_path,
                 "prompt": "Describe this image concisely. Focus on what it contains, who or what is in it, and any notable visual elements."
-            }).as_object().cloned().unwrap_or_default()),
-        };
+            }).as_object().cloned().unwrap_or_default());
         if let Ok(res) = state.registry.call_tool("vision", params).await {
             for c in res.content {
                 if let Some(text) = c.as_text() {

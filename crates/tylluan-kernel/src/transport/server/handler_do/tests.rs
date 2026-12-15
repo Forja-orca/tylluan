@@ -1291,10 +1291,7 @@ async fn d28_tylluan_do_without_agent_id_audits_anonymous_not_empty() {
                 .unwrap()
                 .as_nanos()
         );
-        let result = CallToolResult {
-            content: vec![Content::text("d28 ok")],
-            is_error: Some(false),
-        };
+        let result = CallToolResult::success(vec![ContentBlock::text("d28 ok")]);
         let _ = post_process_outcome(
             &server, &unique, "d28_guild", "d28_tool", &None, false, None, result, 1,
         )

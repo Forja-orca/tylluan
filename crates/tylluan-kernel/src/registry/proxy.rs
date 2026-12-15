@@ -24,7 +24,7 @@ use crate::config::TimeoutsConfig;
 use crate::registry::tools::enrich_tool;
 use anyhow::{Context, Result};
 use rmcp::model::{
-    CallToolRequestParam, CallToolResult, Tool, Content,
+    CallToolRequestParams, CallToolResult, Tool, ContentBlock,
 };
 use rmcp::service::{Peer, RoleClient, RunningService, serve_client};
 use rmcp::transport::child_process::TokioChildProcess;
@@ -209,7 +209,7 @@ impl McpProxy {
         }
 
         // Create TokioChildProcess - this internally MUST handle spawning
-        let child_process = TokioChildProcess::new(&mut command)
+        let child_process = TokioChildProcess::new(command)
             .with_context(|| {
                 error!("❌ TokioChildProcess::new() FAILED for guild '{}'", guild_name);
                 format!("Failed to spawn guild '{guild_name}' subprocess.")
@@ -249,8 +249,8 @@ impl McpProxy {
         info!(
             "✅ McpProxy: connected to '{}' (server: {} v{})",
             guild_name,
-            server_info.server_info.name,
-            server_info.server_info.version
+            server_info.as_ref().map(|i| i.server_info.name.as_str()).unwrap_or("?"),
+            server_info.as_ref().map(|i| i.server_info.version.as_str()).unwrap_or("?")
         );
 
         if let Err(e) = crate::process_isolation::isolate_guild_process(guild_name, 20) {
@@ -407,7 +407,7 @@ impl McpProxy {
     }
 
     /// Forward a tool call to this guild and return the result.
-    pub async fn call_tool(&self, params: CallToolRequestParam) -> Result<CallToolResult> {
+    pub async fn call_tool(&self, params: CallToolRequestParams) -> Result<CallToolResult> {
         debug!(
             "🔧 McpProxy: forwarding '{}' to guild '{}'",
             params.name, self.guild_name
@@ -435,10 +435,7 @@ impl McpProxy {
     /// Health check: verify guild is responsive.
     /// Returns Ok(true) if guild responds to a ping, Err otherwise.
     pub async fn health_check(&self) -> Result<bool> {
-        let ping_params = CallToolRequestParam {
-            name: "ping".into(),
-            arguments: None,
-        };
+        let ping_params = CallToolRequestParams::new("ping");
         
         match timeout(
             Duration::from_secs(5),
@@ -467,10 +464,7 @@ impl McpProxy {
 
 /// Create an error CallToolResult for returning errors to the client.
 pub fn error_result(message: &str) -> CallToolResult {
-    CallToolResult {
-        content: vec![Content::text(format!("❌ Error: {message}"))],
-        is_error: Some(true),
-    }
+    CallToolResult::error(vec![ContentBlock::text(format!("❌ Error: {message}"))])
 }
 
 // ─── HTTP/SSE MCP CLIENT ──────────────────────────────────────────────────────
@@ -717,7 +711,7 @@ impl HttpMcpProxy {
         })
     }
 
-    pub async fn call_tool(&self, params: CallToolRequestParam) -> Result<CallToolResult> {
+    pub async fn call_tool(&self, params: CallToolRequestParams) -> Result<CallToolResult> {
         let result = self
             .jsonrpc(
                 "tools/call",
@@ -738,12 +732,12 @@ impl HttpMcpProxy {
             .get("isError")
             .or_else(|| result.get("is_error"))
             .and_then(|v| v.as_bool());
-        let content: Vec<Content> = result
+        let content: Vec<ContentBlock> = result
             .get("content")
             .and_then(|c| serde_json::from_value(c.clone()).ok())
-            .unwrap_or_else(|| vec![Content::text(result.to_string())]);
+            .unwrap_or_else(|| vec![ContentBlock::text(result.to_string())]);
 
-        Ok(CallToolResult { content, is_error })
+        Ok({ let mut __r = CallToolResult::success(content); __r.is_error = is_error; __r })
     }
 }
 
@@ -1241,7 +1235,7 @@ impl SseMcpProxy {
             .map_err(|e| anyhow::anyhow!("Tool parse error for '{}': {}", self.guild_name, e))
     }
 
-    pub async fn call_tool(&self, params: CallToolRequestParam) -> Result<CallToolResult> {
+    pub async fn call_tool(&self, params: CallToolRequestParams) -> Result<CallToolResult> {
         let result = self.jsonrpc(
             "tools/call",
             serde_json::json!({
@@ -1255,12 +1249,12 @@ impl SseMcpProxy {
         }
 
         let is_error = result.get("isError").or_else(|| result.get("is_error")).and_then(|v| v.as_bool());
-        let content: Vec<Content> = result
+        let content: Vec<ContentBlock> = result
             .get("content")
             .and_then(|c| serde_json::from_value(c.clone()).ok())
-            .unwrap_or_else(|| vec![Content::text(result.to_string())]);
+            .unwrap_or_else(|| vec![ContentBlock::text(result.to_string())]);
 
-        Ok(CallToolResult { content, is_error })
+        Ok({ let mut __r = CallToolResult::success(content); __r.is_error = is_error; __r })
     }
 
     /// Signal the background listener to stop.
@@ -1305,7 +1299,7 @@ impl ProxyKind {
         }
     }
 
-    pub async fn call_tool(&self, params: CallToolRequestParam) -> Result<CallToolResult> {
+    pub async fn call_tool(&self, params: CallToolRequestParams) -> Result<CallToolResult> {
         match self {
             ProxyKind::Stdio(p) => p.call_tool(params).await,
             ProxyKind::Http(p) => p.call_tool(params).await,

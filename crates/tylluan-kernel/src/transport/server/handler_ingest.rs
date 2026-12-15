@@ -118,8 +118,5 @@ pub async fn handle_tylluan_ingest(
         "source": name,
     }).to_string();
 
-    Ok(CallToolResult {
-        content: vec![Content::text(response)],
-        is_error: Some(false),
-    })
+    Ok(CallToolResult::success(vec![ContentBlock::text(response)]))
 }

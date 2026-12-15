@@ -130,20 +130,14 @@ async fn handle_nodo_prefix(
         NodeIntent::Send { to, payload } => {
             let from = aid;
             match router.send(from, &to, &payload, "direct").await {
-                Ok(res) => Ok(CallToolResult {
-                    content: vec![Content::text(format!("Mensaje enviado a {} (msg_id: {})", to, res["msg_id"]))],
-                    is_error: Some(false),
-                }),
+                Ok(res) => Ok(CallToolResult::success(vec![ContentBlock::text(format!("Mensaje enviado a {} (msg_id: {})", to, res["msg_id"]))])),
                 Err(e) => Ok(error_result(&e)),
             }
         }
         NodeIntent::Broadcast { payload } => {
             let res = router.broadcast(aid, &payload).await;
             let count = res["recipients"].as_u64().unwrap_or(0);
-            Ok(CallToolResult {
-                content: vec![Content::text(format!("Broadcast enviado a {count} nodos."))],
-                is_error: Some(false),
-            })
+            Ok(CallToolResult::success(vec![ContentBlock::text(format!("Broadcast enviado a {count} nodos."))]))
         }
         NodeIntent::DrainInbox | NodeIntent::PeekInbox => {
             let msgs = match nodo_intent {
@@ -151,10 +145,7 @@ async fn handle_nodo_prefix(
                 _ => router.peek_inbox(aid).await,
             };
             if msgs.is_empty() {
-                return Some(Ok(CallToolResult {
-                    content: vec![Content::text("Buzón vacío.")],
-                    is_error: Some(false),
-                }));
+                return Some(Ok(CallToolResult::success(vec![ContentBlock::text("Buzón vacío.")])));
             }
             let mut report = format!("Buzón de {} ({} mensajes):\n", aid, msgs.len());
             for (i, m) in msgs.iter().enumerate() {
@@ -163,38 +154,26 @@ async fn handle_nodo_prefix(
                 } else { m.payload.clone() };
                 report.push_str(&format!("{}. [{}] {}: {}\n", i + 1, m.msg_type, m.from, preview));
             }
-            Ok(CallToolResult { content: vec![Content::text(report)], is_error: Some(false) })
+            Ok(CallToolResult::success(vec![ContentBlock::text(report)]))
         }
         NodeIntent::List => {
             let nodes = router.list().await;
             if nodes.is_empty() {
-                return Some(Ok(CallToolResult {
-                    content: vec![Content::text("No hay nodos conectados.")],
-                    is_error: Some(false),
-                }));
+                return Some(Ok(CallToolResult::success(vec![ContentBlock::text("No hay nodos conectados.")])));
             }
             let report = nodes.iter().map(|n| {
                 let agent_id = n["agent_id"].as_str().unwrap_or("?");
                 let pending = n["inbox_pending"].as_u64().unwrap_or(0);
                 format!("- {agent_id}: {pending} pendientes")
             }).collect::<Vec<_>>().join("\n");
-            Ok(CallToolResult {
-                content: vec![Content::text(format!("Nodos conectados:\n{report}"))],
-                is_error: Some(false),
-            })
+            Ok(CallToolResult::success(vec![ContentBlock::text(format!("Nodos conectados:\n{report}"))]))
         }
         NodeIntent::Register => {
-            Ok(CallToolResult {
-                content: vec![Content::text(format!("Nodo '{aid}' registrado."))],
-                is_error: Some(false),
-            })
+            Ok(CallToolResult::success(vec![ContentBlock::text(format!("Nodo '{aid}' registrado."))]))
         }
         NodeIntent::Unregister => {
             router.unregister(aid).await;
-            Ok(CallToolResult {
-                content: vec![Content::text(format!("Nodo '{aid}' desregistrado."))],
-                is_error: Some(false),
-            })
+            Ok(CallToolResult::success(vec![ContentBlock::text(format!("Nodo '{aid}' desregistrado."))]))
         }
     })
 }
@@ -272,37 +251,25 @@ pub async fn handle_tylluan_do(
             }
         };
         let is_err = result.get("error").is_some();
-        return Ok(CallToolResult {
-            content: vec![Content::text(serde_json::to_string_pretty(&result).unwrap_or_default())],
-            is_error: Some(is_err),
-        });
+        return Ok({ let mut __r = CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result).unwrap_or_default())]); __r.is_error = Some(is_err); __r });
     }
 
     // T-DSH-114: interruptor del centinela por MCP (deterministico, sin guild,
     // sin herramienta nueva: CONTRACT-01 sigue con 6 sovereign tools).
     if let Some(result) = sentinel_cmd::handle_sentinel_intent(&intent) {
         let is_err = result.get("ok") == Some(&serde_json::json!(false));
-        return Ok(CallToolResult {
-            content: vec![Content::text(serde_json::to_string_pretty(&result).unwrap_or_default())],
-            is_error: Some(is_err),
-        });
+        return Ok({ let mut __r = CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result).unwrap_or_default())]); __r.is_error = Some(is_err); __r });
     }
 
     // T-DSH-116: lectura del registro de puntos de inferencia (sin claves).
     if let Some(result) = llama_cmd::handle_points_intent(&intent).await {
-        return Ok(CallToolResult {
-            content: vec![Content::text(serde_json::to_string_pretty(&result).unwrap_or_default())],
-            is_error: Some(false),
-        });
+        return Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result).unwrap_or_default())]));
     }
 
     // T-DSH-115: intents de LECTURA del llama-server del usuario (sin arrancar).
     if let Some(result) = llama_cmd::handle_llama_intent(server, &intent).await {
         let is_err = result.get("ok") == Some(&serde_json::json!(false));
-        return Ok(CallToolResult {
-            content: vec![Content::text(serde_json::to_string_pretty(&result).unwrap_or_default())],
-            is_error: Some(is_err),
-        });
+        return Ok({ let mut __r = CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result).unwrap_or_default())]); __r.is_error = Some(is_err); __r });
     }
 
     // Coloquio long-poll wait (turn 498/500 design): blocks this MCP call
@@ -519,10 +486,7 @@ pub async fn handle_tylluan_do(
                 };
                 obj.insert("external".to_string(), snapshot);
             }
-            return Ok(CallToolResult {
-                content: vec![Content::text(serde_json::to_string_pretty(&result_json).unwrap_or_default())],
-                is_error: Some(false),
-            });
+            return Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result_json).unwrap_or_default())]));
         }
     }
 
@@ -554,10 +518,7 @@ pub async fn handle_tylluan_do(
             }
             if let Some(ref amm) = server.agent_memory {
                 let id = amm.record_experience(aid, &action, &outcome, &verdict, &lesson).await;
-                return Ok(CallToolResult {
-                    content: vec![Content::text(format!("✅ Experience recorded ({verdict}) as {id} — will surface in your future tylluan_think on related topics."))],
-                    is_error: Some(false),
-                });
+                return Ok(CallToolResult::success(vec![ContentBlock::text(format!("✅ Experience recorded ({verdict}) as {id} — will surface in your future tylluan_think on related topics."))]));
             }
             return Ok(error_result("Agent memory subsystem not available."));
         }
@@ -664,10 +625,7 @@ pub async fn handle_tylluan_do(
             agent_id.as_deref().unwrap_or("anonymous"), &intent,
         ).await;
         let result_text = serde_json::to_string_pretty(&plan_info).unwrap_or_default();
-        return Ok(CallToolResult {
-            content: vec![Content::text(result_text)],
-            is_error: Some(false),
-        });
+        return Ok(CallToolResult::success(vec![ContentBlock::text(result_text)]));
     }
 
     // Stage 2: Execute guild call with progress ticker and safety timeout
@@ -745,7 +703,7 @@ pub async fn handle_tylluan_do(
                         });
                     }
             }
-            result.content.push(Content::text(format!(
+            result.content.push(ContentBlock::text(format!(
                 "\n\n---\nACTION_REPORT: {}",
                 serde_json::to_string_pretty(&report).unwrap_or_default()
             )));
@@ -753,7 +711,7 @@ pub async fn handle_tylluan_do(
     }
 
     let footer = format!("\n\n---\nRouting: guild={} tool={}\nRouting Trace:\n - {}", resolved.guild_name, resolved.tool_name, resolved.routing_trace.join("\n - "));
-    result.content.push(rmcp::model::Content::text(footer));
+    result.content.push(rmcp::model::ContentBlock::text(footer));
     Ok(result)
 }
 

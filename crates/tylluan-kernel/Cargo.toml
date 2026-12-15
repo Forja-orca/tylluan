@@ -45,7 +45,7 @@ dotenvy = "0.15"
 rand = "0.8"
 
 # MCP Protocol
-rmcp = { version = "0.1", features = ["transport-io", "transport-sse-server", "transport-child-process", "server", "client"] }
+rmcp = { version = "2.1", features = ["transport-io", "transport-child-process", "server", "client"] }
 
 # HTTP Server
 axum = { version = "0.8", features = ["tokio", "multipart", "macros", "ws"] }
@@ -60,7 +60,7 @@ chrono-tz = "0.10"
 # SQLite — default: bundled (no encryption)
 # For encryption at rest, change "bundled" to "bundled-sqlcipher" and install OpenSSL dev headers.
 # Then set [security] encrypt_at_rest = true and TYLLUAN_DB_KEY env var (64-character hex string).
-rusqlite = { version = "0.41", default-features = false, features = ["bundled", "vtab", "trace", "cache"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "vtab", "trace", "cache"] }
 
 # Config
 dirs = "6"

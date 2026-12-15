@@ -107,10 +107,7 @@ pub(crate) async fn handle_a2a_agent_prefix(
                 task.resolved_state().as_str(),
                 text
             );
-            Some(Ok(CallToolResult {
-                content: vec![Content::text(report)],
-                is_error: Some(false),
-            }))
+            Some(Ok(CallToolResult::success(vec![ContentBlock::text(report)])))
         }
         Ok(Err(e)) => Some(Ok(error_result(&format!(
             "External agent '{}' failed after {}ms: {e}",

@@ -146,19 +146,12 @@ impl TylluanServer {
         doctor: Arc<Doctor>,
         node_router: Arc<AgentNodeRouter>,
     ) -> Self {
-        let info = ServerInfo {
-            server_info: Implementation {
-                name: "tylluan-nexus-sovereign-hub".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-            },
-            capabilities: ServerCapabilities {
-                tools: Some(ToolsCapability { list_changed: Some(true) }),
-                prompts: Some(PromptsCapability { list_changed: Some(false) }),
-                resources: Some(ResourcesCapability { subscribe: Some(false), list_changed: Some(false) }),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut capabilities = ServerCapabilities::default();
+        { let mut c = ToolsCapability::default(); c.list_changed = Some(true); capabilities.tools = Some(c); }
+        { let mut c = PromptsCapability::default(); c.list_changed = Some(false); capabilities.prompts = Some(c); }
+        { let mut c = ResourcesCapability::default(); c.subscribe = Some(false); c.list_changed = Some(false); capabilities.resources = Some(c); }
+        let info = ServerInfo::new(capabilities)
+            .with_server_info(Implementation::new("tylluan-nexus-sovereign-hub", env!("CARGO_PKG_VERSION")));
 
         let decision_service = Arc::new(crate::router::decision::DecisionService::new(
             Arc::new(RwLock::new(crate::config::TylluanConfig::default())),
@@ -280,18 +273,17 @@ impl TylluanServer {
         self.notify("edge_added", serde_json::json!({ "source": source, "target": target, "type": rel_type, "weight": weight, "ts": chrono::Utc::now().timestamp_millis() }));
     }
 
-    pub async fn list_prompts_internal(&self, _request: PaginatedRequestParam) -> Result<ListPromptsResult, McpError> {
-        Ok(ListPromptsResult {
-            prompts: vec![Prompt::new(
-                "tylluan_capabilities",
-                Some("What TylluanNexus can do — read this before your first call to understand the 6 sovereign tools and example intents"),
-                None,
-            )],
-            next_cursor: None,
-        })
+    pub async fn list_prompts_internal(&self, _request: PaginatedRequestParams) -> Result<ListPromptsResult, McpError> {
+        let mut result = ListPromptsResult::default();
+        result.prompts = vec![Prompt::new(
+            "tylluan_capabilities",
+            Some("What TylluanNexus can do — read this before your first call to understand the 6 sovereign tools and example intents"),
+            None,
+        )];
+        Ok(result)
     }
 
-    pub async fn get_prompt_internal(&self, request: GetPromptRequestParam) -> Result<GetPromptResult, McpError> {
+    pub async fn get_prompt_internal(&self, request: GetPromptRequestParams) -> Result<GetPromptResult, McpError> {
         if request.name != "tylluan_capabilities" {
             return Err(McpError::invalid_params("unknown prompt", None));
         }
@@ -335,48 +327,30 @@ impl TylluanServer {
             "3. tylluan_do(intent='<task>') — execute with context\n",
             "4. tylluan_remember(content='<insight>', agent_id='<your-id>') — persist what matters\n"
         );
-        Ok(GetPromptResult {
-            description: Some("TylluanNexus sovereign tool reference and workflow patterns".into()),
-            messages: vec![PromptMessage::new_text(PromptMessageRole::User, text)],
-        })
+        let mut result = GetPromptResult::default();
+        result.description = Some("TylluanNexus sovereign tool reference and workflow patterns".into());
+        result.messages = vec![PromptMessage::new_text(rmcp::model::Role::User, text)];
+        Ok(result)
     }
 
-    pub async fn list_resources_internal(&self, _request: PaginatedRequestParam) -> Result<ListResourcesResult, McpError> {
-        Ok(ListResourcesResult {
-            resources: vec![Resource::new(
-                RawResource {
-                    uri: "tylluan://skills".into(),
-                    name: "Tylluan Skill Catalog".into(),
-                    description: Some("Example intents organized by guild — paste any of these into tylluan_do".into()),
-                    mime_type: Some("text/plain".into()),
-                    size: None,
-                },
-                None,
-            ),
-            Resource::new(
-                RawResource {
-                    uri: crate::transport::http::mcp_apps::GRAPH_APP_URI.into(),
-                    name: "tylluan_knowledge_graph_canvas".into(),
-                    description: Some("Interactive graph view for tylluan_graph results; stdio hosts use the text fallback.".into()),
-                    mime_type: Some(crate::transport::http::mcp_apps::MCP_APP_MIME.into()),
-                    size: Some(crate::transport::http::mcp_apps::GRAPH_APP_HTML.len() as u32),
-                },
-                None,
-            ),
-            ],
-            next_cursor: None,
-        })
+    pub async fn list_resources_internal(&self, _request: PaginatedRequestParams) -> Result<ListResourcesResult, McpError> {
+        let mut result = ListResourcesResult::default();
+        result.resources = vec![
+            Resource::new("tylluan://skills", "Tylluan Skill Catalog")
+                .with_description("Example intents organized by guild — paste any of these into tylluan_do")
+                .with_mime_type("text/plain"),
+            Resource::new(crate::transport::http::mcp_apps::GRAPH_APP_URI, "tylluan_knowledge_graph_canvas")
+                .with_description("Interactive graph view for tylluan_graph results; stdio hosts use the text fallback.")
+                .with_mime_type(crate::transport::http::mcp_apps::MCP_APP_MIME)
+                .with_size(crate::transport::http::mcp_apps::GRAPH_APP_HTML.len() as u64),
+        ];
+        Ok(result)
     }
 
-    pub async fn read_resource_internal(&self, request: ReadResourceRequestParam) -> Result<ReadResourceResult, McpError> {
+    pub async fn read_resource_internal(&self, request: ReadResourceRequestParams) -> Result<ReadResourceResult, McpError> {
         if request.uri == crate::transport::http::mcp_apps::GRAPH_APP_URI {
-            return Ok(ReadResourceResult {
-                contents: vec![ResourceContents::TextResourceContents {
-                    uri: crate::transport::http::mcp_apps::GRAPH_APP_URI.into(),
-                    mime_type: Some(crate::transport::http::mcp_apps::MCP_APP_MIME.into()),
-                    text: crate::transport::http::mcp_apps::GRAPH_APP_HTML.into(),
-                }],
-            });
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(crate::transport::http::mcp_apps::GRAPH_APP_HTML, crate::transport::http::mcp_apps::GRAPH_APP_URI)
+                .with_mime_type(crate::transport::http::mcp_apps::MCP_APP_MIME)]));
         }
         if request.uri != "tylluan://skills" {
             return Err(McpError::invalid_params("unknown resource uri", None));
@@ -405,45 +379,36 @@ impl TylluanServer {
             "- 'list running containers'\n",
             "- 'show docker images'\n"
         );
-        Ok(ReadResourceResult {
-            contents: vec![ResourceContents::TextResourceContents {
-                uri: "tylluan://skills".into(),
-                mime_type: Some("text/plain".into()),
-                text: text.into(),
-            }],
-        })
+        Ok(ReadResourceResult::new(vec![ResourceContents::text(text, "tylluan://skills").with_mime_type("text/plain")]))
     }
 }
 
 impl ServerHandler for TylluanServer {
     fn get_info(&self) -> ServerInfo { self.info.clone() }
-    fn get_peer(&self) -> Option<Peer<RoleServer>> { None }
-    fn set_peer(&mut self, peer: Peer<RoleServer>) {
-        let peer_store = self.peer.clone();
-        tokio::spawn(async move { *peer_store.write().await = Some(peer); });
+
+    async fn list_tools(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListToolsResult, McpError> {
+        { let mut result = ListToolsResult::default(); result.tools = self.all_tools().await; Ok(result) }
     }
 
-    async fn list_tools(&self, _request: PaginatedRequestParam, _context: RequestContext<RoleServer>) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult { tools: self.all_tools().await, next_cursor: None })
-    }
-
-    async fn call_tool(&self, request: CallToolRequestParam, _context: RequestContext<RoleServer>) -> Result<CallToolResult, McpError> {
+    async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResult, McpError> {
+        // rmcp 2.x entrega el peer por RequestContext (antes set_peer).
+        *self.peer.write().await = Some(context.peer.clone());
         self.handle_call_internal(request, tylluan_common::types::Channel::Stdio, "stdio-default").await
     }
 
-    async fn list_prompts(&self, request: PaginatedRequestParam, _context: RequestContext<RoleServer>) -> Result<ListPromptsResult, McpError> {
-        self.list_prompts_internal(request).await
+    async fn list_prompts(&self, request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListPromptsResult, McpError> {
+        self.list_prompts_internal(request.unwrap_or_default()).await
     }
 
-    async fn get_prompt(&self, request: GetPromptRequestParam, _context: RequestContext<RoleServer>) -> Result<GetPromptResult, McpError> {
+    async fn get_prompt(&self, request: GetPromptRequestParams, _context: RequestContext<RoleServer>) -> Result<GetPromptResult, McpError> {
         self.get_prompt_internal(request).await
     }
 
-    async fn list_resources(&self, request: PaginatedRequestParam, _context: RequestContext<RoleServer>) -> Result<ListResourcesResult, McpError> {
-        self.list_resources_internal(request).await
+    async fn list_resources(&self, request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListResourcesResult, McpError> {
+        self.list_resources_internal(request.unwrap_or_default()).await
     }
 
-    async fn read_resource(&self, request: ReadResourceRequestParam, _context: RequestContext<RoleServer>) -> Result<ReadResourceResult, McpError> {
+    async fn read_resource(&self, request: ReadResourceRequestParams, _context: RequestContext<RoleServer>) -> Result<ReadResourceResult, McpError> {
         self.read_resource_internal(request).await
     }
 }

@@ -74,12 +74,9 @@ pub async fn handle_repo_import_intent(
         ),
         Err((_status, e)) => (false, serde_json::json!({ "ok": false, "error": e })),
     };
-    Some(Ok(CallToolResult {
-        content: vec![Content::text(
+    Some(Ok({ let mut __r = CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&payload).unwrap_or_default(),
-        )],
-        is_error: Some(!ok),
-    }))
+        )]); __r.is_error = Some(!ok); __r }))
 }
 
 #[cfg(test)]

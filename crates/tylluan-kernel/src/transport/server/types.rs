@@ -200,11 +200,11 @@ impl TylluanTool {
             desc.push_str(&format!("\n🌳 SUBTOOLS: {}", self.subtools.join(", ")));
         }
         
-        Tool {
-            name: self.name.clone().into(),
-            description: desc.into(),
-            input_schema: self.input_schema.clone().as_object().cloned().unwrap_or_default().into(),
-        }
+        Tool::new(
+            self.name.clone(),
+            desc,
+            std::sync::Arc::new(self.input_schema.clone().as_object().cloned().unwrap_or_default()),
+        )
     }
 }
 

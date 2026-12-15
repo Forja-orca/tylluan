@@ -57,7 +57,7 @@ impl super::TylluanServer {
             if let Some(guild_name) = reg.find_guild_for_tool(tool_name)
                 && let Some(guild) = reg.guilds.get(guild_name)
                     && let Some(tool) = guild.tools.iter().find(|t| t.name == tool_name) {
-                        let desc = &tool.description;
+                        let desc = tool.description.as_deref().unwrap_or_default();
                         if desc.contains("[RISK: HIGH]") || desc.contains("approval=\"always\"") {
                             return RiskLevel::High;
                         } else if desc.contains("[RISK: MEDIUM]") {
@@ -99,7 +99,7 @@ impl super::TylluanServer {
     /// Handle tool call directly (used by HTTP transport)
     pub async fn handle_call_internal(
         &self, 
-        request: CallToolRequestParam, 
+        request: CallToolRequestParams, 
         channel: tylluan_common::types::Channel,
         _session_id: &str
     ) -> Result<CallToolResult, McpError> {
@@ -119,7 +119,7 @@ impl super::TylluanServer {
 
     async fn handle_call_internal_scoped(
         &self,
-        request: CallToolRequestParam,
+        request: CallToolRequestParams,
         channel: tylluan_common::types::Channel,
         _session_id: &str,
     ) -> Result<CallToolResult, McpError> {
@@ -222,7 +222,7 @@ impl super::TylluanServer {
         match guild_name {
             Some(gname) => {
                 let breaker_res = self.breaker.check(&gname);
-                if breaker_res.open { return Ok(CallToolResult { content: vec![Content::text("[Circuit Breaker OPEN]")], is_error: Some(true) }); }
+                if breaker_res.open { return Ok(CallToolResult::error(vec![ContentBlock::text("[Circuit Breaker OPEN]")])); }
 
                 let _tool_timeout = self.registry.read().await.guilds.get(&gname).and_then(|g| g.tool_timeout);
                 let mut result = error_result("Execution failed");

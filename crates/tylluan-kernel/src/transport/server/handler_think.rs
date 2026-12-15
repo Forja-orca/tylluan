@@ -343,16 +343,13 @@ pub async fn handle_tylluan_think(
         if let Some(guild_name) = synth_guild
             && server.registry.write().await.ensure_guild_running(&guild_name).await.is_ok() {
                 let think_depth = nodes.len().clamp(2, 5) as i64;
-                let synth_params = rmcp::model::CallToolRequestParam {
-                    name: "think".into(),
-                    arguments: Some({
+                let synth_params = CallToolRequestParams::new("think").with_arguments({
                         let mut m = serde_json::Map::new();
                         m.insert("problem".to_string(), serde_json::Value::String(think_intent));
                         m.insert("intent".to_string(), serde_json::Value::String(query.clone()));
                         m.insert("depth".to_string(), serde_json::Value::Number(think_depth.into()));
                         m
-                    }),
-                };
+                    });
                 let synth_result = {
                     let mut reg = server.registry.write().await;
                     if let Some(g) = reg.guilds.get_mut(&guild_name) {
@@ -378,10 +375,7 @@ pub async fn handle_tylluan_think(
     let agent_node_id = format!("agent:{agent_id_str}");
     let _ = server.silva.touch_node(&agent_node_id, &agent_id_str, "tylluan_think").await;
 
-    Ok(CallToolResult {
-        content: vec![Content::text(synthesis)],
-        is_error: Some(false),
-    })
+    Ok(CallToolResult::success(vec![ContentBlock::text(synthesis)]))
 }
 
 /// T-DSH-11 (F2 de T-DSH-10): `tylluan_think` no pasa por el `CoherenceGate`,

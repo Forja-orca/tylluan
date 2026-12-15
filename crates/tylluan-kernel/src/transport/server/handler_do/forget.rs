@@ -17,10 +17,7 @@ pub(crate) async fn handle_forget_shortcut(
         return Some(Ok(error_result("forget: requires a node_id. Usage: forget: {node_id}")));
     }
     Some(match server.silva.delete_node(&node_id).await {
-        Ok(true) => Ok(CallToolResult {
-            content: vec![Content::text(format!("Forgotten: node '{node_id}' deleted."))],
-            is_error: Some(false),
-        }),
+        Ok(true) => Ok(CallToolResult::success(vec![ContentBlock::text(format!("Forgotten: node '{node_id}' deleted."))])),
         Ok(false) => Ok(error_result(&format!(
             "Cannot forget '{node_id}': node not found or is protected."
         ))),

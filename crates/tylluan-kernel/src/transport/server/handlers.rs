@@ -1,4 +1,4 @@
-use rmcp::{Error as McpError, model::{CallToolResult, Content, JsonObject}};
+use rmcp::{Error as McpError, model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject}};
 use crate::registry::proxy::error_result;
 use serde_json;
 use super::{handler_do, handler_remember, handler_recall, handler_think, handler_graph, handler_ingest, handler_decide, TylluanServer};
@@ -191,7 +191,7 @@ impl TylluanServer {
                         t.errors
                     ));
                 }
-                Ok(CallToolResult { content: vec![Content::text(report)], is_error: Some(false) })
+                Ok(CallToolResult::success(vec![ContentBlock::text(report)]))
             }
             "list_available_guilds" => {
                 // M40-P1: self-documenting guild contracts. Before this, a caller had no
@@ -221,13 +221,13 @@ impl TylluanServer {
                         "subtools": desc.map(|d| &d.subtools).cloned().unwrap_or_default(),
                     })
                 }).collect::<Vec<_>>();
-                Ok(CallToolResult { content: vec![Content::text(serde_json::to_string_pretty(&list).unwrap_or_default())], is_error: Some(false) })
+                Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&list).unwrap_or_default())]))
             }
             "request_guild" => {
                 let query = arguments.as_ref().and_then(|a| a.get("query")).and_then(|v| v.as_str()).unwrap_or("");
                 if query.is_empty() { return Ok(error_result("Query required.")); }
                 match self.registry.write().await.ensure_guild_running(query).await {
-                    Ok(_) => Ok(CallToolResult { content: vec![Content::text(format!("✅ Guild '{query}' is now running."))], is_error: Some(false) }),
+                    Ok(_) => Ok(CallToolResult::success(vec![ContentBlock::text(format!("✅ Guild '{query}' is now running."))])),
                     Err(e) => Ok(error_result(&format!("Failed to load guild: {e}"))),
                 }
             }
@@ -251,11 +251,11 @@ impl TylluanServer {
                 // MCP 2025-06-18 (server/tools, "List Changed Notification"): the method is
                 // `notifications/tools/list_changed`, plural. The singular form was ignored by clients.
                 self.notify("notifications/tools/list_changed", serde_json::Value::Null);
-                Ok(CallToolResult { content: vec![Content::text(format!("✅ Guild '{name}' unloaded."))], is_error: Some(false) })
+                Ok(CallToolResult::success(vec![ContentBlock::text(format!("✅ Guild '{name}' unloaded."))]))
             }
             "doctor_diagnose" => {
                 let diag = self.doctor.diagnose().await;
-                Ok(CallToolResult { content: vec![Content::text(serde_json::to_string_pretty(&diag).unwrap_or_default())], is_error: Some(false) })
+                Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&diag).unwrap_or_default())]))
             }
             "doctor_repair" => {
                 let target = arguments.as_ref().and_then(|a| a.get("target")).and_then(|v| v.as_str()).unwrap_or("");
@@ -264,22 +264,19 @@ impl TylluanServer {
                 }
                 let name = arguments.as_ref().and_then(|a| a.get("name")).and_then(|v| v.as_str());
                 match self.doctor.repair(target, name).await {
-                    Ok(msg) => Ok(CallToolResult { content: vec![Content::text(msg)], is_error: Some(false) }),
+                    Ok(msg) => Ok(CallToolResult::success(vec![ContentBlock::text(msg)])),
                     Err(e) => Ok(error_result(&e)),
                 }
             }
             "list_pending_actions" => {
                 let grants = crate::security::grants::list_pending().await;
-                Ok(CallToolResult {
-                    content: vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                         if grants.is_empty() {
                             "No pending actions.".to_string()
                         } else {
                             serde_json::to_string_pretty(&grants).unwrap_or_default()
                         }
-                    )],
-                    is_error: Some(false),
-                })
+                    )]))
             }
             "approve_action" => {
                 let request_id = arguments.as_ref().and_then(|a| a.get("requestId")).and_then(|v| v.as_str()).unwrap_or("");
@@ -304,8 +301,7 @@ impl TylluanServer {
                         ));
                     }
                     let held = crate::security::grants::hold_plan(request_id, reason).await;
-                    return Ok(CallToolResult {
-                        content: vec![Content::text(
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(
                             serde_json::json!({
                                 "status": if held { "held" } else { "not_found" },
                                 "request_id": request_id,
@@ -317,10 +313,7 @@ impl TylluanServer {
                                 },
                             })
                             .to_string(),
-                        )],
-                        // `hold` no es un error: es una decisión válida.
-                        is_error: Some(!held),
-                    });
+                        )]));
                 }
                 let grant_level = arguments.as_ref()
                     .and_then(|a| a.get("grant_level"))
@@ -361,8 +354,7 @@ impl TylluanServer {
                         }
                         crate::security::grants::JudgementOutcome::NotFound => resolved = false,
                         crate::security::grants::JudgementOutcome::NotOwner { owner } => {
-                            return Ok(CallToolResult {
-                                content: vec![Content::text(
+                            return Ok(CallToolResult::error(vec![ContentBlock::text(
                                     serde_json::json!({
                                         "error": "not_author",
                                         "request_id": request_id,
@@ -371,9 +363,7 @@ impl TylluanServer {
                                         "hint": "solo su autor (o el token del operador) puede rechazarlo; el plan sigue pendiente",
                                     })
                                     .to_string(),
-                                )],
-                                is_error: Some(true),
-                            });
+                                )]));
                         }
                     }
                 }
@@ -395,8 +385,7 @@ impl TylluanServer {
                     let is_self = plan.agent_id == agent_id
                         || (is_anonymous(&plan.agent_id) && is_anonymous(&agent_id));
                     if is_self && !operator {
-                        return Ok(CallToolResult {
-                            content: vec![Content::text(
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(
                                 serde_json::json!({
                                     "error": "self_approval",
                                     "request_id": request_id,
@@ -405,15 +394,10 @@ impl TylluanServer {
                                     "hint": "another agent, or the operator token, must approve this plan",
                                 })
                                 .to_string(),
-                            )],
-                            is_error: Some(true),
-                        });
+                            )]));
                     }
                     let approval_t0 = std::time::Instant::now();
-                    let call_params = rmcp::model::CallToolRequestParam {
-                        name: plan.tool.clone().into(),
-                        arguments: Some(plan.args.clone()),
-                    };
+                    let call_params = CallToolRequestParams::new(plan.tool.clone()).with_arguments(plan.args.clone());
                     let guild_name = plan.guild.clone();
                     let result = {
                         let reg = self.registry.read().await;
@@ -510,8 +494,7 @@ impl TylluanServer {
                             }
                             crate::security::grants::JudgementOutcome::NotFound => {}
                             crate::security::grants::JudgementOutcome::NotOwner { owner } => {
-                                return Ok(CallToolResult {
-                                    content: vec![Content::text(
+                                return Ok(CallToolResult::error(vec![ContentBlock::text(
                                         serde_json::json!({
                                             "error": "not_author",
                                             "request_id": request_id,
@@ -520,15 +503,13 @@ impl TylluanServer {
                                             "hint": "solo su autor (o el token del operador) puede rechazarlo; el plan sigue pendiente",
                                         })
                                         .to_string(),
-                                    )],
-                                    is_error: Some(true),
-                                });
+                                    )]));
                             }
                         }
                     }
                 }
                 if resolved {
-                    Ok(CallToolResult { content: vec![Content::text("✅ Action resolved".to_string())], is_error: Some(false) })
+                    Ok(CallToolResult::success(vec![ContentBlock::text("✅ Action resolved".to_string())]))
                 } else {
                     Ok(error_result("Action not found."))
                 }
@@ -536,7 +517,7 @@ impl TylluanServer {
             "ponder" => {
                 let thought = arguments.as_ref().and_then(|a| a.get("thought")).and_then(|v| v.as_str()).unwrap_or("");
                 self.thought(thought, 1.0);
-                Ok(CallToolResult { content: vec![Content::text("Pondering...")], is_error: Some(false) })
+                Ok(CallToolResult::success(vec![ContentBlock::text("Pondering...")]))
             }
             "agent_get_persona" => {
                 let profile = if let Some(ref profiles) = self.agent_profiles {
@@ -546,7 +527,7 @@ impl TylluanServer {
                     Some(p) => serde_json::json!({ "agent_id": p.agent_id, "persona": p.persona, "preferences": p.preferences }),
                     None    => serde_json::json!({ "agent_id": agent_id, "persona": "", "preferences": {} }),
                 };
-                Ok(CallToolResult { content: vec![Content::text(serde_json::to_string_pretty(&result).unwrap_or_default())], is_error: Some(false) })
+                Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result).unwrap_or_default())]))
             }
             "agent_set_persona" => {
                 let persona = arguments.as_ref().and_then(|a| a.get("persona")).and_then(|v| v.as_str()).unwrap_or("");
@@ -559,7 +540,7 @@ impl TylluanServer {
                             store.set_preferences(&agent_id, prefs).ok();
                         }
                     }
-                Ok(CallToolResult { content: vec![Content::text("✅ Persona updated")], is_error: Some(false) })
+                Ok(CallToolResult::success(vec![ContentBlock::text("✅ Persona updated")]))
             }
             "agent_bootstrap" => {
                 // M40-P2: one call instead of whoami + tylluan_recall + list_pending_actions
@@ -570,7 +551,7 @@ impl TylluanServer {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&agent_id);
                 let ctx = super::bootstrap::build_agent_bootstrap(self.silva.clone(), target_id).await;
-                Ok(CallToolResult { content: vec![Content::text(serde_json::to_string_pretty(&ctx).unwrap_or_default())], is_error: Some(false) })
+                Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&ctx).unwrap_or_default())]))
             }
             "undo_last_action" => {
                 // M40-P3: revert the agent's last reversible action. Only actions
@@ -635,10 +616,7 @@ impl TylluanServer {
 
                 let mut args = serde_json::Map::new();
                 args.insert(undo_param.to_string(), serde_json::Value::String(result_text.to_string()));
-                let call_params = rmcp::model::CallToolRequestParam {
-                    name: undo_tool.to_string().into(),
-                    arguments: Some(args),
-                };
+                let call_params = CallToolRequestParams::new(undo_tool.to_string()).with_arguments(args);
                 let undo_result = {
                     let reg = self.registry.read().await;
                     match reg.guilds.get(&action.guild) {
@@ -676,10 +654,7 @@ impl TylluanServer {
                     "rollback_success": !is_err,
                     "rollback_output": undo_text.chars().take(300).collect::<String>(),
                 });
-                Ok(CallToolResult {
-                    content: vec![Content::text(serde_json::to_string_pretty(&summary).unwrap_or_default())],
-                    is_error: Some(is_err),
-                })
+                Ok({ let mut __r = CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&summary).unwrap_or_default())]); __r.is_error = Some(is_err); __r })
             }
             "whoami" => {
                 let target_id = arguments.as_ref()
@@ -770,7 +745,7 @@ impl TylluanServer {
                     "register_identity_hint": register_hint,
                     "world_grounding_hint": "This kernel deliberately does not auto-fetch world news at connect time (no LLM/network call in the critical path, by design). For current events or real-world context, call tylluan_do with guild='websearch' (request_guild first if not already loaded).",
                 });
-                Ok(CallToolResult { content: vec![Content::text(serde_json::to_string_pretty(&result).unwrap_or_default())], is_error: Some(false) })
+                Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result).unwrap_or_default())]))
             }
             "register_identity" => {
                 let target_id = arguments.as_ref()
@@ -809,7 +784,7 @@ impl TylluanServer {
                 identity.philosophy = philosophy.map(|s| s.to_string());
 
                 match identity_mgr.register_agent(&identity).await {
-                    Ok(()) => Ok(CallToolResult { content: vec![Content::text(format!("✅ Identity registered for '{target_id}' — persisted, survives kernel restarts."))], is_error: Some(false) }),
+                    Ok(()) => Ok(CallToolResult::success(vec![ContentBlock::text(format!("✅ Identity registered for '{target_id}' — persisted, survives kernel restarts."))])),
                     Err(e) => Ok(error_result(&format!("Failed to register identity: {e}"))),
                 }
             }
@@ -833,7 +808,7 @@ impl TylluanServer {
                     .collect();
                 if !texts.is_empty() {
                     crate::security::hooks::run_post_hooks(&hook_rules, name, &mut texts);
-                    res.content = texts.into_iter().map(Content::text).collect();
+                    res.content = texts.into_iter().map(ContentBlock::text).collect();
                 }
             }
 

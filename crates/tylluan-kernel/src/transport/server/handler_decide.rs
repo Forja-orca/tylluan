@@ -31,10 +31,7 @@ pub async fn handle_tylluan_decide(
     let resp = server.decision_service.decide(req, "mcp").await;
     let is_error = resp.status == DecideStatus::Error;
     let text = serde_json::to_string_pretty(&resp).unwrap_or_default();
-    Ok(CallToolResult {
-        content: vec![Content::text(text)],
-        is_error: Some(is_error),
-    })
+    Ok({ let mut __r = CallToolResult::success(vec![ContentBlock::text(text)]); __r.is_error = Some(is_error); __r })
 }
 
 

@@ -77,6 +77,7 @@ fn make_acl(roles: HashMap<String, Vec<String>>) -> AclConfig {
         tokens: HashMap::new(),
         token_agent_bindings: HashMap::new(),
         agent_permissions: HashMap::new(),
+        trust_agent_id_header: false,
     }
 }
 
@@ -138,6 +139,7 @@ fn test_acl_default_role_applied_to_unknown_token() {
         tokens: HashMap::new(),
         token_agent_bindings: HashMap::new(),
         agent_permissions: HashMap::new(),
+        trust_agent_id_header: false,
     };
     // Unknown token falls back to default_role="reader"
     // acl_can_access uses role name directly; default_role is applied upstream.
@@ -263,6 +265,7 @@ fn test_agent_id_tool_allowed_denied_tools_blocks() {
         tokens: HashMap::new(),
         token_agent_bindings: HashMap::new(),
         agent_permissions: perms,
+        trust_agent_id_header: false,
     };
     assert!(
         check_agent_id_tool_allowed("agent-reader", "tylluan_remember", &acl).is_none(),
@@ -292,6 +295,7 @@ fn test_agent_id_read_only_scope_blocks_write_tools() {
         tokens: HashMap::new(),
         token_agent_bindings: HashMap::new(),
         agent_permissions: perms,
+        trust_agent_id_header: false,
     };
     // Read-only scope blocks tylluan_remember, tylluan_do, tylluan_graph
     assert!(
@@ -336,6 +340,7 @@ fn test_agent_id_memory_isolation_flag() {
         tokens: HashMap::new(),
         token_agent_bindings: HashMap::new(),
         agent_permissions: perms,
+        trust_agent_id_header: false,
     };
     assert!(agent_has_memory_isolation("agent-isolated", &acl), "isolated agent should have isolation");
     assert!(!agent_has_memory_isolation("agent-open", &acl), "open agent should NOT have isolation");
@@ -352,6 +357,7 @@ fn test_resolve_agent_id_for_token_returns_binding() {
         tokens: HashMap::new(),
         token_agent_bindings: bindings,
         agent_permissions: HashMap::new(),
+        trust_agent_id_header: false,
     };
     assert_eq!(
         resolve_agent_id_for_token("token-abc", &acl),
@@ -373,6 +379,7 @@ fn test_agent_id_tool_allowed_unknown_agent_is_permitted() {
         tokens: HashMap::new(),
         token_agent_bindings: HashMap::new(),
         agent_permissions: HashMap::new(),
+        trust_agent_id_header: false,
     };
     assert!(
         check_agent_id_tool_allowed("unknown-agent", "tylluan_remember", &acl).is_none(),

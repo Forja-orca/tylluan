@@ -198,7 +198,7 @@ pub(crate) fn gossip_trust_sets(
 struct DashboardAssets;
 use crate::memory::silva::SilvaDB;
 use crate::transport::server::TylluanServer;
-use rmcp::model::{CallToolRequestParam, Content};
+use rmcp::model::{CallToolRequestParams, ContentBlock};
 pub use tylluan_link::dispatch::DispatchQueue;
 use tylluan_link::p2p::{P2pSessionPool, P2pHandlerFn, start_p2p_listener_noise};
 
@@ -1354,16 +1354,13 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
         let result = silva_clone.retrograde_extract_triples(50, |snippet: String| {
             let reg = registry_clone.clone();
             async move {
-                let params = CallToolRequestParam {
-                    name: "extract_triples".into(),
-                    arguments: Some(serde_json::json!({"text": snippet, "max_triples": 5}).as_object().cloned().unwrap_or_default()),
-                };
+                let params = CallToolRequestParams::new("extract_triples").with_arguments(serde_json::json!({"text": snippet, "max_triples": 5}).as_object().cloned().unwrap_or_default());
                 let res = reg.call_tool("knowledge", params).await?;
                 // If the call returned a guild error (disconnected), propagate as Err
                 // so retrograde_extract_triples stops the loop early
                 let is_err = res.is_error == Some(true);
                 let text = res.content.into_iter()
-                    .filter_map(|c: Content| c.as_text().map(|t| t.text.clone()))
+                    .filter_map(|c: rmcp::model::ContentBlock| c.as_text().map(|t| t.text.clone()))
                     .next();
                 match text {
                     Some(t) if !is_err => Ok(t),
@@ -1521,10 +1518,7 @@ pub fn build_p2p_dispatch_gate_handler(
                     duration_ms: 0,
                 };
             }
-            let tool_req = CallToolRequestParam {
-                name: req.tool.clone().into(),
-                arguments: Some(req.args.as_object().cloned().unwrap_or_default()),
-            };
+            let tool_req = CallToolRequestParams::new(req.tool.clone()).with_arguments(req.args.as_object().cloned().unwrap_or_default());
             let start = std::time::Instant::now();
             match reg.call_tool(&req.guild, tool_req).await {
                 Ok(res) => {

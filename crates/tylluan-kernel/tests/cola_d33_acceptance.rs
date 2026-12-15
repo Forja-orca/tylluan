@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 use tylluan_kernel::config::{TimeoutsConfig, TylluanConfig};
 use tylluan_kernel::memory::silva::SilvaDB;
 use tylluan_kernel::registry::guild_process::{GuildLauncher, GuildProcess};
@@ -254,10 +254,7 @@ async fn call_query_model(process: &mut GuildProcess) -> (String, bool) {
     args.insert("prompt".to_string(), serde_json::json!("responde SAFE"));
     args.insert("max_tokens".to_string(), serde_json::json!(32));
     let result = process
-        .call_tool(CallToolRequestParam {
-            name: "query_model".to_string().into(),
-            arguments: Some(args),
-        })
+        .call_tool(CallToolRequestParams::new("query_model").with_arguments(args))
         .await;
     let value = serde_json::to_value(&result).expect("CallToolResult serializable");
     let text = value

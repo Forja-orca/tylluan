@@ -28,7 +28,7 @@
 //!
 //! Sin `cfg(unix)`/`cfg(windows)` en ninguna función; `src/` intacto.
 
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 use serde_json::Value;
 use tylluan_kernel::registry::guild_process::enforce_capabilities;
 use tylluan_kernel::router::catalog::builtin_catalog;
@@ -44,14 +44,15 @@ fn catalog_capabilities(guild: &str) -> Option<Value> {
     desc.capabilities.clone()
 }
 
-fn params(tool: &str, args: &[(&str, &str)]) -> CallToolRequestParam {
+fn params(tool: &str, args: &[(&str, &str)]) -> CallToolRequestParams {
     let mut map = serde_json::Map::new();
     for (k, v) in args {
         map.insert((*k).to_string(), Value::String((*v).to_string()));
     }
-    CallToolRequestParam {
-        name: tool.to_string().into(),
-        arguments: if map.is_empty() { None } else { Some(map) },
+    {
+        let mut params = CallToolRequestParams::new(tool.to_string());
+        params.arguments = if map.is_empty() { None } else { Some(map) };
+        params
     }
 }
 

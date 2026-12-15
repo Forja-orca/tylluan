@@ -13,7 +13,7 @@
 //!   Worker loop → claim_next → guild.call_tool_readonly() → store in SilvaDB → notify SSE
 
 use rmcp::{Error as McpError, model::*};
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 use std::sync::Arc;
 
 use super::TylluanServer;
@@ -104,8 +104,8 @@ pub async fn handle_bg_prefix(
             let tokens = tokenize(&actual_intent);
             guild.tools.iter()
                 .max_by(|a, b| {
-                    let sa = keyword_score(&tokens, a.description.as_ref(), a.name.as_ref());
-                    let sb = keyword_score(&tokens, b.description.as_ref(), b.name.as_ref());
+                    let sa = keyword_score(&tokens, a.description.as_deref().unwrap_or_default(), a.name.as_ref());
+                    let sb = keyword_score(&tokens, b.description.as_deref().unwrap_or_default(), b.name.as_ref());
                     sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .map(|t| t.name.to_string())
@@ -148,15 +148,12 @@ pub async fn handle_bg_prefix(
         "ts": chrono::Utc::now().timestamp_millis()
     }));
 
-    Some(Ok(CallToolResult {
-        content: vec![Content::text(format!(
+    Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "⏳ Background job started: {job_id}\n\
              Guild: {guild_name}\n\
              Intent: {actual_intent}\n\
              Check status: tylluan_do(intent='@job:{short_id}')"
-        ))],
-        is_error: Some(false),
-    }))
+        ))])))
 }
 
 /// Handle `@job:<id>` — check status of a background job.
@@ -185,34 +182,25 @@ pub async fn handle_job_status(
     // Try SilvaDB for completed job results (full job ID)
     let full_id = format!("job:{query}");
     if let Ok(Some(node)) = server.silva.get_node(&full_id).await {
-        return Some(Ok(CallToolResult {
-            content: vec![Content::text(format!(
+        return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Job '{}' completed:\n{}",
                 query, node.content
-            ))],
-            is_error: Some(false),
-        }));
+            ))])));
     }
 
     // Try with bg_guild_call prefix (job:bg_guild_call:<short_id>)
     let alt_id = format!("job:bg_guild_call:{query}");
     if let Ok(Some(node)) = server.silva.get_node(&alt_id).await {
-        return Some(Ok(CallToolResult {
-            content: vec![Content::text(format!(
+        return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Job '{}' completed:\n{}",
                 query, node.content
-            ))],
-            is_error: Some(false),
-        }));
+            ))])));
     }
 
     // Not in SilvaDB — still pending or not found
-    Some(Ok(CallToolResult {
-        content: vec![Content::text(format!(
+    Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Job '{query}' has not completed yet. It may still be running or the ID is invalid."
-        ))],
-        is_error: Some(false),
-    }))
+        ))])))
 }
 
 /// Spawn the background worker that processes queued guild calls.
@@ -271,10 +259,7 @@ pub fn spawn_background_worker(state: BackgroundWorkerState) {
                 continue;
             }
 
-            let call_params = CallToolRequestParam {
-                name: tool_name.clone().into(),
-                arguments: Some(tool_args),
-            };
+            let call_params = CallToolRequestParams::new(tool_name.clone()).with_arguments(tool_args);
 
             let effective_timeout = crate::transport::server::handler_do::guild_effective_timeout(&guild_name, false);
             let call_timeout_ms = effective_timeout + 10_000;
@@ -286,22 +271,16 @@ pub fn spawn_background_worker(state: BackgroundWorkerState) {
                     if let Some(guild) = reg.guilds.get(&guild_name) {
                         guild.call_tool_readonly(call_params).await
                     } else {
-                        CallToolResult {
-                            content: vec![Content::text(
+                        CallToolResult::error(vec![ContentBlock::text(
                                 format!("Guild '{guild_name}' not found or not running.")
-                            )],
-                            is_error: Some(true),
-                        }
+                            )])
                     }
                 }
             ).await {
                 Ok(res) => res,
-                Err(_) => CallToolResult {
-                    content: vec![Content::text(format!(
+                Err(_) => CallToolResult::error(vec![ContentBlock::text(format!(
                         "Guild '{guild_name}' timed out after {call_timeout_ms}ms."
-                    ))],
-                    is_error: Some(true),
-                },
+                    ))]),
             };
 
             let latency_ms = t0.elapsed().as_millis() as u64;
