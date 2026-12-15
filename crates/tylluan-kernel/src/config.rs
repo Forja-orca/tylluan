@@ -2796,6 +2796,17 @@ pub struct AclConfig {
     /// in tool call arguments; cross-agent impersonation is denied.
     #[serde(default)]
     pub token_agent_bindings: HashMap<String, String>,
+    /// H-01: confiar en la cabecera `X-Agent-Id` (controlada por el cliente)
+    /// para resolver el rol de una credencial SIN binding contra
+    /// `.tylluan/agents.toml`. Apagado por defecto: la identidad y el rol
+    /// salen de la credencial (mapeo en `tokens` o `token_agent_bindings`),
+    /// nunca de una cabecera. Solo tiene sentido para la flota interna que
+    /// comparte una credencial genérica (p. ej. el JWT OAuth `scope=mcp` con
+    /// `X-Agent-Id: oauth-reader`, D-71) y aun activado JAMÁS concede
+    /// `admin` ni un rol con `*` por esa vía (ver
+    /// `transport::http::auth::resolve_acl_role_inner`).
+    #[serde(default)]
+    pub trust_agent_id_header: bool,
     /// M31-P1: Per-agent_id permission rules, keyed by agent_id.
     /// scope: "read-only", "read-write", or "admin"
     /// denied_tools: tools this agent cannot call (by name, e.g. "tylluan_graph")
@@ -2811,6 +2822,7 @@ impl Default for AclConfig {
             roles: HashMap::new(),
             tokens: HashMap::new(),
             token_agent_bindings: HashMap::new(),
+            trust_agent_id_header: false,
             agent_permissions: HashMap::new(),
         }
     }

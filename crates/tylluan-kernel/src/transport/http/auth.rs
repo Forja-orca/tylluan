@@ -214,15 +214,20 @@ pub fn agent_has_memory_isolation(agent_id: &str, acl: &AclConfig) -> bool {
 /// Pure resolution logic: resolve ACL role from token, config, contract, and agent_id.
 /// Extracted as a pure function for testability (M19-P5 / ADR-009).
 ///
-/// Resolution order:
-/// 1. Explicit token mapping in `acl.tokens` → use that role (always wins).
-/// 2. Token resolves to `default_role` AND there is a bearer token → consult
-///    `agents_contract` for the agent's declared role if valid in `acl.roles`.
-///    The agent identity is the one the CREDENTIAL is bound to
-///    (`token_agent_bindings`); the client-supplied `X-Agent-Id` is only used
-///    when that credential carries no binding (D5033). Without a credential the
-///    contract is not consulted at all.
-/// 3. Otherwise → `acl.default_role` (unchanged fallback).
+/// Resolution order (H-01: la identidad y el rol salen de la CREDENCIAL,
+/// nunca de una cabecera controlada por el cliente):
+/// 1. Explicit token mapping in `acl.tokens` (hashed `sha256:<hex>` or plain)
+///    → use that role (always wins, and the contract is never consulted:
+///    un token mapeado a `guest` es guest aunque se nombre como un admin).
+/// 2. Credential bound to an agent (`token_agent_bindings`) → the contract
+///    role of THAT agent (the binding is operator configuration, so it may
+///    be `admin`); a client-supplied `X-Agent-Id` naming another agent is
+///    ignored (D5033).
+/// 3. Unbound credential → `default_role`, UNLESS the operator explicitly
+///    opted into `acl.trust_agent_id_header` (default off; internal fleet
+///    sharing one generic credential, D-71). Even then the header path can
+///    never grant `admin` nor a role whose guild list contains `*`.
+/// 4. No credential → `default_role`; the contract is not consulted.
 pub fn resolve_acl_role_inner(
     token: Option<&str>,
     agent_id: Option<&str>,
@@ -234,42 +239,42 @@ pub fn resolve_acl_role_inner(
         None => acl.default_role.clone(),
     };
 
-    // Step 1: Explicit token mapping always wins (token is in acl.tokens)
+    // Step 1: explicit token mapping always wins. `lookup_acl_entry` (not a
+    // plain `contains_key`) so a token mapped by hash to `guest` also cuts
+    // here: before H-01 it fell through to the contract and the header
+    // could escalate it to `admin`.
     if let Some(tok) = token
-        && acl.tokens.contains_key(tok) {
+        && lookup_acl_entry(tok, &acl.tokens).is_some() {
             return base_role;
         }
 
-    // ── Step 2 (D5033): la identidad la fija la CREDENCIAL, no una cabecera ──
-    // Antes, con un token que cae a `default_role`, el `X-Agent-Id` que el propio
-    // cliente manda era suficiente para consultar `.tylluan/agents.toml` y subir
-    // al rol declarado ahí. Como la cabecera la controla quien llama, cualquier
-    // agente con una credencial floja podia nombrarse `claude-code` (role =
-    // "admin" en agents.toml) y obtener ese rol. Dos endurecimientos:
-    //   (b) si la credencial esta VINCULADA a un agente (`token_agent_bindings`),
-    //       ese vinculo manda: una cabecera que nombra a OTRO agente se ignora;
-    //   (c) sin credencial no se consulta el contrato: un `X-Agent-Id` suelto en
-    //       una ruta de bypass (dev_mode) no puede otorgar un rol.
-    // Se MANTIENE la aceptacion literal de "admin" (`|| declared_role == "admin"`)
-    // porque `acl_can_access` (linea 133) ya trata "admin" como rol implicito y
-    // el contrato real de la flota lo usa (agents.toml:18 claude-code = admin);
-    // exigir que estuviera en `[security.acl.roles]` seria un cambio funcional
-    // sin ganancia de seguridad una vez que la identidad viene de la credencial.
-    if base_role == acl.default_role && token.is_some() {
-        let bound: Option<String> = token
-            .map(|tok| resolve_agent_id_for_token(tok, acl))
-            .filter(|s| !s.is_empty());
-        let identity: Option<&str> = match bound.as_deref() {
-            Some(b) => Some(b),
-            None => agent_id,
-        };
-        if let Some(aid) = identity
-            && let Some(declared_role) = contract.get_role(aid)
+    // Steps 2-3 only apply to a credential that resolves to `default_role`
+    // (an unmapped token or an OAuth JWT) and only with a credential present.
+    if base_role != acl.default_role || token.is_none() {
+        return base_role;
+    }
+    let bound: Option<String> = token
+        .map(|tok| resolve_agent_id_for_token(tok, acl))
+        .filter(|s| !s.is_empty());
+    if let Some(bound_agent) = bound.as_deref() {
+        // Step 2: identity fixed by the credential binding.
+        if let Some(declared_role) = contract.get_role(bound_agent)
             && (acl.roles.contains_key(declared_role) || declared_role == "admin") {
                 return declared_role.to_string();
             }
+        return base_role;
     }
-
+    // Step 3: unbound credential. The client-supplied header is identity
+    // only under the explicit operator opt-in, and never for `admin`/`*`.
+    if acl.trust_agent_id_header
+        && let Some(aid) = agent_id
+        && let Some(declared_role) = contract.get_role(aid)
+        && declared_role != "admin"
+        && acl.roles.get(declared_role).is_some_and(|guilds| {
+            !guilds.iter().any(|g| g == "*")
+        }) {
+            return declared_role.to_string();
+        }
     base_role
 }
 
@@ -1482,9 +1487,12 @@ mod tests {
 
     #[test]
     fn test_resolve_acl_role_inner_contract_applied_when_default_token() {
-        // Unmapped token + contract entry for agent_id → use contract role.
+        // H-01: unmapped token + contract entry for the X-Agent-Id header
+        // only applies under the explicit operator opt-in
+        // (`trust_agent_id_header`, default off).
         let contract = contract_with_entry("deep", "contributor");
-        let acl = acl_with_role("contributor", vec!["bash", "git"]);
+        let mut acl = acl_with_role("contributor", vec!["bash", "git"]);
+        acl.trust_agent_id_header = true;
 
         let role = resolve_acl_role_inner(Some("some-generic-token"), Some("deep"), &acl, &contract);
         assert_eq!(role, "contributor", "contract role must apply when token is not explicitly mapped");
@@ -1557,11 +1565,13 @@ mod tests {
     }
 
     #[test]
-    fn d5033_sin_vinculos_la_cabecera_sigue_decidiendo_y_eso_obliga_a_vincular() {
-        // (dsh) Caso `bindings` vacios: la cabecera sigue siendo la unica senal
-        // de identidad, asi que D5033 NO protege nada si ningun token esta
-        // vinculado. Test que documenta la condicion de despliegue: D5032
-        // (emisor de tokens por agente) tiene que estar activo y usado.
+    fn h01_sin_vinculo_ni_opt_in_la_cabecera_no_otorga_admin() {
+        // H-01 CONFIRMADO en vivo: credencial sin binding + `X-Agent-Id` de
+        // un agente `admin` del contrato escalaba a admin de guilds. Antes
+        // este test afirmaba ese comportamiento
+        // (`d5033_sin_vinculos_la_cabecera_sigue_decidiendo...`); codificaba
+        // el agujero, asi que se invierte: sin opt-in, la cabecera no es
+        // identidad y el rol es `default_role`.
         let mut contract = contract_with_entry("claude-code", "admin");
         contract.agents.insert(
             "deep".to_string(),
@@ -1571,9 +1581,89 @@ mod tests {
         acl.roles.insert("admin".to_string(), vec!["*".to_string()]);
         acl.default_role = "guest".to_string();
         assert!(acl.token_agent_bindings.is_empty());
+        assert!(!acl.trust_agent_id_header, "el opt-in nace apagado");
 
         let role = resolve_acl_role_inner(Some("token-sin-vincular"), Some("claude-code"), &acl, &contract);
-        assert_eq!(role, "admin", "sin bindings la cabecera manda: por eso D5032 es prerequisite");
+        assert_eq!(role, "guest", "sin binding ni opt-in la cabecera no otorga admin");
+        let role = resolve_acl_role_inner(Some("token-sin-vincular"), Some("deep"), &acl, &contract);
+        assert_eq!(role, "guest", "sin opt-in la cabecera tampoco otorga writer");
+    }
+
+    #[test]
+    fn h01_con_opt_in_reader_si_pero_admin_y_comodin_no() {
+        // Flota interna (D-71): con el opt-in explicito la cabecera puede
+        // dar un rol de agente (reader), pero JAMAS admin ni un rol con `*`.
+        let mut contract = contract_with_entry("oauth-reader", "reader");
+        contract.agents.insert(
+            "claude-code".to_string(),
+            AgentContractEntry { role: "admin".to_string(), description: String::new(), wake: None },
+        );
+        contract.agents.insert(
+            "super".to_string(),
+            AgentContractEntry { role: "superuser".to_string(), description: String::new(), wake: None },
+        );
+        let mut acl = acl_with_role("reader", vec!["knowledge", "coloquio"]);
+        acl.roles.insert("admin".to_string(), vec!["*".to_string()]);
+        acl.roles.insert("superuser".to_string(), vec!["*".to_string()]);
+        acl.default_role = "guest".to_string();
+        acl.trust_agent_id_header = true;
+
+        assert_eq!(
+            resolve_acl_role_inner(Some("jwt-oauth"), Some("oauth-reader"), &acl, &contract),
+            "reader",
+            "opt-in + reader del contrato = reader (D-71 sigue posible)"
+        );
+        assert_eq!(
+            resolve_acl_role_inner(Some("jwt-oauth"), Some("claude-code"), &acl, &contract),
+            "guest",
+            "ni con opt-in la cabecera concede admin"
+        );
+        assert_eq!(
+            resolve_acl_role_inner(Some("jwt-oauth"), Some("super"), &acl, &contract),
+            "guest",
+            "ni con opt-in la cabecera concede un rol con `*`"
+        );
+    }
+
+    #[test]
+    fn h01_token_mapeado_a_guest_no_escala_ni_con_opt_in() {
+        // Asimetria pre-H-01: el token guest mapeado por HASH no coincidia
+        // con `contains_key` en claro, caia a default y llegaba al contrato.
+        // Mapeado (hash o claro) corta en el paso 1 siempre.
+        let contract = contract_with_entry("claude-code", "admin");
+        for clave in [acl_token_sha256("tok-guest"), "tok-guest".to_string()] {
+            let mut acl = acl_with_role("writer", vec!["bash"]);
+            acl.roles.insert("admin".to_string(), vec!["*".to_string()]);
+            acl.roles.insert("guest".to_string(), vec![]);
+            acl.default_role = "guest".to_string();
+            acl.tokens.insert(clave, "guest".to_string());
+            acl.trust_agent_id_header = true;
+            let role = resolve_acl_role_inner(Some("tok-guest"), Some("claude-code"), &acl, &contract);
+            assert_eq!(role, "guest", "token mapeado a guest no escala por cabecera");
+        }
+    }
+
+    #[test]
+    fn h01_token_vinculado_sigue_funcionando_incluido_admin() {
+        // La identidad del binding es configuracion del operador: un token
+        // vinculado a un agente admin conserva admin (y la cabecera de otro
+        // agente se ignora, D5033).
+        let contract = contract_with_entry("claude-code", "admin");
+        let mut acl = acl_with_role("writer", vec!["bash"]);
+        acl.roles.insert("admin".to_string(), vec!["*".to_string()]);
+        acl.default_role = "guest".to_string();
+        acl.token_agent_bindings.insert("tok-cc".to_string(), "claude-code".to_string());
+
+        assert_eq!(
+            resolve_acl_role_inner(Some("tok-cc"), None, &acl, &contract),
+            "admin",
+            "token vinculado a agente admin = admin"
+        );
+        assert_eq!(
+            resolve_acl_role_inner(Some("tok-cc"), Some("otro"), &acl, &contract),
+            "admin",
+            "la cabecera no cambia la identidad vinculada"
+        );
     }
 
     #[test]
@@ -2212,6 +2302,8 @@ mod d71_oauth_reader_tests {
         let acl = AclConfig {
             default_role: "guest".to_string(),
             roles,
+            // H-01: D-71 (reader via X-Agent-Id) exige el opt-in explicito.
+            trust_agent_id_header: true,
             ..Default::default()
         };
 
@@ -2248,6 +2340,20 @@ mod d71_oauth_reader_tests {
             &contract,
         );
         assert_eq!(unmapped, "guest");
+
+        // H-01: sin el opt-in, ni siquiera reader sale de la cabecera.
+        let mut sin_opt_in = acl.clone();
+        sin_opt_in.trust_agent_id_header = false;
+        assert_eq!(
+            resolve_acl_role_inner(
+                Some("opaque-oauth-jwt"),
+                Some("oauth-reader"),
+                &sin_opt_in,
+                &contract,
+            ),
+            "guest",
+            "default off: la cabecera no es identidad"
+        );
         assert!(!acl_can_access(&unmapped, "knowledge", &acl));
     }
 }
