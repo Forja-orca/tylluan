@@ -436,6 +436,43 @@ fn write_autolink_last_run(path: &std::path::Path) {
     }
 }
 
+/// H-17: peticion de shutdown al kernel anterior. La ruta
+/// `/api/v1/admin/shutdown` es clase Operador, asi que sin el token maestro
+/// por cabecera el mecanismo era funcionalidad muerta (401 siempre). Solo se
+/// envia a `127.0.0.1` y solo cuando el PID del DATA_DIR confirma que el
+/// kernel anterior sigue vivo (`shutdown_target`).
+fn previous_kernel_shutdown_request(
+    client: &reqwest::Client,
+    old_port: u16,
+    master_token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let mut req = client
+        .post(format!("http://127.0.0.1:{old_port}/api/v1/admin/shutdown"))
+        .header("host", "127.0.0.1");
+    if let Some(token) = master_token.filter(|t| !t.is_empty()) {
+        req = req.bearer_auth(token);
+    }
+    req
+}
+
+/// H-13: puede esta peticion ver `/health?verbose=true`? Solo un peer
+/// loopback (el socket TCP, no una cabecera) o quien presenta el token
+/// maestro por cabecera. Sin ConnectInfo el peer es desconocido y se trata
+/// como no-loopback (fail-closed, igual que `auth::peer_is_loopback`).
+pub fn health_verbose_allowed(
+    peer_loopback: bool,
+    bearer: Option<&str>,
+    master_token: Option<&str>,
+) -> bool {
+    peer_loopback
+        || match (bearer, master_token) {
+            (Some(b), Some(m)) if !m.is_empty() => {
+                crate::security::guard::ExecutionGuard::secure_compare(b, m)
+            }
+            _ => false,
+        }
+}
+
 pub async fn start_http_server(
     host: &str,
     port: u16,
@@ -446,6 +483,8 @@ pub async fn start_http_server(
     // T-DSH-125: token para la parada ordenada del HTTP (se clona antes de mover
     // `state` a build_router).
     let shutdown_token = state.cancel_token.clone();
+    // H-17: credencial para el shutdown del kernel anterior (clase Operador).
+    let master_token = state.auth_token.clone();
     let app = build_router(state);
     
     // D-94: `active_port.json` belongs to the instance DATA_DIR (same root as
@@ -465,10 +504,9 @@ pub async fn start_http_server(
     if let Some(op) = instance::shutdown_target(old_port, port, previous_kernel_alive) {
         info!("🔌 Pidiendo shutdown al kernel anterior en :{} (active_port.json)...", op);
         let client = reqwest::Client::new();
-        let shutdown_url = format!("http://127.0.0.1:{op}/api/v1/admin/shutdown");
         match tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            client.post(&shutdown_url).header("host", "127.0.0.1").send(),
+            previous_kernel_shutdown_request(&client, op, master_token.as_deref()).send(),
         ).await {
             Ok(Ok(resp)) => info!("🔌 Shutdown :{} -> HTTP {}", op, resp.status()),
             Ok(Err(e)) => warn!("🔌 No pude contactar el kernel anterior en :{}: {e}", op),
@@ -1582,7 +1620,11 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
             auth::validate_mcp_origin_host_middleware,
         ))
         .layer(middleware::from_fn(force_utf8_middleware))
-        .layer(axum::extract::DefaultBodyLimit::max(50 * 1024 * 1024))
+        // H-14: limite global de cuerpo 16 MiB (antes 50). La unica ruta que
+        // necesita mas es la subida multipart de ingest (100 MiB, capa propia
+        // en api_v1/routes.rs). Sin timeout global: mataria SSE, canvas WS y
+        // llamadas largas a guilds; los timeouts viven en cada handler/guild.
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -1879,8 +1921,31 @@ pub fn guilds_down_summary(
 async fn health_handler(
     State(state): State<Arc<HttpState>>,
     Query(query): Query<HealthQuery>,
+    headers: axum::http::HeaderMap,
+    request: axum::extract::Request,
 ) -> impl IntoResponse {
     let ready = state.health_ready.load(std::sync::atomic::Ordering::Acquire);
+
+    // H-13: el detalle verbose (componentes, guilds caidos, telemetria) no
+    // es publico: solo loopback o token maestro. El /health pelado sigue
+    // publico para instaladores y probes.
+    if query.verbose.unwrap_or(false) {
+        let bearer = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        let peer_loopback = auth::peer_is_loopback(&request);
+        if !health_verbose_allowed(peer_loopback, bearer, state.auth_token.as_deref()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": "verbose_health_requires_auth",
+                    "message": "/health?verbose=true requires a loopback peer or the master token."
+                })),
+            )
+                .into_response();
+        }
+    }
 
     if query.verbose.unwrap_or(false) {
         let node_count = state.silva.node_count().await.unwrap_or(0);
@@ -2093,6 +2158,35 @@ impl<T: Serialize> IntoResponse for Utf8Json<T> {
 
 #[cfg(test)]
 mod tests {
+    use super::{health_verbose_allowed, previous_kernel_shutdown_request};
+
+    #[test]
+    fn h13_health_verbose_solo_loopback_o_maestro() {
+        assert!(health_verbose_allowed(true, None, Some("maestro")));
+        assert!(health_verbose_allowed(false, Some("maestro"), Some("maestro")));
+        assert!(!health_verbose_allowed(false, None, Some("maestro")));
+        assert!(!health_verbose_allowed(false, Some("guest"), Some("maestro")));
+        assert!(!health_verbose_allowed(false, Some("maestro"), None));
+        assert!(!health_verbose_allowed(false, Some(""), Some("")));
+    }
+
+    #[test]
+    fn h17_shutdown_al_kernel_anterior_lleva_el_token_maestro() {
+        let client = reqwest::Client::new();
+        let req = previous_kernel_shutdown_request(&client, 47005, Some("tok-maestro"))
+            .build()
+            .expect("request valida");
+        assert_eq!(req.url().as_str(), "http://127.0.0.1:47005/api/v1/admin/shutdown");
+        assert_eq!(
+            req.headers().get(reqwest::header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
+            Some("Bearer tok-maestro")
+        );
+        let sin_token = previous_kernel_shutdown_request(&client, 47005, None)
+            .build()
+            .expect("request valida");
+        assert!(sin_token.headers().get(reqwest::header::AUTHORIZATION).is_none());
+    }
+
     /// D212 (DEC-20261118-18): la tabla de decisión, sin servidor.
     #[test]
     fn d212_readiness_tabla() {
