@@ -1,3 +1,8 @@
+# OBSOLETO (H-20): este PKGBUILD esta parado en 0.13.0, con sha256sums SKIP y
+# targets retirados (aarch64). No lo uses: instala con el instalador oficial
+# fijado a la release (install.sh de la raiz, ver README) o compila desde el
+# codigo siguiendo docs/getting-started/QUICKSTART.md. Se conserva solo como
+# referencia historica hasta que el equipo decida retirarlo o actualizarlo.
 # Maintainer: Forja Orca <carpetanosiberia@gmail.com>
 # Contributor: Tylluan dev team
 # Arch Linux package for Tylluan — sovereign MCP kernel
