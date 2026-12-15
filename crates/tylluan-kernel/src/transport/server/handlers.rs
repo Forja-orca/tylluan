@@ -64,6 +64,40 @@ impl TylluanServer {
                      cannot impersonate agent '{agent_id}'. Set agent_id='{bound_agent}' in your tool call."
                 )));
             }
+        // H-35: identidad declarada en payload. Una credencial SIN binding y
+        // sin clase operador no puede declarar ser un agente que tiene
+        // credencial propia vinculada (o permisos por agente declarados):
+        // eso es suplantacion de su memoria/inbox, verificado en vivo con un
+        // token guest escribiendo como la victima vinculada. Declarar un
+        // agent_id nuevo/libre sigue permitido (continuidad sin cuenta).
+        if crate::transport::http::auth::current_bound_agent_id().is_none()
+            && agent_id != "anonymous"
+            && crate::transport::http::auth::current_auth_kind()
+                != Some(crate::transport::http::auth::AclAuthKind::MasterToken)
+            && !matches!(
+                crate::transport::http::auth::current_acl_context(),
+                Some(
+                    crate::transport::http::auth::AclContext::StdioLocalTrusted
+                        | crate::transport::http::auth::AclContext::InternalTrusted
+                        | crate::transport::http::auth::AclContext::DevBypass
+                )
+            )
+            && let Ok(config_lock) = crate::config::TylluanConfig::load_cached()
+        {
+            let cfg = config_lock.read().await;
+            let acl = &cfg.security.acl;
+            let es_identidad_vinculada = acl
+                .token_agent_bindings
+                .values()
+                .any(|bound| bound == &agent_id)
+                || acl.agent_permissions.contains_key(&agent_id);
+            if es_identidad_vinculada {
+                return Ok(error_result(&format!(
+                    "ACCESS_DENIED: agent '{agent_id}' has its own bound credential; an unbound credential cannot declare that identity. Use that agent's token."
+                )));
+            }
+        }
+
         // M31-P1: Enforce per-agent tool permissions
         if let Ok(config_lock) = crate::config::TylluanConfig::load_cached() {
             let cfg = config_lock.read().await;
