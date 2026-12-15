@@ -39,15 +39,17 @@ ignore = [
     # paste — transitive via macro_rules_attribute/rav1e/rmcp/tokenizers; unmaintained but ubiquitous pre-1.0 proc macro
     # Revisión: 2027-01-31 · Dueño: Deep (triaje de dependencias)
     "RUSTSEC-2024-0436",
-    # RUSTSEC-2026-0189 — DNS rebinding in rmcp Streamable HTTP transport. Corrected 2026-08-12
-    # (external audit): Tylluan's server DOES serve the Streamable HTTP dialect on /mcp
-    # (mod.rs:1036-1038), the "SSE only" claim in the previous version of this comment was
-    # wrong. Actual risk is low because rmcp is only used as a stdio client internally
-    # (registry/proxy.rs:29-30), not as the vulnerable server-side rebinding surface -- but
-    # the comment must not misdescribe the codebase. Revisit if rmcp's Streamable HTTP server
-    # path is ever exercised directly.
-    # Revisión: 2027-01-31 · Dueño: Deep (MCP/transporte). Reabrir si se ejerce /mcp como servidor.
-    "RUSTSEC-2026-0189",
+    # RUSTSEC-2026-0457 / RUSTSEC-2026-0462 — rmcp 2.2.0: SSRF en cliente OAuth y
+    # buffering sin límite en cliente Streamable HTTP. Corregidos solo en rmcp 3.7/3.9
+    # (salto de especificación MCP sin initialize; migración aparte).
+    # Superficie NO compilada en Tylluan: features rmcp = transport-io,
+    # transport-child-process, server, client (crates/tylluan-kernel/Cargo.toml);
+    # sin `auth` ni `transport-streamable-http-client*` (verificado 2026-12-15 con
+    # `cargo tree -e features -i rmcp`). El cliente HTTP MCP propio es reqwest con
+    # límites propios. Si se activa alguna de esas features, estos ignores caducan.
+    # Revisión: 2027-01-31 · Dueño: Deep (MCP/transporte)
+    "RUSTSEC-2026-0457",
+    "RUSTSEC-2026-0462",
     # bincode 1.3.3 — used only for HNSW BLOB serialization in silva/hnsw.rs (2 call sites).
     # The advisory notes 1.3.3 is considered complete; no safe upgrade exists without a schema migration.
     # Revisión: 2027-01-31 · Dueño: Deep (silva/hnsw). Fecha de revisión comprometida: cierre de v0.18.0.
