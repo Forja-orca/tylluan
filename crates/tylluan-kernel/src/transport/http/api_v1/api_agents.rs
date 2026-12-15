@@ -11,6 +11,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::transport::http::HttpState;
 use crate::memory::silva::SilvaDB;
 
+/// Reintentos de la rehidratacion de arranque y espera entre ellos (ms); ver
+/// `rehydrate_if_free_with_retry`. 240 x 500 ms = tope de 120 s.
+pub const REHYDRATE_REINTENTOS: u32 = 240;
+pub const REHYDRATE_ESPERA_MS: u64 = 500;
+
+// Comprobaciones en compilacion: la espera entre intentos debe ser corta (el puerto no se
+// abre hasta que acaba la rehidratacion) y el tope total, acotado. Con 4 x 30 s el puerto
+// se abria 30 s tarde y el humo de CI lo cazo; volver a eso ya no compila.
+const _: () = assert!(REHYDRATE_ESPERA_MS <= 1000);
+const _: () = assert!(REHYDRATE_REINTENTOS as u64 * REHYDRATE_ESPERA_MS <= 130_000);
+const _: () = assert!(REHYDRATE_REINTENTOS as u64 * REHYDRATE_ESPERA_MS >= 60_000);
+
 /// An autonomous agent session — one per watcher.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSession {
@@ -136,6 +148,10 @@ impl AgentRegistry {
     /// candado sin bloquear y reintenta `retries` veces con `delay`: nunca supera
     /// ~retries*delay y nunca deja una tarea esperando el candado indefinidamente
     /// (mismo patron de load_sessions_if_free_with_retry).
+    /// Reintentos y espera entre ellos de la rehidratacion de arranque. El tope total
+    /// (reintentos x espera = 120 s) acota el hueco antes de abrir el puerto, pero la
+    /// espera entre intentos debe ser CORTA: con 4 x 30 s el puerto se abria 30 s tarde
+    /// en cuanto el candado estaba ocupado al primer intento (lo cazo el humo de CI).
     pub async fn rehydrate_if_free_with_retry(
         &self,
         retries: u32,

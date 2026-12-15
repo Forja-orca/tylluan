@@ -738,7 +738,10 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
     // (max ~120 s) — acota el hueco SIN moverla tras el bind, porque moverla
     // rompia 3 tests de agent_session_persistence (401s: las sesiones no cargaban
     // cuando los tests posteaban; detectado en la tanda del 15-dic).
-    match state.agent_registry.rehydrate_if_free_with_retry(4, std::time::Duration::from_secs(30)).await {
+    match state.agent_registry.rehydrate_if_free_with_retry(
+        api_v1::api_agents::REHYDRATE_REINTENTOS,
+        std::time::Duration::from_millis(api_v1::api_agents::REHYDRATE_ESPERA_MS),
+    ).await {
         Ok(n) if n > 0 => info!("T-DSH-152: {n} sesiones de agente recuperadas de silva.db"),
         Ok(_) => {}
         Err(e) => tracing::warn!("T-DSH-152: sesiones de agente no recuperadas tras reintentos acotados: {e}"),

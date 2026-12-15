@@ -33,6 +33,32 @@ pub struct HnswIndex {
     pub(crate) points: Vec<EmbPoint>,
 }
 
+/// Hilos del pool de rayon que usa la reconstruccion del HNSW en segundo plano.
+/// `instant_distance` reparte la construccion por el pool GLOBAL de rayon (un hilo por
+/// nucleo): con 18.945 nodos son ~38 s con TODOS los nucleos al 100 % y el servidor HTTP
+/// deja de contestar (medido en el banco, 15-dic: system/status sin respuesta mientras
+/// duraba la reconstruccion periodica). Con un pool propio de pocos hilos tarda mas pero
+/// deja CPU libre.
+pub const HNSW_BUILD_THREADS: usize = 2;
+const _: () = assert!(HNSW_BUILD_THREADS >= 1 && HNSW_BUILD_THREADS <= 2);
+
+/// Igual que `build_hnsw`, pero con un pool de rayon propio de `HNSW_BUILD_THREADS` hilos.
+/// Es bloqueante y de CPU: llamarla SIEMPRE desde `spawn_blocking`. Si no se puede crear el
+/// pool cae a `build_hnsw` (pool global).
+pub fn build_hnsw_limited(entries: Vec<(String, Vec<u8>)>) -> Option<HnswIndex> {
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(HNSW_BUILD_THREADS)
+        .thread_name(|i| format!("hnsw-build-{i}"))
+        .build()
+    {
+        Ok(pool) => pool.install(|| build_hnsw(entries)),
+        Err(e) => {
+            tracing::warn!("HNSW: no se pudo crear el pool limitado ({e}); uso el pool global");
+            build_hnsw(entries)
+        }
+    }
+}
+
 pub fn build_hnsw(entries: Vec<(String, Vec<u8>)>) -> Option<HnswIndex> {
     if entries.len() < HNSW_THRESHOLD {
         return None;

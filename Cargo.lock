@@ -4656,6 +4656,7 @@ dependencies = [
  "parking_lot",
  "proptest",
  "rand 0.8.6",
+ "rayon",
  "regex",
  "reqwest",
  "rmcp",
