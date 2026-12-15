@@ -2346,7 +2346,7 @@ async fn main() -> anyhow::Result<()> {
         tylluan_kernel::runtime::tasks::global().beat("hnsw-rebuild");
             let Some(_bg) = budget_hnsw.acquire().await else { continue };
             let silva_inner = silva_hnsw.clone();
-            let guard = GuardedTask::new("HNSW Rebuild", Duration::from_secs(120));
+            let guard = GuardedTask::new("HNSW Rebuild", Duration::from_secs(300));
             let _ = guard.run(async move {
                 silva_inner.rebuild_hnsw_if_needed().await?;
                 Ok::<(), anyhow::Error>(())

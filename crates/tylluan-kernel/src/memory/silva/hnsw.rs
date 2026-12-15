@@ -33,21 +33,23 @@ pub struct HnswIndex {
     pub(crate) points: Vec<EmbPoint>,
 }
 
-/// Hilos del pool de rayon que usa la reconstruccion del HNSW en segundo plano.
-/// `instant_distance` reparte la construccion por el pool GLOBAL de rayon (un hilo por
-/// nucleo): con 18.945 nodos son ~38 s con TODOS los nucleos al 100 % y el servidor HTTP
-/// deja de contestar (medido en el banco, 15-dic: system/status sin respuesta mientras
-/// duraba la reconstruccion periodica). Con un pool propio de pocos hilos tarda mas pero
-/// deja CPU libre.
-pub const HNSW_BUILD_THREADS: usize = 2;
-const _: () = assert!(HNSW_BUILD_THREADS >= 1 && HNSW_BUILD_THREADS <= 2);
+/// Hilos del pool de rayon de la reconstruccion del HNSW en segundo plano: la mitad de los
+/// nucleos, entre 1 y 4. `instant_distance` reparte la construccion por el pool GLOBAL de
+/// rayon (un hilo por nucleo): con 18.945 nodos y todos los nucleos al 100 % el servidor HTTP
+/// dejaba de contestar 20-40 s (medido en el banco, 15-dic). Con 2 hilos fijos en una maquina
+/// de 8 nucleos tardaba mas de 10 min y el guardian la abortaba; la mitad deja CPU libre sin
+/// eternizarla.
+pub fn hnsw_build_threads() -> usize {
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    (cpus / 2).clamp(1, 4)
+}
 
-/// Igual que `build_hnsw`, pero con un pool de rayon propio de `HNSW_BUILD_THREADS` hilos.
+/// Igual que `build_hnsw`, pero con un pool de rayon propio de `hnsw_build_threads()` hilos.
 /// Es bloqueante y de CPU: llamarla SIEMPRE desde `spawn_blocking`. Si no se puede crear el
 /// pool cae a `build_hnsw` (pool global).
 pub fn build_hnsw_limited(entries: Vec<(String, Vec<u8>)>) -> Option<HnswIndex> {
     match rayon::ThreadPoolBuilder::new()
-        .num_threads(HNSW_BUILD_THREADS)
+        .num_threads(hnsw_build_threads())
         .thread_name(|i| format!("hnsw-build-{i}"))
         .build()
     {
@@ -110,4 +112,22 @@ fn bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
+}
+
+#[cfg(test)]
+mod build_threads_tests {
+    use super::hnsw_build_threads;
+
+    // La reconstruccion del HNSW no puede acaparar todos los nucleos (el servidor dejaba de
+    // contestar) ni quedarse en 1 hilo fijo. MUTACION: devolver los nucleos enteros (sin
+    // dividir ni acotar) deja este test en rojo en cualquier maquina de 6 o mas nucleos.
+    #[test]
+    fn la_reconstruccion_del_hnsw_usa_entre_1_y_4_hilos_y_nunca_todos_los_nucleos() {
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+        let n = hnsw_build_threads();
+        assert!((1..=4).contains(&n), "hilos fuera de 1..=4: {n}");
+        if cpus >= 2 {
+            assert!(n < cpus, "no debe usar todos los nucleos ({n} de {cpus})");
+        }
+    }
 }

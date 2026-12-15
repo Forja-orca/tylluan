@@ -643,7 +643,7 @@ impl SilvaDB {
         })
         .unwrap_or_default();
 
-        // Fuera del hilo asincrono y con pool de rayon acotado (ver HNSW_BUILD_THREADS).
+        // Fuera del hilo asincrono y con pool de rayon acotado (ver hnsw_build_threads).
         let built = tokio::task::spawn_blocking(move || crate::memory::silva::hnsw::build_hnsw_limited(entries))
             .await
             .map_err(|e| anyhow::anyhow!("la reconstruccion del HNSW fallo: {e}"))?;
