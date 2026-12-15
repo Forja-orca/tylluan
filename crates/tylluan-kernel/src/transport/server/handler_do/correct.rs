@@ -1,6 +1,6 @@
 use crate::registry::proxy::error_result;
 use crate::transport::server::TylluanServer;
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 
 /// Disambiguate `<node_id>:<content>` when both sides may contain colons.
 /// The node_id is the longest colon-delimited prefix that names an existing

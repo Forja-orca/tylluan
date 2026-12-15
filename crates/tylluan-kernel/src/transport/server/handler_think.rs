@@ -1,4 +1,4 @@
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 use serde_json;
 use chrono;
 use std::collections::{HashMap, HashSet};

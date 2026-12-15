@@ -1,4 +1,4 @@
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 use tracing::warn;
 use crate::registry::proxy::error_result;
 use crate::registry::tools::RiskLevel;

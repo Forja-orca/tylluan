@@ -1,4 +1,4 @@
-use rmcp::{Error as McpError, model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject}};
+use rmcp::{ErrorData as McpError, model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject}};
 use crate::registry::proxy::error_result;
 use serde_json;
 use super::{handler_do, handler_remember, handler_recall, handler_think, handler_graph, handler_ingest, handler_decide, TylluanServer};

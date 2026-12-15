@@ -1,6 +1,6 @@
 use crate::registry::proxy::error_result;
 use crate::transport::server::TylluanServer;
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 
 /// Sovereign shortcut: "forget: {node_id}" / "delete node: {node_id}" — deletes a
 /// node directly without routing to a guild. Returns `None` if `intent` doesn't match.

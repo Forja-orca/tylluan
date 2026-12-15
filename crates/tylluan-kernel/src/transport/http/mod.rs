@@ -198,7 +198,7 @@ pub(crate) fn gossip_trust_sets(
 struct DashboardAssets;
 use crate::memory::silva::SilvaDB;
 use crate::transport::server::TylluanServer;
-use rmcp::model::{CallToolRequestParams, ContentBlock};
+use rmcp::model::CallToolRequestParams;
 pub use tylluan_link::dispatch::DispatchQueue;
 use tylluan_link::p2p::{P2pSessionPool, P2pHandlerFn, start_p2p_listener_noise};
 

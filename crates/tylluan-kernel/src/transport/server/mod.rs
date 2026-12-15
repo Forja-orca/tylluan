@@ -31,7 +31,7 @@ use crate::mlp::MlpScorer;
 use crate::mlp::replay::ReplayBuffer;
 
 use rmcp::{
-    Error as McpError,
+    ErrorData as McpError,
     model::*,
     service::{Peer, RequestContext, RoleServer},
     handler::server::ServerHandler,
@@ -274,13 +274,14 @@ impl TylluanServer {
     }
 
     pub async fn list_prompts_internal(&self, _request: PaginatedRequestParams) -> Result<ListPromptsResult, McpError> {
-        let mut result = ListPromptsResult::default();
-        result.prompts = vec![Prompt::new(
-            "tylluan_capabilities",
-            Some("What TylluanNexus can do — read this before your first call to understand the 6 sovereign tools and example intents"),
-            None,
-        )];
-        Ok(result)
+        Ok(ListPromptsResult {
+            prompts: vec![Prompt::new(
+                "tylluan_capabilities",
+                Some("What TylluanNexus can do — read this before your first call to understand the 6 sovereign tools and example intents"),
+                None,
+            )],
+            ..Default::default()
+        })
     }
 
     pub async fn get_prompt_internal(&self, request: GetPromptRequestParams) -> Result<GetPromptResult, McpError> {
@@ -334,8 +335,8 @@ impl TylluanServer {
     }
 
     pub async fn list_resources_internal(&self, _request: PaginatedRequestParams) -> Result<ListResourcesResult, McpError> {
-        let mut result = ListResourcesResult::default();
-        result.resources = vec![
+        Ok(ListResourcesResult {
+            resources: vec![
             Resource::new("tylluan://skills", "Tylluan Skill Catalog")
                 .with_description("Example intents organized by guild — paste any of these into tylluan_do")
                 .with_mime_type("text/plain"),
@@ -343,8 +344,9 @@ impl TylluanServer {
                 .with_description("Interactive graph view for tylluan_graph results; stdio hosts use the text fallback.")
                 .with_mime_type(crate::transport::http::mcp_apps::MCP_APP_MIME)
                 .with_size(crate::transport::http::mcp_apps::GRAPH_APP_HTML.len() as u64),
-        ];
-        Ok(result)
+            ],
+            ..Default::default()
+        })
     }
 
     pub async fn read_resource_internal(&self, request: ReadResourceRequestParams) -> Result<ReadResourceResult, McpError> {

@@ -1,4 +1,4 @@
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 use chrono;
 
 /// MD-3 (MEASUREMENT_DEBT_REGISTER): prefijos estables y parseables por máquina

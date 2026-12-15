@@ -1,4 +1,4 @@
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 use serde_json;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -603,7 +603,7 @@ if let Some(ref mut s) = stmt {
                 // under 8 agents invisible for weeks. With the default
                 // unbounded budget config this branch is unreachable.
                 tracing::warn!("recall embed rejected by inference budget (saturation) — surfacing explicit error");
-                return Err(rmcp::Error::internal_error(
+                return Err(rmcp::ErrorData::internal_error(
                     "inference budget saturated: embedding queue full after max_queue_wait — retry shortly (Retry-After: 2s)",
                     None,
                 ));

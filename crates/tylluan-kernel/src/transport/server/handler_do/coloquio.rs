@@ -3,7 +3,7 @@ use crate::transport::server::handler_recall;
 use crate::transport::server::handler_remember;
 use crate::transport::server::TylluanServer;
 use super::coloquio_utils::_clean_coloquio_channel_id;
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 
 /// Deterministic `@coloquio` prefix dispatch — bypasses the semantic router entirely.
 /// Returns `None` if `intent` doesn't start with `@coloquio` (caller should fall through).

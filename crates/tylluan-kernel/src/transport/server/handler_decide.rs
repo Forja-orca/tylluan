@@ -7,7 +7,7 @@
 //! both doors answer identically. All validation, the global switch and the
 //! audit row live in the service, not here.
 
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 
 use super::TylluanServer;
 use crate::registry::proxy::error_result;

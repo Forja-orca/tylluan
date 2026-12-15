@@ -12,7 +12,7 @@
 //!   User → @bg:analyze codebase → handler_do → resolve guild+tool → enqueue JobQueue → return job ID
 //!   Worker loop → claim_next → guild.call_tool_readonly() → store in SilvaDB → notify SSE
 
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 use rmcp::model::CallToolRequestParams;
 use std::sync::Arc;
 

@@ -6,7 +6,7 @@ use axum::{
 };
 use std::sync::Arc;
 use uuid;
-use rmcp::{Error as McpError, model::ErrorCode};
+use rmcp::{ErrorData as McpError, model::ErrorCode};
 
 use crate::transport::http::{
     HttpState, EdgePayload, EdgeSearchQuery, EdgeSearchResult, CreateNodePayload, SilvaQueryParams, SilvaRecentQuery,

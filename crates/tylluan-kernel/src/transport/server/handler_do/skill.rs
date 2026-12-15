@@ -1,6 +1,6 @@
 use crate::registry::proxy::error_result;
 use crate::transport::server::TylluanServer;
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 
 /// M31-P5: @skill: prefix — project-scoped reusable skill context in SilvaDB.
 /// Bypasses the semantic router entirely.

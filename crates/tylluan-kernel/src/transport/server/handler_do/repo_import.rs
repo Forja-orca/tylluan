@@ -7,7 +7,7 @@
 //! Fase 1 sigue siendo inerte: el core valida la URL y persiste el nodo
 //! type='repo_import'; no clona, no descarga, no ejecuta nada del repo.
 
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 
 use crate::transport::server::TylluanServer;
 use crate::transport::server::utils::extract_url_from_intent;

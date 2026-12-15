@@ -1,4 +1,4 @@
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 use std::time::Duration;
 
 use crate::registry::proxy::error_result;
