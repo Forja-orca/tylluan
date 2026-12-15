@@ -1916,7 +1916,30 @@ async fn gossip_handler(
     State(state): State<Arc<HttpState>>,
     body: axum::body::Bytes,
 ) -> Response {
-    let secret = state.config.read().await.mesh.gossip.shared_secret.clone();
+    let (secret, allow_plaintext, seed_nodes) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.mesh.gossip.shared_secret.clone(),
+            cfg.mesh.gossip.allow_plaintext,
+            cfg.mesh.seed_nodes.clone(),
+        )
+    };
+    // H-11: confianza para direcciones no públicas anunciadas en entradas.
+    let (approved_pubkeys, configured_addrs) = crate::transport::http::gossip_trust_sets(
+        &state.peer_db.load_all().unwrap_or_default(),
+        &seed_nodes,
+    );
+    let filter_entries = |mut parsed: Vec<tylluan_link::gossip::GossipEntry>| {
+        parsed.retain(|e| {
+            crate::transport::http::gossip_addr_allowed(
+                &e.addr,
+                e.ed25519_pubkey.as_deref(),
+                &approved_pubkeys,
+                &configured_addrs,
+            )
+        });
+        parsed
+    };
 
     // Extract sender node_id from wire prefix before decryption
     let request_sender_id = if body.len() > 1 + crate::transport::http::NODE_ID_BYTES
@@ -1929,7 +1952,7 @@ async fn gossip_handler(
     };
 
     let plain_body = match crate::transport::http::gossip_decrypt_plaintext(
-        &body, &secret, &state.node_identity, &state.dht_routing_table,
+        &body, &secret, allow_plaintext, &state.node_identity, &state.dht_routing_table,
     ).await {
         Some(p) => match std::str::from_utf8(&p) {
             Ok(s) => s.to_string().into_bytes(),
@@ -1957,10 +1980,12 @@ async fn gossip_handler(
             }
 
             if let Some(entries) = payload.get("entries").and_then(|v| v.as_array()) {
-                let parsed: Vec<tylluan_link::gossip::GossipEntry> = entries
-                    .iter()
-                    .filter_map(|e| serde_json::from_value(e.clone()).ok())
-                    .collect();
+                let parsed: Vec<tylluan_link::gossip::GossipEntry> = filter_entries(
+                    entries
+                        .iter()
+                        .filter_map(|e| serde_json::from_value(e.clone()).ok())
+                        .collect(),
+                );
                 if !parsed.is_empty() {
                     state.gossip_engine.write().await.store_entries(&parsed);
                     for e in &parsed {
@@ -1987,10 +2012,12 @@ async fn gossip_handler(
         }
         "PullResponse" => {
             if let Some(entries) = payload.get("entries").and_then(|v| v.as_array()) {
-                let parsed: Vec<tylluan_link::gossip::GossipEntry> = entries
-                    .iter()
-                    .filter_map(|e| serde_json::from_value(e.clone()).ok())
-                    .collect();
+                let parsed: Vec<tylluan_link::gossip::GossipEntry> = filter_entries(
+                    entries
+                        .iter()
+                        .filter_map(|e| serde_json::from_value(e.clone()).ok())
+                        .collect(),
+                );
                 if !parsed.is_empty() {
                     state.gossip_engine.write().await.store_entries(&parsed);
                     for e in &parsed {
@@ -2008,10 +2035,12 @@ async fn gossip_handler(
                     state.gossip_engine.write().await.record_peer_clock(sender_id, clock);
                 }
             if let Some(entries) = payload.get("entries").and_then(|v| v.as_array()) {
-                let parsed: Vec<tylluan_link::gossip::GossipEntry> = entries
-                    .iter()
-                    .filter_map(|e| serde_json::from_value(e.clone()).ok())
-                    .collect();
+                let parsed: Vec<tylluan_link::gossip::GossipEntry> = filter_entries(
+                    entries
+                        .iter()
+                        .filter_map(|e| serde_json::from_value(e.clone()).ok())
+                        .collect(),
+                );
                 if !parsed.is_empty() {
                     state.gossip_engine.write().await.store_entries(&parsed);
                     for e in &parsed {
@@ -2065,8 +2094,12 @@ async fn gossip_handler(
                 }
             }
         }
-        _ => {
+        _ if allow_plaintext => {
             (StatusCode::OK, Json(response)).into_response()
+        }
+        _ => {
+            // H-11: sin Noise ni secreto no se responde en claro.
+            (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "gossip encryption required"}))).into_response()
         }
     }
 }

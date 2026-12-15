@@ -39,17 +39,20 @@ use crate::doctor::Doctor;
 /// Body format:
 ///   0x01 + [sender_node_id (32 ascii bytes)] + [Noise NK ciphertext]
 ///   0x02 + [sender_node_id (32 ascii bytes)] + [ChaCha20-Poly1305 ciphertext]
-///   no prefix (legacy) = plaintext JSON
+///   no prefix (legacy) = plaintext JSON, solo con opt-in
+///   `[mesh.gossip] allow_plaintext = true` (H-11, apagado por defecto)
 const GOSSIP_DISCR_NOISE: u8 = 0x01;
 const GOSSIP_DISCR_CHACHA: u8 = 0x02;
 const NODE_ID_BYTES: usize = 32;
 
 /// Decrypt an inbound gossip wire payload.
 /// Tries Noise NK (sender_id from prefix → pubkey lookup), then ChaCha20
-/// shared_secret, then plaintext backward compat.
+/// shared_secret. Plaintext (no discriminator) solo se acepta con el
+/// opt-in explícito `allow_plaintext` (H-11); por defecto se rechaza.
 pub(crate) async fn gossip_decrypt_plaintext(
     data: &[u8],
     shared_secret: &str,
+    allow_plaintext: bool,
     identity: &tylluan_link::identity::NodeIdentity,
     routing_table: &tokio::sync::RwLock<tylluan_link::dht::RoutingTable>,
 ) -> Option<Vec<u8>> {
@@ -74,10 +77,119 @@ pub(crate) async fn gossip_decrypt_plaintext(
             crate::federation::decrypt_payload(&data[1 + NODE_ID_BYTES..], shared_secret).ok()
         }
         _ => {
-            // No discriminator → treat as plaintext JSON (backward compat)
-            Some(data.to_vec())
+            // H-11: sin discriminador = JSON en claro. Solo con opt-in.
+            if allow_plaintext {
+                Some(data.to_vec())
+            } else {
+                None
+            }
         }
     }
+}
+
+
+/// H-11: ¿es una IP no pública (loopback, privada, link-local, CGNAT,
+/// multicast, no especificada, broadcast o reservada/documentación)?
+/// Esas direcciones solo se contactan si el par está aprobado/configurado:
+/// un par cualquiera no puede anunciar `127.0.0.1:47004` o la LAN interna
+/// y convertir el gossip saliente en un SSRF interno.
+pub(crate) fn gossip_ip_is_non_public(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                // CGNAT 100.64.0.0/10 y 192.0.0.0/24 (IETF special registry)
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || o[0] == 0
+                || o[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.segments()[..2] == [0x2001, 0x0db8] // 2001:db8::/32 documentación
+                // IPv4-mapped: juzgar por la IPv4 embebida.
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    gossip_ip_is_non_public(std::net::IpAddr::V4(v4))
+                })
+        }
+    }
+}
+
+/// H-11: valida una dirección anunciada por un par antes de usarla para
+/// POST salientes o de insertarla en la tabla de rutas. Dirección pública:
+/// permitida (es el diseño del gossip). No pública: solo si la pubkey del
+/// par está entre las aprobadas o la dirección exacta está configurada
+/// por el operador (seed nodes / URL de un par aprobado).
+pub(crate) fn gossip_addr_allowed(
+    addr: &str,
+    entry_pubkey: Option<&str>,
+    approved_pubkeys: &std::collections::HashSet<String>,
+    configured_addrs: &std::collections::HashSet<String>,
+) -> bool {
+    let Ok(sock) = addr.trim().parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    if sock.port() == 0 {
+        return false;
+    }
+    if !gossip_ip_is_non_public(sock.ip()) {
+        return true;
+    }
+    if entry_pubkey.is_some_and(|pk| !pk.is_empty() && approved_pubkeys.contains(pk)) {
+        return true;
+    }
+    configured_addrs.contains(&sock.to_string())
+}
+
+/// Conjuntos de confianza para [`gossip_addr_allowed`]: pubkeys de pares
+/// aprobados y direcciones configuradas por el operador (seed nodes y
+/// host:puerto de la URL / dirección externa de pares aprobados).
+pub(crate) fn gossip_trust_sets(
+    peers: &[crate::federation::FederationPeer],
+    seed_nodes: &[String],
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    let mut pubkeys = std::collections::HashSet::new();
+    let mut addrs = std::collections::HashSet::new();
+    for seed in seed_nodes {
+        if let Ok(sock) = seed.trim().parse::<std::net::SocketAddr>() {
+            addrs.insert(sock.to_string());
+        }
+    }
+    for peer in peers.iter().filter(|p| p.approved) {
+        if !peer.ed25519_pubkey.is_empty() {
+            pubkeys.insert(peer.ed25519_pubkey.clone());
+        }
+        if let Ok(sock) = peer.external_address.trim().parse::<std::net::SocketAddr>() {
+            addrs.insert(sock.to_string());
+        }
+        // host:puerto de la URL del par aprobado (sin esquema ni ruta).
+        let authority = peer
+            .url
+            .split("://")
+            .nth(1)
+            .unwrap_or(&peer.url)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        if let Ok(sock) = authority.parse::<std::net::SocketAddr>() {
+            addrs.insert(sock.to_string());
+        }
+    }
+    (pubkeys, addrs)
 }
 
 #[cfg(feature = "bundled-dashboard")]
@@ -898,9 +1010,35 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
             // Store our own entry so it's available for Pull responses
             gossip_state.gossip_engine.write().await.store_entries(std::slice::from_ref(&local_entry));
 
-            let secret = gossip_state.config.read().await.mesh.gossip.shared_secret.clone();
+            let (secret, allow_plaintext, seed_nodes) = {
+                let cfg = gossip_state.config.read().await;
+                (
+                    cfg.mesh.gossip.shared_secret.clone(),
+                    cfg.mesh.gossip.allow_plaintext,
+                    cfg.mesh.seed_nodes.clone(),
+                )
+            };
+            // H-11: confianza para direcciones no públicas anunciadas.
+            let (approved_pubkeys, configured_addrs) = gossip_trust_sets(
+                &gossip_state.peer_db.load_all().unwrap_or_default(),
+                &seed_nodes,
+            );
 
             for peer_entry in &peers {
+                // H-11: no contactar direcciones no públicas anunciadas
+                // por pares no aprobados/no configurados (SSRF interno).
+                if !gossip_addr_allowed(
+                    &peer_entry.addr.to_string(),
+                    peer_entry.ed25519_pubkey.as_deref(),
+                    &approved_pubkeys,
+                    &configured_addrs,
+                ) {
+                    tracing::debug!(
+                        "gossip: dirección anunciada rechazada (no pública sin aprobación): {}",
+                        peer_entry.addr
+                    );
+                    continue;
+                }
                 let peer_pubkey = {
                     let rt = gossip_state.dht_routing_table.read().await;
                     rt.all_peers().iter()
@@ -930,8 +1068,13 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                             wire.extend_from_slice(&enc);
                             return Some((wire, "application/octet-stream"));
                         }
-                    // Last resort: plaintext JSON
-                    Some((body.to_vec(), "application/json"))
+                    // H-11: en claro solo con opt-in explícito; si no,
+                    // no se envía nada a este par.
+                    if allow_plaintext {
+                        Some((body.to_vec(), "application/json"))
+                    } else {
+                        None
+                    }
                 };
 
                 // Process gossip entries from a response and update routing table
@@ -975,13 +1118,26 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                             Err(_) => continue,
                         };
                         let response_entries = if let Some(plain) = gossip_decrypt_plaintext(
-                            &resp_bytes, &secret, &gossip_state.node_identity,
+                            &resp_bytes, &secret, allow_plaintext, &gossip_state.node_identity,
                             &gossip_state.dht_routing_table,
                         ).await {
                             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain) {
                                 process_entries(&val)
                             } else { Vec::new() }
                         } else { Vec::new() };
+                        // H-11: las entradas recibidas no siembran rutas
+                        // hacia direcciones internas no aprobadas.
+                        let response_entries: Vec<_> = response_entries
+                            .into_iter()
+                            .filter(|e| {
+                                gossip_addr_allowed(
+                                    &e.addr,
+                                    e.ed25519_pubkey.as_deref(),
+                                    &approved_pubkeys,
+                                    &configured_addrs,
+                                )
+                            })
+                            .collect();
                         gossip_state.gossip_engine.write().await.store_entries(&response_entries);
                         for e in &response_entries {
                             if let Ok(addr) = e.addr.parse::<std::net::SocketAddr>() {
@@ -1021,13 +1177,26 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                             Err(_) => continue,
                         };
                         let response_entries = if let Some(plain) = gossip_decrypt_plaintext(
-                            &resp_bytes, &secret, &gossip_state.node_identity,
+                            &resp_bytes, &secret, allow_plaintext, &gossip_state.node_identity,
                             &gossip_state.dht_routing_table,
                         ).await {
                             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain) {
                                 process_entries(&val)
                             } else { Vec::new() }
                         } else { Vec::new() };
+                        // H-11: las entradas recibidas no siembran rutas
+                        // hacia direcciones internas no aprobadas.
+                        let response_entries: Vec<_> = response_entries
+                            .into_iter()
+                            .filter(|e| {
+                                gossip_addr_allowed(
+                                    &e.addr,
+                                    e.ed25519_pubkey.as_deref(),
+                                    &approved_pubkeys,
+                                    &configured_addrs,
+                                )
+                            })
+                            .collect();
                         gossip_state.gossip_engine.write().await.store_entries(&response_entries);
                         for e in &response_entries {
                             if let Ok(addr) = e.addr.parse::<std::net::SocketAddr>() {
@@ -1612,6 +1781,8 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
                 }
             })
         )
+        // H-29: sanea cuerpos 500 antes de comprimir (capa interior).
+        .layer(middleware::from_fn(sanitize_500_middleware))
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(cors)
         // T-DSH-86: MCP/SSE Origin/Host guard. Added AFTER `cors` so it is the
@@ -2126,6 +2297,81 @@ pub(crate) fn find_workspace_root() -> std::path::PathBuf {
     std::env::current_dir().unwrap_or_default()
 }
 
+
+/// H-29: mensaje genérico único para errores internos al cliente.
+pub(crate) const GENERIC_500: &str = "internal error";
+
+/// H-29: sanea el cuerpo de una respuesta 500. Si es JSON objeto, conserva
+/// la forma (claves como `ok`/`success`/`status`) pero sustituye el texto
+/// de `error`/`message`/`detail`/`errors` por el genérico: el detalle
+/// (rutas, BD, errores de librería) solo va al log del servidor. Si no es
+/// JSON objeto, devuelve el genérico en JSON.
+pub(crate) fn sanitize_500_body(body: &[u8]) -> Vec<u8> {
+    if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(obj) = value.as_object_mut()
+    {
+        let mut touched = false;
+        for key in ["error", "message", "detail"] {
+            if obj.contains_key(key) {
+                obj.insert(
+                    key.to_string(),
+                    serde_json::Value::String(GENERIC_500.to_string()),
+                );
+                touched = true;
+            }
+        }
+        if obj.contains_key("errors") {
+            obj.insert(
+                "errors".to_string(),
+                serde_json::json!([GENERIC_500]),
+            );
+            touched = true;
+        }
+        if touched {
+            return serde_json::to_vec(&value)
+                .unwrap_or_else(|_| br#"{"error":"internal error"}"#.to_vec());
+        }
+    }
+    br#"{"error":"internal error"}"#.to_vec()
+}
+
+/// H-29: middleware que aplica [`sanitize_500_body`] a toda respuesta 500
+/// (los handlers devuelven `e.to_string()` en decenas de sitios; sanear en
+/// el borde cubre también los futuros). El cuerpo original se loguea
+/// truncado a nivel error. 4xx y 502/503 no se tocan: sus mensajes son
+/// parte del contrato con el cliente.
+async fn sanitize_500_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let response = next.run(req).await;
+    if response.status() != StatusCode::INTERNAL_SERVER_ERROR {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": GENERIC_500})),
+            )
+                .into_response();
+        }
+    };
+    let detail: String = String::from_utf8_lossy(&bytes).chars().take(2048).collect();
+    tracing::error!("HTTP 500 {method} {path}: {detail}");
+    let sanitized = sanitize_500_body(&bytes);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    axum::response::Response::from_parts(parts, axum::body::Body::from(sanitized))
+}
+
 async fn force_utf8_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -2527,15 +2773,45 @@ mod tests {
 
     #[tokio::test]
     async fn test_gossip_decrypt_plaintext_passthrough_no_prefix() {
-        // Regression guard: a legacy/no-discriminator payload (plain JSON) must be
-        // returned unchanged -- this is the backward-compat path for peers that
-        // don't have this fix yet.
+        // H-11: con el opt-in explícito, el payload legacy sin
+        // discriminador pasa tal cual; sin opt-in se rechaza (test siguiente).
         let identity = test_identity();
         let rt = tokio::sync::RwLock::new(tylluan_link::dht::RoutingTable::new("local".into()));
         let plain = br#"{"type":"Push","sender_id":"x"}"#.to_vec();
 
-        let result = gossip_decrypt_plaintext(&plain, "", &identity, &rt).await;
+        let result = gossip_decrypt_plaintext(&plain, "", true, &identity, &rt).await;
         assert_eq!(result, Some(plain));
+    }
+
+    #[tokio::test]
+    async fn test_gossip_plaintext_rejected_without_opt_in() {
+        // H-11 regresión: por defecto (allow_plaintext=false) un JSON en
+        // claro sin discriminador NO se acepta como gossip.
+        let identity = test_identity();
+        let rt = tokio::sync::RwLock::new(tylluan_link::dht::RoutingTable::new("local".into()));
+        let plain = br#"{"type":"Push","sender_id":"x"}"#.to_vec();
+        let result = gossip_decrypt_plaintext(&plain, "", false, &identity, &rt).await;
+        assert_eq!(result, None);
+        // Y el default de configuración es apagado.
+        assert!(!crate::config::GossipConfig::default().allow_plaintext);
+    }
+
+    #[test]
+    fn test_gossip_addr_allowed_public_vs_private() {
+        // H-11: públicas sí; no públicas solo aprobadas/configuradas.
+        let approved: std::collections::HashSet<String> =
+            ["pk-aprobada".to_string()].into_iter().collect();
+        let configured: std::collections::HashSet<String> =
+            ["192.168.1.50:47004".to_string()].into_iter().collect();
+        assert!(!gossip_addr_allowed("203.0.113.9:47004", None, &approved, &configured), "TEST-NET es documentación, no pública");
+        assert!(gossip_addr_allowed("8.8.8.8:47004", None, &approved, &configured));
+        for addr in ["127.0.0.1:47004", "10.0.0.5:47004", "172.16.0.9:47004", "192.168.1.9:47004", "169.254.1.1:47004", "100.64.1.1:47004", "[::1]:47004", "[fe80::1]:47004", "[fd00::1]:47004", "0.0.0.0:47004", "no-es-direccion", "8.8.8.8:0"] {
+            assert!(!gossip_addr_allowed(addr, None, &approved, &configured), "{addr} debe rechazarse sin aprobación");
+            assert!(!gossip_addr_allowed(addr, Some("pk-ajena"), &approved, &configured), "{addr} con pubkey ajena debe rechazarse");
+        }
+        // Aprobado por pubkey o configurado por el operador: LAN válida.
+        assert!(gossip_addr_allowed("192.168.1.9:47004", Some("pk-aprobada"), &approved, &configured));
+        assert!(gossip_addr_allowed("192.168.1.50:47004", None, &approved, &configured));
     }
 
     #[tokio::test]
@@ -2550,7 +2826,7 @@ mod tests {
         wire.extend_from_slice(&[b'0'; NODE_ID_BYTES]);
         wire.extend_from_slice(&enc);
 
-        let result = gossip_decrypt_plaintext(&wire, secret, &identity, &rt).await;
+        let result = gossip_decrypt_plaintext(&wire, secret, false, &identity, &rt).await;
         assert_eq!(result, Some(plain.to_vec()));
     }
 
@@ -2564,7 +2840,7 @@ mod tests {
         wire.extend_from_slice(&[b'0'; NODE_ID_BYTES]);
         wire.extend_from_slice(&enc);
 
-        let result = gossip_decrypt_plaintext(&wire, "wrong-secret", &identity, &rt).await;
+        let result = gossip_decrypt_plaintext(&wire, "wrong-secret", false, &identity, &rt).await;
         assert_eq!(result, None);
     }
 
@@ -2590,7 +2866,7 @@ mod tests {
         wire.extend_from_slice(sender_id.as_bytes());
         wire.extend_from_slice(&enc);
 
-        let result = gossip_decrypt_plaintext(&wire, "", &identity_b, &rt).await;
+        let result = gossip_decrypt_plaintext(&wire, "", false, &identity_b, &rt).await;
         assert_eq!(result, Some(plain.to_vec()));
     }
 
@@ -2605,8 +2881,30 @@ mod tests {
         wire.extend_from_slice(&[b'z'; NODE_ID_BYTES]);
         wire.extend_from_slice(&[0u8; 60]); // dummy ciphertext, never reached
 
-        let result = gossip_decrypt_plaintext(&wire, "", &identity_b, &rt).await;
+        let result = gossip_decrypt_plaintext(&wire, "", false, &identity_b, &rt).await;
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_sanitize_500_body_hides_detail_keeps_shape() {
+        // H-29: el detalle interno no llega al cliente; la forma sí.
+        let out = sanitize_500_body(
+            br#"{"ok":false,"error":"sqlite: no such table en /home/x/data/silva.db","errors":["ruta /secreta"]}"#,
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "internal error");
+        assert_eq!(v["errors"][0], "internal error");
+        assert!(!String::from_utf8_lossy(&out).contains("silva.db"));
+        // Texto plano y JSON sin claves de error también se genericizan.
+        assert_eq!(
+            sanitize_500_body(b"panic en /ruta/interna"),
+            br#"{"error":"internal error"}"#.to_vec()
+        );
+        assert_eq!(
+            sanitize_500_body(br#"{"success":false,"message":"detalle"}"#),
+            br#"{"message":"internal error","success":false}"#.to_vec()
+        );
     }
 
     #[test]

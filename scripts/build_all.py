@@ -25,8 +25,12 @@ def build_target(target):
     try:
         subprocess.run(cmd, check=True)
         print(f"✅ Successfully built {target}")
-    except subprocess.CalledProcessError:
-        print(f"❌ Failed to build {target}")
+        return True
+    except (subprocess.CalledProcessError, OSError) as exc:
+        # H-34: un target que falla (o un cargo/cross ausente) no puede
+        # terminar en éxito silencioso.
+        print(f"❌ Failed to build {target}: {exc}")
+        return False
 
 if __name__ == "__main__":
     print("--------------------------------------------------")
@@ -35,9 +39,13 @@ if __name__ == "__main__":
     
     selected_targets = sys.argv[1:] if len(sys.argv) > 1 else TARGETS
     
-    for target in selected_targets:
-        build_target(target)
+    results = [build_target(target) for target in selected_targets]
+    failed = [t for t, ok in zip(selected_targets, results) if not ok]
 
     print("--------------------------------------------------")
+    if failed:
+        print(f"❌ Build cycle finished with failures: {', '.join(failed)}")
+        print("--------------------------------------------------")
+        sys.exit(1)
     print("🏁 Build cycle completed.")
     print("--------------------------------------------------")

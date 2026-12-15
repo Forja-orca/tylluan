@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use tokio::task_local;
-use tracing::{info, warn};
+use tracing::warn;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use crate::transport::http::HttpState;
@@ -1212,8 +1212,8 @@ pub async fn bearer_auth_middleware(
     
     let sanitized_query = sanitize_query(query);
 
-    // DEBUG: Log all incoming requests to help diagnose 405
-    info!("🔍 [HTTP] {} {} (query: '{}')", method, uri, sanitized_query);
+    // H-29: cada petición a debug, no a info (volumen por defecto).
+    tracing::debug!("🔍 [HTTP] {} {} (query: '{}')", method, uri, sanitized_query);
 
     // ─── Rate Limiting by IP (independent of client-controlled agent_id) ───
     // agent_id below comes from a client-supplied header/query param -- a

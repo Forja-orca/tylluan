@@ -608,6 +608,11 @@ pub struct GossipConfig {
     pub timeout_secs: u64,
     #[serde(default)]
     pub shared_secret: String,
+    /// H-11: opt-in explícito para gossip en claro (sin Noise ni ChaCha).
+    /// Apagado por defecto: sin pubkey del par ni `shared_secret` no se
+    /// envía ni se acepta gossip, en vez de caer a JSON en claro.
+    #[serde(default)]
+    pub allow_plaintext: bool,
 }
 fn default_gossip_enabled() -> bool { true }
 fn default_gossip_interval() -> u64 { 30 }
@@ -626,6 +631,7 @@ impl Default for GossipConfig {
             max_peer_cursors: 100,
             timeout_secs: 5,
             shared_secret: String::new(),
+            allow_plaintext: false,
         }
     }
 }

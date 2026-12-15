@@ -69,6 +69,8 @@ fanout = 3
 max_entries = 1000
 max_peer_cursors = 100
 timeout_secs = 30
+# shared_secret = ""  # ChaCha20 fallback when a peer pubkey is unknown
+# allow_plaintext = false  # H-11: true only for legacy peers, gossip in clear
 
 [guilds.core]
 # Always spawned on startup — kept alive by watchdog
