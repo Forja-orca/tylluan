@@ -1,3 +1,5 @@
+> **BUCLE AGÉNTICO UNIVERSAL (José, 14-dic-2026; PREDECIR añadido el 15-dic-2026, T7504).** EXPLORAR/RECUPERAR → PLANIFICAR → PREDECIR (simular el resultado con una cuenta, una ley física o una referencia, y escribir qué va a pasar y qué medida lo refutaría; si no se puede predecir, decirlo y ejecutar solo lo mínimo y reversible) → EJECUTAR → VERIFICAR (señal objetiva; contrastarla con la predicción) → REFLEXIONAR (si la medida no coincide con la predicción, explicar por qué antes de seguir) → CONFIRMAR (puerta determinista) → GUARDAR CHECKPOINT → REVISAR PENDIENTES PRE-AUTOMATIZACIÓN (cargar checkpoint, reconciliar con el estado real; si hay pendientes, reanudar en EJECUTAR; si no, cerrar con contexto limpio y sin nada a medias). Si VERIFICAR o CONFIRMAR fallan, volver a EJECUTAR con un tope de reintentos; agotado el tope, parar y escalar con la evidencia.
+
 > **NUNCA AFIRMO SIN REVISAR EL ESTADO REAL DE LAS COSAS.**
 
 # Tylluan v0.17.4 — Claude Code Instructions
