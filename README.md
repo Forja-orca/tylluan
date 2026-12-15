@@ -244,6 +244,7 @@ Two or more Tylluan instances can sync memories with peers you approve one by on
 | [Guilds](guilds/README.md) | The 46 tool programs behind `tylluan_do` |
 | [Architecture decisions](docs/reference/adr/) | Why things are the way they are |
 | [Contributing](CONTRIBUTING.md) | How to help |
+| [Discussions](https://github.com/forja-orca/tylluan/discussions) | Support and community questions |
 
 ## License
 
