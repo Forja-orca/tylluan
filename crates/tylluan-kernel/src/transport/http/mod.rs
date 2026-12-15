@@ -1778,6 +1778,8 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
                 }
             })
         )
+        // H-29: sanea cuerpos 500 antes de comprimir (capa interior).
+        .layer(middleware::from_fn(sanitize_500_middleware))
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(cors)
         // T-DSH-86: MCP/SSE Origin/Host guard. Added AFTER `cors` so it is the
@@ -2293,6 +2295,80 @@ pub(crate) fn find_workspace_root() -> std::path::PathBuf {
 }
 
 
+/// H-29: mensaje genérico único para errores internos al cliente.
+pub(crate) const GENERIC_500: &str = "internal error";
+
+/// H-29: sanea el cuerpo de una respuesta 500. Si es JSON objeto, conserva
+/// la forma (claves como `ok`/`success`/`status`) pero sustituye el texto
+/// de `error`/`message`/`detail`/`errors` por el genérico: el detalle
+/// (rutas, BD, errores de librería) solo va al log del servidor. Si no es
+/// JSON objeto, devuelve el genérico en JSON.
+pub(crate) fn sanitize_500_body(body: &[u8]) -> Vec<u8> {
+    if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(obj) = value.as_object_mut()
+    {
+        let mut touched = false;
+        for key in ["error", "message", "detail"] {
+            if obj.contains_key(key) {
+                obj.insert(
+                    key.to_string(),
+                    serde_json::Value::String(GENERIC_500.to_string()),
+                );
+                touched = true;
+            }
+        }
+        if obj.contains_key("errors") {
+            obj.insert(
+                "errors".to_string(),
+                serde_json::json!([GENERIC_500]),
+            );
+            touched = true;
+        }
+        if touched {
+            return serde_json::to_vec(&value)
+                .unwrap_or_else(|_| br#"{"error":"internal error"}"#.to_vec());
+        }
+    }
+    br#"{"error":"internal error"}"#.to_vec()
+}
+
+/// H-29: middleware que aplica [`sanitize_500_body`] a toda respuesta 500
+/// (los handlers devuelven `e.to_string()` en decenas de sitios; sanear en
+/// el borde cubre también los futuros). El cuerpo original se loguea
+/// truncado a nivel error. 4xx y 502/503 no se tocan: sus mensajes son
+/// parte del contrato con el cliente.
+async fn sanitize_500_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let response = next.run(req).await;
+    if response.status() != StatusCode::INTERNAL_SERVER_ERROR {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": GENERIC_500})),
+            )
+                .into_response();
+        }
+    };
+    let detail: String = String::from_utf8_lossy(&bytes).chars().take(2048).collect();
+    tracing::error!("HTTP 500 {method} {path}: {detail}");
+    let sanitized = sanitize_500_body(&bytes);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    axum::response::Response::from_parts(parts, axum::body::Body::from(sanitized))
+}
+
 async fn force_utf8_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -2804,6 +2880,28 @@ mod tests {
 
         let result = gossip_decrypt_plaintext(&wire, "", false, &identity_b, &rt).await;
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_sanitize_500_body_hides_detail_keeps_shape() {
+        // H-29: el detalle interno no llega al cliente; la forma sí.
+        let out = sanitize_500_body(
+            br#"{"ok":false,"error":"sqlite: no such table en /home/x/data/silva.db","errors":["ruta /secreta"]}"#,
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "internal error");
+        assert_eq!(v["errors"][0], "internal error");
+        assert!(!String::from_utf8_lossy(&out).contains("silva.db"));
+        // Texto plano y JSON sin claves de error también se genericizan.
+        assert_eq!(
+            sanitize_500_body(b"panic en /ruta/interna"),
+            br#"{"error":"internal error"}"#.to_vec()
+        );
+        assert_eq!(
+            sanitize_500_body(br#"{"success":false,"message":"detalle"}"#),
+            br#"{"message":"internal error","success":false}"#.to_vec()
+        );
     }
 
     #[test]
