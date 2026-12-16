@@ -2392,11 +2392,16 @@ pub fn open_db(path: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
                 }
                 #[cfg(not(feature = "encryption"))]
                 {
-                    tracing::error!(
-                        "encrypt_at_rest=true but binary was not compiled with encryption support. \
-                         Rebuild with: cargo build --features encryption"
-                    );
+                    // P0 seguridad pasiva: fail-closed. Pedir cifrado y seguir
+                    // en claro es peor que no arrancar: el operador cree que
+                    // sus bases están cifradas y no lo están.
                     let _ = key_hex;
+                    return Err(anyhow::anyhow!(
+                        "encrypt_at_rest=true pero este binario no se compiló con soporte de cifrado; \
+                         se rechaza abrir {} en claro. Recompila con: cargo build --features encryption, \
+                         o pon [security] encrypt_at_rest = false asumiendo bases sin cifrar",
+                        path.display()
+                    ));
                 }
             }
 
