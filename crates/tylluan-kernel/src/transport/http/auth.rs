@@ -893,11 +893,12 @@ pub fn role_tier(role: &str, acl: &AclConfig) -> RoleTier {
     }
 }
 
-/// Decisión pura del gate H-02. La credencial de guild (emitida por el
-/// kernel a un proceso guild que él mismo lanzó) satisface lectura y
-/// escritura de agente — las guilds llaman a Coloquio/memoria/embed por
-/// REST — pero NUNCA la clase Operador (salvo la excepción auditada D-34,
-/// que el middleware comprueba aparte).
+/// Decisión pura del gate H-02. Desde A-07 la credencial de guild
+/// (emitida por el kernel a un proceso guild que él mismo lanzó) NO
+/// satisface la clase agente en general: solo alcanza la allowlist
+/// mínima de su función (`guild_route_allowed`, comprobada en el
+/// middleware con el nombre de la guild) y NUNCA la clase Operador
+/// (salvo la excepción auditada D-34).
 pub fn route_gate_allows(
     class: RouteClass,
     kind: Option<AclAuthKind>,
@@ -3291,14 +3292,21 @@ mod h02_route_gate_tests {
     }
 
     #[test]
-    fn h02_credencial_de_guild_escribe_pero_no_es_operador() {
+    fn h02_credencial_de_guild_no_es_agente_ni_operador() {
         let acl = acl_canonica();
-        assert!(route_gate_allows(
-            RouteClass::AgentWrite,
-            Some(AclAuthKind::GuildToken),
-            Some("guest"),
-            &acl
-        ));
+        // A-07: la credencial de guild ya NO satisface la clase agente
+        // en general (antes escribía memoria/coloquio por REST con
+        // cualquier ruta AgentWrite). Solo pasa por la allowlist de su
+        // función, que comprueba el middleware con el nombre de la
+        // guild (`guild_route_allowed`, ver su test).
+        for class in [RouteClass::AgentRead, RouteClass::AgentWrite] {
+            assert!(!route_gate_allows(
+                class,
+                Some(AclAuthKind::GuildToken),
+                Some("guest"),
+                &acl
+            ));
+        }
         assert!(!route_gate_allows(
             RouteClass::Operator,
             Some(AclAuthKind::GuildToken),

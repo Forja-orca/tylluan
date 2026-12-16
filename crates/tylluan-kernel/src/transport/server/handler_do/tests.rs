@@ -68,6 +68,27 @@ async fn do_trusted(
         .await
 }
 
+/// @skill save/delete es clase operador y list/get reader+ (A-04);
+/// los tests directos instalan el contexto interno explícito.
+async fn skill_trusted(
+    server: &TylluanServer,
+    intent: &str,
+) -> Option<Result<rmcp::model::CallToolResult, rmcp::ErrorData>> {
+    crate::transport::http::auth::Principal::internal()
+        .scope(handle_skill_prefix(server, intent, &None))
+        .await
+}
+
+/// @correct es del operador o del propietario writer+ (A-04).
+async fn correct_trusted(
+    server: &TylluanServer,
+    intent: &str,
+) -> Option<Result<rmcp::model::CallToolResult, rmcp::ErrorData>> {
+    crate::transport::http::auth::Principal::internal()
+        .scope(handle_correct_prefix(server, intent))
+        .await
+}
+
 #[test]
 fn test_lesson_key_format() {
     let intent = "analyze the system health";
@@ -861,7 +882,7 @@ async fn test_external_mcp_server_name_in_intent_no_config() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_skill_save_get_roundtrip() {
     let server = test_server().await;
-    let result = handle_skill_prefix(&server, "@skill:save:test-skill: This is a test skill content", &None).await;
+    let result = skill_trusted(&server, "@skill:save:test-skill: This is a test skill content").await;
     assert!(result.is_some(), "save should return Some");
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(false), "save should succeed");
@@ -870,7 +891,7 @@ async fn test_skill_save_get_roundtrip() {
     assert!(text.contains("test-skill"), "save response should include skill name");
 
     // Now get it back
-    let result2 = handle_skill_prefix(&server, "@skill:get:test-skill", &None).await;
+    let result2 = skill_trusted(&server, "@skill:get:test-skill").await;
     assert!(result2.is_some(), "get should return Some");
     let r2 = result2.unwrap().unwrap();
     assert_eq!(r2.is_error, Some(false), "get should succeed");
@@ -882,7 +903,7 @@ async fn test_skill_save_get_roundtrip() {
 async fn test_skill_list_only_project_scoped() {
     let server = test_server().await;
     // Save a skill for the current project
-    let _ = handle_skill_prefix(&server, "@skill:save:my-skill: content for current project", &None).await;
+    let _ = skill_trusted(&server, "@skill:save:my-skill: content for current project").await;
 
     // Manually insert a skill node with a DIFFERENT project_root (simulating another project)
     let other_root = "E:/some-other-project";
@@ -896,7 +917,7 @@ async fn test_skill_list_only_project_scoped() {
     server.silva.upsert_node(&other_id, "project_skill", "content from other project", &other_meta).await.unwrap();
 
     // List: should only show current project's skills
-    let result = handle_skill_prefix(&server, "@skill:list", &None).await;
+    let result = skill_trusted(&server, "@skill:list").await;
     assert!(result.is_some(), "list should return Some");
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(false), "list should succeed");
@@ -909,16 +930,16 @@ async fn test_skill_list_only_project_scoped() {
 async fn test_skill_delete_removes_node() {
     let server = test_server().await;
     // Save a skill
-    let _ = handle_skill_prefix(&server, "@skill:save:delete-me: content to be deleted", &None).await;
+    let _ = skill_trusted(&server, "@skill:save:delete-me: content to be deleted").await;
     // Verify it exists
-    let get_before = handle_skill_prefix(&server, "@skill:get:delete-me", &None).await;
+    let get_before = skill_trusted(&server, "@skill:get:delete-me").await;
     assert!(get_before.is_some());
     let text_before = get_before.unwrap().unwrap().content.iter()
         .filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
     assert!(text_before.contains("content to be deleted"), "skill should exist before delete");
 
     // Delete it
-    let del = handle_skill_prefix(&server, "@skill:delete:delete-me", &None).await;
+    let del = skill_trusted(&server, "@skill:delete:delete-me").await;
     assert!(del.is_some(), "delete should return Some");
     let d = del.unwrap().unwrap();
     assert_eq!(d.is_error, Some(false), "delete should succeed");
@@ -926,7 +947,7 @@ async fn test_skill_delete_removes_node() {
     assert!(del_text.contains("deleted"), "delete response should mention deleted");
 
     // Verify it's gone
-    let get_after = handle_skill_prefix(&server, "@skill:get:delete-me", &None).await;
+    let get_after = skill_trusted(&server, "@skill:get:delete-me").await;
     assert!(get_after.is_some(), "get after delete should return Some");
     let g = get_after.unwrap().unwrap();
     assert_eq!(g.is_error, Some(true), "get after delete should report error/is_error");
@@ -937,7 +958,7 @@ async fn test_skill_delete_removes_node() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_skill_get_nonexistent_returns_clear_message() {
     let server = test_server().await;
-    let result = handle_skill_prefix(&server, "@skill:get:nonexistent-skill", &None).await;
+    let result = skill_trusted(&server, "@skill:get:nonexistent-skill").await;
     assert!(result.is_some(), "get nonexistent should return Some");
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(true), "get nonexistent should be error");
@@ -949,7 +970,7 @@ async fn test_skill_get_nonexistent_returns_clear_message() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_skill_prefix_not_matched_returns_none() {
     let server = test_server().await;
-    let result = handle_skill_prefix(&server, "list files in current directory", &None).await;
+    let result = skill_trusted(&server, "list files in current directory").await;
     assert!(result.is_none(), "non-skill intents should return None");
 }
 
@@ -960,7 +981,7 @@ async fn test_correct_supersedes_and_creates_new() {
     let server = test_server().await;
     server.silva.upsert_node("m36:test:original", "concept", "original content", "{}").await.unwrap();
 
-    let result = handle_correct_prefix(&server, "@correct:m36:test:original:corrected content").await;
+    let result = correct_trusted(&server, "@correct:m36:test:original:corrected content").await;
     assert!(result.is_some(), "correct should return Some");
     let r = result.unwrap().unwrap();
     if r.is_error == Some(true) {
@@ -998,7 +1019,7 @@ async fn test_correct_rejects_protected() {
     server.silva.upsert_node("m36:protected:node", "concept", "protected content", "{}").await.unwrap();
     server.silva.protect_node("m36:protected:node").await.unwrap();
 
-    let result = handle_correct_prefix(&server, "@correct:m36:protected:node:new content").await;
+    let result = correct_trusted(&server, "@correct:m36:protected:node:new content").await;
     assert!(result.is_some());
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(true), "protected correction should be error");
@@ -1015,7 +1036,7 @@ async fn test_correct_rejects_identity() {
     let server = test_server().await;
     server.silva.upsert_node("agent:test-agent", "identity", "agent identity", "{}").await.unwrap();
 
-    let result = handle_correct_prefix(&server, "@correct:agent:test-agent:new identity").await;
+    let result = correct_trusted(&server, "@correct:agent:test-agent:new identity").await;
     assert!(result.is_some());
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(true), "identity correction should be error");
@@ -1032,7 +1053,7 @@ async fn test_correct_rejects_already_superseded() {
     server.silva.upsert_node("m36:old:node", "concept", "old content", "{}").await.unwrap();
 
     // First correction
-    let r1 = handle_correct_prefix(&server, "@correct:m36:old:node:newer content").await;
+    let r1 = correct_trusted(&server, "@correct:m36:old:node:newer content").await;
     assert!(r1.is_some(), "first correct should return Some");
     let r1 = r1.unwrap().unwrap();
     if r1.is_error == Some(true) {
@@ -1041,7 +1062,7 @@ async fn test_correct_rejects_already_superseded() {
     }
 
     // Second correction on same original should fail (already has valid_until)
-    let r2 = handle_correct_prefix(&server, "@correct:m36:old:node:even newer content").await;
+    let r2 = correct_trusted(&server, "@correct:m36:old:node:even newer content").await;
     assert!(r2.is_some());
     let r2 = r2.unwrap().unwrap();
     assert_eq!(r2.is_error, Some(true), "second correct on same node should be error");
@@ -1062,7 +1083,7 @@ async fn test_correct_content_with_colon_keeps_node_id_intact() {
     let server = test_server().await;
     server.silva.upsert_node("m36:colon:node", "concept", "original content", "{}").await.unwrap();
 
-    let result = handle_correct_prefix(&server, "@correct:m36:colon:node:see arXiv:2606.24322 for the fix").await;
+    let result = correct_trusted(&server, "@correct:m36:colon:node:see arXiv:2606.24322 for the fix").await;
     assert!(result.is_some(), "correct should return Some");
     let r = result.unwrap().unwrap();
     if r.is_error == Some(true) {
@@ -1084,7 +1105,7 @@ async fn test_correct_content_with_colon_keeps_node_id_intact() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_correct_rejects_nonexistent_node() {
     let server = test_server().await;
-    let result = handle_correct_prefix(&server, "@correct:nonexistent:node:some content").await;
+    let result = correct_trusted(&server, "@correct:nonexistent:node:some content").await;
     assert!(result.is_some());
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(true), "nonexistent node should be error");
@@ -1095,7 +1116,7 @@ async fn test_correct_rejects_nonexistent_node() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_correct_parse_error_returns_usage() {
     let server = test_server().await;
-    let result = handle_correct_prefix(&server, "@correct:").await;
+    let result = correct_trusted(&server, "@correct:").await;
     assert!(result.is_some());
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(true), "empty correct should be error");
@@ -1106,7 +1127,7 @@ async fn test_correct_parse_error_returns_usage() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_correct_prefix_not_matched_returns_none() {
     let server = test_server().await;
-    let result = handle_correct_prefix(&server, "list files in current directory").await;
+    let result = correct_trusted(&server, "list files in current directory").await;
     assert!(result.is_none(), "non-correct intents should return None");
 }
 
