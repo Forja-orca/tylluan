@@ -145,11 +145,20 @@ mod tests {
     }
 
     /// D-107 (5): los valores cortos no se registran (no destrozan texto normal).
+    /// Pertenencia en vez de recuento: el contador global cambia bajo tests
+    /// paralelos (flaky del CI del PR #104 — otros tests de este modulo registran
+    /// secrets y el len() crece entre las dos lecturas; 3/20 corridas locales con
+    /// --test-threads=8 fallaron). La propiedad que protege este test es que
+    /// "on"/"cpu" NO entren al registro: se comprueba pertenencia, no len().
     #[test]
     fn d107_valores_cortos_no_se_registran() {
-        let before = registered_secret_count();
         register_secret_value("on");
         register_secret_value("cpu");
-        assert_eq!(registered_secret_count(), before, "no debe crecer con valores cortos");
+        let set = match registry().read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        assert!(!set.contains("on"), "valor corto 'on' no debe registrarse");
+        assert!(!set.contains("cpu"), "valor corto 'cpu' no debe registrarse");
     }
 }
