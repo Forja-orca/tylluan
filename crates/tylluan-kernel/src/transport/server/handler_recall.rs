@@ -248,16 +248,19 @@ async fn handle_tylluan_recall_inner(
                     let declared = serde_json::from_str::<serde_json::Value>(&m.payload)
                         .ok()
                         .and_then(|v| v.get("untrusted").and_then(|u| u.as_bool()));
+                    // K-05 (D8): un remitente externo no puede declararse
+                    // confiable con `untrusted:false`; ese flag solo se
+                    // honra si el remitente tiene identidad local. Antes
+                    // se respetaba tal cual viniera de quien viniera.
+                    let local =
+                        crate::memory::identity::IdentityManager::new(server.silva.clone())
+                            .get_identity(&m.sender_id)
+                            .await
+                            .is_some();
                     let untrusted = match declared {
-                        Some(flag) => flag,
-                        None => {
-                            let local =
-                                crate::memory::identity::IdentityManager::new(server.silva.clone())
-                                    .get_identity(&m.sender_id)
-                                    .await
-                                    .is_some();
-                            !local
-                        }
+                        Some(true) => true,
+                        Some(false) => !local,
+                        None => !local,
                     };
                     if untrusted {
                         // D-18: este modo devuelve los mensajes VERBATIM antes del
