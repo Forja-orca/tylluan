@@ -2367,6 +2367,19 @@ pub fn guild_launcher_env(vision_model_path: &str) -> Vec<(String, String)> {
     env
 }
 
+/// D6: ¿pide la configuración cifrado en reposo? Fail-closed: si la
+/// configuración no se puede leer, es error, no un "no" silencioso — quien
+/// copia bases (backup automático) debe saber si está obligado a cifrar.
+pub async fn encrypt_at_rest_requested() -> anyhow::Result<bool> {
+    let cfg_lock = TylluanConfig::load_cached()
+        .map_err(|e| anyhow::anyhow!("no se pudo leer la configuración para saber si se pide cifrado: {e}"))?;
+    // Esperar al lector en vez de fallar el ciclo entero por una recarga
+    // de configuración en curso (el escritor la suelta enseguida); lo que
+    // nunca se hace es asumir "no" sin haber leído el valor real.
+    let cfg = cfg_lock.read().await;
+    Ok(cfg.security.encrypt_at_rest)
+}
+
 pub fn open_db(path: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
     let conn = rusqlite::Connection::open(path)?;
 

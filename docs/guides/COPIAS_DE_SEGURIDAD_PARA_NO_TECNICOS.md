@@ -224,7 +224,18 @@ nunca se ha restaurado no es una copia de verdad.
   - **0** errores sin verificar: cada copia pasa su `verify-backup`.
 - La copia automática diaria del kernel vive en el mismo disco: protege
   de un borrado accidental, no de que muera el disco. La que te salva es
-  la de fuera, cifrada y verificada.
+  la de fuera, cifrada y verificada. Esa copia automática también lleva
+  manifiesto con huella SHA-256 de **solo** lo copiado en ese ciclo: si
+  falta o falla alguna base, el ciclo se registra como error (nunca como
+  éxito parcial), y el kernel verifica el último slot al arrancar y tras
+  cada ciclo — un byte alterado hace fallar la verificación y queda en
+  el log, sin bloquear el arranque. Si pides cifrado en reposo
+  (`encrypt_at_rest`) y el binario no puede cifrar, la copia automática
+  se niega a escribir nada en claro. En una instalación nueva que aún
+  no tiene bases, el ciclo se aplaza sin inventar un manifiesto. La
+  primera copia tras arrancar no espera 24 h: si nunca hubo copia sale a
+  los 5 minutos y si la última venció, al minuto (reiniciar Tylluan a
+  diario ya no deja sin copia automática).
 
 ## 9. Problemas frecuentes
 

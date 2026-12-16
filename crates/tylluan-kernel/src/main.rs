@@ -1617,18 +1617,27 @@ async fn main() -> anyhow::Result<()> {
     // U-BACKUP-AUTO (T7474): backup_all tenia definicion pero NINGUN call site
     // (hallazgo ronin-2: por eso no habia nada que restaurar en data/backups).
     // Programado cada 24h: un slot por dia de la semana (rotacion de 7 dias ya
-    // existente); el primer tick se salta para no correr VACUUM INTO al arrancar.
+    // existente). D6: el primer ciclo NO es «24h tras arrancar» (un kernel
+    // reiniciado a diario no copiaba nunca): manda la edad del manifiesto
+    // mas reciente (sin manifiesto, a los 5 min de arrancar; vencido, al
+    // minuto). Un ciclo incompleto devuelve Err y se registra como error,
+    // pero JAMAS rompe el arranque ni el kernel en marcha (tarea de fondo
+    // aislada); en instalacion nueva sin bases aun, backup_all aplaza el
+    // ciclo sin manifiesto en vez de fallar.
     {
         let backup_mgr = tylluan_kernel::memory::backup::BackupManager::new();
+        let (initial_secs, interval_secs) = backup_mgr.schedule();
         bg_spawn!(background_tasks, "backup-interval", "Memoria", tylluan_kernel::runtime::shutdown::WaitPolicy::Skip, async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(24 * 3600));
-            tylluan_kernel::runtime::tasks::global().set_interval("backup-interval", 86400);
-            interval.tick().await;
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(initial_secs),
+                Duration::from_secs(interval_secs),
+            );
+            tylluan_kernel::runtime::tasks::global().set_interval("backup-interval", interval_secs);
             loop {
                 interval.tick().await;
                 tylluan_kernel::runtime::tasks::global().beat("backup-interval");
                 if let Err(e) = backup_mgr.backup_all().await {
-                    tracing::warn!("⚠️ Scheduled backup failed: {}", e);
+                    tracing::error!("🛑 Scheduled backup failed/incomplete: {}", e);
                 }
             }
         });
