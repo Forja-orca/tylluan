@@ -170,6 +170,15 @@ finalize_commit() {
 
 extract_ports() {
     local line="$1" re='(:|port[[:space:]]*=|PORT[[:space:]]*=)[[:space:]]*([0-9]{4,5})'
+    # Las anclas path:linea de la documentacion (auth.rs:1109) no son
+    # puertos: sin esto, refrescar anclas en ROADMAP.md disparaba el
+    # contrato de puerto (medido 2026-12-16 sobre main f819052). Se
+    # retiran antes de extraer; un puerto real (host:47004, port = 47004)
+    # no lleva extension de fichero delante y sigue contando.
+    local anchor_re='[A-Za-z0-9_./-]+\.(rs|py|ts|tsx|js|jsx|md|toml|sh|json|yml|yaml):[0-9]+'
+    while [[ $line =~ $anchor_re ]]; do
+        line="${line/${BASH_REMATCH[0]}/ANCHOR}"
+    done
     PORTS_OUT=""
     while [[ $line =~ $re ]]; do
         PORTS_OUT+="${BASH_REMATCH[2]} "

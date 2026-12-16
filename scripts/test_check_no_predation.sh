@@ -16,6 +16,8 @@
 #       -> exit 1 (HEAD-only usage preserved); with Impact -> exit 0
 #   F5  empty repo (no HEAD)                           -> exit 0
 #   F6  unresolvable explicit argument                 -> exit 2
+#   F7  path:line anchor refresh is not a port swap    -> exit 0;
+#       real port swap without .toml in same commit    -> exit 1
 #
 # Every fixture builds a throwaway git repo under mktemp, copies the LIVE
 # gate into it (the gate cd's to its own repo root, so it must live in
@@ -173,6 +175,32 @@ if [ "$GATE_RC" -eq 2 ]; then
     okt "exit 2 (error de uso, no un passe silencioso)"
 else
     badt "esperaba exit 2, got $GATE_RC"; echo "$GATE_OUT" | tail -5
+fi
+
+# ── F7: anclas path:linea no son puertos; un puerto real si cuenta ──────
+t "F7: refrescar anclas auth.rs:751 -> auth.rs:1109 no es migracion de puerto -> exit 0; cambiar :47004 -> :47005 sin .toml -> exit 1"
+f7="$TMP/f7"; make_repo "$f7"
+printf 'guard en auth.rs:751 y config.rs:1569\n' > "$f7/docs/anchors.md"
+git -C "$f7" add -A; git -C "$f7" commit -qm "docs: anchors"
+set_origin_main "$f7"
+printf 'guard en auth.rs:1109 y config.rs:2436\n' > "$f7/docs/anchors.md"
+git -C "$f7" add -A; git -C "$f7" commit -qm "docs(roadmap): refresh stale path:line anchors"
+run_gate "$f7"
+if [ "$GATE_RC" -eq 0 ]; then
+    okt "anclas refrescadas -> exit 0"
+else
+    badt "esperaba exit 0 con anclas, got $GATE_RC"; echo "$GATE_OUT" | tail -5
+fi
+printf 'kernel en http://127.0.0.1:47004/health\n' > "$f7/docs/anchors.md"
+git -C "$f7" add -A; git -C "$f7" commit -qm "docs: port note"
+set_origin_main "$f7"
+printf 'kernel en http://127.0.0.1:47005/health\n' > "$f7/docs/anchors.md"
+git -C "$f7" add -A; git -C "$f7" commit -qm "docs: move port note"
+run_gate "$f7"
+if [ "$GATE_RC" -eq 1 ] && echo "$GATE_OUT" | grep -q "Contrato de puerto"; then
+    okt "puerto real sin .toml en el mismo commit -> exit 1"
+else
+    badt "esperaba exit 1 por puerto real, got $GATE_RC"; echo "$GATE_OUT" | tail -5
 fi
 
 echo
