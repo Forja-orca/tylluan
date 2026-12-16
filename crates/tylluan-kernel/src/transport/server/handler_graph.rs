@@ -1,4 +1,4 @@
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 use tracing::info;
 use serde_json;
 use chrono;
@@ -64,14 +64,11 @@ pub async fn handle_tylluan_graph(
 
                     let node_count = server.silva.get_detailed_stats().await.map(|s| s["node_count"].as_i64().unwrap_or(0)).unwrap_or(0);
 
-                    Ok(CallToolResult {
-                        content: vec![Content::text(serde_json::json!({
+                    Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::json!({
                             "added": true,
                             "triple": { "subject": subject, "predicate": predicate, "object": object },
                             "total_nodes": node_count
-                        }).to_string())],
-                        is_error: Some(false)
-                    })
+                        }).to_string())]))
                 }
                 Err(e) => Ok(error_result(&format!("Failed to add triple: {e}"))),
             }
@@ -124,10 +121,7 @@ pub async fn handle_tylluan_graph(
                 payload["warnings"] = serde_json::Value::Array(warnings);
             }
 
-            Ok(CallToolResult {
-                content: vec![Content::text(payload.to_string())],
-                is_error: Some(false)
-            })
+            Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]))
         }
         "list_neighbors" => {
             let entity = arguments.as_ref().and_then(|a| a.get("entity")).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -140,14 +134,11 @@ pub async fn handle_tylluan_graph(
                     }
                 }
             }
-            Ok(CallToolResult { content: vec![Content::text(json_pretty(&serde_json::json!({ "entity": entity, "neighbors": neighbors, "edge_count": neighbors.len() })))], is_error: Some(false) })
+            Ok(CallToolResult::success(vec![ContentBlock::text(json_pretty(&serde_json::json!({ "entity": entity, "neighbors": neighbors, "edge_count": neighbors.len() })))]))
         }
         "stats" => {
             match server.silva.get_detailed_stats().await {
-                Ok(stats) => Ok(CallToolResult {
-                    content: vec![Content::text(serde_json::to_string_pretty(&stats).unwrap_or_default())],
-                    is_error: Some(false)
-                }),
+                Ok(stats) => Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&stats).unwrap_or_default())])),
                 Err(e) => Ok(error_result(&format!("Failed to get stats: {e}"))),
             }
         }
@@ -164,17 +155,14 @@ pub async fn handle_tylluan_graph(
             match server.silva.shortest_path(&subject, &object, max_depth).await {
                 Ok(path) => {
                     let path = path.unwrap_or_default();
-                    Ok(CallToolResult {
-                        content: vec![Content::text(json_pretty(&serde_json::json!({
+                    Ok(CallToolResult::success(vec![ContentBlock::text(json_pretty(&serde_json::json!({
                             "source": subject,
                             "target": object,
                             "found": !path.is_empty(),
                             "max_depth": max_depth,
                             "hops": path.len().saturating_sub(1),
                             "path": path
-                        })))],
-                        is_error: Some(false)
-                    })
+                        })))]))
                 }
                 Err(e) => Ok(error_result(&format!("Failed to query path: {e}"))),
             }
@@ -195,15 +183,12 @@ pub async fn handle_tylluan_graph(
                 let edges_added = silva_clone.retrograde_extract_triples(limit, |snippet: String| {
                     let reg = reg_clone.clone();
                     async move {
-                        let params = rmcp::model::CallToolRequestParam {
-                            name: "extract_triples".into(),
-                            arguments: Some(serde_json::json!({"text": snippet, "max_triples": 5}).as_object().cloned().unwrap_or_default()),
-                        };
+                        let params = CallToolRequestParams::new("extract_triples").with_arguments(serde_json::json!({"text": snippet, "max_triples": 5}).as_object().cloned().unwrap_or_default());
                         let mut r = reg.write().await;
                         if let Some(guild) = r.guilds.get_mut("knowledge") {
                             let res = guild.call_tool(params).await;
                             Ok(res.content.into_iter()
-                                .filter_map(|c: rmcp::model::Content| c.as_text().map(|t| t.text.clone()))
+                                .filter_map(|c: rmcp::model::ContentBlock| c.as_text().map(|t| t.text.clone()))
                                 .next().unwrap_or_default())
                         } else {
                             Err(anyhow::anyhow!("Knowledge guild not found"))
@@ -214,13 +199,10 @@ pub async fn handle_tylluan_graph(
                 tracing::info!("✅ retrograde_extract: complete — {} edges added", edges_added);
             });
 
-            Ok(CallToolResult {
-                content: vec![Content::text(serde_json::json!({
+            Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::json!({
                     "status": "started",
                     "message": format!("Retrograde extraction started for up to {} nodes. Edges will accumulate in background — check tylluan_graph stats to monitor.", limit),
-                }).to_string())],
-                is_error: Some(false),
-            })
+                }).to_string())]))
         }
         "expand" => {
             let node_id = arguments.as_ref().and_then(|a| a.get("node_id")).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -235,8 +217,7 @@ pub async fn handle_tylluan_graph(
             // mientras da la señal diagnóstica.
             let resolved = server.silva.existing_node_ids(std::slice::from_ref(&node_id)).await.unwrap_or_default();
             if !resolved.contains(&node_id) {
-                return Ok(CallToolResult {
-                    content: vec![Content::text(serde_json::json!({
+                return Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::json!({
                         "nodes": [],
                         "edges": [],
                         "center": node_id,
@@ -247,9 +228,7 @@ pub async fn handle_tylluan_graph(
                             "message": format!("'{node_id}' is not a real node ID — nothing to expand."),
                             "suggestion": "Use tylluan_graph(command='stats') or list_neighbors to discover valid node IDs."
                         }]
-                    }).to_string())],
-                    is_error: Some(false),
-                });
+                    }).to_string())]));
             }
 
             let nodes = server.silva.get_context(&node_id, depth).await.unwrap_or_default();
@@ -275,15 +254,12 @@ pub async fn handle_tylluan_graph(
                 node_ids.contains(s) && node_ids.contains(t)
             }).collect();
 
-            Ok(CallToolResult {
-                content: vec![Content::text(serde_json::json!({
+            Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::json!({
                     "nodes": result_nodes,
                     "edges": relevant_edges,
                     "center": node_id,
                     "depth": depth
-                }).to_string())],
-                is_error: Some(false)
-            })
+                }).to_string())]))
         }
         "ppr" | "pagerank" => {
             let seeds_val = arguments.as_ref().and_then(|a| a.get("seeds"));
@@ -334,15 +310,12 @@ pub async fn handle_tylluan_graph(
                 // (BFS frontier can never expand), so skip the computation and
                 // surface the warning directly instead of a misleadingly
                 // "successful" empty result.
-                return Ok(CallToolResult {
-                    content: vec![Content::text(serde_json::json!({
+                return Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::json!({
                         "action": "ppr",
                         "seeds": seeds,
                         "results": [],
                         "warnings": warnings
-                    }).to_string())],
-                    is_error: Some(false),
-                });
+                    }).to_string())]));
             }
 
             match server.silva.personalized_pagerank_local(&seeds, alpha, 20, top_k).await {
@@ -363,10 +336,7 @@ pub async fn handle_tylluan_graph(
                         payload["warnings"] = serde_json::Value::Array(warnings);
                     }
 
-                    Ok(CallToolResult {
-                        content: vec![Content::text(payload.to_string())],
-                        is_error: Some(false),
-                    })
+                    Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]))
                 }
                 Err(e) => Ok(error_result(&format!("Failed to calculate personalized pagerank: {e}"))),
             }

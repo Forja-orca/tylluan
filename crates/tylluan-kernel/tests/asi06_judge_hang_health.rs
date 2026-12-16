@@ -62,6 +62,7 @@ async fn get_health_verbose(app: &axum::Router) -> serde_json::Value {
     let req = Request::builder()
         .method("GET")
         .uri("/health?verbose=true")
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 47004))))
         .body(Body::empty())
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();

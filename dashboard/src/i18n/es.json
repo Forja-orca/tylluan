@@ -1,6 +1,6 @@
 {
   "app.tabs.overview": "Estado y Salud",
-  "app.tabs.control_room": "Sala de Control",
+  "app.tabs.control_room": "Detalle técnico",
   "app.tabs.coloquio": "Coloquio",
   "app.tabs.approvals": "Aprobaciones",
   "app.tabs.memory": "Memoria",
@@ -54,7 +54,7 @@
   "overview.agents.none": "Sin agentes en espera",
   "overview.collective.pulse": "Pulso del equipo",
   "overview.collective.resting": "Equipo en reposo",
-  "control_room.title": "Sala de Control",
+  "control_room.title": "Detalle técnico",
   "control_room.endpoints": "Endpoints",
   "control_room.guilds": "guilds",
   "control_room.tasks": "Tareas",

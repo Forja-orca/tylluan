@@ -44,6 +44,32 @@ pub(super) async fn try_external_mcp_dispatch(
         return None;
     }
 
+    // A-06: el dispatch externo no salta la ACL de guild ni el tier.
+    // La identidad para external_acl es la autenticada (bound o
+    // canónica), no el nombre declarado.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.is_present() {
+        return Some(error_result(
+            "ACCESS_DENIED: no authorization context for external MCP dispatch",
+        ));
+    }
+    let acl = crate::transport::http::auth::principal::load_acl().await;
+    let effective = principal.effective_agent_id(agent_id);
+    let auth_identity = if principal.is_operator() {
+        agent_id.map(|a| a.to_string())
+    } else if let Some(bound) = &principal.bound_agent_id {
+        Some(bound.clone())
+    } else {
+        Some(principal.canonical_agent_id())
+    };
+    let allowed = |name: &str, tool: &str| {
+        crate::transport::http::auth::principal::guild_intent_allowed(
+            &principal, name, tool, &effective, &acl,
+        )
+        .is_ok()
+            && external_acl.allows(auth_identity.as_deref(), name)
+    };
+
     let intent_lower = intent.to_lowercase();
     let tokens = tokenize(intent);
 
@@ -51,7 +77,7 @@ pub(super) async fn try_external_mcp_dispatch(
     for name in &external_servers {
         let name_lower = name.to_lowercase();
         if intent_lower.contains(&name_lower) || intent_lower.contains(&name_lower.replace('_', " ")) {
-            if !external_acl.allows(agent_id, name) {
+            if !allowed(name, "external_call") {
                 return Some(
                     deny_external_call(
                         server,
@@ -80,7 +106,7 @@ pub(super) async fn try_external_mcp_dispatch(
                 continue;
             }
             for tool in &guild.tools {
-                let score = keyword_score(&tokens, tool.description.as_ref(), tool.name.as_ref());
+                let score = keyword_score(&tokens, tool.description.as_deref().unwrap_or_default(), tool.name.as_ref());
                 if score > best_score {
                     best_score = score;
                     best = Some((name.clone(), tool.name.to_string()));
@@ -90,7 +116,7 @@ pub(super) async fn try_external_mcp_dispatch(
     }
 
     if let Some((server_name, tool_name)) = best {
-        if !external_acl.allows(agent_id, &server_name) {
+        if !allowed(&server_name, &tool_name) {
             return Some(
                 deny_external_call(
                     server,
@@ -137,8 +163,8 @@ async fn dispatch_to_external(
         // Pick best tool within this server
         let tool_name = guild.tools.iter()
             .max_by(|a, b| {
-                let sa = keyword_score(tokens, a.description.as_ref(), a.name.as_ref());
-                let sb = keyword_score(tokens, b.description.as_ref(), b.name.as_ref());
+                let sa = keyword_score(tokens, a.description.as_deref().unwrap_or_default(), a.name.as_ref());
+                let sb = keyword_score(tokens, b.description.as_deref().unwrap_or_default(), b.name.as_ref());
                 sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|t| t.name.to_string())
@@ -468,10 +494,8 @@ async fn do_external_call(
         }
     };
 
-    let call_params = CallToolRequestParam {
-        name: tool_name.to_string().into(),
-        arguments: tool_args.as_object().cloned(),
-    };
+    let mut call_params = CallToolRequestParams::new(tool_name.to_string());
+    call_params.arguments = tool_args.as_object().cloned();
 
     let result = {
         let reg = server.registry.read().await;

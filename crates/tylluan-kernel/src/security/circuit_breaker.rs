@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 const ERROR_THRESHOLD: u32 = 3;
 const COOLDOWN: Duration = Duration::from_secs(30);
+/// C-03 (pentest DOS): tope de claves; la clave la elige el cliente.
+const MAX_BREAKERS: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq)]
 enum State {
@@ -47,9 +49,16 @@ impl CircuitBreaker {
     /// Check if a session's circuit is open.
     /// Returns Ok if the call should proceed, Err if blocked.
     pub fn check(&self, session_key: &str) -> BreakerResult {
+        let key = crate::security::limits::bounded_key(session_key, 128);
         let mut breakers = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+        if !breakers.contains_key(&key) && breakers.len() >= MAX_BREAKERS {
+            breakers.retain(|_, b| b.state != State::Closed || b.consecutive_errors > 0);
+            if breakers.len() >= MAX_BREAKERS {
+                return BreakerResult { open: false, reason: None };
+            }
+        }
         let breaker = breakers
-            .entry(session_key.to_string())
+            .entry(key)
             .or_insert(SessionBreaker {
                 state: State::Closed,
                 consecutive_errors: 0,
@@ -85,18 +94,24 @@ impl CircuitBreaker {
 
     /// Record a successful tool call. Resets the breaker.
     pub fn record_success(&self, session_key: &str) {
+        // C-03: éxito = sin estado que guardar; fuera la entrada.
+        let key = crate::security::limits::bounded_key(session_key, 128);
         let mut breakers = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(breaker) = breakers.get_mut(session_key) {
-            breaker.state = State::Closed;
-            breaker.consecutive_errors = 0;
-        }
+        breakers.remove(&key);
     }
 
     /// Record a failed tool call. May trip the breaker.
     pub fn record_error(&self, session_key: &str) {
+        let key = crate::security::limits::bounded_key(session_key, 128);
         let mut breakers = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+        if !breakers.contains_key(&key) && breakers.len() >= MAX_BREAKERS {
+            breakers.retain(|_, b| b.state != State::Closed || b.consecutive_errors > 0);
+            if breakers.len() >= MAX_BREAKERS {
+                return;
+            }
+        }
         let breaker = breakers
-            .entry(session_key.to_string())
+            .entry(key)
             .or_insert(SessionBreaker {
                 state: State::Closed,
                 consecutive_errors: 0,

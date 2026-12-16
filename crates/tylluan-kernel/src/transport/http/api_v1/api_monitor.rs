@@ -783,7 +783,7 @@ pub async fn graphrag_trigger_handler(State(state): State<Arc<HttpState>>) -> im
         if summary.len() > 20 {
             match rag.save_summary(&target.cluster_id, &summary, member_ids).await {
                 Ok(_) => saved += 1,
-                Err(e) => errors.push(format!("cluster {}: {}", &target.cluster_id[..8], e)),
+                Err(e) => errors.push(format!("cluster {}: {}", crate::security::limits::truncate_bytes(&target.cluster_id, 8), e)),
             }
         }
     }

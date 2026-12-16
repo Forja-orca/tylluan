@@ -35,6 +35,8 @@ pub struct ModelMeta {
     pub path: String,
     pub url: String,
     pub size_expected: u64,
+    /// H-12: sha256 esperado (hex) si el manifiesto lo declara.
+    pub sha256: Option<String>,
 }
 
 /// Roles que el catálogo de descarga admite: **lo mínimo** que el kernel carga
@@ -127,6 +129,7 @@ pub fn get_model_registry(models_dir: &Path) -> Vec<ModelMeta> {
                 path: format!("{id}/{}", file.path),
                 url: file.url.clone(),
                 size_expected: file.size_bytes,
+                sha256: file.sha256.clone(),
             });
         }
     }
@@ -217,6 +220,64 @@ pub fn resolve_model_download_path(models_dir: &Path, raw: &str) -> Result<PathB
     Ok(full)
 }
 
+
+/// H-12: resuelve un `Location` (absoluto o relativo a la raíz) contra la
+/// URL actual. La URL resultante se revalida siempre con la allow-list
+/// antes de seguirla; aquí solo se resuelve, no se confía.
+pub fn resolve_redirect(current: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return None;
+    }
+    if location.contains("://") {
+        return Some(location.to_string());
+    }
+    let (scheme, rest) = current.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if let Some(path) = location.strip_prefix('/') {
+        Some(format!("{scheme}://{authority}/{path}"))
+    } else {
+        // Relativo al directorio de la ruta actual.
+        let path = rest[authority.len()..].split(['?', '#']).next().unwrap_or("/");
+        let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        Some(format!("{scheme}://{authority}{dir}/{location}"))
+    }
+}
+
+/// H-12: verifica tamaño y sha256 contra lo declarado en el manifiesto.
+/// Tamaño 0 o sha256 ausente/vacío = no declarado, no se exige; si están
+/// declarados y no coinciden, es error y no se renombra el temporal.
+pub fn verify_download(downloaded: u64, sha256_hex: &str, meta: &ModelMeta) -> Result<()> {
+    if meta.size_expected > 0 && downloaded != meta.size_expected {
+        return Err(anyhow!(
+            "tamaño de '{}' no coincide: {} bytes descargados, {} declarados",
+            meta.name, downloaded, meta.size_expected
+        ));
+    }
+    if let Some(expected) = meta.sha256.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+        if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(anyhow!(
+                "sha256 declarado de '{}' no es hex de 64 caracteres",
+                meta.name
+            ));
+        }
+        if !expected.eq_ignore_ascii_case(sha256_hex) {
+            return Err(anyhow!(
+                "sha256 de '{}' no coincide con el declarado en el manifiesto",
+                meta.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// C-05/C-06 (pentest DOS): cota absoluta de descarga de modelo. Antes,
+/// con `size_expected = 0` en el manifiesto (escribible por guilds), un
+/// host permitido que sirviera un flujo infinito llenaba el disco; y un
+/// tamaño declarado absurdo también. 16 GiB cubre pesos grandes sin
+/// dejar el disco de una familia a merced del manifiesto.
+pub const MAX_MODEL_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 #[derive(Clone)]
 pub struct ModelDownloader {
     client: Client,
@@ -234,6 +295,14 @@ impl ModelDownloader {
         Self {
             client: Client::builder()
                 .user_agent("TylluanNexus/3.0 (Sovereign Auto-Downloader)")
+                // C-05: sin timeout total (descarga grande legítima),
+                // pero conexión e inactividad acotadas: un host que
+                // gotea para siempre no cuelga el descargador.
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(60))
+                // H-12: las redirecciones se siguen a mano revalidando
+                // cada salto contra la allow-list; nunca en automático.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
             progress_tx: None,
@@ -245,6 +314,14 @@ impl ModelDownloader {
         Self {
             client: Client::builder()
                 .user_agent("TylluanNexus/3.0 (Sovereign Auto-Downloader)")
+                // C-05: sin timeout total (descarga grande legítima),
+                // pero conexión e inactividad acotadas: un host que
+                // gotea para siempre no cuelga el descargador.
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(60))
+                // H-12: las redirecciones se siguen a mano revalidando
+                // cada salto contra la allow-list; nunca en automático.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
             progress_tx: Some(tx),
@@ -281,39 +358,149 @@ impl ModelDownloader {
         }
 
         info!("🧠 Downloading AI weights: {} from HuggingFace...", meta.name);
-        
-        let response = self.client.get(&meta.url).send().await?;
-        let total_size = response.content_length().unwrap_or(meta.size_expected);
-        
-        let mut file = tokio_fs::File::create(&full_path).await?;
-        let mut downloaded: u64 = 0;
-        let mut stream = response.bytes_stream();
+        self.download_model_inner(&full_path, meta, &|url| {
+            is_allowed_model_url(url, allowed_hosts)
+        })
+        .await
+    }
 
-        while let Some(item) = stream.next().await {
-            let chunk = item.map_err(|e| anyhow!("Download error: {e}"))?;
-            file.write_all(&chunk).await.map_err(|e| anyhow!("Write error: {e}"))?;
-            downloaded += chunk.len() as u64;
-            
-            if downloaded.is_multiple_of(10 * 1024 * 1024) {
-                let pct = (downloaded as f64 / total_size as f64) * 100.0;
-                info!("   📥 {} progress: {:.1}% ({}/{} MB)", meta.name, pct, downloaded / 1024 / 1024, total_size / 1024 / 1024);
-                
-                // Emit SSE progress event
-                if let Some(ref tx) = self.progress_tx {
-                    let _ = tx.send(DownloadProgress {
-                        model: meta.name.clone(),
-                        progress: pct,
-                        downloaded_mb: downloaded / 1024 / 1024,
-                        total_mb: total_size / 1024 / 1024,
-                        status: "downloading".to_string(),
-                    });
-                }
+    /// Núcleo de descarga con validador de URL inyectable (tests locales).
+    /// H-12: sigue redirecciones a mano revalidando cada salto, exige 2xx,
+    /// escribe a temporal en el mismo directorio, verifica tamaño y
+    /// sha256 declarados y renombra atómicamente. Ante cualquier fallo el
+    /// temporal se borra y el destino queda como estaba (ausente).
+    async fn download_model_inner(
+        &self,
+        full_path: &Path,
+        meta: &ModelMeta,
+        url_allowed: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        const MAX_REDIRECTS: usize = 5;
+        let mut url = meta.url.clone();
+        let mut response = None;
+        for hop in 0..=MAX_REDIRECTS {
+            if !url_allowed(&url) {
+                return Err(anyhow!(
+                    "url no permitida en la descarga del modelo '{}': '{}'",
+                    meta.name, url
+                ));
             }
+            let resp = self.client.get(&url).send().await?;
+            let status = resp.status();
+            if status.is_redirection() {
+                if hop == MAX_REDIRECTS {
+                    return Err(anyhow!(
+                        "demasiadas redirecciones descargando '{}'",
+                        meta.name
+                    ));
+                }
+                let location = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| anyhow!("redirección sin Location en '{}'", meta.name))?;
+                url = resolve_redirect(&url, location).ok_or_else(|| {
+                    anyhow!("Location no resoluble descargando '{}': '{}'", meta.name, location)
+                })?;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(anyhow!(
+                    "descarga de '{}' rechazada: HTTP {} (no se escribe nada)",
+                    meta.name, status
+                ));
+            }
+            response = Some(resp);
+            break;
+        }
+        let response = response.expect("bucle de redirecciones con respuesta o error");
+        // C-06: ni declarado ni servido por encima de la cota absoluta.
+        let cap = if meta.size_expected > 0 {
+            meta.size_expected.min(MAX_MODEL_DOWNLOAD_BYTES)
+        } else {
+            MAX_MODEL_DOWNLOAD_BYTES
+        };
+        if meta.size_expected > MAX_MODEL_DOWNLOAD_BYTES
+            || response.content_length().is_some_and(|len| len > cap)
+        {
+            return Err(anyhow!(
+                "descarga de '{}' supera la cota de {} bytes",
+                meta.name, MAX_MODEL_DOWNLOAD_BYTES
+            ));
+        }
+        let total_size = response.content_length().unwrap_or(meta.size_expected);
+        if meta.size_expected > 0
+            && let Some(len) = response.content_length()
+            && len != meta.size_expected
+        {
+            return Err(anyhow!(
+                "tamaño declarado de '{}' ({} bytes) no coincide con Content-Length ({})",
+                meta.name, meta.size_expected, len
+            ));
         }
 
-        file.flush().await?;
-        
-        // Emit completion event
+        let tmp_path = full_path.with_extension(format!(
+            "part-{}",
+            std::process::id()
+        ));
+        let result = async {
+            let mut file = tokio_fs::File::create(&tmp_path).await?;
+            let mut downloaded: u64 = 0;
+            let mut hasher = Sha256::new();
+            let mut stream = response.bytes_stream();
+            while let Some(item) = stream.next().await {
+                let chunk = item.map_err(|e| anyhow!("Download error: {e}"))?;
+                downloaded += chunk.len() as u64;
+                if downloaded > cap {
+                    return Err(anyhow!(
+                        "descarga de '{}' supera la cota de {} bytes",
+                        meta.name, cap
+                    ));
+                }
+                hasher.update(&chunk);
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| anyhow!("Write error: {e}"))?;
+                if downloaded.is_multiple_of(10 * 1024 * 1024) && total_size > 0 {
+                    let pct = (downloaded as f64 / total_size as f64) * 100.0;
+                    info!("   📥 {} progress: {:.1}% ({}/{} MB)", meta.name, pct, downloaded / 1024 / 1024, total_size / 1024 / 1024);
+                    if let Some(ref tx) = self.progress_tx {
+                        let _ = tx.send(DownloadProgress {
+                            model: meta.name.clone(),
+                            progress: pct,
+                            downloaded_mb: downloaded / 1024 / 1024,
+                            total_mb: total_size / 1024 / 1024,
+                            status: "downloading".to_string(),
+                        });
+                    }
+                }
+            }
+            file.flush().await?;
+            drop(file);
+            verify_download(
+                downloaded,
+                &format!("{:x}", hasher.finalize()),
+                meta,
+            )?;
+            // Rename atómico dentro del mismo directorio. En Windows
+            // rename no pisa un destino existente: se retira antes solo
+            // si el primer intento falla por eso.
+            match tokio_fs::rename(&tmp_path, full_path).await {
+                Ok(()) => Ok(()),
+                Err(_) if full_path.exists() => {
+                    tokio_fs::remove_file(full_path).await?;
+                    tokio_fs::rename(&tmp_path, full_path).await?;
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio_fs::remove_file(&tmp_path).await;
+            return result;
+        }
         if let Some(ref tx) = self.progress_tx {
             let _ = tx.send(DownloadProgress {
                 model: meta.name.clone(),
@@ -323,7 +510,6 @@ impl ModelDownloader {
                 status: "complete".to_string(),
             });
         }
-        
         info!("✅ Download complete: {}", meta.name);
         Ok(())
     }
@@ -747,5 +933,131 @@ mod t3_download_guards_tests {
         ));
         // La comparación de host no distingue mayúsculas.
         assert!(is_allowed_model_url("https://HuggingFace.co/x", &hosts()));
+    }
+}
+
+#[cfg(test)]
+mod h12_download_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Servidor HTTP local mínimo: responde según la ruta pedida.
+    async fn spawn_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let resp = match path.as_str() {
+                        "/ok" => "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_string(),
+                        "/redir-ok" => "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/redir-evil" => "HTTP/1.1 302 Found\r\nLocation: https://evil.example/x.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found".to_string(),
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn meta(url: String, size: u64, sha: Option<String>) -> ModelMeta {
+        ModelMeta {
+            name: "test".into(),
+            path: "m/model.bin".into(),
+            url,
+            size_expected: size,
+            sha256: sha,
+        }
+    }
+
+    fn local_only(base: &str) -> impl Fn(&str) -> bool + Sync {
+        let base = base.to_string();
+        move |url: &str| url.starts_with(&base)
+    }
+
+    /// sha256("hello") conocido.
+    const HELLO_SHA: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    #[tokio::test]
+    async fn descarga_ok_con_sha_y_tamano_renombra() {
+        let base = spawn_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("model.bin");
+        let dl = ModelDownloader::new();
+        let m = meta(format!("{base}/ok"), 5, Some(HELLO_SHA.into()));
+        dl.download_model_inner(&dest, &m, &local_only(&base)).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn descarga_404_no_escribe_modelo() {
+        // H-12 regresión: antes un 404 se escribía como «modelo».
+        let base = spawn_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("model.bin");
+        let dl = ModelDownloader::new();
+        let m = meta(format!("{base}/nope"), 0, None);
+        assert!(dl.download_model_inner(&dest, &m, &local_only(&base)).await.is_err());
+        assert!(!dest.exists(), "un 404 no puede dejar fichero destino");
+    }
+
+    #[tokio::test]
+    async fn redireccion_a_host_no_permitido_se_rechaza() {
+        let base = spawn_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("model.bin");
+        let dl = ModelDownloader::new();
+        let m = meta(format!("{base}/redir-evil"), 0, None);
+        assert!(dl.download_model_inner(&dest, &m, &local_only(&base)).await.is_err());
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn redireccion_relativa_permitida_se_sigue() {
+        let base = spawn_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("model.bin");
+        let dl = ModelDownloader::new();
+        let m = meta(format!("{base}/redir-ok"), 5, Some(HELLO_SHA.into()));
+        dl.download_model_inner(&dest, &m, &local_only(&base)).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn sha_o_tamano_que_no_coinciden_no_renombran() {
+        let base = spawn_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let dl = ModelDownloader::new();
+        for m in [
+            meta(format!("{base}/ok"), 5, Some("0".repeat(64))),
+            meta(format!("{base}/ok"), 6, None),
+            meta(format!("{base}/ok"), 0, Some("no-es-hex".into())),
+        ] {
+            let dest = dir.path().join("model.bin");
+            assert!(dl.download_model_inner(&dest, &m, &local_only(&base)).await.is_err());
+            assert!(!dest.exists(), "sin verificación no hay rename");
+        }
+        // Sin temporales huérfanos.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path()).unwrap().filter_map(|e| e.ok()).collect();
+        assert!(leftovers.is_empty(), "temporales sin limpiar: {leftovers:?}");
+    }
+
+    #[test]
+    fn resolve_redirect_relativo_y_absoluto() {
+        assert_eq!(
+            resolve_redirect("https://huggingface.co/a/b.bin", "/c/d.bin").as_deref(),
+            Some("https://huggingface.co/c/d.bin")
+        );
+        assert_eq!(
+            resolve_redirect("https://huggingface.co/a/b.bin", "https://cdn-lfs.huggingface.co/x").as_deref(),
+            Some("https://cdn-lfs.huggingface.co/x")
+        );
+        assert_eq!(resolve_redirect("https://h.co/a/b", ""), None);
     }
 }

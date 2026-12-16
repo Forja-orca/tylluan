@@ -57,7 +57,7 @@ Falta registrar el sentido inverso, vía API del nativo (dev_mode=true, sin auth
 ```powershell
 curl -X POST http://127.0.0.1:47004/api/v1/federation/peers `
   -H "Content-Type: application/json" `
-  -d '{\"name\":\"docker-secondary\",\"url\":\"http://127.0.0.1:4040\",\"auth_token\":\"secondary-dev-token-change-me\"}'
+  -d '{\"name\":\"docker-secondary\",\"url\":\"http://127.0.0.1:4040\",\"auth_token\":\"secondary-dev-token-change-me-0123456789\"}'
 ```
 
 ## Prueba real de sincronización

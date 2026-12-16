@@ -1,6 +1,6 @@
 use crate::registry::proxy::error_result;
 use crate::transport::server::TylluanServer;
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 
 /// M31-P5: @skill: prefix — project-scoped reusable skill context in SilvaDB.
 /// Bypasses the semantic router entirely.
@@ -27,6 +27,31 @@ pub(crate) async fn handle_skill_prefix(
 
     let after_prefix = trimmed.strip_prefix("@skill").unwrap_or("").trim();
 
+    // A-04: una skill se lee luego como instrucción del proyecto.
+    // Guardar/borrar es clase operador (igual que REST skills);
+    // listar/leer exige reader+.
+    {
+        use crate::transport::http::auth::principal::{load_acl, MinClass};
+        let principal = crate::transport::http::auth::Principal::capture();
+        let is_mutation = after_prefix.starts_with(":save:")
+            || after_prefix.starts_with("save:")
+            || after_prefix.starts_with(":delete:")
+            || after_prefix.starts_with("delete:");
+        let min = if is_mutation {
+            MinClass::Operator
+        } else {
+            MinClass::AgentRead
+        };
+        let acl = load_acl().await;
+        if !min.allows(&principal, &acl) {
+            return Some(Ok(error_result(&format!(
+                "ACCESS_DENIED: @skill {} requires {} class",
+                if is_mutation { "save/delete" } else { "list/get" },
+                min.label()
+            ))));
+        }
+    }
+
     // @skill:list (also bare @skill)
     if after_prefix.is_empty() || after_prefix == ":list" || after_prefix == "list" {
         let results = server.silva.get_nodes_by_types(&["project_skill"], 100).await.unwrap_or_default();
@@ -41,15 +66,9 @@ pub(crate) async fn handle_skill_prefix(
             })
             .collect();
         if project_skills.is_empty() {
-            return Some(Ok(CallToolResult {
-                content: vec![Content::text("No skills saved for this project. Use @skill:save:<name>: <content> to create one.")],
-                is_error: Some(false),
-            }));
+            return Some(Ok(CallToolResult::success(vec![ContentBlock::text("No skills saved for this project. Use @skill:save:<name>: <content> to create one.")])));
         }
-        return Some(Ok(CallToolResult {
-            content: vec![Content::text(format!("Project skills:\n{}", project_skills.join("\n")))],
-            is_error: Some(false),
-        }));
+        return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!("Project skills:\n{}", project_skills.join("\n")))])));
     }
 
     // @skill:delete:<name>
@@ -64,10 +83,7 @@ pub(crate) async fn handle_skill_prefix(
         }
         let skill_id = format!("skill:project:{workspace_hash:x}:{name}");
         match server.silva.delete_node(&skill_id).await {
-            Ok(true) => return Some(Ok(CallToolResult {
-                content: vec![Content::text(format!("Skill '{name}' deleted."))],
-                is_error: Some(false),
-            })),
+            Ok(true) => return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!("Skill '{name}' deleted."))]))),
             Ok(false) => return Some(Ok(error_result(&format!(
                 "Skill '{name}' not found or is protected."
             )))),
@@ -87,13 +103,10 @@ pub(crate) async fn handle_skill_prefix(
         }
         let skill_id = format!("skill:project:{workspace_hash:x}:{name}");
         match server.silva.get_node(&skill_id).await {
-            Ok(Some(node)) => return Some(Ok(CallToolResult {
-                content: vec![Content::text(format!(
+            Ok(Some(node)) => return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                     "Skill '{name}':\n{}",
                     node.content
-                ))],
-                is_error: Some(false),
-            })),
+                ))]))),
             Ok(None) => return Some(Ok(error_result(&format!(
                 "Skill '{name}' not found in this project."
             )))),
@@ -141,10 +154,7 @@ pub(crate) async fn handle_skill_prefix(
                     skill_id.clone(),
                     content.to_string(),
                 );
-                return Some(Ok(CallToolResult {
-                    content: vec![Content::text(format!("Skill '{name}' saved."))],
-                    is_error: Some(false),
-                }));
+                return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!("Skill '{name}' saved."))])));
             }
             Err(e) => return Some(Ok(error_result(&format!("save failed: {e}")))),
         }

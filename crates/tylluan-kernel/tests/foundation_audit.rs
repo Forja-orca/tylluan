@@ -13,7 +13,7 @@ mod audit {
     use tylluan_kernel::memory::mailbox::Mailbox;
     use tylluan_kernel::router::matcher::GuildMatcher;
     use tylluan_common::types::Channel;
-    use rmcp::model::CallToolRequestParam;
+    use rmcp::model::CallToolRequestParams;
     use std::sync::Arc;
     use tokio::sync::RwLock;
     use std::path::PathBuf;
@@ -55,10 +55,7 @@ mod audit {
         
         // Scenario A: Anonymous HTTP caller (untrusted)
         let anon_channel = Channel::Http { authenticated: false };
-        let request = CallToolRequestParam {
-            name: "bash_execute".into(),
-            arguments: Some(json!({"command": "echo hacked"}).as_object().unwrap().clone()),
-        };
+        let request = CallToolRequestParams::new("bash_execute").with_arguments(json!({"command": "echo hacked"}).as_object().unwrap().clone());
         
         let result = hub.handle_call_internal(request.clone(), anon_channel, "test-anon").await.unwrap();
         assert!(result.is_error == Some(true), "Dangerous tool should be BLOCKED for anonymous HTTP");

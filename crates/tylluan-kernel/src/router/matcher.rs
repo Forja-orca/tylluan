@@ -1341,11 +1341,16 @@ mod tests {
     }
 
     #[test]
-    fn test_test_routes_to_bash() {
+    fn test_test_no_longer_routes_to_bash_by_default() {
+        // H-03: bash ya no ejecuta tests/compila por defecto (solo inspeccion
+        // de solo lectura; interpretes tras opt-in del operador), asi que el
+        // router no debe prometer esa capacidad enrutando "test" a bash.
         let matcher = test_matcher();
         let result = matcher.match_guild("test total", None, 0.25, None);
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().guild_name, "bash");
+        assert!(
+            result.map(|r| r.guild_name) != Some("bash".to_string()),
+            "test intent must not route to bash by default after H-03"
+        );
     }
 
     #[test]

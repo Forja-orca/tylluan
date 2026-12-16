@@ -39,7 +39,9 @@ pub(crate) struct CallerIdentity {
 
 pub(crate) fn caller_identity() -> CallerIdentity {
     let bound = crate::transport::http::auth::current_bound_agent_id().unwrap_or_default();
-    let is_operator = crate::transport::http::auth::current_acl_role().as_deref() == Some("admin");
+    // Pentest A: operador es la credencial maestra/dev/interna, no el
+    // rol admin a secas.
+    let is_operator = crate::transport::http::auth::Principal::capture().is_operator();
     CallerIdentity { bound_agent_id: bound, is_operator }
 }
 

@@ -151,7 +151,7 @@ export function HomeostasisWidget({ bridge, health: sharedHealth }: HomeostasisW
           <div className="text-xs font-bold font-mono text-foreground truncate">
             {loading ? "—" : `${health?.components?.silva?.nodes ?? 0} Nodos`}
           </div>
-          <div className="text-[11px] text-muted-foreground mt-0.5">Nodos SilvaDB</div>
+          <div className="text-[11px] text-muted-foreground mt-0.5">Recuerdos conectados</div>
         </div>
         {/* Metric 3: System Status */}
         <div className="bg-muted/40 border border-border rounded p-2 text-center">

@@ -1,5 +1,7 @@
 # Tylluan — Spec
 
+> Estado: vigente como alcance/contrato. Última revisión de esta cabecera: 2026-12-15. El estado real verificado vive en `STATUS.md`; si este documento y `STATUS.md` discrepan, manda `STATUS.md`.
+
 ## Qué es
 
 Tylluan es un **kernel MCP soberano** (memoria persistente + grafo de conocimiento + coordinación multi-agente + mesh P2P) que cualquier persona u organización puede instalar y correr localmente, sin dependencias cloud en el critical path.

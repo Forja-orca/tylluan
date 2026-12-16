@@ -66,7 +66,7 @@ Herramientas MCP disponibles para todos los agentes de este gremio:
 | `code` | Edición y refactorización de código |
 | `git` | Control de versiones |
 | `docker` | Orquestación de contenedores |
-| `bash` | Comandos de shell y scripting |
+| `bash` | Ejecución de comandos con privilegios del usuario: solo inspección de solo lectura por defecto; intérpretes/build/git tras opt-in explícito (`TYLLUAN_BASH_ALLOW_INTERPRETERS=1`), que lo convierte en shell completa |
 | `filesystem` | Operaciones de archivos y directorios |
 
 ---

@@ -911,7 +911,7 @@ pub fn enrich_tool(mut tool: rmcp::model::Tool) -> rmcp::model::Tool {
     }
 
     // 2. Dynamic override from tool description (Python-side signals)
-    if tool.description.contains("approval=\"always\"") {
+    if tool.description.as_deref().unwrap_or_default().contains("approval=\"always\"") {
         risk = RiskLevel::High;
         if enriched_desc.is_empty() {
             enriched_desc = "Mandatory human approval required by tool provider.".to_string();
@@ -926,13 +926,13 @@ pub fn enrich_tool(mut tool: rmcp::model::Tool) -> rmcp::model::Tool {
         risk
     );
     
-    let current_desc = &tool.description;
+    let current_desc = tool.description.as_deref().unwrap_or_default();
     let final_desc = if enriched_desc.is_empty() {
         format!("{prefix}— {current_desc}")
     } else {
         format!("{prefix}— {enriched_desc}\n(Original: {current_desc})")
     };
     
-    tool.description = final_desc.into();
+    tool.description = Some(final_desc.into());
     tool
 }

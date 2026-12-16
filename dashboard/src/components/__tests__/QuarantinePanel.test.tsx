@@ -166,7 +166,7 @@ describe('QuarantinePanel (LOTE AE — ASI06 Judge & D-12 Contract)', () => {
       render(<QuarantinePanel bridge={bridge} />);
       await waitFor(() => expect(screen.getByText(/quar-node-1/)).toBeInTheDocument());
 
-      const releaseBtn = screen.getByRole('button', { name: /liberar nodo quar-node-1/i });
+      const releaseBtn = screen.getByRole('button', { name: /dejar que recuerde el nodo quar-node-1/i });
       fireEvent.click(releaseBtn);
 
       // El diálogo modal de confirmación debe aparecer
@@ -196,7 +196,7 @@ describe('QuarantinePanel (LOTE AE — ASI06 Judge & D-12 Contract)', () => {
       await waitFor(() => expect(screen.getByText(/quar-node-1/)).toBeInTheDocument());
 
       // Abrir confirmación
-      fireEvent.click(screen.getByRole('button', { name: /liberar nodo quar-node-1/i }));
+      fireEvent.click(screen.getByRole('button', { name: /dejar que recuerde el nodo quar-node-1/i }));
 
       // Confirmar liberación
       const confirmBtn = screen.getByRole('button', { name: /confirmar liberación/i });
@@ -248,7 +248,7 @@ describe('QuarantinePanel (LOTE AE — ASI06 Judge & D-12 Contract)', () => {
       u2();
     });
 
-    it('fija la columna Acción con sticky right-0 para mantener Liberar visible en 375px', async () => {
+    it('fija la columna Acción con sticky right-0 para mantener la acción visible en 375px', async () => {
       const bridge = createMockBridge({
         getQuarantine: vi.fn().mockResolvedValue({
           total: 2,
@@ -260,7 +260,7 @@ describe('QuarantinePanel (LOTE AE — ASI06 Judge & D-12 Contract)', () => {
       const actionHeader = screen.getByRole('columnheader', { name: /Acción/i });
       expect(actionHeader.className).toContain('sticky');
       expect(actionHeader.className).toContain('right-0');
-      const releaseBtn = screen.getByRole('button', { name: /Liberar nodo quar-node-1/i });
+      const releaseBtn = screen.getByRole('button', { name: /Dejar que recuerde el nodo quar-node-1/i });
       expect(releaseBtn.closest('td')?.className).toContain('sticky');
       expect(releaseBtn.closest('td')?.className).toContain('right-0');
     });
@@ -275,7 +275,7 @@ describe('QuarantinePanel (LOTE AE — ASI06 Judge & D-12 Contract)', () => {
       render(<QuarantinePanel bridge={bridge} />);
       await waitFor(() => expect(screen.getByText(/quar-node-1/)).toBeInTheDocument());
 
-      const releaseBtn = screen.getByRole('button', { name: /Liberar nodo quar-node-1/i });
+      const releaseBtn = screen.getByRole('button', { name: /Dejar que recuerde el nodo quar-node-1/i });
       releaseBtn.focus();
       expect(document.activeElement).toBe(releaseBtn);
 

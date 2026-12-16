@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use tokio::task_local;
-use tracing::{info, warn};
+use tracing::warn;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use crate::transport::http::HttpState;
@@ -52,7 +52,14 @@ task_local! {
     /// operator-class gate requires this to be MasterToken/DevBypass;
     /// absence is fail-closed.
     pub static ACL_AUTH_KIND: AclAuthKind;
+    /// Pentest A/K-02: clave estable de la credencial (hash truncado,
+    /// nunca el secreto). Distingue tokens y une identidades Sybil que
+    /// comparten credencial. Vacío = sin principal instalado.
+    pub static ACL_PRINCIPAL: String;
 }
+
+pub mod principal;
+pub use principal::{current_principal_key, MinClass, Principal};
 
 /// How an HTTP request was authenticated (ADR-019/OAuth Fase 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,15 +221,20 @@ pub fn agent_has_memory_isolation(agent_id: &str, acl: &AclConfig) -> bool {
 /// Pure resolution logic: resolve ACL role from token, config, contract, and agent_id.
 /// Extracted as a pure function for testability (M19-P5 / ADR-009).
 ///
-/// Resolution order:
-/// 1. Explicit token mapping in `acl.tokens` → use that role (always wins).
-/// 2. Token resolves to `default_role` AND there is a bearer token → consult
-///    `agents_contract` for the agent's declared role if valid in `acl.roles`.
-///    The agent identity is the one the CREDENTIAL is bound to
-///    (`token_agent_bindings`); the client-supplied `X-Agent-Id` is only used
-///    when that credential carries no binding (D5033). Without a credential the
-///    contract is not consulted at all.
-/// 3. Otherwise → `acl.default_role` (unchanged fallback).
+/// Resolution order (H-01: la identidad y el rol salen de la CREDENCIAL,
+/// nunca de una cabecera controlada por el cliente):
+/// 1. Explicit token mapping in `acl.tokens` (hashed `sha256:<hex>` or plain)
+///    → use that role (always wins, and the contract is never consulted:
+///    un token mapeado a `guest` es guest aunque se nombre como un admin).
+/// 2. Credential bound to an agent (`token_agent_bindings`) → the contract
+///    role of THAT agent (the binding is operator configuration, so it may
+///    be `admin`); a client-supplied `X-Agent-Id` naming another agent is
+///    ignored (D5033).
+/// 3. Unbound credential → `default_role`, UNLESS the operator explicitly
+///    opted into `acl.trust_agent_id_header` (default off; internal fleet
+///    sharing one generic credential, D-71). Even then the header path can
+///    never grant `admin` nor a role whose guild list contains `*`.
+/// 4. No credential → `default_role`; the contract is not consulted.
 pub fn resolve_acl_role_inner(
     token: Option<&str>,
     agent_id: Option<&str>,
@@ -234,42 +246,42 @@ pub fn resolve_acl_role_inner(
         None => acl.default_role.clone(),
     };
 
-    // Step 1: Explicit token mapping always wins (token is in acl.tokens)
+    // Step 1: explicit token mapping always wins. `lookup_acl_entry` (not a
+    // plain `contains_key`) so a token mapped by hash to `guest` also cuts
+    // here: before H-01 it fell through to the contract and the header
+    // could escalate it to `admin`.
     if let Some(tok) = token
-        && acl.tokens.contains_key(tok) {
+        && lookup_acl_entry(tok, &acl.tokens).is_some() {
             return base_role;
         }
 
-    // ── Step 2 (D5033): la identidad la fija la CREDENCIAL, no una cabecera ──
-    // Antes, con un token que cae a `default_role`, el `X-Agent-Id` que el propio
-    // cliente manda era suficiente para consultar `.tylluan/agents.toml` y subir
-    // al rol declarado ahí. Como la cabecera la controla quien llama, cualquier
-    // agente con una credencial floja podia nombrarse `claude-code` (role =
-    // "admin" en agents.toml) y obtener ese rol. Dos endurecimientos:
-    //   (b) si la credencial esta VINCULADA a un agente (`token_agent_bindings`),
-    //       ese vinculo manda: una cabecera que nombra a OTRO agente se ignora;
-    //   (c) sin credencial no se consulta el contrato: un `X-Agent-Id` suelto en
-    //       una ruta de bypass (dev_mode) no puede otorgar un rol.
-    // Se MANTIENE la aceptacion literal de "admin" (`|| declared_role == "admin"`)
-    // porque `acl_can_access` (linea 133) ya trata "admin" como rol implicito y
-    // el contrato real de la flota lo usa (agents.toml:18 claude-code = admin);
-    // exigir que estuviera en `[security.acl.roles]` seria un cambio funcional
-    // sin ganancia de seguridad una vez que la identidad viene de la credencial.
-    if base_role == acl.default_role && token.is_some() {
-        let bound: Option<String> = token
-            .map(|tok| resolve_agent_id_for_token(tok, acl))
-            .filter(|s| !s.is_empty());
-        let identity: Option<&str> = match bound.as_deref() {
-            Some(b) => Some(b),
-            None => agent_id,
-        };
-        if let Some(aid) = identity
-            && let Some(declared_role) = contract.get_role(aid)
+    // Steps 2-3 only apply to a credential that resolves to `default_role`
+    // (an unmapped token or an OAuth JWT) and only with a credential present.
+    if base_role != acl.default_role || token.is_none() {
+        return base_role;
+    }
+    let bound: Option<String> = token
+        .map(|tok| resolve_agent_id_for_token(tok, acl))
+        .filter(|s| !s.is_empty());
+    if let Some(bound_agent) = bound.as_deref() {
+        // Step 2: identity fixed by the credential binding.
+        if let Some(declared_role) = contract.get_role(bound_agent)
             && (acl.roles.contains_key(declared_role) || declared_role == "admin") {
                 return declared_role.to_string();
             }
+        return base_role;
     }
-
+    // Step 3: unbound credential. The client-supplied header is identity
+    // only under the explicit operator opt-in, and never for `admin`/`*`.
+    if acl.trust_agent_id_header
+        && let Some(aid) = agent_id
+        && let Some(declared_role) = contract.get_role(aid)
+        && declared_role != "admin"
+        && acl.roles.get(declared_role).is_some_and(|guilds| {
+            !guilds.iter().any(|g| g == "*")
+        }) {
+            return declared_role.to_string();
+        }
     base_role
 }
 
@@ -330,8 +342,12 @@ pub fn is_public_bypass_path(uri: &str) -> bool {
 // see docs/internal/DESIGN_oauth_operator_2026-10.md §2/§3.
 
 /// Paths/methods whose class is “Operador” (management + direct execution).
-/// Pure and exhaustive: the single source of truth for the gate.
-pub fn operator_class_required(method: &str, path: &str) -> bool {
+/// Legacy prefix/exact list kept as a safety net for paths that are not (yet)
+/// in the explicit `ROUTE_CLASSES` table: `route_class` maps anything this
+/// list flags to `RouteClass::Operator` even without a table entry, so an
+/// unregistered management path can never fall to a weaker class. The
+/// public `operator_class_required` below delegates to `route_class`.
+fn operator_class_required_legacy(method: &str, path: &str) -> bool {
     let m = method.to_ascii_uppercase();
     // Whole management areas
     if path.starts_with("/api/v1/admin/")
@@ -448,6 +464,477 @@ pub fn operator_class_required(method: &str, path: &str) -> bool {
     false
 }
 
+// ── H-02: autorización REST deny-by-default ─────────────────────────────────
+//
+// Antes, una ruta no listada en `operator_class_required` solo exigía estar
+// autenticado: un token `guest` (sin guilds) o un JWT OAuth `scope=mcp`
+// podía leer/publicar/crear y BORRAR canales de Coloquio, escribir memoria,
+// etc. (confirmado en vivo). Ahora TODA ruta registrada tiene una clase
+// explícita en `ROUTE_CLASSES` (único sitio) y una ruta sin clasificar se
+// deniega (403 `route_not_classified`). El test de inventario
+// `h02_toda_ruta_registrada_esta_clasificada` parsea las fuentes de rutas y
+// falla si una ruta nueva no está en la tabla o si la tabla tiene entradas
+// muertas.
+
+/// Clase de autorización de una ruta REST registrada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteClass {
+    /// Sin credencial: auth propia del handler (federación, OAuth, enroll
+    /// loopback) o superficie pública sin datos (health, discovery).
+    Public,
+    /// Cualquier credencial válida, incluido `guest`/OAuth-mcp. Solo
+    /// transporte MCP (la ACL por tool/guild vive dentro) y whoami.
+    Authenticated,
+    /// Rol mínimo reader (o credencial interna de guild / maestro).
+    AgentRead,
+    /// Rol mínimo writer (o credencial interna de guild / maestro).
+    AgentWrite,
+    /// Solo token maestro por cabecera (o dev bypass loopback).
+    Operator,
+}
+
+/// Tabla explícita (método, plantilla, clase) de TODAS las rutas registradas
+/// en `api_v1/routes.rs`, `transport/http/mod.rs` y `transport/http/sse.rs`.
+/// `"*"` = registrada con `any()`. Añadir una ruta sin su fila aquí la deja
+/// denegada y pone rojo el test de inventario: clasificar es obligatorio.
+pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
+    ("GET", "/", RouteClass::Public),
+    ("GET", "/.well-known/agent-card.json", RouteClass::Public),
+    ("GET", "/.well-known/oauth-authorization-server", RouteClass::Public),
+    ("GET", "/.well-known/oauth-protected-resource", RouteClass::Public),
+    ("POST", "/a2a", RouteClass::AgentWrite),
+    ("GET", "/api/v1/a2a/agents", RouteClass::Operator),
+    ("POST", "/api/v1/a2a/agents", RouteClass::Operator),
+    ("DELETE", "/api/v1/a2a/agents/{id}", RouteClass::Operator),
+    ("PUT", "/api/v1/a2a/agents/{id}", RouteClass::Operator),
+    ("POST", "/api/v1/a2a/agents/{id}/test", RouteClass::Operator),
+    ("POST", "/api/v1/acl/enroll", RouteClass::Public),
+    ("POST", "/api/v1/acl/enroll/claim", RouteClass::Public),
+    ("POST", "/api/v1/acl/enroll/decide", RouteClass::Operator),
+    ("GET", "/api/v1/acl/enroll/pending", RouteClass::Operator),
+    ("POST", "/api/v1/acl/tokens", RouteClass::Operator),
+    ("GET", "/api/v1/admin/audit", RouteClass::Operator),
+    ("GET", "/api/v1/admin/audit/file", RouteClass::Operator),
+    ("POST", "/api/v1/admin/emergency-kill", RouteClass::Operator),
+    ("POST", "/api/v1/admin/kill-guild/{name}", RouteClass::Operator),
+    ("POST", "/api/v1/admin/meta-prune", RouteClass::Operator),
+    ("POST", "/api/v1/admin/reload", RouteClass::Operator),
+    ("POST", "/api/v1/admin/shutdown", RouteClass::Operator),
+    ("GET", "/api/v1/agent-cards", RouteClass::AgentRead),
+    ("POST", "/api/v1/agent-cards/enroll", RouteClass::AgentWrite),
+    ("GET", "/api/v1/agent-cards/{card_id}", RouteClass::AgentRead),
+    ("PATCH", "/api/v1/agent-cards/{card_id}", RouteClass::AgentWrite),
+    ("GET", "/api/v1/agent-cards/{card_id}/nodes", RouteClass::AgentRead),
+    ("DELETE", "/api/v1/agent-memories/{agent_id}", RouteClass::Operator),
+    ("GET", "/api/v1/agent-memories/{agent_id}", RouteClass::AgentWrite),
+    ("GET", "/api/v1/agent-memories/{agent_id}/summary", RouteClass::AgentWrite),
+    ("GET", "/api/v1/agent-profiles", RouteClass::AgentRead),
+    ("GET", "/api/v1/agents", RouteClass::AgentRead),
+    ("POST", "/api/v1/agents/heartbeat", RouteClass::AgentWrite),
+    ("GET", "/api/v1/agents/session", RouteClass::AgentRead),
+    ("POST", "/api/v1/agents/session/start", RouteClass::AgentWrite),
+    ("POST", "/api/v1/agents/session/stop", RouteClass::AgentWrite),
+    ("GET", "/api/v1/agents/stats", RouteClass::AgentRead),
+    ("GET", "/api/v1/approvals", RouteClass::AgentRead),
+    ("POST", "/api/v1/approvals/{id}/approve", RouteClass::Operator),
+    ("POST", "/api/v1/approvals/{id}/hold", RouteClass::Operator),
+    ("POST", "/api/v1/approvals/{id}/reject", RouteClass::Operator),
+    ("POST", "/api/v1/approvals/{id}/withdraw", RouteClass::Operator),
+    ("GET", "/api/v1/audit", RouteClass::Operator),
+    ("GET", "/api/v1/audit/latency", RouteClass::Operator),
+    ("GET", "/api/v1/audit/logs", RouteClass::Operator),
+    ("GET", "/api/v1/audit/trail", RouteClass::Operator),
+    ("GET", "/api/v1/audit/verify", RouteClass::Operator),
+    ("POST", "/api/v1/autoresearch/evaluate", RouteClass::Operator),
+    ("POST", "/api/v1/autoresearch/start", RouteClass::Operator),
+    ("POST", "/api/v1/autoresearch/stop", RouteClass::Operator),
+    ("GET", "/api/v1/autoresearch/summary", RouteClass::Operator),
+    ("POST", "/api/v1/bash", RouteClass::Operator),
+    ("GET", "/api/v1/blackboard", RouteClass::AgentRead),
+    ("POST", "/api/v1/blackboard/plan", RouteClass::AgentWrite),
+    ("GET", "/api/v1/blackboard/tasks/{agent}", RouteClass::AgentRead),
+    ("POST", "/api/v1/blackboard/tasks/{msg_id}/done", RouteClass::AgentWrite),
+    ("GET", "/api/v1/canary", RouteClass::AgentRead),
+    ("GET", "/api/v1/canvas/ws", RouteClass::AgentWrite),
+    ("POST", "/api/v1/canvas/{channel}/nodes", RouteClass::AgentWrite),
+    ("GET", "/api/v1/capabilities", RouteClass::AgentRead),
+    ("GET", "/api/v1/capability-registry", RouteClass::AgentRead),
+    ("GET", "/api/v1/capability-registry/{guild}", RouteClass::AgentRead),
+    ("GET", "/api/v1/collective/heatmap", RouteClass::AgentRead),
+    ("GET", "/api/v1/collective/pulse", RouteClass::AgentRead),
+    ("GET", "/api/v1/collective/reputation", RouteClass::AgentRead),
+    ("GET", "/api/v1/collective/suggest", RouteClass::AgentRead),
+    ("GET", "/api/v1/collective/timeline", RouteClass::AgentRead),
+    ("GET", "/api/v1/coloquio/channels", RouteClass::AgentRead),
+    ("POST", "/api/v1/coloquio/channels", RouteClass::AgentWrite),
+    ("DELETE", "/api/v1/coloquio/channels/{id}", RouteClass::Operator),
+    ("GET", "/api/v1/coloquio/channels/{id}", RouteClass::AgentRead),
+    ("GET", "/api/v1/coloquio/channels/{id}/messages", RouteClass::AgentRead),
+    ("GET", "/api/v1/coloquio/channels/{id}/new", RouteClass::AgentRead),
+    ("POST", "/api/v1/coloquio/channels/{id}/post", RouteClass::AgentWrite),
+    ("POST", "/api/v1/coloquio/channels/{id}/read", RouteClass::AgentWrite),
+    ("GET", "/api/v1/coloquio/channels/{id}/search", RouteClass::AgentRead),
+    ("GET", "/api/v1/coloquio/channels/{id}/turn/{turn}", RouteClass::AgentRead),
+    ("POST", "/api/v1/coloquio/channels/{id}/typing", RouteClass::AgentWrite),
+    ("GET", "/api/v1/coloquio/documents", RouteClass::AgentRead),
+    ("POST", "/api/v1/coloquio/documents", RouteClass::AgentWrite),
+    ("DELETE", "/api/v1/coloquio/documents/{id}", RouteClass::Operator),
+    ("GET", "/api/v1/coloquio/documents/{id}", RouteClass::AgentRead),
+    ("PUT", "/api/v1/coloquio/documents/{id}", RouteClass::AgentWrite),
+    ("POST", "/api/v1/coloquio/documents/{id}/append", RouteClass::AgentWrite),
+    ("GET", "/api/v1/coloquio/documents/{id}/versions", RouteClass::AgentRead),
+    ("GET", "/api/v1/coloquio/documents/{id}/versions/{version}", RouteClass::AgentRead),
+    ("POST", "/api/v1/coloquio/repair-msgids", RouteClass::Operator),
+    ("GET", "/api/v1/coloquio/unread", RouteClass::AgentRead),
+    ("GET", "/api/v1/config", RouteClass::Operator),
+    ("POST", "/api/v1/config", RouteClass::Operator),
+    ("POST", "/api/v1/config/device", RouteClass::Operator),
+    ("GET", "/api/v1/config/device/status", RouteClass::Operator),
+    ("POST", "/api/v1/config/edit", RouteClass::Operator),
+    ("POST", "/api/v1/config/inference-llama", RouteClass::Operator),
+    ("POST", "/api/v1/config/sandbox-profile", RouteClass::Operator),
+    ("POST", "/api/v1/config/sandbox-profile/guild", RouteClass::Operator),
+    ("DELETE", "/api/v1/config/sandbox-profile/guild/{guild}", RouteClass::Operator),
+    ("POST", "/api/v1/config/sandbox-profile/session", RouteClass::Operator),
+    ("DELETE", "/api/v1/config/sandbox-profile/session/{agent_id}", RouteClass::Operator),
+    ("GET", "/api/v1/config/schema", RouteClass::Operator),
+    ("POST", "/api/v1/config/validate", RouteClass::Operator),
+    ("POST", "/api/v1/config/wsl", RouteClass::Operator),
+    ("GET", "/api/v1/dashboard/summary", RouteClass::AgentRead),
+    ("POST", "/api/v1/decide", RouteClass::AgentRead),
+    ("GET", "/api/v1/decide/shadow", RouteClass::Operator),
+    ("GET", "/api/v1/diagnosticar", RouteClass::Operator),
+    ("GET", "/api/v1/dispatches", RouteClass::Operator),
+    ("GET", "/api/v1/dispatches/{id}", RouteClass::Operator),
+    ("POST", "/api/v1/dispatches/{id}/approve", RouteClass::Operator),
+    ("POST", "/api/v1/dispatches/{id}/reject", RouteClass::Operator),
+    ("POST", "/api/v1/do", RouteClass::AgentRead),
+    ("GET", "/api/v1/docker/containers", RouteClass::Operator),
+    ("GET", "/api/v1/docker/ps", RouteClass::Operator),
+    ("GET", "/api/v1/doctor", RouteClass::Operator),
+    ("POST", "/api/v1/doctor/repair", RouteClass::Operator),
+    ("GET", "/api/v1/dream/status", RouteClass::AgentRead),
+    ("POST", "/api/v1/embed", RouteClass::AgentRead),
+    ("GET", "/api/v1/eval/results", RouteClass::AgentRead),
+    ("POST", "/api/v1/eval/run", RouteClass::Operator),
+    ("GET", "/api/v1/events", RouteClass::AgentRead),
+    ("GET", "/api/v1/external-providers", RouteClass::Operator),
+    ("POST", "/api/v1/external-providers", RouteClass::Operator),
+    ("DELETE", "/api/v1/external-providers/{name}", RouteClass::Operator),
+    ("POST", "/api/v1/external-providers/{name}/test", RouteClass::Operator),
+    ("GET", "/api/v1/federation/identity", RouteClass::AgentRead),
+    ("GET", "/api/v1/federation/nodes", RouteClass::AgentRead),
+    ("GET", "/api/v1/federation/peers", RouteClass::AgentRead),
+    ("POST", "/api/v1/federation/peers", RouteClass::Operator),
+    ("DELETE", "/api/v1/federation/peers/{name}", RouteClass::Operator),
+    ("POST", "/api/v1/federation/peers/{name}/approve", RouteClass::Operator),
+    ("PUT", "/api/v1/federation/peers/{name}/permissions", RouteClass::Operator),
+    ("GET", "/api/v1/federation/ping", RouteClass::Public),
+    ("POST", "/api/v1/federation/sharing/disable", RouteClass::Operator),
+    ("POST", "/api/v1/federation/sharing/enable", RouteClass::Operator),
+    ("GET", "/api/v1/federation/sharing/status", RouteClass::Operator),
+    ("POST", "/api/v1/federation/sync", RouteClass::Operator),
+    ("POST", "/api/v1/federation/sync/both", RouteClass::Operator),
+    ("GET", "/api/v1/federation/sync/export", RouteClass::Public),
+    ("POST", "/api/v1/federation/sync/pull", RouteClass::Operator),
+    ("POST", "/api/v1/federation/sync/receive", RouteClass::Public),
+    ("POST", "/api/v1/gossip", RouteClass::Operator),
+    ("GET", "/api/v1/graph/scope", RouteClass::AgentRead),
+    ("GET", "/api/v1/graph/viz", RouteClass::AgentRead),
+    ("POST", "/api/v1/guild-start", RouteClass::Operator),
+    ("GET", "/api/v1/guilds", RouteClass::AgentRead),
+    ("POST", "/api/v1/guilds/dispatch/execute", RouteClass::Operator),
+    ("POST", "/api/v1/guilds/dispatch/remote", RouteClass::Operator),
+    ("GET", "/api/v1/guilds/health", RouteClass::AgentRead),
+    ("GET", "/api/v1/guilds/peers", RouteClass::AgentRead),
+    ("POST", "/api/v1/guilds/register", RouteClass::Operator),
+    ("POST", "/api/v1/guilds/request", RouteClass::Operator),
+    ("GET", "/api/v1/guilds/utilization", RouteClass::AgentRead),
+    ("POST", "/api/v1/guilds/{guild_name}/call/{tool_name}", RouteClass::AgentRead),
+    ("POST", "/api/v1/guilds/{guild_name}/tools/{tool_name}", RouteClass::AgentRead),
+    ("POST", "/api/v1/guilds/{name}/reset-backoff", RouteClass::Operator),
+    ("POST", "/api/v1/guilds/{name}/start", RouteClass::Operator),
+    ("POST", "/api/v1/guilds/{name}/stop", RouteClass::Operator),
+    ("POST", "/api/v1/guilds/{name}/test", RouteClass::Operator),
+    ("GET", "/api/v1/health/detailed", RouteClass::Operator),
+    ("GET", "/api/v1/health/golden-signals", RouteClass::AgentRead),
+    ("GET", "/api/v1/hormones", RouteClass::AgentRead),
+    ("GET", "/api/v1/inference/llama/models", RouteClass::AgentRead),
+    ("POST", "/api/v1/inference/llama/start", RouteClass::Operator),
+    ("GET", "/api/v1/inference/llama/status", RouteClass::AgentRead),
+    ("POST", "/api/v1/inference/llama/stop", RouteClass::Operator),
+    ("GET", "/api/v1/inference/points", RouteClass::Operator),
+    ("POST", "/api/v1/inference/points/{point}", RouteClass::Operator),
+    ("GET", "/api/v1/inference/providers/discover", RouteClass::AgentRead),
+    ("POST", "/api/v1/inference/providers/{name}/test", RouteClass::Operator),
+    ("POST", "/api/v1/ingest", RouteClass::AgentWrite),
+    ("GET", "/api/v1/ingest/files/{filename}", RouteClass::AgentRead),
+    ("POST", "/api/v1/ingest/upload", RouteClass::AgentWrite),
+    ("GET", "/api/v1/interoception", RouteClass::AgentRead),
+    ("GET", "/api/v1/jobs", RouteClass::AgentRead),
+    ("GET", "/api/v1/journal", RouteClass::AgentRead),
+    ("POST", "/api/v1/journal/{agent_id}/checkin", RouteClass::AgentWrite),
+    ("GET", "/api/v1/journal/{agent_id}/recover", RouteClass::AgentRead),
+    ("GET", "/api/v1/llm-examples/export", RouteClass::Operator),
+    ("GET", "/api/v1/logs", RouteClass::Operator),
+    ("GET", "/api/v1/mailbox", RouteClass::AgentRead),
+    ("POST", "/api/v1/mailbox/send", RouteClass::AgentWrite),
+    ("POST", "/api/v1/maintenance/checkpoint", RouteClass::Operator),
+    ("POST", "/api/v1/maintenance/clean-orphans", RouteClass::Operator),
+    ("POST", "/api/v1/maintenance/decay", RouteClass::Operator),
+    ("POST", "/api/v1/maintenance/export", RouteClass::Operator),
+    ("POST", "/api/v1/maintenance/logs-compact", RouteClass::Operator),
+    ("POST", "/api/v1/maintenance/onnx-clean", RouteClass::Operator),
+    ("POST", "/api/v1/maintenance/purge", RouteClass::Operator),
+    ("POST", "/api/v1/maintenance/purge-lessons", RouteClass::Operator),
+    ("GET", "/api/v1/maintenance/status", RouteClass::Operator),
+    ("POST", "/api/v1/maintenance/vacuum", RouteClass::Operator),
+    ("*", "/api/v1/mcp", RouteClass::Authenticated),
+    ("GET", "/api/v1/mcp/external", RouteClass::Operator),
+    ("POST", "/api/v1/mcp/external", RouteClass::Operator),
+    ("POST", "/api/v1/mcp/external/discover", RouteClass::Operator),
+    ("DELETE", "/api/v1/mcp/external/{name}", RouteClass::Operator),
+    ("PUT", "/api/v1/mcp/external/{name}", RouteClass::Operator),
+    ("GET", "/api/v1/mcp/external/{name}/tools", RouteClass::Operator),
+    ("DELETE", "/api/v1/mcp/external/{name}/tools/{tool}/approve", RouteClass::Operator),
+    ("POST", "/api/v1/mcp/external/{name}/tools/{tool}/approve", RouteClass::Operator),
+    ("POST", "/api/v1/mcp/import", RouteClass::Operator),
+    ("GET", "/api/v1/mcp/probe", RouteClass::Public),
+    ("GET", "/api/v1/memory/quarantine", RouteClass::Operator),
+    ("POST", "/api/v1/memory/quarantine/{id}/release", RouteClass::Operator),
+    ("GET", "/api/v1/memory/recall-feedback/stats", RouteClass::AgentRead),
+    ("POST", "/api/v1/memory/reindex", RouteClass::Operator),
+    ("GET", "/api/v1/memory/retention", RouteClass::AgentRead),
+    ("*", "/api/v1/memory/search", RouteClass::AgentRead),
+    ("POST", "/api/v1/memory/write", RouteClass::AgentWrite),
+    ("GET", "/api/v1/mesh/peers", RouteClass::AgentRead),
+    ("POST", "/api/v1/mesh/refresh", RouteClass::Operator),
+    ("GET", "/api/v1/metrics", RouteClass::AgentRead),
+    ("GET", "/api/v1/metrics/history", RouteClass::AgentRead),
+    ("GET", "/api/v1/models", RouteClass::AgentRead),
+    ("GET", "/api/v1/nat/external-address", RouteClass::AgentRead),
+    ("GET", "/api/v1/nodes", RouteClass::AgentRead),
+    ("POST", "/api/v1/nodes/broadcast", RouteClass::AgentWrite),
+    ("GET", "/api/v1/nodes/{agent_id}/inbox", RouteClass::AgentRead),
+    ("GET", "/api/v1/nodes/{agent_id}/program", RouteClass::AgentRead),
+    ("PUT", "/api/v1/nodes/{agent_id}/program", RouteClass::AgentWrite),
+    ("POST", "/api/v1/nodes/{agent_id}/register", RouteClass::AgentWrite),
+    ("POST", "/api/v1/nodes/{agent_id}/send", RouteClass::AgentWrite),
+    ("POST", "/api/v1/nodes/{agent_id}/unregister", RouteClass::AgentWrite),
+    ("GET", "/api/v1/outputs", RouteClass::AgentRead),
+    ("GET", "/api/v1/outputs/{run_id}/manifest", RouteClass::AgentRead),
+    ("GET", "/api/v1/repo-import", RouteClass::AgentRead),
+    ("POST", "/api/v1/repo-import", RouteClass::Operator),
+    ("GET", "/api/v1/repo-import/{id}", RouteClass::AgentRead),
+    ("GET", "/api/v1/repo-map", RouteClass::AgentWrite),
+    ("GET", "/api/v1/routing/anchors", RouteClass::AgentRead),
+    ("POST", "/api/v1/routing/anchors", RouteClass::Operator),
+    ("POST", "/api/v1/routing/anchors/reembed", RouteClass::Operator),
+    ("GET", "/api/v1/runtime/posts", RouteClass::AgentRead),
+    ("PUT", "/api/v1/runtime/posts/{post_id}", RouteClass::Operator),
+    ("GET", "/api/v1/runtime/tasks", RouteClass::Operator),
+    ("GET", "/api/v1/sandbox/files/{path}", RouteClass::Operator),
+    ("GET", "/api/v1/sandbox/sessions", RouteClass::Operator),
+    ("GET", "/api/v1/scheduler/confusion", RouteClass::AgentRead),
+    ("GET", "/api/v1/security/coherence-gate/stats", RouteClass::AgentRead),
+    ("GET", "/api/v1/security/events", RouteClass::Operator),
+    ("GET", "/api/v1/security/friction/stats", RouteClass::AgentRead),
+    ("GET", "/api/v1/security/scopes", RouteClass::Operator),
+    ("POST", "/api/v1/security/scopes", RouteClass::Operator),
+    ("GET", "/api/v1/security/sentinel", RouteClass::Operator),
+    ("POST", "/api/v1/security/sentinel/mode", RouteClass::Operator),
+    ("POST", "/api/v1/session-digest", RouteClass::AgentWrite),
+    ("GET", "/api/v1/sessions", RouteClass::AgentRead),
+    ("GET", "/api/v1/sessions/resume", RouteClass::AgentRead),
+    ("POST", "/api/v1/sessions/resume", RouteClass::AgentWrite),
+    ("DELETE", "/api/v1/sessions/{session_id}", RouteClass::Operator),
+    ("GET", "/api/v1/sessions/{session_id}", RouteClass::AgentRead),
+    ("GET", "/api/v1/setup-hint", RouteClass::Operator),
+    ("POST", "/api/v1/setup-hint/apply", RouteClass::Operator),
+    ("GET", "/api/v1/setup/status", RouteClass::Operator),
+    ("*", "/api/v1/silva/analyze", RouteClass::AgentRead),
+    ("POST", "/api/v1/silva/communities", RouteClass::AgentWrite),
+    ("GET", "/api/v1/silva/conflicted", RouteClass::Operator),
+    ("POST", "/api/v1/silva/consolidate", RouteClass::Operator),
+    ("GET", "/api/v1/silva/contradictions", RouteClass::AgentRead),
+    ("POST", "/api/v1/silva/edge", RouteClass::Operator),
+    ("POST", "/api/v1/silva/edge/search", RouteClass::AgentRead),
+    ("GET", "/api/v1/silva/export", RouteClass::Operator),
+    ("GET", "/api/v1/silva/graph", RouteClass::AgentRead),
+    ("GET", "/api/v1/silva/graph/summary", RouteClass::AgentRead),
+    ("POST", "/api/v1/silva/graphrag-trigger", RouteClass::Operator),
+    ("POST", "/api/v1/silva/node", RouteClass::AgentWrite),
+    ("GET", "/api/v1/silva/node/{id}", RouteClass::AgentRead),
+    ("POST", "/api/v1/silva/node/{id}/shareable", RouteClass::Operator),
+    ("DELETE", "/api/v1/silva/nodes/{node_id}", RouteClass::Operator),
+    ("GET", "/api/v1/silva/recent", RouteClass::AgentRead),
+    ("POST", "/api/v1/silva/save-cluster-summary", RouteClass::AgentWrite),
+    ("GET", "/api/v1/silva/shared/{agent_a}/{agent_b}", RouteClass::AgentRead),
+    ("GET", "/api/v1/silva/stats", RouteClass::AgentRead),
+    ("GET", "/api/v1/silva/traces", RouteClass::AgentRead),
+    ("GET", "/api/v1/skill", RouteClass::AgentRead),
+    ("GET", "/api/v1/skills", RouteClass::AgentRead),
+    ("POST", "/api/v1/skills", RouteClass::Operator),
+    ("GET", "/api/v1/slo/summary", RouteClass::AgentRead),
+    ("POST", "/api/v1/stigmergy/traces", RouteClass::AgentWrite),
+    ("GET", "/api/v1/stigmergy/zones", RouteClass::AgentRead),
+    ("GET", "/api/v1/system/maintenance/status", RouteClass::Operator),
+    ("GET", "/api/v1/system/sessions", RouteClass::AgentRead),
+    ("GET", "/api/v1/system/signals", RouteClass::AgentRead),
+    ("GET", "/api/v1/system/status", RouteClass::AgentRead),
+    ("POST", "/api/v1/test-connection", RouteClass::Operator),
+    ("GET", "/api/v1/tools", RouteClass::AgentRead),
+    ("GET", "/api/v1/tools/explore", RouteClass::AgentRead),
+    ("GET", "/api/v1/tylluan_graph", RouteClass::AgentRead),
+    ("POST", "/api/v1/tylluan_graph", RouteClass::AgentWrite),
+    ("GET", "/api/v1/whoami", RouteClass::Authenticated),
+    ("POST", "/api/v1/work-contracts", RouteClass::AgentWrite),
+    ("GET", "/api/v1/work-contracts/active", RouteClass::AgentRead),
+    ("GET", "/api/v1/work-contracts/{id}", RouteClass::AgentRead),
+    ("POST", "/api/v1/work-contracts/{id}/close", RouteClass::AgentWrite),
+    ("GET", "/api/v1/work-contracts/{id}/context", RouteClass::AgentRead),
+    ("POST", "/api/v1/work-contracts/{id}/context/decision", RouteClass::AgentWrite),
+    ("POST", "/api/v1/work-contracts/{id}/context/pointer", RouteClass::AgentWrite),
+    ("POST", "/api/v1/work-contracts/{id}/deliver", RouteClass::AgentWrite),
+    ("POST", "/api/v1/work-contracts/{id}/tick", RouteClass::AgentWrite),
+    ("POST", "/api/v1/work-contracts/{id}/vote", RouteClass::AgentWrite),
+    ("GET", "/api/v1/workspace/agents", RouteClass::AgentRead),
+    ("GET", "/api/v1/workspace/claims", RouteClass::AgentRead),
+    ("GET", "/api/v1/workspace/events", RouteClass::AgentRead),
+    ("GET", "/api/v1/workspace/status", RouteClass::AgentRead),
+    ("GET", "/api/v1/workspace/tasks", RouteClass::AgentRead),
+    ("GET", "/discovery", RouteClass::Public),
+    ("GET", "/health", RouteClass::Public),
+    ("GET", "/index.html", RouteClass::Public),
+    ("*", "/mcp", RouteClass::Authenticated),
+    ("GET", "/memory/graph", RouteClass::AgentRead),
+    ("*", "/messages", RouteClass::Authenticated),
+    ("GET", "/metrics", RouteClass::Public),
+    ("GET", "/oauth/authorize", RouteClass::Public),
+    ("POST", "/oauth/authorize", RouteClass::Public),
+    ("POST", "/oauth/revoke", RouteClass::Public),
+    ("POST", "/oauth/token", RouteClass::Public),
+    ("*", "/sse", RouteClass::Authenticated),
+    ("GET", "/sse/download", RouteClass::AgentRead),
+];
+
+fn path_template_matches(template: &str, path: &str) -> bool {
+    let mut t = template.split('/');
+    let mut p = path.split('/');
+    loop {
+        match (t.next(), p.next()) {
+            (None, None) => return true,
+            (Some(ts), Some(ps)) => {
+                if ts.starts_with('{') && ts.ends_with('}') {
+                    if ps.is_empty() {
+                        return false;
+                    }
+                } else if ts != ps {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Clase de una ruta concreta (o plantilla). `None` = sin clasificar:
+/// deny-by-default. Como red de seguridad, lo que la lista legacy de
+/// operador marca es `Operator` aunque falte la fila en la tabla.
+pub fn route_class(method: &str, path: &str) -> Option<RouteClass> {
+    let m = method.to_ascii_uppercase();
+    let m = if m == "HEAD" { "GET" } else { m.as_str() };
+    for (tm, template, class) in ROUTE_CLASSES {
+        if (*tm == m || *tm == "*") && path_template_matches(template, path) {
+            return Some(*class);
+        }
+    }
+    if operator_class_required_legacy(m, path) {
+        return Some(RouteClass::Operator);
+    }
+    None
+}
+
+/// ¿Exige esta ruta la clase Operador? Delega en la tabla H-02.
+pub fn operator_class_required(method: &str, path: &str) -> bool {
+    route_class(method, path) == Some(RouteClass::Operator)
+}
+
+/// Nivel de un rol ACL para las clases AgentRead/AgentWrite. Los roles
+/// canónicos tienen nivel fijo; un rol a medida se deriva de sus guilds:
+/// `*` = admin, guilds de escritura = writer, cualquier guild = reader,
+/// sin guilds (o rol desconocido) = guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RoleTier {
+    Guest,
+    Reader,
+    Writer,
+    Admin,
+}
+
+pub fn role_tier(role: &str, acl: &AclConfig) -> RoleTier {
+    match role {
+        "admin" => RoleTier::Admin,
+        "writer" => RoleTier::Writer,
+        "reader" => RoleTier::Reader,
+        "guest" => RoleTier::Guest,
+        _ => match acl.roles.get(role) {
+            Some(guilds) if guilds.iter().any(|g| g == "*") => RoleTier::Admin,
+            Some(guilds)
+                if guilds.iter().any(|g| {
+                    matches!(g.as_str(), "bash" | "filesystem" | "git" | "code_analysis")
+                }) =>
+            {
+                RoleTier::Writer
+            }
+            Some(guilds) if !guilds.is_empty() => RoleTier::Reader,
+            _ => RoleTier::Guest,
+        },
+    }
+}
+
+/// Decisión pura del gate H-02. Desde A-07 la credencial de guild
+/// (emitida por el kernel a un proceso guild que él mismo lanzó) NO
+/// satisface la clase agente en general: solo alcanza la allowlist
+/// mínima de su función (`guild_route_allowed`, comprobada en el
+/// middleware con el nombre de la guild) y NUNCA la clase Operador
+/// (salvo la excepción auditada D-34).
+pub fn route_gate_allows(
+    class: RouteClass,
+    kind: Option<AclAuthKind>,
+    role: Option<&str>,
+    acl: &AclConfig,
+) -> bool {
+    match class {
+        RouteClass::Public => true,
+        RouteClass::Authenticated => {
+            matches!(kind, Some(k) if k != AclAuthKind::PublicBypass)
+        }
+        RouteClass::AgentRead | RouteClass::AgentWrite => {
+            let min = if class == RouteClass::AgentRead {
+                RoleTier::Reader
+            } else {
+                RoleTier::Writer
+            };
+            match kind {
+                Some(AclAuthKind::MasterToken)
+                | Some(AclAuthKind::MasterTokenQuery)
+                | Some(AclAuthKind::DevBypass) => true,
+                // Pentest A-07: la credencial de guild NO satisface la
+                // clase agente en general. Solo alcanza la allowlist
+                // mínima de su función (`guild_route_allowed`), que el
+                // middleware comprueba con el nombre de la guild.
+                Some(AclAuthKind::GuildToken) => false,
+                Some(AclAuthKind::AgentToken) | Some(AclAuthKind::OAuthJwt) => {
+                    role.is_some_and(|r| role_tier(r, acl) >= min)
+                }
+                Some(AclAuthKind::PublicBypass) | None => false,
+            }
+        }
+        RouteClass::Operator => operator_gate_allows(kind),
+    }
+}
+
 #[cfg(test)]
 mod approvals_operator_class_tests {
     use super::*;
@@ -549,6 +1036,107 @@ pub fn guild_operator_exception(method: &str, path: &str) -> bool {
     method.eq_ignore_ascii_case("POST") && path == "/api/v1/silva/edge"
 }
 
+/// Pentest A-07: alcance mínimo de la credencial de guild. Una guild
+/// comprometida o con prompt injection solo alcanza las rutas que su
+/// función necesita (las que las guilds del repo llaman de verdad),
+/// nunca memoria/mailbox/nodos/A2A/`/api/v1/do` genéricos. El operador
+/// puede ampliar por guild con `[security.acl.guild_route_scopes]`.
+pub fn guild_route_allowed(guild: &str, method: &str, path: &str, acl: &AclConfig) -> bool {
+    let m = method.to_ascii_uppercase();
+    let exact = |want_m: &str, want_p: &str| m == want_m && path == want_p;
+    let prefix = |want_p: &str| {
+        path == want_p
+            || path
+                .strip_prefix(want_p)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    // Mínimo común: triples/nodos Silva (silva_utils, D-34), embeddings
+    // y búsqueda web, que es para lo que el kernel emite la credencial.
+    if exact("POST", "/api/v1/silva/edge")
+        || exact("POST", "/api/v1/silva/node")
+        || exact("POST", "/api/v1/embed")
+        || exact("GET", "/api/v1/search")
+    {
+        return true;
+    }
+    let g = guild.to_ascii_lowercase();
+    let coloquio_family = matches!(
+        g.as_str(),
+        "coloquio" | "colo_guard" | "coloquio_digest" | "coloquio_watcher"
+            | "scheduler" | "check_coloquio"
+    ) || g.ends_with("_watcher");
+    if coloquio_family && prefix("/api/v1/coloquio") {
+        return true;
+    }
+    let allowed = match g.as_str() {
+        // Orquestadoras: despachan intents por la puerta normal, donde
+        // la ACL por guild de su rol (capado) sigue aplicando.
+        "coordinator" | "benchmark_routing" | "coloquio_watcher" => {
+            exact("POST", "/api/v1/do")
+        }
+        "coloquio_digest" => {
+            exact("POST", "/api/v1/do")
+                || exact("POST", "/api/v1/memory/write")
+                || exact("GET", "/api/v1/silva/recent")
+        }
+        "repo_import" => m == "GET" && prefix("/api/v1/repo-import"),
+        "night_reasoner" => {
+            exact("POST", "/api/v1/guilds/llama_backend/tools/query_model")
+        }
+        "memory" | "memory_bridge" | "knowledge" | "search" | "ingest" => {
+            exact("POST", "/api/v1/graph/add")
+                || exact("POST", "/api/v1/memory/search")
+                || exact("POST", "/api/v1/memory/write")
+                || exact("POST", "/api/v1/silva/context")
+        }
+        _ if g.ends_with("_watcher") => {
+            prefix("/api/v1/agents/session")
+                || exact("POST", "/api/v1/agents/heartbeat")
+                || exact("GET", "/api/v1/events")
+                || prefix("/api/v1/work-contracts")
+        }
+        _ => false,
+    };
+    if allowed {
+        return true;
+    }
+    // Ampliación explícita del operador: "/prefijo" o "POST /prefijo".
+    acl.guild_route_scopes
+        .get(guild)
+        .map(|scopes| {
+            scopes.iter().any(|scope| {
+                let scope = scope.trim();
+                match scope.split_once(' ') {
+                    Some((want_m, want_p)) => {
+                        m.eq_ignore_ascii_case(want_m) && prefix(want_p.trim())
+                    }
+                    None => prefix(scope),
+                }
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Pentest A-07: rol ACL de una guild. `guild_roles` manda si existe;
+/// si no, `default_role`. En ambos casos CAPADO: nunca admin ni un rol
+/// con `*` (eso sería la flota entera para un proceso guild).
+pub fn guild_role_for(guild: &str, acl: &AclConfig) -> String {
+    let wanted = acl
+        .guild_roles
+        .get(guild)
+        .cloned()
+        .unwrap_or_else(|| acl.default_role.clone());
+    if role_tier(&wanted, acl) >= RoleTier::Admin {
+        if acl.roles.contains_key("writer") {
+            "writer".to_string()
+        } else {
+            "guest".to_string()
+        }
+    } else {
+        wanted
+    }
+}
+
 /// Resolve the guild that issued a bearer, if it is a guild credential.
 fn guild_authenticated_guild(token: Option<&str>) -> Option<String> {
     token.and_then(crate::security::guild_credential::authenticate)
@@ -585,8 +1173,10 @@ pub fn insufficient_scope_challenge(
     )
 }
 
-/// Layer applied INSIDE the bearer middleware (which installs ACL_AUTH_KIND):
-/// refuses non-master auth on operator-class paths with 403.
+/// Layer applied INSIDE the bearer middleware (which installs ACL_AUTH_KIND
+/// and ACL_ROLE): enforces the H-02 route classification (`route_class`).
+/// Unclassified routes are denied; operator routes keep the historical
+/// 403/`insufficient_scope` responses.
 pub async fn operator_gate_middleware(
     State(state): State<Arc<HttpState>>,
     request: Request,
@@ -594,48 +1184,104 @@ pub async fn operator_gate_middleware(
 ) -> Response {
     let method = request.method().to_string();
     let path = request.uri().path().to_string();
-    let guild_exception = matches!(current_auth_kind(), Some(AclAuthKind::GuildToken))
+    let kind = current_auth_kind();
+    let guild_exception = matches!(kind, Some(AclAuthKind::GuildToken))
         && guild_operator_exception(&method, &path);
-    if operator_class_required(&method, &path)
-        && !operator_gate_allows(current_auth_kind())
-        && !guild_exception
+    let class = route_class(&method, &path);
+    // Pentest A-07: la credencial de guild solo alcanza su allowlist
+    // mínima, sea cual sea la clase de la ruta (salvo la excepción
+    // auditada D-34, que ya está en la allowlist).
+    if matches!(kind, Some(AclAuthKind::GuildToken))
+        && class != Some(RouteClass::Public)
     {
-        warn!(
-            "🚫 OPERATOR_REQUIRED: refusing {:?} auth on {} {}",
-            current_auth_kind(),
-            method,
-            path
-        );
-        // Fase 2 (D-3): un JWT OAuth válido pero de clase `mcp` recibe el
-        // desafío de scope (MCP: 403 + WWW-Authenticate insufficient_scope).
-        // Otros medios (token por query-string, ausencia) no se arreglan
-        // pidiendo un scope, así que conservan el 403 genérico.
-        if matches!(current_auth_kind(), Some(AclAuthKind::OAuthJwt)) {
+        let guild = current_bound_agent_id()
+            .and_then(|b| b.strip_prefix("guild:").map(str::to_string))
+            .unwrap_or_default();
+        let acl = state.config.read().await.security.acl.clone();
+        if !guild_route_allowed(&guild, &method, &path, &acl) {
+            warn!(
+                "🚫 GUILD_SCOPE: guild '{guild}' refused on {method} {path} (outside its minimal route scope)"
+            );
             return (
                 StatusCode::FORBIDDEN,
-                [(
-                    WWW_AUTHENTICATE,
-                    insufficient_scope_challenge(&state.oauth, request.headers(), &[SCOPE_OPERATOR]),
-                )],
                 Json(serde_json::json!({
-                    "error": "insufficient_scope",
-                    "scope": SCOPE_OPERATOR,
-                    "message": "This endpoint requires the operator class. The OAuth token presented has scope=mcp only."
+                    "error": "guild_scope",
+                    "message": "This guild credential does not reach that route. Guild credentials are scoped to the routes their function needs; ask the operator to extend [security.acl.guild_route_scopes]."
                 })),
             )
                 .into_response();
         }
-        return (
+        return next.run(request).await;
+    }
+    let allowed = match class {
+        // Deny-by-default: una ruta sin clasificar no se sirve a nadie.
+        None => false,
+        Some(RouteClass::Operator) if guild_exception => true,
+        Some(c @ (RouteClass::AgentRead | RouteClass::AgentWrite)) => {
+            let acl = state.config.read().await.security.acl.clone();
+            route_gate_allows(c, kind, current_acl_role().as_deref(), &acl)
+        }
+        Some(c) => route_gate_allows(c, kind, current_acl_role().as_deref(), &AclConfig::default()),
+    };
+    if allowed {
+        return next.run(request).await;
+    }
+    warn!(
+        "🚫 ROUTE_GATE: refusing {:?} auth (role {:?}) on {} {} (class {:?})",
+        kind,
+        current_acl_role(),
+        method,
+        path,
+        class
+    );
+    match class {
+        None => (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
-                "error": "operator_required",
-                "message": "This endpoint requires the master operator token in the Authorization header. \
-                    OAuth tokens, query-string tokens and peer bypasses are not accepted."
+                "error": "route_not_classified",
+                "message": "This route has no authorization classification and is denied by default."
             })),
         )
-            .into_response();
+            .into_response(),
+        Some(RouteClass::Operator) => {
+            // Fase 2 (D-3): un JWT OAuth válido pero de clase `mcp` recibe el
+            // desafío de scope (MCP: 403 + WWW-Authenticate insufficient_scope).
+            if matches!(kind, Some(AclAuthKind::OAuthJwt)) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [(
+                        WWW_AUTHENTICATE,
+                        insufficient_scope_challenge(&state.oauth, request.headers(), &[SCOPE_OPERATOR]),
+                    )],
+                    Json(serde_json::json!({
+                        "error": "insufficient_scope",
+                        "scope": SCOPE_OPERATOR,
+                        "message": "This endpoint requires the operator class. The OAuth token presented has scope=mcp only."
+                    })),
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "operator_required",
+                    "message": "This endpoint requires the master operator token in the Authorization header. \
+                        OAuth tokens, query-string tokens and peer bypasses are not accepted."
+                })),
+            )
+                .into_response()
+        }
+        Some(c) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "insufficient_role",
+                "required_class": format!("{c:?}"),
+                "role": current_acl_role(),
+                "message": "This endpoint requires a higher ACL role than the presented credential has.                     Guest and OAuth mcp credentials do not reach agent read/write surfaces."
+            })),
+        )
+            .into_response(),
     }
-    next.run(request).await
 }
 
 /// S04 (P-1): does the actual TCP peer of this request live on loopback?
@@ -704,15 +1350,17 @@ pub async fn bearer_auth_middleware(
     
     let sanitized_query = sanitize_query(query);
 
-    // DEBUG: Log all incoming requests to help diagnose 405
-    info!("🔍 [HTTP] {} {} (query: '{}')", method, uri, sanitized_query);
+    // H-29: cada petición a debug, no a info (volumen por defecto).
+    tracing::debug!("🔍 [HTTP] {} {} (query: '{}')", method, uri, sanitized_query);
 
     // ─── Rate Limiting by IP (independent of client-controlled agent_id) ───
     // agent_id below comes from a client-supplied header/query param -- a
     // caller can omit it or rotate a fresh value on every request to fully
     // evade that limiter. This check is keyed by the actual TCP peer address
     // instead, so it can't be bypassed the same way. Bypass paths (health,
-    // static assets, federation endpoints with their own auth) are exempt,
+    // static assets, federation endpoints with their own auth) are exempt
+    // HERE because `public_surface_rate_limit_middleware` los limita con
+    // su propio bucket por IP (C-04: eximir del bearer no exime del límite).
     // same as bearer auth itself.
     if !is_public_bypass_path(uri)
         && let Some(axum::extract::ConnectInfo(addr)) =
@@ -857,9 +1505,34 @@ pub async fn bearer_auth_middleware(
             let config = state.config.read().await;
             config.limits.max_requests_per_agent_per_min
         };
-        
+
+        // C-03: el mapa por agent_id (valor elegido por el cliente) nunca
+        // se podaba: rotar ids lo hacía crecer para siempre, con la clave
+        // completa guardada. Clave acotada/hash, poda amortizada de
+        // entradas caducadas y tope duro; en el tope se deja pasar esta
+        // capa (el limiter por IP sigue aplicando) antes que insertar.
+        let aid_key = crate::security::limits::bounded_key(aid, 128);
         let now = Instant::now();
-        let mut limiter_entry = state.agent_rate_limiter.entry(aid.clone()).or_insert((0, now));
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            if CALLS.fetch_add(1, Ordering::Relaxed).is_multiple_of(1024)
+                && state.agent_rate_limiter.len() > 1000
+            {
+                state.agent_rate_limiter
+                    .retain(|_, (_, last_reset)| now.duration_since(*last_reset) <= Duration::from_secs(60));
+            }
+        }
+        if !state.agent_rate_limiter.contains_key(&aid_key)
+            && state.agent_rate_limiter.len() >= 10_000
+        {
+            state.agent_rate_limiter
+                .retain(|_, (_, last_reset)| now.duration_since(*last_reset) <= Duration::from_secs(60));
+        }
+        if state.agent_rate_limiter.contains_key(&aid_key)
+            || state.agent_rate_limiter.len() < 10_000
+        {
+        let mut limiter_entry = state.agent_rate_limiter.entry(aid_key).or_insert((0, now));
         let (count, last_reset) = limiter_entry.value_mut();
         
         if now.duration_since(*last_reset) > Duration::from_secs(60) {
@@ -878,6 +1551,7 @@ pub async fn bearer_auth_middleware(
                     })),
                 ).into_response();
             }
+        }
         }
     }
 
@@ -932,9 +1606,11 @@ pub async fn bearer_auth_middleware(
     };
     let acl_role = if let Some(role) = acl_role_for_auth_kind(auth_kind) {
         role.to_string()
-    } else if guild_identity.is_some() {
+    } else if let Some(guild) = guild_identity.as_deref() {
+        // Pentest A-07: rol de guild capado (nunca admin/* heredado de
+        // un default_role amplio).
         let config = state.config.read().await;
-        config.security.acl.default_role.clone()
+        guild_role_for(guild, &config.security.acl)
     } else {
         resolve_acl_role(&state, bearer_token.as_deref(), agent_id.as_deref()).await
     };
@@ -949,10 +1625,26 @@ pub async fn bearer_auth_middleware(
         }
     };
 
+    // Pentest A/K-02: clave de principal derivada de la credencial.
+    // Nunca el secreto: hash truncado. Une identidades Sybil que
+    // comparten token y distingue tokens que declaran el mismo agente.
+    let principal_key = match auth_kind {
+        AclAuthKind::MasterToken
+        | AclAuthKind::MasterTokenQuery
+        | AclAuthKind::DevBypass => "operator".to_string(),
+        AclAuthKind::GuildToken => acl_agent_id.clone(),
+        AclAuthKind::PublicBypass => "public".to_string(),
+        AclAuthKind::AgentToken | AclAuthKind::OAuthJwt => match bearer_token.as_deref() {
+            Some(token) => format!("token:{}", &acl_token_sha256(token)[7..23]),
+            None => "token:anon".to_string(),
+        },
+    };
     ACL_AUTH_KIND.scope(auth_kind, async move {
         ACL_ROLE.scope(acl_role, async move {
             ACL_AGENT_ID.scope(acl_agent_id, async move {
-                next.run(request).await
+                ACL_PRINCIPAL.scope(principal_key, async move {
+                    next.run(request).await
+                }).await
             }).await
         }).await
     }).await
@@ -1019,7 +1711,7 @@ fn origin_is_allowed(origin: &str, allowed: &[String]) -> bool {
 /// Called for every guarded path, in both bindings: in loopback the caller turns
 /// a rejection into 403; outside loopback it goes through the D-147 staged mode
 /// (observe by default, 403 only with `enforce_host_guard_nonloopback`).
-fn host_is_allowed(host_header: &str, configured_host: &str, allowed: &[String]) -> bool {
+pub(crate) fn host_is_allowed(host_header: &str, configured_host: &str, allowed: &[String]) -> bool {
     let host = hostname_from_authority(host_header);
     is_loopback_hostname(host)
         || host.eq_ignore_ascii_case(configured_host.trim())
@@ -1098,12 +1790,80 @@ fn needs_origin_guard(path: &str, method: &axum::http::Method) -> bool {
             ))
 }
 
-/// BUF-D4: ¿esta petición necesita validación de `Host`? (DNS rebinding)
+/// BUF-D4 + A-18 (pentest): ¿esta petición necesita validación de `Host`?
+/// (DNS rebinding)
 ///
-/// Toda la API REST, **también los GET/HEAD**: un rebinding no necesita escribir nada para
-/// leer la memoria del operador. Más MCP/SSE, como antes.
-fn needs_host_guard(path: &str) -> bool {
-    path.starts_with("/api/v1/") || MCP_ORIGIN_GUARD_PATHS.contains(&path)
+/// TODA la superficie, también la pública (`/health`, `/discovery`,
+/// `/metrics`, `/.well-known/*`, `/oauth/*`, estáticos/fallback): antes el
+/// guard no cubría esas rutas y una página rebindeada leía
+/// `/health?verbose=true` (el peer TCP es la propia máquina) y `/metrics`
+/// como same-origin aparente. En binding loopback un Host ajeno es 403;
+/// fuera de loopback manda el modo escalonado D-147 (observar salvo
+/// `enforce_host_guard_nonloopback`), igual que en la API.
+fn needs_host_guard(_path: &str) -> bool {
+    true
+}
+
+/// C-04/A-15 (pentest DOS/federación): clase de rate limit de la
+/// superficie pública/bypass. Eximir del bearer no es eximir del límite:
+/// antes un remoto sin credenciales mandaba cuerpos de 16 MiB en bucle a
+/// `sync/receive` y probaba tokens de peer sin freno. Devuelve
+/// (bucket, límite/min por IP); `None` = sin límite extra (estáticos del
+/// dashboard, ya acotados por concurrencia de conexiones).
+fn public_rate_limit_class(path: &str) -> Option<(&'static str, u32)> {
+    match path {
+        "/api/v1/federation/sync/receive" | "/api/v1/federation/sync/export" => Some(("federation-sync", 60)),
+        "/api/v1/federation/ping" => Some(("federation-ping", 120)),
+        "/api/v1/acl/enroll" | "/api/v1/acl/enroll/claim" => Some(("enroll", 30)),
+        "/oauth/token" | "/oauth/revoke" | "/oauth/authorize" => Some(("oauth", 60)),
+        "/health" | "/discovery" | "/metrics" | "/api/v1/mcp/probe" => Some(("public", 600)),
+        _ if path.starts_with("/.well-known/") => Some(("public", 600)),
+        _ => None,
+    }
+}
+
+/// Limiters por bucket (proceso único en producción; sin ConnectInfo —
+/// tests oneshot — no se cuenta, igual que el limiter por IP existente).
+fn public_rate_limiter(bucket: &str) -> &'static crate::security::rate_limiter::RateLimiter {
+    use std::sync::OnceLock;
+    macro_rules! limiter {
+        ($name:ident, $limit:expr) => {{
+            static $name: OnceLock<crate::security::rate_limiter::RateLimiter> = OnceLock::new();
+            $name.get_or_init(|| crate::security::rate_limiter::RateLimiter::new(Some($limit)))
+        }};
+    }
+    match bucket {
+        "federation-sync" => limiter!(FED_SYNC, 60),
+        "federation-ping" => limiter!(FED_PING, 120),
+        "enroll" => limiter!(ENROLL, 30),
+        "oauth" => limiter!(OAUTH, 60),
+        _ => limiter!(PUBLIC, 600),
+    }
+}
+
+pub async fn public_surface_rate_limit_middleware(
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    if let Some((bucket, limit)) = public_rate_limit_class(path)
+        && let Some(axum::extract::ConnectInfo(addr)) =
+            request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    {
+        let ip_key = addr.ip().to_string();
+        if public_rate_limiter(bucket).check_and_record(&ip_key).is_err() {
+            warn!("RATE_LIMIT: superficie publica '{bucket}' IP '{ip_key}' supero {limit}/min");
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": "rate_limit",
+                    "scope": bucket,
+                    "retry_after_secs": 10
+                })),
+            ).into_response();
+        }
+    }
+    next.run(request).await
 }
 
 pub async fn validate_mcp_origin_host_middleware(
@@ -1482,9 +2242,12 @@ mod tests {
 
     #[test]
     fn test_resolve_acl_role_inner_contract_applied_when_default_token() {
-        // Unmapped token + contract entry for agent_id → use contract role.
+        // H-01: unmapped token + contract entry for the X-Agent-Id header
+        // only applies under the explicit operator opt-in
+        // (`trust_agent_id_header`, default off).
         let contract = contract_with_entry("deep", "contributor");
-        let acl = acl_with_role("contributor", vec!["bash", "git"]);
+        let mut acl = acl_with_role("contributor", vec!["bash", "git"]);
+        acl.trust_agent_id_header = true;
 
         let role = resolve_acl_role_inner(Some("some-generic-token"), Some("deep"), &acl, &contract);
         assert_eq!(role, "contributor", "contract role must apply when token is not explicitly mapped");
@@ -1557,11 +2320,13 @@ mod tests {
     }
 
     #[test]
-    fn d5033_sin_vinculos_la_cabecera_sigue_decidiendo_y_eso_obliga_a_vincular() {
-        // (dsh) Caso `bindings` vacios: la cabecera sigue siendo la unica senal
-        // de identidad, asi que D5033 NO protege nada si ningun token esta
-        // vinculado. Test que documenta la condicion de despliegue: D5032
-        // (emisor de tokens por agente) tiene que estar activo y usado.
+    fn h01_sin_vinculo_ni_opt_in_la_cabecera_no_otorga_admin() {
+        // H-01 CONFIRMADO en vivo: credencial sin binding + `X-Agent-Id` de
+        // un agente `admin` del contrato escalaba a admin de guilds. Antes
+        // este test afirmaba ese comportamiento
+        // (`d5033_sin_vinculos_la_cabecera_sigue_decidiendo...`); codificaba
+        // el agujero, asi que se invierte: sin opt-in, la cabecera no es
+        // identidad y el rol es `default_role`.
         let mut contract = contract_with_entry("claude-code", "admin");
         contract.agents.insert(
             "deep".to_string(),
@@ -1571,9 +2336,89 @@ mod tests {
         acl.roles.insert("admin".to_string(), vec!["*".to_string()]);
         acl.default_role = "guest".to_string();
         assert!(acl.token_agent_bindings.is_empty());
+        assert!(!acl.trust_agent_id_header, "el opt-in nace apagado");
 
         let role = resolve_acl_role_inner(Some("token-sin-vincular"), Some("claude-code"), &acl, &contract);
-        assert_eq!(role, "admin", "sin bindings la cabecera manda: por eso D5032 es prerequisite");
+        assert_eq!(role, "guest", "sin binding ni opt-in la cabecera no otorga admin");
+        let role = resolve_acl_role_inner(Some("token-sin-vincular"), Some("deep"), &acl, &contract);
+        assert_eq!(role, "guest", "sin opt-in la cabecera tampoco otorga writer");
+    }
+
+    #[test]
+    fn h01_con_opt_in_reader_si_pero_admin_y_comodin_no() {
+        // Flota interna (D-71): con el opt-in explicito la cabecera puede
+        // dar un rol de agente (reader), pero JAMAS admin ni un rol con `*`.
+        let mut contract = contract_with_entry("oauth-reader", "reader");
+        contract.agents.insert(
+            "claude-code".to_string(),
+            AgentContractEntry { role: "admin".to_string(), description: String::new(), wake: None },
+        );
+        contract.agents.insert(
+            "super".to_string(),
+            AgentContractEntry { role: "superuser".to_string(), description: String::new(), wake: None },
+        );
+        let mut acl = acl_with_role("reader", vec!["knowledge", "coloquio"]);
+        acl.roles.insert("admin".to_string(), vec!["*".to_string()]);
+        acl.roles.insert("superuser".to_string(), vec!["*".to_string()]);
+        acl.default_role = "guest".to_string();
+        acl.trust_agent_id_header = true;
+
+        assert_eq!(
+            resolve_acl_role_inner(Some("jwt-oauth"), Some("oauth-reader"), &acl, &contract),
+            "reader",
+            "opt-in + reader del contrato = reader (D-71 sigue posible)"
+        );
+        assert_eq!(
+            resolve_acl_role_inner(Some("jwt-oauth"), Some("claude-code"), &acl, &contract),
+            "guest",
+            "ni con opt-in la cabecera concede admin"
+        );
+        assert_eq!(
+            resolve_acl_role_inner(Some("jwt-oauth"), Some("super"), &acl, &contract),
+            "guest",
+            "ni con opt-in la cabecera concede un rol con `*`"
+        );
+    }
+
+    #[test]
+    fn h01_token_mapeado_a_guest_no_escala_ni_con_opt_in() {
+        // Asimetria pre-H-01: el token guest mapeado por HASH no coincidia
+        // con `contains_key` en claro, caia a default y llegaba al contrato.
+        // Mapeado (hash o claro) corta en el paso 1 siempre.
+        let contract = contract_with_entry("claude-code", "admin");
+        for clave in [acl_token_sha256("tok-guest"), "tok-guest".to_string()] {
+            let mut acl = acl_with_role("writer", vec!["bash"]);
+            acl.roles.insert("admin".to_string(), vec!["*".to_string()]);
+            acl.roles.insert("guest".to_string(), vec![]);
+            acl.default_role = "guest".to_string();
+            acl.tokens.insert(clave, "guest".to_string());
+            acl.trust_agent_id_header = true;
+            let role = resolve_acl_role_inner(Some("tok-guest"), Some("claude-code"), &acl, &contract);
+            assert_eq!(role, "guest", "token mapeado a guest no escala por cabecera");
+        }
+    }
+
+    #[test]
+    fn h01_token_vinculado_sigue_funcionando_incluido_admin() {
+        // La identidad del binding es configuracion del operador: un token
+        // vinculado a un agente admin conserva admin (y la cabecera de otro
+        // agente se ignora, D5033).
+        let contract = contract_with_entry("claude-code", "admin");
+        let mut acl = acl_with_role("writer", vec!["bash"]);
+        acl.roles.insert("admin".to_string(), vec!["*".to_string()]);
+        acl.default_role = "guest".to_string();
+        acl.token_agent_bindings.insert("tok-cc".to_string(), "claude-code".to_string());
+
+        assert_eq!(
+            resolve_acl_role_inner(Some("tok-cc"), None, &acl, &contract),
+            "admin",
+            "token vinculado a agente admin = admin"
+        );
+        assert_eq!(
+            resolve_acl_role_inner(Some("tok-cc"), Some("otro"), &acl, &contract),
+            "admin",
+            "la cabecera no cambia la identidad vinculada"
+        );
     }
 
     #[test]
@@ -1711,8 +2556,9 @@ mod fase1_operator_tests {
         assert!(operator_class_required("POST", "/api/v1/inference/providers"));
         assert!(operator_class_required("POST", "/api/v1/security/scopes"));
         assert!(operator_class_required("POST", "/api/v1/skills"));
-        assert!(!operator_class_required("POST", "/api/v1/inference/providers/openai/test"));
-        assert!(!operator_class_required("GET", "/api/v1/inference/providers"), "reads stay generic");
+        // H-02: probar un proveedor usa credenciales/URLs de configuracion y
+        // la lista de proveedores revela endpoints internos: Operador.
+        assert!(operator_class_required("POST", "/api/v1/inference/providers/openai/test"));
         // D-157: escrituras de proveedores externos -> operador; lecturas y
         // el test de conexion siguen siendo genericos.
         assert!(operator_class_required("POST", "/api/v1/external-providers"));
@@ -1721,12 +2567,12 @@ mod fase1_operator_tests {
             "/api/v1/external-providers/openai"
         ));
         assert!(
-            !operator_class_required("GET", "/api/v1/external-providers"),
-            "reads stay generic"
+            operator_class_required("GET", "/api/v1/external-providers"),
+            "H-02: la lista de proveedores revela endpoints internos"
         );
         assert!(
-            !operator_class_required("POST", "/api/v1/external-providers/openai/test"),
-            "el test de conexion no cambia estado"
+            operator_class_required("POST", "/api/v1/external-providers/openai/test"),
+            "H-02: el test de conexion usa la clave guardada contra una URL de config"
         );
     }
 
@@ -1842,131 +2688,188 @@ mod fase1_operator_tests {
         assert!(!guild_operator_exception("POST", "/api/v1/maintenance/purge"));
     }
 
-    /// Structural inventory (TL 1210): EVERY mutating route in the api_v1
-    /// routing table must be explicitly classified — Operador through
-    /// `operator_class_required`, or Agente/Par through the documented
-    /// allowlist below (this test is the single classification record).
-    /// A new unclassified mutating route FAILS here, so the blacklist in
-    /// `operator_class_required` cannot silently leave new routes reachable
-    /// by OAuth JWTs.
+    /// Pentest A-07: la credencial de guild ya no es todoterreno.
     #[test]
-    fn route_inventory_every_mutating_route_is_classified() {
-        const ROUTES_RS: &str = include_str!("api_v1/routes.rs");
-        // Agente / Par / a-decidir — NON-operator mutating surfaces.
-        // "a-decidir" marks the few the design (v2 §4) deferred to the TL.
-        const AGENT_OR_PEER_CLASS: &[&str] = &[
-            // S01: public on purpose (a client has no credential yet). Loopback only, grants
-            // nothing without operator approval; covered by tests/s01_enrollment.rs.
-            "/api/v1/acl/enroll",
-            "/api/v1/acl/enroll/claim",
-            // RUNTIME-CARDS: alta/renombrado de card = clase agente; el control de dueno
-            // (403 si la card es de otro, owner vacio/operator solo operador) esta en el handler.
-            "/api/v1/agent-cards/enroll",
-            "/api/v1/agent-cards/{card_id}",
-            "/api/v1/do",
-            "/api/v1/decide",
-            "/api/v1/guilds/{guild_name}/tools/{tool_name}",
-            "/api/v1/guilds/{guild_name}/call/{tool_name}",
-            "/api/v1/silva/node",
-            "/api/v1/silva/node/{id}/shareable",
-            "/api/v1/silva/save-cluster-summary",
-            "/api/v1/silva/communities",
-            "/api/v1/silva/graphrag-trigger", // a-decidir
-            "/api/v1/silva/analyze",          // any(): POST accepted, read-only
-            "/api/v1/silva/edge/search",      // POST read-only search
-            "/api/v1/sessions/resume",
-            "/api/v1/sessions/{session_id}",
-            "/api/v1/ingest",
-            "/api/v1/ingest/upload",
-            "/api/v1/memory/reindex",
-            "/api/v1/memory/write",
-            "/api/v1/memory/search", // any(): read-only
-            "/api/v1/inference/providers/{name}/test", // a-decidir (ADR-020)
-            "/api/v1/external-providers/{name}/test",  // a-decidir (ADR-020)
-            "/api/v1/test-connection",
-            "/api/v1/mailbox/send",
-            "/api/v1/agent-memories/{agent_id}",
-            "/api/v1/session-digest",
-            "/api/v1/blackboard/plan",
-            "/api/v1/blackboard/tasks/{msg_id}/done",
-            "/api/v1/tylluan_graph",
-            "/api/v1/federation/sync/receive", // Par (own bypass auth)
-            "/api/v1/routing/anchors",
-            "/api/v1/routing/anchors/reembed",
-            "/api/v1/coloquio/channels",
-            "/api/v1/coloquio/channels/{id}",
-            "/api/v1/coloquio/channels/{id}/post",
-            "/api/v1/coloquio/channels/{id}/read",
-            "/api/v1/coloquio/channels/{id}/typing",
-            "/api/v1/coloquio/repair-msgids",
-            "/api/v1/coloquio/documents",
-            "/api/v1/coloquio/documents/{id}",
-            "/api/v1/coloquio/documents/{id}/append",
-            "/api/v1/canvas/{channel}/nodes",
-            "/api/v1/nodes/{agent_id}/register",
-            "/api/v1/nodes/{agent_id}/send",
-            "/api/v1/nodes/broadcast",
-            "/api/v1/nodes/{agent_id}/program",
-            "/api/v1/nodes/{agent_id}/unregister",
-            "/api/v1/journal/{agent_id}/checkin",
-            "/api/v1/agents/session/start",
-            "/api/v1/agents/session/stop",
-            "/api/v1/agents/heartbeat",
-            "/api/v1/work-contracts",
-            "/api/v1/work-contracts/{id}/tick",
-            "/api/v1/work-contracts/{id}/deliver",
-            "/api/v1/work-contracts/{id}/vote",
-            "/api/v1/work-contracts/{id}/close",
-            "/api/v1/work-contracts/{id}/context/decision",
-            "/api/v1/work-contracts/{id}/context/pointer",
-            "/api/v1/mesh/refresh", // a-decidir
-            "/api/v1/gossip",       // a-decidir
-            "/api/v1/eval/run",     // a-decidir
-            "/api/v1/embed",        // a-decidir
-            "/api/v1/stigmergy/traces",
-        ];
+    fn a07_guild_token_alcance_minimo_por_guild() {
+        let mut acl = AclConfig::default();
+        acl.roles.insert("writer".into(), vec!["knowledge".into()]);
+        acl.roles.insert("admin".into(), vec!["*".into()]);
+        // Mínimo común.
+        assert!(guild_route_allowed("bash", "POST", "/api/v1/silva/edge", &acl));
+        assert!(guild_route_allowed("bash", "POST", "/api/v1/silva/node", &acl));
+        // Una guild inocua no alcanza superficies de agente.
+        for (m, path) in [
+            ("GET", "/api/v1/coloquio/channels"),
+            ("POST", "/api/v1/do"),
+            ("POST", "/a2a"),
+            ("GET", "/api/v1/memory/search"),
+            ("POST", "/api/v1/mailbox/send"),
+            ("GET", "/api/v1/nodes/victima/inbox"),
+            ("POST", "/mcp"),
+        ] {
+            assert!(!guild_route_allowed("bash", m, path, &acl), "{m} {path}");
+        }
+        // Cada familia alcanza solo lo suyo.
+        assert!(guild_route_allowed("coloquio", "POST", "/api/v1/coloquio/channels/general/post", &acl));
+        assert!(!guild_route_allowed("coloquio", "POST", "/api/v1/do", &acl));
+        assert!(guild_route_allowed("coordinator", "POST", "/api/v1/do", &acl));
+        assert!(!guild_route_allowed("coordinator", "GET", "/api/v1/coloquio/channels", &acl));
+        assert!(guild_route_allowed("repo_import", "GET", "/api/v1/repo-import/x", &acl));
+        assert!(!guild_route_allowed("repo_import", "POST", "/api/v1/repo-import", &acl));
+        // Ampliación explícita del operador.
+        acl.guild_route_scopes
+            .insert("bash".into(), vec!["GET /api/v1/monitor".into()]);
+        assert!(guild_route_allowed("bash", "GET", "/api/v1/monitor/cpu", &acl));
+        assert!(!guild_route_allowed("bash", "POST", "/api/v1/monitor/cpu", &acl));
+        // La clase agente ya no la satisface por sí sola.
+        assert!(!route_gate_allows(
+            RouteClass::AgentWrite,
+            Some(AclAuthKind::GuildToken),
+            Some("writer"),
+            &acl
+        ));
+    }
 
-        let mut unclassified: Vec<String> = Vec::new();
-        let mut mutating_total = 0usize;
-        let mut operator_total = 0usize;
-        for line in ROUTES_RS.lines() {
-            let Some(pos) = line.find(".route(\"") else { continue };
-            let rest = &line[pos + 8..];
-            let Some(end) = rest.find('"') else { continue };
-            let path = &rest[..end];
-            let handlers = &rest[end..];
-            let mut methods: Vec<&str> = Vec::new();
-            if handlers.contains("post(") { methods.push("POST"); }
-            if handlers.contains("put(") { methods.push("PUT"); }
-            if handlers.contains("delete(") { methods.push("DELETE"); }
-            if handlers.contains("patch(") { methods.push("PATCH"); }
-            if handlers.contains("any(") {
-                methods.extend_from_slice(&["POST", "PUT", "DELETE", "PATCH"]);
+    /// Pentest A-07: default_role amplio no se hereda como admin.
+    #[test]
+    fn a07_rol_de_guild_capado_nunca_admin() {
+        let mut acl = AclConfig {
+            default_role: "admin".into(),
+            ..Default::default()
+        };
+        acl.roles.insert("writer".into(), vec!["knowledge".into()]);
+        acl.roles.insert("admin".into(), vec!["*".into()]);
+        assert_eq!(guild_role_for("bash", &acl), "writer");
+        acl.guild_roles.insert("coordinator".into(), "admin".into());
+        assert_eq!(guild_role_for("coordinator", &acl), "writer");
+        acl.guild_roles.insert("coloquio".into(), "reader".into());
+        assert_eq!(guild_role_for("coloquio", &acl), "reader");
+    }
+
+    /// H-02: TODA ruta registrada (api_v1 + mod.rs + sse.rs, todos los
+    /// métodos) está clasificada en `ROUTE_CLASSES`, sin entradas muertas ni
+    /// duplicadas, y ninguna mutante queda en Public/Authenticated salvo la
+    /// lista explícita de transporte/auth-propia. Una ruta nueva sin fila
+    /// en la tabla pone este test en rojo (y en runtime recibe 403).
+    #[test]
+    fn h02_toda_ruta_registrada_esta_clasificada() {
+        const SOURCES: [&str; 3] = [
+            include_str!("api_v1/routes.rs"),
+            include_str!("mod.rs"),
+            include_str!("sse.rs"),
+        ];
+        // Mutantes que legítimamente no exigen rol: auth propia del handler
+        // (enroll loopback, federación, OAuth) o transporte MCP (ACL dentro).
+        const MUTATING_PUBLIC_OR_AUTHENTICATED: &[(&str, &str)] = &[
+            ("POST", "/api/v1/acl/enroll"),
+            ("POST", "/api/v1/acl/enroll/claim"),
+            ("POST", "/api/v1/federation/sync/receive"),
+            ("POST", "/oauth/authorize"),
+            ("POST", "/oauth/token"),
+            ("POST", "/oauth/revoke"),
+            ("*", "/mcp"),
+            ("*", "/messages"),
+            ("*", "/api/v1/mcp"),
+            ("*", "/sse"),
+        ];
+        let registered = parse_registered_routes(&SOURCES);
+        assert!(
+            registered.len() >= 300,
+            "parser sanity: expected the full route table (~318), saw {}",
+            registered.len()
+        );
+        let mut problems: Vec<String> = Vec::new();
+        for (method, path) in &registered {
+            match route_class(method, path) {
+                None => problems.push(format!("{method} {path}: SIN CLASIFICAR")),
+                Some(RouteClass::Public | RouteClass::Authenticated)
+                    if method != "GET"
+                        && !MUTATING_PUBLIC_OR_AUTHENTICATED
+                            .contains(&(method.as_str(), path.as_str())) =>
+                {
+                    problems.push(format!(
+                        "{method} {path}: mutante en clase publica/autenticada"
+                    ));
+                }
+                Some(_) => {}
             }
-            if methods.is_empty() { continue; }
-            mutating_total += 1;
-            if methods.iter().any(|m| operator_class_required(m, path)) {
-                operator_total += 1;
-                continue;
+        }
+        // Sin entradas muertas ni duplicadas en la tabla.
+        let mut seen = std::collections::HashSet::new();
+        for (method, path, _) in ROUTE_CLASSES {
+            if !seen.insert((*method, *path)) {
+                problems.push(format!("{method} {path}: duplicada en ROUTE_CLASSES"));
             }
-            if AGENT_OR_PEER_CLASS.contains(&path) { continue; }
-            unclassified.push(path.to_string());
+            if !registered.contains(&((*method).to_string(), (*path).to_string())) {
+                problems.push(format!("{method} {path}: en la tabla pero no registrada"));
+            }
         }
         assert!(
-            mutating_total >= 110,
-            "parser sanity: expected the full mutating table (~121), saw {mutating_total}"
-        );
-        assert!(
-            unclassified.is_empty(),
-            "Unclassified mutating route(s) — classify each as Operador in \
-             operator_class_required(), or add it to AGENT_OR_PEER_CLASS in this test:\n{}",
-            unclassified.join("\n")
-        );
-        assert!(
-            operator_total >= 50,
-            "operator-class surfaces sanity (split too small): {operator_total} of {mutating_total}"
+            problems.is_empty(),
+            "inventario H-02:\n{}",
+            problems.join("\n")
         );
     }
+
+    /// Extrae `(método, plantilla)` de los `.route("…", …)` de las fuentes,
+    /// incluidos los registros multilínea. `any()` se representa como `"*"`.
+    fn parse_registered_routes(sources: &[&str]) -> std::collections::BTreeSet<(String, String)> {
+        let mut out = std::collections::BTreeSet::new();
+        for src in sources {
+            let mut rest = *src;
+            while let Some(pos) = rest.find(".route(") {
+                rest = rest[pos + 7..].trim_start();
+                let Some(rest2) = rest.strip_prefix('"') else { continue };
+                rest = rest2;
+                let Some(end) = rest.find('"') else { break };
+                let path = &rest[..end];
+                // Segmento hasta el paréntesis que cierra el .route(…).
+                let mut depth = 1i32;
+                let mut seg_end = rest.len();
+                for (i, c) in rest[end..].char_indices() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                seg_end = end + i;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let segment = &rest[end..seg_end];
+                let has_verb = |verb: &str| {
+                    segment.match_indices(verb).any(|(i, _)| {
+                        i == 0
+                            || !segment[..i]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    })
+                };
+                if has_verb("any(") {
+                    out.insert(("*".to_string(), path.to_string()));
+                } else {
+                    for (needle, verb) in [
+                        ("get(", "GET"),
+                        ("post(", "POST"),
+                        ("put(", "PUT"),
+                        ("delete(", "DELETE"),
+                        ("patch(", "PATCH"),
+                    ] {
+                        if has_verb(needle) {
+                            out.insert((verb.to_string(), path.to_string()));
+                        }
+                    }
+                }
+                rest = &rest[seg_end..];
+            }
+        }
+        out
+    }
+
 }
 
 /// Fase 2 (D-3): desafios `WWW-Authenticate`. Funciones puras; la respuesta
@@ -2130,10 +3033,29 @@ mod mcp_origin_guard_tests {
         assert!(needs_origin_guard("/sse", &Method::GET));
         assert!(needs_host_guard("/sse/download"));
 
-        // Fuera de la API: nada (health y el dashboard no se tocan).
-        assert!(!needs_host_guard("/health"));
+        // A-18: la superficie pública también valida Host (rebinding leía
+        // /health?verbose y /metrics); el Origin sigue sin exigirse en GET.
+        assert!(needs_host_guard("/health"));
         assert!(!needs_origin_guard("/health", &Method::GET));
-        assert!(!needs_host_guard("/"));
+        assert!(needs_host_guard("/"));
+        assert!(needs_host_guard("/metrics"));
+        assert!(needs_host_guard("/.well-known/oauth-authorization-server"));
+        assert!(needs_host_guard("/oauth/revoke"));
+        assert!(needs_host_guard("/discovery"));
+    }
+
+    /// C-04/A-15: la superficie bypass/pública tiene bucket de rate limit;
+    /// los estáticos del dashboard no (concurrencia de conexiones aparte).
+    #[test]
+    fn c04_superficie_publica_con_rate_limit() {
+        assert_eq!(public_rate_limit_class("/api/v1/federation/sync/receive"), Some(("federation-sync", 60)));
+        assert_eq!(public_rate_limit_class("/api/v1/federation/sync/export"), Some(("federation-sync", 60)));
+        assert_eq!(public_rate_limit_class("/api/v1/acl/enroll/claim"), Some(("enroll", 30)));
+        assert_eq!(public_rate_limit_class("/oauth/revoke"), Some(("oauth", 60)));
+        assert_eq!(public_rate_limit_class("/health"), Some(("public", 600)));
+        assert_eq!(public_rate_limit_class("/.well-known/agent-card.json"), Some(("public", 600)));
+        assert_eq!(public_rate_limit_class("/assets/index.js"), None);
+        assert_eq!(public_rate_limit_class("/api/v1/memory/search"), None);
     }
 
     /// BUF-D4: la cadena completa corta el rebinding en un GET de lectura.
@@ -2212,6 +3134,8 @@ mod d71_oauth_reader_tests {
         let acl = AclConfig {
             default_role: "guest".to_string(),
             roles,
+            // H-01: D-71 (reader via X-Agent-Id) exige el opt-in explicito.
+            trust_agent_id_header: true,
             ..Default::default()
         };
 
@@ -2248,6 +3172,195 @@ mod d71_oauth_reader_tests {
             &contract,
         );
         assert_eq!(unmapped, "guest");
+
+        // H-01: sin el opt-in, ni siquiera reader sale de la cabecera.
+        let mut sin_opt_in = acl.clone();
+        sin_opt_in.trust_agent_id_header = false;
+        assert_eq!(
+            resolve_acl_role_inner(
+                Some("opaque-oauth-jwt"),
+                Some("oauth-reader"),
+                &sin_opt_in,
+                &contract,
+            ),
+            "guest",
+            "default off: la cabecera no es identidad"
+        );
         assert!(!acl_can_access(&unmapped, "knowledge", &acl));
+    }
+}
+
+#[cfg(test)]
+mod h02_route_gate_tests {
+    use super::*;
+
+    fn acl_canonica() -> AclConfig {
+        let mut acl = AclConfig::default();
+        acl.roles.insert("guest".into(), vec![]);
+        acl.roles.insert(
+            "reader".into(),
+            vec!["knowledge".into(), "coloquio".into(), "monitor".into()],
+        );
+        acl.roles.insert(
+            "writer".into(),
+            vec!["knowledge".into(), "coloquio".into(), "filesystem".into()],
+        );
+        acl.roles.insert("admin".into(), vec!["*".into()]);
+        acl
+    }
+
+    #[test]
+    fn h02_guest_y_oauth_mcp_no_borran_coloquio_ni_escriben_memoria() {
+        let acl = acl_canonica();
+        // El caso confirmado en vivo: guest borraba el canal del operador.
+        assert_eq!(
+            route_class("DELETE", "/api/v1/coloquio/channels/general"),
+            Some(RouteClass::Operator)
+        );
+        assert_eq!(
+            route_class("POST", "/api/v1/coloquio/channels/general/post"),
+            Some(RouteClass::AgentWrite)
+        );
+        assert_eq!(
+            route_class("GET", "/api/v1/coloquio/channels"),
+            Some(RouteClass::AgentRead)
+        );
+        assert_eq!(
+            route_class("POST", "/api/v1/memory/write"),
+            Some(RouteClass::AgentWrite)
+        );
+        for (kind, role) in [
+            (AclAuthKind::AgentToken, "guest"),
+            (AclAuthKind::OAuthJwt, "guest"),
+        ] {
+            for class in [RouteClass::AgentRead, RouteClass::AgentWrite, RouteClass::Operator] {
+                assert!(
+                    !route_gate_allows(class, Some(kind), Some(role), &acl),
+                    "{kind:?}/{role} no debe pasar {class:?}"
+                );
+            }
+            // Pero el transporte MCP y whoami siguen abiertos a guest.
+            assert!(route_gate_allows(
+                RouteClass::Authenticated,
+                Some(kind),
+                Some(role),
+                &acl
+            ));
+        }
+    }
+
+    #[test]
+    fn h02_reader_lee_writer_escribe_y_ninguno_es_operador() {
+        let acl = acl_canonica();
+        assert!(route_gate_allows(
+            RouteClass::AgentRead,
+            Some(AclAuthKind::OAuthJwt),
+            Some("reader"),
+            &acl
+        ));
+        assert!(!route_gate_allows(
+            RouteClass::AgentWrite,
+            Some(AclAuthKind::OAuthJwt),
+            Some("reader"),
+            &acl
+        ));
+        assert!(route_gate_allows(
+            RouteClass::AgentWrite,
+            Some(AclAuthKind::AgentToken),
+            Some("writer"),
+            &acl
+        ));
+        // Ni writer ni un token mapeado a admin satisfacen Operador.
+        for role in ["writer", "admin"] {
+            assert!(!route_gate_allows(
+                RouteClass::Operator,
+                Some(AclAuthKind::AgentToken),
+                Some(role),
+                &acl
+            ));
+        }
+        assert!(route_gate_allows(
+            RouteClass::Operator,
+            Some(AclAuthKind::MasterToken),
+            Some("admin"),
+            &acl
+        ));
+        assert!(!route_gate_allows(
+            RouteClass::Operator,
+            Some(AclAuthKind::MasterTokenQuery),
+            Some("admin"),
+            &acl
+        ));
+    }
+
+    #[test]
+    fn h02_credencial_de_guild_no_es_agente_ni_operador() {
+        let acl = acl_canonica();
+        // A-07: la credencial de guild ya NO satisface la clase agente
+        // en general (antes escribía memoria/coloquio por REST con
+        // cualquier ruta AgentWrite). Solo pasa por la allowlist de su
+        // función, que comprueba el middleware con el nombre de la
+        // guild (`guild_route_allowed`, ver su test).
+        for class in [RouteClass::AgentRead, RouteClass::AgentWrite] {
+            assert!(!route_gate_allows(
+                class,
+                Some(AclAuthKind::GuildToken),
+                Some("guest"),
+                &acl
+            ));
+        }
+        assert!(!route_gate_allows(
+            RouteClass::Operator,
+            Some(AclAuthKind::GuildToken),
+            Some("guest"),
+            &acl
+        ));
+        // La unica excepcion auditada D-34 sigue siendo solo silva/edge.
+        assert!(guild_operator_exception("POST", "/api/v1/silva/edge"));
+    }
+
+    #[test]
+    fn h02_ruta_sin_clasificar_se_deniega() {
+        assert_eq!(route_class("GET", "/api/v1/ruta-nueva-sin-clasificar"), None);
+        assert_eq!(route_class("POST", "/api/v1/coloquio/channels/general/explode"), None);
+        // La red legacy sigue marcando gestion aunque no haya fila.
+        assert_eq!(
+            route_class("POST", "/api/v1/admin/lo-que-sea"),
+            Some(RouteClass::Operator)
+        );
+        // HEAD hereda la clase del GET; plantillas casan un segmento.
+        assert_eq!(
+            route_class("HEAD", "/api/v1/coloquio/channels"),
+            Some(RouteClass::AgentRead)
+        );
+        assert_eq!(
+            route_class("GET", "/api/v1/coloquio/channels/a/b"),
+            None,
+            "un parametro no casa dos segmentos"
+        );
+    }
+
+    #[test]
+    fn h02_nivel_de_rol_a_medida_se_deriva_de_sus_guilds() {
+        let mut acl = acl_canonica();
+        acl.roles.insert("solo-knowledge".into(), vec!["knowledge".into()]);
+        acl.roles.insert("con-git".into(), vec!["git".into()]);
+        acl.roles.insert("total".into(), vec!["*".into()]);
+        acl.roles.insert("vacio".into(), vec![]);
+        assert_eq!(role_tier("solo-knowledge", &acl), RoleTier::Reader);
+        assert_eq!(role_tier("con-git", &acl), RoleTier::Writer);
+        assert_eq!(role_tier("total", &acl), RoleTier::Admin);
+        assert_eq!(role_tier("vacio", &acl), RoleTier::Guest);
+        assert_eq!(role_tier("no-existe", &acl), RoleTier::Guest);
+    }
+
+    #[test]
+    fn h02_setup_hint_es_operador_porque_incrusta_el_token() {
+        assert_eq!(
+            route_class("GET", "/api/v1/setup-hint"),
+            Some(RouteClass::Operator)
+        );
+        assert_eq!(route_class("GET", "/health"), Some(RouteClass::Public));
+        assert_eq!(route_class("POST", "/mcp"), Some(RouteClass::Authenticated));
     }
 }

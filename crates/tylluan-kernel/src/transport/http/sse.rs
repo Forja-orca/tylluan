@@ -118,6 +118,8 @@ async fn dashboard_events_handler(
     State(state): State<Arc<HttpState>>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     info!("📊 Dashboard SSE client connected");
+    // A-09: sin clase operador, los eventos van sin contenido.
+    let is_operator = crate::transport::http::auth::Principal::capture().is_operator();
     let start_time = state.start_time;
     let rx = state.broadcast_tx.subscribe();
 
@@ -130,7 +132,7 @@ async fn dashboard_events_handler(
     };
     let initial_event = heart.to_sse_event();
 
-    let stream = BroadcastStream::new(rx).filter_map(|msg| {
+    let stream = BroadcastStream::new(rx).filter_map(move |msg| {
         match msg {
             Ok(json) => {
                 // Convert raw JSON events to NexusEvent taxonomy
@@ -139,7 +141,11 @@ async fn dashboard_events_handler(
                         "tool_call_start" => {
                             let tool = json.get("tool").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
                             let agent_id = json.get("agent_id").and_then(|v| v.as_str()).map(String::from);
-                            let intent = json.get("intent").and_then(|v| v.as_str()).map(String::from);
+                            let intent = if is_operator {
+                                json.get("intent").and_then(|v| v.as_str()).map(String::from)
+                            } else {
+                                None
+                            };
                             let guild = json.get("guild").and_then(|v| v.as_str()).map(String::from);
                             Some(NexusEvent::ToolCallStart { tool, agent_id, intent, guild })
                         }
@@ -222,7 +228,11 @@ async fn dashboard_events_handler(
                             })
                         }
                         "thought" => {
-                            let content = json.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let content = if is_operator {
+                                json.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string()
+                            } else {
+                                String::new()
+                            };
                             let agent_id = json.get("agent_id").and_then(|v| v.as_str()).map(String::from);
                             let confidence = json.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
                             Some(NexusEvent::Thought { content, agent_id, confidence })
@@ -236,7 +246,11 @@ async fn dashboard_events_handler(
                         "memory_added" => {
                             let id = json.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let node_type = json.get("node_type").and_then(|v| v.as_str()).unwrap_or("node").to_string();
-                            let content = json.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let content = if is_operator {
+                                json.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string()
+                            } else {
+                                String::new()
+                            };
                             Some(NexusEvent::MemoryAdded { id, node_type, content })
                         }
                         "memory_updated" => {
@@ -255,7 +269,23 @@ async fn dashboard_events_handler(
                         }
                         "doc:updated" | "doc:created" | "coloquio:new_turn"
                         | "federation_sync" | "dream_cycle_complete" => {
-                            Some(NexusEvent::Raw(json.clone()))
+                            if is_operator {
+                                Some(NexusEvent::Raw(json.clone()))
+                            } else {
+                                // Solo metadatos: tipo/canal/turno, sin
+                                // contenido ni mensaje.
+                                let mut stripped = serde_json::json!({
+                                    "type": json.get("type").cloned(),
+                                });
+                                if let Some(obj) = stripped.as_object_mut() {
+                                    for key in ["channel_id", "turn", "doc_id", "version", "ts"] {
+                                        if let Some(v) = json.get(key) {
+                                            obj.insert(key.to_string(), v.clone());
+                                        }
+                                    }
+                                }
+                                Some(NexusEvent::Raw(stripped))
+                            }
                         }
                         _ => None,
                     }

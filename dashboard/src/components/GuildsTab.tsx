@@ -55,7 +55,7 @@ function resolveStatus(guild: Guild): GuildStatus {
 
 const STATUS_STYLE: Record<GuildStatus, { label: string; dot: string; badge: string; tooltip?: string }> = {
  running: { label: 'RUNNING', dot: 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]', badge: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/20' },
- degraded: { label: 'DEGRADED', dot: 'bg-amber-500 animate-pulse', badge: 'bg-amber-500/20 text-amber-400 border-amber-500/20' },
+ degraded: { label: 'CON AVISOS', dot: 'bg-amber-500 animate-pulse', badge: 'bg-amber-500/20 text-amber-400 border-amber-500/20' },
  crashed: { label: 'CRASH_LOOP', dot: 'bg-red-500 animate-pulse', badge: 'bg-red-500/20 text-red-400 border-red-500/20' },
  down: { label: 'DOWN', dot: 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.5)] animate-pulse', badge: 'bg-red-500/20 text-red-400 border-red-500/20' },
  lazy: { label: 'LAZY', dot: 'bg-blue-500/60', badge: 'bg-blue-500/10 text-blue-400 border-blue-500/20', tooltip: 'Starts on first use' },

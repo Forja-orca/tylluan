@@ -320,7 +320,7 @@ pub fn end_session(session_id: i64) -> Result<(), String> {
 pub fn start_workflow(session_id: i64, intent: &str, guild: &str, tool: &str) -> Result<i64, String> {
     let store = open_friction_db()?;
     let now = chrono::Utc::now().to_rfc3339();
-    let preview = &intent[..intent.len().min(200)];
+    let preview = crate::security::limits::truncate_bytes(intent, 200);
     store.conn().execute(
         "INSERT INTO friction_workflows (session_id, intent, guild, tool, started_at, status)
          VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",

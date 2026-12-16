@@ -608,6 +608,11 @@ pub struct GossipConfig {
     pub timeout_secs: u64,
     #[serde(default)]
     pub shared_secret: String,
+    /// H-11: opt-in explícito para gossip en claro (sin Noise ni ChaCha).
+    /// Apagado por defecto: sin pubkey del par ni `shared_secret` no se
+    /// envía ni se acepta gossip, en vez de caer a JSON en claro.
+    #[serde(default)]
+    pub allow_plaintext: bool,
 }
 fn default_gossip_enabled() -> bool { true }
 fn default_gossip_interval() -> u64 { 30 }
@@ -626,6 +631,7 @@ impl Default for GossipConfig {
             max_peer_cursors: 100,
             timeout_secs: 5,
             shared_secret: String::new(),
+            allow_plaintext: false,
         }
     }
 }
@@ -2386,11 +2392,16 @@ pub fn open_db(path: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
                 }
                 #[cfg(not(feature = "encryption"))]
                 {
-                    tracing::error!(
-                        "encrypt_at_rest=true but binary was not compiled with encryption support. \
-                         Rebuild with: cargo build --features encryption"
-                    );
+                    // P0 seguridad pasiva: fail-closed. Pedir cifrado y seguir
+                    // en claro es peor que no arrancar: el operador cree que
+                    // sus bases están cifradas y no lo están.
                     let _ = key_hex;
+                    return Err(anyhow::anyhow!(
+                        "encrypt_at_rest=true pero este binario no se compiló con soporte de cifrado; \
+                         se rechaza abrir {} en claro. Recompila con: cargo build --features encryption, \
+                         o pon [security] encrypt_at_rest = false asumiendo bases sin cifrar",
+                        path.display()
+                    ));
                 }
             }
 
@@ -2796,12 +2807,34 @@ pub struct AclConfig {
     /// in tool call arguments; cross-agent impersonation is denied.
     #[serde(default)]
     pub token_agent_bindings: HashMap<String, String>,
+    /// H-01: confiar en la cabecera `X-Agent-Id` (controlada por el cliente)
+    /// para resolver el rol de una credencial SIN binding contra
+    /// `.tylluan/agents.toml`. Apagado por defecto: la identidad y el rol
+    /// salen de la credencial (mapeo en `tokens` o `token_agent_bindings`),
+    /// nunca de una cabecera. Solo tiene sentido para la flota interna que
+    /// comparte una credencial genérica (p. ej. el JWT OAuth `scope=mcp` con
+    /// `X-Agent-Id: oauth-reader`, D-71) y aun activado JAMÁS concede
+    /// `admin` ni un rol con `*` por esa vía (ver
+    /// `transport::http::auth::resolve_acl_role_inner`).
+    #[serde(default)]
+    pub trust_agent_id_header: bool,
     /// M31-P1: Per-agent_id permission rules, keyed by agent_id.
     /// scope: "read-only", "read-write", or "admin"
     /// denied_tools: tools this agent cannot call (by name, e.g. "tylluan_graph")
     /// memory_isolation: if true, tylluan_recall only returns this agent's own episodes
     #[serde(default)]
     pub agent_permissions: HashMap<String, AgentPermission>,
+    /// Pentest A-07: rol ACL por guild para su credencial interna.
+    /// Sin entrada, la guild usa `default_role` CAPADO a writer (nunca
+    /// admin ni `*`): una guild comprometida no hereda la flota entera
+    /// porque el operador dejara `default_role = "admin"`.
+    #[serde(default)]
+    pub guild_roles: HashMap<String, String>,
+    /// Pentest A-07: rutas REST extra que una guild puede alcanzar con
+    /// su credencial, además de la allowlist mínima integrada. Formato:
+    /// `"/api/v1/prefijo"` (cualquier método) o `"POST /api/v1/prefijo"`.
+    #[serde(default)]
+    pub guild_route_scopes: HashMap<String, Vec<String>>,
 }
 
 impl Default for AclConfig {
@@ -2811,7 +2844,10 @@ impl Default for AclConfig {
             roles: HashMap::new(),
             tokens: HashMap::new(),
             token_agent_bindings: HashMap::new(),
+            trust_agent_id_header: false,
             agent_permissions: HashMap::new(),
+            guild_roles: HashMap::new(),
+            guild_route_scopes: HashMap::new(),
         }
     }
 }

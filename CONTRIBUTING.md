@@ -112,6 +112,10 @@ Follow the complete [Adding a Guild guide](docs/guides/ADDING_A_GUILD.md) for a 
 
 ## Reporting issues
 
+- Support and usage questions: [GitHub Discussions](https://github.com/forja-orca/tylluan/discussions)
+- Security vulnerabilities: private reporting only, see [SECURITY.md](SECURITY.md)
+- Conduct reports: see [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+
 - Include: what you did, what you expected, what happened
 - Include kernel version (`curl http://127.0.0.1:47004/health`)
 - If possible, include the routing trace from `tylluan_do`

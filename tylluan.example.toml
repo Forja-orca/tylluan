@@ -69,6 +69,8 @@ fanout = 3
 max_entries = 1000
 max_peer_cursors = 100
 timeout_secs = 30
+# shared_secret = ""  # ChaCha20 fallback when a peer pubkey is unknown
+# allow_plaintext = false  # H-11: true only for legacy peers, gossip in clear
 
 [guilds.core]
 # Always spawned on startup — kept alive by watchdog
@@ -270,6 +272,7 @@ timeout_secs = 30
 # D-68: fail-closed default. The master token is operator-class explicitly;
 # every other unlisted credential falls back to guest, which has no guilds.
 default_role = "guest"
+# H-01 opt-in (see below): trust_agent_id_header = true
 
 # Define roles and their allowed guilds
 [security.acl.roles]
@@ -278,16 +281,35 @@ reader = ["knowledge", "coloquio", "monitor", "websearch"]
 writer = ["knowledge", "coloquio", "monitor", "websearch", "filesystem", "git", "code_analysis"]
 admin = ["*"]
 
+# Guild credentials (A-07): each guild process gets its own ephemeral
+# credential, scoped to the minimal routes its function needs (Silva
+# node/edge, embed, search, plus per-guild families like coloquio).
+# Its ACL role is default_role CAPPED at writer (never admin/*).
+# Override per guild only if a guild really needs more:
+# [security.acl.guild_roles]
+# coordinator = "writer"
+# [security.acl.guild_route_scopes]
+# my_guild = ["GET /api/v1/monitor"]
+
 # Map specific tokens to roles (use in place of or alongside default_role)
 # [security.acl.tokens]
 # "my-reader-token-here" = "reader"
 # "my-writer-token-here" = "writer"
 
+# H-01: identity/role come from the credential, never from the
+# client-controlled X-Agent-Id header. `trust_agent_id_header` (default
+# false) is an explicit opt-in for an internal fleet sharing one generic
+# credential: only then may X-Agent-Id select a contract role for an
+# UNBOUND credential, and even then it can never grant `admin` or a role
+# with "*". Prefer per-agent tokens ([security.acl.tokens] +
+# token_agent_bindings) over this switch.
+# (set it under [security.acl] above, not under [security.acl.roles])
 # D-71: an OAuth JWT has no static entry in [security.acl.tokens]; it falls
-# back to default_role="guest" unless it identifies itself. For a read-only
-# OAuth client, send `X-Agent-Id: oauth-reader` and declare that id in
-# .tylluan/agents.toml with `role = "reader"` (the `reader` role must exist
-# above). Without both pieces the JWT remains guest and guild calls return 403.
+# back to default_role="guest". For a read-only OAuth client, enable
+# `trust_agent_id_header` above, send `X-Agent-Id: oauth-reader` and declare
+# that id in .tylluan/agents.toml with `role = "reader"` (the `reader` role
+# must exist above). Without the opt-in the JWT remains guest and guild
+# calls return 403.
 # Example .tylluan/agents.toml:
 #   [agents.oauth-reader]
 #   role = "reader"

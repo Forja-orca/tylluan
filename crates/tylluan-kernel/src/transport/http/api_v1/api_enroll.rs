@@ -41,7 +41,65 @@ const GRANTABLE_ROLES: [&str; 2] = ["reader", "writer"];
 enum Outcome {
     Waiting,
     Approved { agent_id: String, role: String },
+    /// A-16 (pentest): un claim está emitiendo el token AHORA. La
+    /// transición Approved -> Claiming ocurre bajo el mismo lock que
+    /// lee el pendiente, así dos claims concurrentes con el mismo
+    /// secreto no pueden emitir dos tokens: el segundo ve `Claiming`
+    /// (409) en vez de otra aprobación. Si la emisión falla, se
+    /// restaura `Approved` para poder reintentar.
+    Claiming { agent_id: String, role: String },
     Rejected,
+}
+
+/// Resultado de intentar reclamar un pendiente (A-16).
+enum ClaimAttempt {
+    Unknown,
+    Waiting,
+    Rejected,
+    /// Otro claim concurrente ya está emitiendo.
+    InProgress,
+    /// Este claim ganó la carrera: emitir exactamente una vez.
+    Granted { agent_id: String, role: String, client_name: String, card_name: Option<String> },
+}
+
+/// A-16: reclama atómicamente: verifica el secreto (comparación en
+/// tiempo constante) y, si está aprobado, lo marca `Claiming` en la
+/// misma sección crítica. Antes se leía el pendiente, se emitía el
+/// token con un `await` y DESPUÉS se borraba: dos claims en paralelo
+/// emitían dos credenciales para la misma identidad.
+fn try_claim(map: &mut HashMap<String, Pending>, request_id: &str, claim_hash: &str) -> ClaimAttempt {
+    let Some(p) = map.get_mut(request_id) else {
+        return ClaimAttempt::Unknown;
+    };
+    if !crate::security::guard::ExecutionGuard::secure_compare(&p.claim_hash, claim_hash) {
+        return ClaimAttempt::Unknown;
+    }
+    match &p.outcome {
+        Outcome::Waiting => ClaimAttempt::Waiting,
+        Outcome::Rejected => ClaimAttempt::Rejected,
+        Outcome::Claiming { .. } => ClaimAttempt::InProgress,
+        Outcome::Approved { agent_id, role } => {
+            let granted = ClaimAttempt::Granted {
+                agent_id: agent_id.clone(),
+                role: role.clone(),
+                client_name: p.client_name.clone(),
+                card_name: p.card_name.clone(),
+            };
+            p.outcome = Outcome::Claiming { agent_id: agent_id.clone(), role: role.clone() };
+            granted
+        }
+    }
+}
+
+/// A-16: si la emisión falló, el pendiente vuelve a `Approved`
+/// (reintentable); si el proceso muere a mitad, caduca por TTL.
+fn restore_claim(map: &mut HashMap<String, Pending>, request_id: &str) {
+    if let Some(p) = map.get_mut(request_id)
+        && let Outcome::Claiming { agent_id, role } = &p.outcome
+    {
+        let (agent_id, role) = (agent_id.clone(), role.clone());
+        p.outcome = Outcome::Approved { agent_id, role };
+    }
 }
 
 struct Pending {
@@ -209,34 +267,36 @@ pub async fn enroll_claim_handler(
         return refusal.into_response();
     }
     let hash = acl_token_sha256(&body.claim_secret);
-    // `None` unknown, `Some(None)` still waiting, else the operator's decision.
-    let found = pending()
-        .get(&body.request_id)
-        .filter(|p| p.claim_hash == hash)
-        .map(|p| match &p.outcome {
-            Outcome::Waiting => None,
-            Outcome::Approved { agent_id, role } => Some(Some((agent_id.clone(), role.clone(), p.client_name.clone(), p.card_name.clone()))),
-            Outcome::Rejected => Some(None),
-        });
-    let (agent_id, role, client_name, card_name) = match found {
-        None => {
+    // A-16: reclamación atómica (ver try_claim): exactamente un claim
+    // concurrente obtiene Granted; el resto ve InProgress/Unknown.
+    let (agent_id, role, client_name, card_name) = match try_claim(&mut pending(), &body.request_id, &hash) {
+        ClaimAttempt::Unknown => {
             return error(StatusCode::NOT_FOUND, "unknown_request", "unknown or expired request")
                 .into_response();
         }
-        Some(None) => {
+        ClaimAttempt::Waiting => {
             return reply(StatusCode::ACCEPTED, serde_json::json!({ "ok": true, "status": "pending" }))
                 .into_response();
         }
-        Some(Some(None)) => {
+        ClaimAttempt::Rejected => {
             pending().remove(&body.request_id);
             return error(StatusCode::FORBIDDEN, "rejected", "the operator rejected this request")
                 .into_response();
         }
-        Some(Some(Some(granted))) => granted,
+        ClaimAttempt::InProgress => {
+            return error(StatusCode::CONFLICT, "claim_in_progress", "this approval is already being claimed")
+                .into_response();
+        }
+        ClaimAttempt::Granted { agent_id, role, client_name, card_name } => {
+            (agent_id, role, client_name, card_name)
+        }
     };
     let (token, fingerprint) = match issue(&state, &agent_id, &role).await {
         Ok(issued) => issued,
-        Err(refusal) => return refusal.into_response(),
+        Err(refusal) => {
+            restore_claim(&mut pending(), &body.request_id);
+            return refusal.into_response();
+        }
     };
     pending().remove(&body.request_id);
 
@@ -411,7 +471,7 @@ pub async fn enroll_decide_handler(
     }
     let reserved_by_approval = pending()
         .values()
-        .any(|p| matches!(&p.outcome, Outcome::Approved { agent_id: a, .. } if *a == agent_id));
+        .any(|p| matches!(&p.outcome, Outcome::Approved { agent_id: a, .. } | Outcome::Claiming { agent_id: a, .. } if *a == agent_id));
     if reserved_by_approval || identity_taken(&state, &agent_id).await {
         return taken();
     }
@@ -423,4 +483,47 @@ pub async fn enroll_decide_handler(
         StatusCode::OK,
         serde_json::json!({ "ok": true, "status": "approved", "agent_id": agent_id, "role": role }),
     )
+}
+
+#[cfg(test)]
+mod a16_claim_tests {
+    use super::*;
+
+    fn approved_map() -> HashMap<String, Pending> {
+        let mut map = HashMap::new();
+        map.insert("req-1".to_string(), Pending {
+            client_name: "cliente".to_string(),
+            card_name: None,
+            code: "abc123".to_string(),
+            claim_hash: acl_token_sha256("secreto-de-claim"),
+            created: Instant::now(),
+            outcome: Outcome::Approved { agent_id: "agente-1".to_string(), role: "reader".to_string() },
+        });
+        map
+    }
+
+    /// A-16: dos claims con el mismo secreto — solo el primero emite.
+    #[test]
+    fn a16_second_concurrent_claim_cannot_issue() {
+        let mut map = approved_map();
+        let hash = acl_token_sha256("secreto-de-claim");
+        assert!(matches!(try_claim(&mut map, "req-1", &hash), ClaimAttempt::Granted { .. }));
+        assert!(matches!(try_claim(&mut map, "req-1", &hash), ClaimAttempt::InProgress));
+        // Secreto incorrecto: indistinguible de desconocido.
+        assert!(matches!(
+            try_claim(&mut map, "req-1", &acl_token_sha256("otro")),
+            ClaimAttempt::Unknown
+        ));
+    }
+
+    /// A-16: si la emisión falla, restaurar permite reintentar una vez.
+    #[test]
+    fn a16_failed_issue_restores_approval() {
+        let mut map = approved_map();
+        let hash = acl_token_sha256("secreto-de-claim");
+        assert!(matches!(try_claim(&mut map, "req-1", &hash), ClaimAttempt::Granted { .. }));
+        restore_claim(&mut map, "req-1");
+        assert!(matches!(try_claim(&mut map, "req-1", &hash), ClaimAttempt::Granted { .. }));
+        assert!(matches!(try_claim(&mut map, "req-1", &hash), ClaimAttempt::InProgress));
+    }
 }
