@@ -127,6 +127,47 @@ async fn d55_ingest_files_rejects_unit_prefix_and_traversal_names() {
     }
 }
 
+/// CodeQL (py/path-injection, alta): una credencial de agente NO operadora
+/// llegaba a `ingest_dir().join(format!("{filename}.owner.json"))` con el
+/// nombre crudo de la URL (antes de la validacion de
+/// `resolve_ingest_file_path_in`): una traversal (`..`, `/`, `\`, `:`)
+/// hacia la lectura de un sidecar fuera de data/ingest. Se invoca el
+/// handler directamente con el principal de agente ya instalado (la puerta
+/// de ruta HTTP reinstala el principal de la cabecera y enmascararia la
+/// rama no-operadora): la validacion lexica debe ocurrir ANTES de tocar
+/// disco, con respuesta 400 y no 403.
+#[tokio::test(flavor = "multi_thread")]
+async fn d55_sidecar_traversal_rejected_before_sidecar_read() {
+    use axum::extract::Path as AxumPath;
+    use axum::response::IntoResponse;
+    use tylluan_kernel::transport::http::api_v1::api_ingest::serve_ingested_file_handler;
+    use tylluan_kernel::transport::http::auth::{AclAuthKind, AclContext, Principal};
+    let agente = Principal {
+        role: Some("writer".to_string()),
+        auth_kind: Some(AclAuthKind::AgentToken),
+        bound_agent_id: None,
+        principal_key: Some("token:mb8-agente".to_string()),
+        context: Some(AclContext::HttpAuthenticated {
+            role: "writer".to_string(),
+        }),
+    };
+    let mut failures: Vec<String> = Vec::new();
+    for name in ["..\\evil", "../evil", "C:foo", "a:b"] {
+        let resp = agente
+            .scope(serve_ingested_file_handler(AxumPath(name.to_string())))
+            .await;
+        let status = resp.into_response().status();
+        if status != StatusCode::BAD_REQUEST {
+            failures.push(format!(
+                "D-55/CodeQL: serve_ingested_file({name:?}) como agente => {status} (esperado 400)"
+            ));
+        }
+    }
+    if !failures.is_empty() {
+        panic!("{}", failures_report("d55-sidecar", &failures));
+    }
+}
+
 // ─── D-56 ───────────────────────────────────────────────────────────────────
 
 /// Servidor de identidad falso: antes de responder la pubkey, elimina la fila

@@ -308,16 +308,19 @@ pub async fn ingest_upload_handler(
 /// D-55: resuelve un fichero de `data/ingest` sin permitir que el nombre
 /// sustituya la base. En Windows `C:foo` es una ruta relativa a la unidad C:,
 /// no un nombre de fichero; se rechaza `:` además de `..`, `/` y `\`.
+fn filename_is_lexically_safe(filename: &str) -> bool {
+    !filename.is_empty()
+        && !filename.contains("..")
+        && !filename.contains('/')
+        && !filename.contains('\\')
+        && !filename.contains(':')
+}
+
 fn resolve_ingest_file_path_in(
     base: &std::path::Path,
     filename: &str,
 ) -> Result<std::path::PathBuf, StatusCode> {
-    if filename.is_empty()
-        || filename.contains("..")
-        || filename.contains('/')
-        || filename.contains('\\')
-        || filename.contains(':')
-    {
+    if !filename_is_lexically_safe(filename) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let base = base.canonicalize().map_err(|_| StatusCode::NOT_FOUND)?;
@@ -433,6 +436,13 @@ pub async fn serve_ingested_file_handler(
     let principal = crate::transport::http::auth::Principal::capture();
     if filename.ends_with(".owner.json") {
         return (StatusCode::FORBIDDEN, "access_denied").into_response();
+    }
+    // CodeQL (py/path-injection): el nombre crudo se usaba para construir
+    // la ruta del sidecar (join + read) ANTES de que
+    // resolve_ingest_file_path_in lo validara; una traversal leia un
+    // `.owner.json` fuera de data/ingest. La validacion lexica va primero.
+    if !filename_is_lexically_safe(&filename) {
+        return (StatusCode::BAD_REQUEST, "Invalid filename").into_response();
     }
     if !principal.is_operator() {
         let sidecar = ingest_dir().join(format!("{filename}.owner.json"));
