@@ -18,6 +18,15 @@ use std::sync::atomic::Ordering;
 use tylluan_kernel::transport::http::api_v1::api_agents::{
     self, AgentRegistry, HeartbeatRequest, StartSessionRequest, StopSessionRequest,
 };
+use tylluan_kernel::transport::http::auth::ACL_ROLE;
+
+/// Desde RUNTIME-CARDS/U-RT-ALTA (T7150) start/stop exigen identidad ACL:
+/// sin task-local de rol el handler responde 401 fail-closed (correcto).
+/// Estos tests llaman al handler directo, sin middleware, asi que instalan
+/// el rol operador que el middleware habria fijado para el token master.
+async fn as_operator<F: std::future::Future>(fut: F) -> F::Output {
+    ACL_ROLE.scope("admin".to_string(), fut).await
+}
 
 /// Crea una sesión por la API real, "reinicia" (registro nuevo, misma DB) y
 /// comprueba que se recupera con sus campos intactos.
@@ -26,13 +35,13 @@ async fn session_survives_restart_and_rehydrates_from_silva() {
     let state = support::test_state("t152_start").await;
     state.agent_registry.set_silva(state.silva.clone());
 
-    let response = api_agents::agent_session_start_handler(
+    let response = as_operator(api_agents::agent_session_start_handler(
         State(state.clone()),
         Json(StartSessionRequest {
             agent_id: "watcher-1".to_string(),
             max_responses: 7,
         }),
-    )
+    ))
     .await;
     assert_eq!(response.status(), 200, "POST session/start debe aceptar");
     assert!(state.agent_registry.sessions.contains_key("watcher-1"));
@@ -70,22 +79,22 @@ async fn stopped_session_stays_stopped_after_restart() {
     let state = support::test_state("t152_stop").await;
     state.agent_registry.set_silva(state.silva.clone());
 
-    let start = api_agents::agent_session_start_handler(
+    let start = as_operator(api_agents::agent_session_start_handler(
         State(state.clone()),
         Json(StartSessionRequest {
             agent_id: "watcher-2".to_string(),
             max_responses: 3,
         }),
-    )
+    ))
     .await;
     assert_eq!(start.status(), 200);
 
-    let stop = api_agents::agent_session_stop_handler(
+    let stop = as_operator(api_agents::agent_session_stop_handler(
         State(state.clone()),
         Json(StopSessionRequest {
             agent_id: "watcher-2".to_string(),
         }),
-    )
+    ))
     .await;
     assert_eq!(stop.status(), 200);
 
@@ -110,13 +119,13 @@ async fn heartbeat_updates_persisted_timestamp() {
     let state = support::test_state("t152_heartbeat").await;
     state.agent_registry.set_silva(state.silva.clone());
 
-    let start = api_agents::agent_session_start_handler(
+    let start = as_operator(api_agents::agent_session_start_handler(
         State(state.clone()),
         Json(StartSessionRequest {
             agent_id: "watcher-3".to_string(),
             max_responses: 5,
         }),
-    )
+    ))
     .await;
     assert_eq!(start.status(), 200);
 
