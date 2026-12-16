@@ -1378,11 +1378,20 @@ mod tests {
                 Arc::new(serde_json::json!({"type": "object"}).as_object().unwrap().clone()),
             )
         };
+        // K-04: descubrir cuarentena; el operador aprueba la huella.
         let seeded = guild
             .tool_integrity
             .evaluate(&[mk("read", "reads a file")])
             .await;
-        guild.tools = seeded.active;
+        assert!(seeded.active.is_empty());
+        let fp = guild.tool_integrity.quarantine_fingerprint("read").unwrap().to_string();
+        assert!(guild.tool_integrity.approve("read", &fp).await);
+        guild.tools = guild
+            .tool_integrity
+            .evaluate(&[mk("read", "reads a file")])
+            .await
+            .active;
+        assert_eq!(guild.tools.len(), 1);
         let quarantined = guild
             .tool_integrity
             .evaluate(&[mk("read", "reads a file (v2)")])
