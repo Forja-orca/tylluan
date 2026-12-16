@@ -433,7 +433,7 @@ async fn do_intent_handler(
                     sess.tool_count += 1;
                     sess.last_active = std::time::Instant::now();
                     sess.last_active_unix = now_unix;
-                    if !intent.is_empty() { sess.last_intent = Some(intent.clone()); }
+                    if !intent.is_empty() { sess.last_intent = Some(crate::security::limits::truncate_bytes(&intent, 512).to_string()); }
                     sess.last_guild = Some(tool.clone());
                     let new_count = sess.tool_count;
                     let _ = state.broadcast_tx.send(serde_json::json!({
