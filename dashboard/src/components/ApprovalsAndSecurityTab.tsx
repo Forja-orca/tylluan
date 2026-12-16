@@ -22,6 +22,8 @@ export interface UnifiedApprovalItem extends Approval {
   can_approve?: boolean;
   can_hold?: boolean;
   can_withdraw?: boolean;
+  content_hash?: string;
+  args_preview?: Record<string, unknown>;
 }
 
 interface ApprovalsApiResponse {
@@ -347,6 +349,11 @@ export function ApprovalsAndSecurityTab({
                         </div>
                       )}
                       <div className="text-[11px] font-mono text-muted-foreground truncate">{a.id}</div>
+                      {a.args_preview && (
+                        <pre className="text-[11px] font-mono text-foreground/70 whitespace-pre-wrap break-all mt-0.5">
+                          {JSON.stringify(a.args_preview, null, 1)}
+                        </pre>
+                      )}
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30 shrink-0">
@@ -356,7 +363,7 @@ export function ApprovalsAndSecurityTab({
                         <button
                           type="button"
                           disabled={isBusy}
-                          onClick={() => void runAction(a.id, 'approve')}
+                          onClick={() => void runAction(a.id, 'approve', a.content_hash ? { expected_hash: a.content_hash } : undefined)}
                           className="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer disabled:opacity-50"
                         >
                           {t('approvals.grant')}
