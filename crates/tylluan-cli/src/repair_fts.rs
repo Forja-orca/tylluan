@@ -124,7 +124,7 @@ pub fn run_repair_fts(db: &Path, backup_dir: Option<&Path>, yes: bool) -> Result
     let backup_dir = backup_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_backup_dir(db));
-    crate::backup::backup_files(&backup_dir, &[db.to_path_buf()]).with_context(|| {
+    crate::backup::backup_files(&backup_dir, &[db.to_path_buf()], None, false).with_context(|| {
         format!(
             "backup previo fallido en {}; se ABORTA sin tocar la base",
             backup_dir.display()

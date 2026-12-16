@@ -73,11 +73,22 @@ impl Setup {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(bin())
-            .args(args)
-            .current_dir(self.root.path())
-            .output()
-            .expect("ejecutar tylluan-cli")
+        self.run_env(args, &[])
+    }
+
+    fn run_env(&self, args: &[&str], envs: &[(&str, Option<&str>)]) -> Output {
+        let mut cmd = Command::new(bin());
+        cmd.args(args).current_dir(self.root.path());
+        // Aislamiento: la clave del operador real nunca entra en los tests.
+        cmd.env_remove("TYLLUAN_BACKUP_KEY");
+        cmd.env_remove("TYLLUAN_DATA_DIR");
+        for (k, v) in envs {
+            match v {
+                Some(v) => cmd.env(k, v),
+                None => cmd.env_remove(k),
+            };
+        }
+        cmd.output().expect("ejecutar tylluan-cli")
     }
 }
 
@@ -505,4 +516,115 @@ fn backup_covers_every_db_file_in_data_dir() {
         extras.len() - missing.len(),
         extras.len()
     );
+}
+
+/// D6: manifiesto v2 con SHA-256 de las 15 bases y drill verificable:
+/// íntegro pasa; un byte alterado (mismo tamaño) lo hace fallar.
+#[test]
+fn manifest_sha256_y_drill_byte_alterado_falla() {
+    let setup = Setup::new();
+    let backup = setup.root.path().join("backup");
+    let out = setup.run(&["backup", backup.to_str().unwrap(), "--require-all"]);
+    assert!(out.status.success(), "backup: {}", String::from_utf8_lossy(&out.stderr));
+    let manifest = manifest_of(&backup);
+    assert_eq!(manifest["version"], 2);
+    assert_eq!(manifest["missing"].as_array().unwrap().len(), 0);
+    let entries = manifest["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), DATA_DBS.len(), "15/15 bases");
+    for e in entries {
+        let sha = e["sha256"].as_str().expect("sha256 en cada entrada");
+        assert_eq!(sha.len(), 64, "sha256 hex de {}", e["name"]);
+    }
+    let drill = setup.run(&["verify-backup", backup.to_str().unwrap()]);
+    assert!(
+        drill.status.success(),
+        "drill integro debe pasar: {} {}",
+        String::from_utf8_lossy(&drill.stdout),
+        String::from_utf8_lossy(&drill.stderr)
+    );
+    // Un byte alterado al final de silva.db (quick_check no lo ve).
+    let db = backup.join("silva.db");
+    let mut bytes = std::fs::read(&db).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF;
+    std::fs::write(&db, &bytes).unwrap();
+    let drill = setup.run(&["verify-backup", backup.to_str().unwrap()]);
+    assert!(!drill.status.success(), "drill con byte alterado debe FALLAR");
+    let restore = setup.run(&[
+        "restore",
+        backup.to_str().unwrap(),
+        "--target-dir",
+        setup.root.path().join("restored").to_str().unwrap(),
+        "--port",
+        "47998",
+    ]);
+    assert!(!restore.status.success(), "restore con byte alterado debe FALLAR");
+}
+
+/// D6 fail-closed: --encrypt sin TYLLUAN_BACKUP_KEY no escribe NADA
+/// (nunca una copia en claro silenciosa); con clave, todo va cifrado y el
+/// drill descifra y verifica.
+#[test]
+fn encrypt_sin_clave_no_escribe_nada_y_con_clave_drill_ok() {
+    let setup = Setup::new();
+    let backup = setup.root.path().join("backup-enc");
+    let out = setup.run(&["backup", backup.to_str().unwrap(), "--encrypt"]);
+    assert!(!out.status.success(), "--encrypt sin clave debe fallar");
+    let texto = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(texto.contains("TYLLUAN_BACKUP_KEY"), "error claro: {texto}");
+    assert!(
+        !backup.join("backup-manifest.json").exists()
+            && !backup.join("silva.db").exists()
+            && !backup.join("silva.db.enc").exists(),
+        "fail-closed: no debe quedar copia alguna, ni en claro ni cifrada"
+    );
+
+    let key = "11".repeat(32);
+    let out = setup.run_env(
+        &["backup", backup.to_str().unwrap(), "--encrypt", "--require-all"],
+        &[("TYLLUAN_BACKUP_KEY", Some(&key))],
+    );
+    assert!(
+        out.status.success(),
+        "backup cifrado: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(backup.join("silva.db.enc").exists());
+    assert!(!backup.join("silva.db").exists(), "nada en claro");
+    let manifest = manifest_of(&backup);
+    assert_eq!(manifest["encrypted"], true);
+
+    let drill = setup.run_env(
+        &["verify-backup", backup.to_str().unwrap()],
+        &[("TYLLUAN_BACKUP_KEY", Some(&key))],
+    );
+    assert!(
+        drill.status.success(),
+        "drill cifrado: {} {}",
+        String::from_utf8_lossy(&drill.stdout),
+        String::from_utf8_lossy(&drill.stderr)
+    );
+    let drill_sin_clave = setup.run(&["verify-backup", backup.to_str().unwrap()]);
+    assert!(!drill_sin_clave.status.success(), "drill cifrado sin clave debe fallar");
+}
+
+/// D6 fail-closed: si tylluan.toml pide encrypt_at_rest=true, un backup en
+/// claro (sin --encrypt) se rechaza sin escribir nada.
+#[test]
+fn config_encrypt_at_rest_prohibe_backup_en_claro() {
+    let setup = Setup::new();
+    let toml = setup.root.path().join("tylluan.toml");
+    let mut text = std::fs::read_to_string(&toml).unwrap();
+    text.push_str("[security]\nencrypt_at_rest = true\n");
+    std::fs::write(&toml, text).unwrap();
+    let backup = setup.root.path().join("backup-claro");
+    let out = setup.run(&["backup", backup.to_str().unwrap()]);
+    assert!(!out.status.success(), "backup en claro con encrypt_at_rest debe fallar");
+    assert!(!backup.join("silva.db").exists(), "no se escribe nada en claro");
+    assert!(!backup.join("backup-manifest.json").exists());
 }

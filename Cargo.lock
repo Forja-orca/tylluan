@@ -4712,6 +4712,7 @@ name = "tylluan-cli"
 version = "0.17.4"
 dependencies = [
  "anyhow",
+ "chacha20poly1305",
  "chrono",
  "clap",
  "ctrlc",
