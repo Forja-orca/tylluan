@@ -119,9 +119,14 @@ export function validateSinksAgainstWhitelist(
 
 describe('Contrato de Invariante de Seguridad: Sinks de Inserción HTML (DASH-SINK-SANITIZER)', () => {
   const srcRoot = path.resolve(__dirname, '../..');
+  // Scan the tree ONCE and share it across the assertions below: each
+  // scanProductionSinks() walks and reads every production .ts/.tsx file,
+  // and running it per-test (3x) made this contract time out at the 5s
+  // default on a loaded/slow machine even though the contract held.
+  // Same assertions, same discovered set, a third of the I/O.
+  const discovered = scanProductionSinks(srcRoot);
 
   it('detecta exactamente los 3 sinks de dangerouslySetInnerHTML auditados en código de producción', () => {
-    const discovered = scanProductionSinks(srcRoot);
 
     expect(
       discovered.length,
@@ -130,7 +135,6 @@ describe('Contrato de Invariante de Seguridad: Sinks de Inserción HTML (DASH-SI
   });
 
   it('ningún archivo fuera de la lista blanca auditada contiene dangerouslySetInnerHTML', () => {
-    const discovered = scanProductionSinks(srcRoot);
     const { unauthorized, missing } = validateSinksAgainstWhitelist(discovered, AUDITED_SINKS);
 
     expect(
@@ -160,7 +164,7 @@ describe('Contrato de Invariante de Seguridad: Sinks de Inserción HTML (DASH-SI
   describe('Prueba de Mutación (Mutation Test)', () => {
     it('el validador rechaza y hace fallar el contrato si un 4º sink no autorizado aparece en el código', () => {
       const simulatedDiscoveredWithUnauthorized: DiscoveredSink[] = [
-        ...scanProductionSinks(srcRoot),
+        ...discovered,
         {
           relativePath: 'src/components/UnvettedPluginFeed.tsx',
           line: 42,
