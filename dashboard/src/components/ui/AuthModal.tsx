@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Key, X, Check, ShieldAlert, Eye, EyeOff, Clipboard } from 'lucide-react';
+import { getMasterToken } from '../../lib/nexus-bridge';
 
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -43,7 +44,7 @@ export function AuthModal({
 
   useEffect(() => {
     if (isOpen) {
-      const stored = initialToken || localStorage.getItem('tylluan_token') || '';
+      const stored = initialToken || getMasterToken();
       setTokenInput(stored);
       setCopiedToken(false);
       setError(null);
@@ -234,7 +235,7 @@ export function AuthModal({
               En la raíz del proyecto Tylluan: <span className="text-slate-300">.tylluan-token</span>
             </p>
             <p className="text-[11px] text-slate-500">
-              El token se conservará localmente en <span className="text-slate-400">localStorage</span> para mantener la sesión activa.
+              El token se conservará solo en esta pestaña (<span className="text-slate-400">sessionStorage</span>) y se borrará al cerrarla; no queda guardado en el disco.
             </p>
           </div>
 
