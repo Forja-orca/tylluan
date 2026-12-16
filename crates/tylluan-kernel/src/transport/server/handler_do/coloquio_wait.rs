@@ -202,7 +202,6 @@ pub async fn coloquio_wait_core(
 mod tests {
     use super::*;
     use crate::memory::coloquio::ColoquioDb;
-    use rmcp::model::ContentBlock;
     use std::sync::Arc;
 
     fn text_of(r: &CallToolResult) -> String {

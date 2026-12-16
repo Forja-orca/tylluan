@@ -61,6 +61,22 @@ pub async fn handle_bg_prefix(
         return None;
     }
 
+    // A-03/A-04: la clase mínima se comprueba ANTES que la
+    // disponibilidad de la cola y que el parseo: un guest no debe
+    // aprender si JobQueue está inicializada ni resolver guilds.
+    // La ACL fina por guild/tool sigue abajo, tras resolver.
+    let principal = crate::transport::http::auth::Principal::capture();
+    {
+        use crate::transport::http::auth::principal::{load_acl, MinClass};
+        let acl = load_acl().await;
+        if !MinClass::AgentRead.allows(&principal, &acl) {
+            return Some(Ok(error_result(&format!(
+                "ACCESS_DENIED: role '{}' may not enqueue background jobs via @bg: (requires agent-read or operator class)",
+                principal.role.as_deref().unwrap_or("guest")
+            ))));
+        }
+    }
+
     let actual_intent = trimmed.split_once(':')
         .map(|(_, rest)| rest.trim())
         .unwrap_or("")
@@ -115,7 +131,6 @@ pub async fn handle_bg_prefix(
     // A-03: encolar exige la misma autorización que ejecutar ahora.
     // Antes @bg: encolaba cualquier guild sin ACL y el worker la
     // ejecutaba fuera de contexto como interno.
-    let principal = crate::transport::http::auth::Principal::capture();
     let effective_agent = principal.effective_agent_id(agent_id.as_deref());
     {
         use crate::transport::http::auth::principal::{guild_intent_allowed, load_acl};

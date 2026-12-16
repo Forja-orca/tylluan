@@ -670,6 +670,10 @@ async fn serve_hardened(
                     });
                     let mut builder = Builder::new(TokioExecutor::new());
                     builder.http1()
+                        // hyper exige un timer instalado para poder
+                        // aplicar header_read_timeout; sin él panica en
+                        // cada conexión (C-04).
+                        .timer(hyper_util::rt::TokioTimer::new())
                         .header_read_timeout(header_read_timeout)
                         .max_buf_size(128 * 1024);
                     builder.http2()
