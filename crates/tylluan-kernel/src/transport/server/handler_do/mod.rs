@@ -755,8 +755,9 @@ pub async fn handle_tylluan_do(
             "arguments": resolved.tool_args,
             "message": format!(
                 "Plan mode: would execute '{}' via guild '{}' tool '{}' (risk: {:?}). \
-                 To approve, call: tylluan_do(intent='approve action for plan {plan_id}') or \
-                 approve_action(requestId='{plan_id}', approved=true).",
+                 To approve, call approve_action(requestId='{plan_id}', approved=true, \
+                 expected_hash='{content_hash}') with the hash of the plan you reviewed; \
+                 approval without that exact hash is denied.",
                 intent, resolved.guild_name, resolved.tool_name, risk_level
             ),
         });

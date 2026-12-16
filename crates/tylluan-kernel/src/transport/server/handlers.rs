@@ -431,6 +431,7 @@ impl TylluanServer {
                             request_id,
                             level,
                             principal.is_operator(),
+                            &expected_hash,
                         )
                         .await
                         {
@@ -444,6 +445,31 @@ impl TylluanServer {
                                         "request_id": request_id,
                                         "author": owner,
                                         "hint": "capability grants (including always_for_guild) are operator decisions",
+                                    })
+                                    .to_string(),
+                                )]));
+                            }
+                            // 1.3: aprobar un grant sin declarar el hash
+                            // del efecto visto, o con otro, no resuelve
+                            // nada y el grant sigue pendiente.
+                            crate::security::grants::GrantResolveOutcome::HashRequired { owner } => {
+                                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                                    serde_json::json!({
+                                        "error": "grant_hash_required",
+                                        "request_id": request_id,
+                                        "author": owner,
+                                        "hint": "list pending actions, review the effect and approve with expected_hash = its content_hash",
+                                    })
+                                    .to_string(),
+                                )]));
+                            }
+                            crate::security::grants::GrantResolveOutcome::HashMismatch { owner } => {
+                                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                                    serde_json::json!({
+                                        "error": "grant_hash_mismatch",
+                                        "request_id": request_id,
+                                        "author": owner,
+                                        "hint": "the effect changed since it was listed; review it again",
                                     })
                                     .to_string(),
                                 )]));
@@ -550,10 +576,21 @@ impl TylluanServer {
                             )]));
                         }
                     }
-                    // K-03: si el aprobador declara el hash que vio y no
-                    // casa con el plan actual, no se ejecuta nada y el
-                    // plan sigue pendiente para re-revision.
-                    if !expected_hash.is_empty() && expected_hash != plan.content_hash {
+                    // 1.3 (K-03 cerrado): el hash es OBLIGATORIO. Sin
+                    // declarar el hash del contenido visto no se ejecuta
+                    // nada; si no casa, tampoco. En ambos casos el plan
+                    // sigue pendiente para re-revision.
+                    if expected_hash.trim().is_empty() {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(
+                                serde_json::json!({
+                                    "error": "plan_hash_required",
+                                    "request_id": request_id,
+                                    "hint": "list pending actions, review the plan and approve with expected_hash = its content_hash",
+                                })
+                                .to_string(),
+                            )]));
+                    }
+                    if expected_hash.trim() != plan.content_hash {
                         return Ok(CallToolResult::error(vec![ContentBlock::text(
                                 serde_json::json!({
                                     "error": "plan_hash_mismatch",
@@ -570,7 +607,7 @@ impl TylluanServer {
                     // puede colar otro contenido.
                     let Some(plan) = crate::security::grants::take_plan(
                         request_id,
-                        &plan.content_hash.clone(),
+                        expected_hash.trim(),
                     ).await else {
                         return Ok(CallToolResult::error(vec![ContentBlock::text(
                                 serde_json::json!({
@@ -1105,9 +1142,24 @@ mod tests {
     // ── D-13: approve_action must not let an agent approve its own plan ──────
 
     async fn call_approve(server: &TylluanServer, request_id: &str, agent: Option<&str>) -> CallToolResult {
+        // 1.3: el aprobador declara el hash que vio en la lista.
+        let hash = crate::security::grants::get_plan(request_id).await
+            .map(|plan| plan.content_hash);
+        call_approve_with_hash(server, request_id, agent, hash.as_deref()).await
+    }
+
+    async fn call_approve_with_hash(
+        server: &TylluanServer,
+        request_id: &str,
+        agent: Option<&str>,
+        expected_hash: Option<&str>,
+    ) -> CallToolResult {
         let mut args = serde_json::Map::new();
         args.insert("requestId".to_string(), serde_json::json!(request_id));
         args.insert("approved".to_string(), serde_json::json!(true));
+        if let Some(hash) = expected_hash {
+            args.insert("expected_hash".to_string(), serde_json::json!(hash));
+        }
         if let Some(a) = agent {
             args.insert("agent_id".to_string(), serde_json::json!(a));
         }
@@ -1241,6 +1293,38 @@ mod tests {
             crate::security::grants::get_plan("d13-operator").await.is_none(),
             "the operator's approval executes the plan"
         );
+    }
+
+    /// 1.3: sin hash (o con hash ajeno) ni otro agente ni el operador
+    /// ejecutan el plan; sigue pendiente. Con el hash visto, un solo uso:
+    /// el replay ya no encuentra plan.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approve_action_hash_obligatorio_y_un_solo_uso() {
+        let server = test_server().await;
+        seed_plan("d13-hash", Some("agent-a"), "d13:test:hash").await;
+
+        let sin_hash = call_approve_with_hash(&server, "d13-hash", Some("agent-b"), None).await;
+        assert_eq!(sin_hash.is_error, Some(true));
+        assert!(tool_text(&sin_hash).contains("plan_hash_required"), "{}", tool_text(&sin_hash));
+        assert!(crate::security::grants::get_plan("d13-hash").await.is_some(),
+            "sin hash el plan sigue pendiente, no se ejecuta");
+
+        let ajeno = call_approve_with_hash(
+            &server, "d13-hash", Some("agent-b"), Some(&"0".repeat(64))).await;
+        assert_eq!(ajeno.is_error, Some(true));
+        assert!(tool_text(&ajeno).contains("plan_hash_mismatch"), "{}", tool_text(&ajeno));
+        assert!(crate::security::grants::get_plan("d13-hash").await.is_some());
+
+        let hash = crate::security::grants::get_plan("d13-hash").await
+            .expect("plan pendiente").content_hash;
+        let ok = call_approve_with_hash(&server, "d13-hash", Some("agent-b"), Some(&hash)).await;
+        assert!(!tool_text(&ok).contains("plan_hash"), "con el hash visto pasa: {}", tool_text(&ok));
+        assert!(crate::security::grants::get_plan("d13-hash").await.is_none(),
+            "la aprobacion consume el plan");
+
+        let replay = call_approve_with_hash(&server, "d13-hash", Some("agent-b"), Some(&hash)).await;
+        assert!(tool_text(&replay).contains("not found") || replay.is_error == Some(true),
+            "replay denegado: {}", tool_text(&replay));
     }
 
     /// Poll the audit store for the row of a given intent. The write is

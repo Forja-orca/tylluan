@@ -93,6 +93,24 @@ pub struct PendingPlan {
     pub content_hash: String,
 }
 
+fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .iter()
+                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical_json(&map[*k])))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        serde_json::Value::Array(items) => {
+            format!("[{}]", items.iter().map(canonical_json).collect::<Vec<_>>().join(","))
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
 /// K-03: hash canonico del contenido de un plan.
 pub fn plan_content_hash(
     guild: &str,
@@ -102,27 +120,29 @@ pub fn plan_content_hash(
     intent: &str,
 ) -> String {
     use sha2::{Digest, Sha256};
-    fn canonical(value: &serde_json::Value) -> String {
-        match value {
-            serde_json::Value::Object(map) => {
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
-                let parts: Vec<String> = keys
-                    .iter()
-                    .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical(&map[*k])))
-                    .collect();
-                format!("{{{}}}", parts.join(","))
-            }
-            serde_json::Value::Array(items) => {
-                format!("[{}]", items.iter().map(canonical).collect::<Vec<_>>().join(","))
-            }
-            other => serde_json::to_string(other).unwrap_or_default(),
-        }
-    }
     let args_value = serde_json::Value::Object(args.clone());
     let input = format!(
         "{guild}\0{tool}\0{}\0{agent_id}\0{intent}",
-        canonical(&args_value)
+        canonical_json(&args_value)
+    );
+    format!("{:x}", Sha256::digest(input.as_bytes()))
+}
+
+/// 1.3 (puerta de efectos): hash canonico de un grant de capacidades.
+/// Liga la aprobacion del operador al efecto exacto que vio
+/// (guild+tool+autor+principal+motivo+argumentos). Sin este hash, o con
+/// otro, el grant NO se resuelve: aprobar a ciegas deja de existir.
+pub fn grant_content_hash(req: &GrantRequest) -> String {
+    use sha2::{Digest, Sha256};
+    let args_value = serde_json::Value::Object(req.arguments.clone());
+    let input = format!(
+        "grant\0{}\0{}\0{}\0{}\0{}\0{}",
+        req.guild,
+        req.tool_name,
+        req.agent_id,
+        req.author_principal,
+        req.reason,
+        canonical_json(&args_value)
     );
     format!("{:x}", Sha256::digest(input.as_bytes()))
 }
@@ -535,6 +555,9 @@ pub async fn register(request: GrantRequest) -> GrantId {
     let tool_name = request.tool_name.clone();
     let agent_id = request.agent_id.clone();
     let reason = request.reason.clone();
+    // 1.3: el hash viaja con el aviso para que quien aprueba ligue su
+    // aprobacion a este efecto exacto, no solo al id.
+    let content_hash = grant_content_hash(&request);
 
     let mut locked = GRANT_REGISTRY
         .get()
@@ -555,6 +578,7 @@ pub async fn register(request: GrantRequest) -> GrantId {
                 "tool_name": tool_name,
                 "agent_id": agent_id,
                 "reason": reason,
+                "content_hash": content_hash,
             }
         }));
     }
@@ -584,6 +608,14 @@ pub enum GrantResolveOutcome {
     /// son decisión del operador, en cualquier nivel. `always_for_guild`
     /// persiste en config, así que ni siquiera un par puede concederlo.
     OperatorRequired { owner: String },
+    /// 1.3: el operador no declaro el hash del efecto que vio. El grant
+    /// sigue pendiente; aprobar sin hash ya no resuelve nada.
+    HashRequired { owner: String },
+    /// 1.3: el hash declarado no casa con el efecto pendiente (cambio
+    /// entre la lista y la aprobacion, o hash de otro efecto). Sigue
+    /// pendiente para re-revision. No se devuelve el hash actual a quien
+    /// no lo traia: hay que volver a listar y mirar.
+    HashMismatch { owner: String },
 }
 
 /// K-01: compuerta de autor/operador en la resolución de grants.
@@ -595,25 +627,39 @@ pub async fn resolve_checked(
     id: &str,
     level: GrantLevel,
     is_operator: bool,
+    expected_hash: &str,
 ) -> GrantResolveOutcome {
-    let owner = {
-        let locked = GRANT_REGISTRY
-            .get()
-            .expect("GrantRegistry not initialized")
-            .read()
-            .await;
-        locked.pending.get(id).map(|r| r.agent_id.clone())
-    };
-    let Some(owner) = owner else {
+    // 1.3: comprobacion y consumo bajo el MISMO candado. Antes se leia el
+    // autor, se soltaba el candado y luego se resolvia: entre medias el
+    // efecto aprobado podia ser otro. Ahora hash+operador+consumo son un
+    // solo paso atomico y de un solo uso (el segundo intento es NotFound).
+    let mut locked = GRANT_REGISTRY
+        .get()
+        .expect("GrantRegistry not initialized")
+        .write()
+        .await;
+    let Some(req) = locked.pending.get(id) else {
         return GrantResolveOutcome::NotFound;
     };
+    let owner = req.agent_id.clone();
     if !is_operator {
         return GrantResolveOutcome::OperatorRequired { owner };
     }
-    if resolve(id, level).await {
-        GrantResolveOutcome::Resolved
-    } else {
-        GrantResolveOutcome::NotFound
+    if expected_hash.trim().is_empty() {
+        return GrantResolveOutcome::HashRequired { owner };
+    }
+    if grant_content_hash(req) != expected_hash.trim() {
+        return GrantResolveOutcome::HashMismatch { owner };
+    }
+    match locked.pending.remove(id) {
+        Some(req) => {
+            if req.tx.send(level).is_ok() {
+                GrantResolveOutcome::Resolved
+            } else {
+                GrantResolveOutcome::NotFound
+            }
+        }
+        None => GrantResolveOutcome::NotFound,
     }
 }
 
@@ -755,6 +801,11 @@ pub async fn list_pending() -> Vec<serde_json::Value> {
                 "agent_id": req.agent_id,
                 "author_principal": req.author_principal,
                 "reason": req.reason,
+                // 1.3: hash del efecto exacto + valores redactados para
+                // que el operador apruebe viendo, no a ciegas. Quien
+                // consume la lista retira el preview a quien no aprueba.
+                "content_hash": grant_content_hash(req),
+                "args_preview": args_preview(&req.arguments),
             })
         })
         .collect()
@@ -866,18 +917,65 @@ mod tests {
             expires_at: tokio::time::Instant::now() + tokio::time::Duration::from_secs(60),
         }).await;
         assert_eq!(id.len(), 32, "ids de grant de 128 bits");
+        let hash = list_pending().await.iter()
+            .find(|g| g["id"] == id.as_str())
+            .and_then(|g| g["content_hash"].as_str().map(str::to_string))
+            .expect("la lista expone el hash del efecto");
+        assert_eq!(hash.len(), 64);
         for level in [GrantLevel::ThisTime, GrantLevel::AlwaysForGuild] {
             assert_eq!(
-                resolve_checked(&id, level, false).await,
+                resolve_checked(&id, level, false, &hash).await,
                 GrantResolveOutcome::OperatorRequired { owner: "atacante".into() }
             );
             assert!(grant_exists(&id).await, "el grant sigue pendiente");
         }
         assert_eq!(
-            resolve_checked(&id, GrantLevel::ThisTime, true).await,
+            resolve_checked(&id, GrantLevel::ThisTime, true, &hash).await,
             GrantResolveOutcome::Resolved
         );
         assert_eq!(rx.await.unwrap(), GrantLevel::ThisTime);
+    }
+
+    /// 1.3: sin hash o con hash de otro efecto el operador NO resuelve;
+    /// el grant sigue pendiente, y el hash bueno es de un solo uso.
+    #[tokio::test]
+    async fn grant_hash_obligatorio_un_solo_uso() {
+        ensure_init();
+        let (tx, rx) = oneshot::channel();
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("cmd".into(), serde_json::json!("ls"));
+        arguments.insert("api_key".into(), serde_json::json!("no-debe-salir"));
+        let id = register(GrantRequest {
+            guild: "bash".into(),
+            tool_name: "bash_execute".into(),
+            agent_id: "agente-13".into(),
+            author_principal: "token:agente-13".into(),
+            reason: "blocked".into(),
+            arguments,
+            tx,
+            expires_at: tokio::time::Instant::now() + tokio::time::Duration::from_secs(60),
+        }).await;
+        let listed = list_pending().await.into_iter()
+            .find(|g| g["id"] == id.as_str()).expect("grant listado");
+        let hash = listed["content_hash"].as_str().expect("hash").to_string();
+        assert_eq!(listed["args_preview"]["api_key"], "[redactado]",
+            "el preview del aprobador nunca lleva el secreto en claro");
+        assert_eq!(
+            resolve_checked(&id, GrantLevel::ThisTime, true, "").await,
+            GrantResolveOutcome::HashRequired { owner: "agente-13".into() });
+        assert!(grant_exists(&id).await, "sin hash sigue pendiente");
+        assert_eq!(
+            resolve_checked(&id, GrantLevel::ThisTime, true, &"0".repeat(64)).await,
+            GrantResolveOutcome::HashMismatch { owner: "agente-13".into() });
+        assert!(grant_exists(&id).await, "hash ajeno sigue pendiente");
+        assert_eq!(
+            resolve_checked(&id, GrantLevel::ThisTime, true, &hash).await,
+            GrantResolveOutcome::Resolved);
+        assert_eq!(rx.await.unwrap(), GrantLevel::ThisTime);
+        assert_eq!(
+            resolve_checked(&id, GrantLevel::ThisTime, true, &hash).await,
+            GrantResolveOutcome::NotFound,
+            "replay de la misma aprobacion: denegado (un solo uso)");
     }
 
     #[tokio::test]
