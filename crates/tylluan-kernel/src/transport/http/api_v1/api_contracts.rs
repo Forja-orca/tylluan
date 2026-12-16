@@ -239,23 +239,49 @@ fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-/// D-69: a bearer bound to an agent_id cannot act as a different participant.
-/// Without a binding (`None`) the historical behavior is preserved.
+/// A-17 (D8): la identidad actuante sale de la credencial, nunca del JSON.
+/// Operador puede actuar por la flota; con binding manda el binding; sin
+/// binding manda la identidad canónica de la credencial (declarar el nombre
+/// de otro participante no basta, que era el residual: un writer sin
+/// binding declaraba participantes ajenos). Sin identidad alguna, deniega.
 fn bound_agent_mismatch(
     declared: &str,
 ) -> Option<(StatusCode, Json<serde_json::Value>)> {
-    let bound = crate::transport::http::auth::current_bound_agent_id()?;
-    if bound == declared {
+    let principal = crate::transport::http::auth::Principal::capture();
+    if principal.is_operator() {
         return None;
     }
-    Some((
-        StatusCode::FORBIDDEN,
-        Json(serde_json::json!({
-            "error": "agent_identity_mismatch",
-            "declared_agent_id": declared,
-            "authenticated_agent_id": bound,
-        })),
-    ))
+    let authenticated = if let Some(bound) = principal.bound_agent_id.clone() {
+        Some(bound)
+    } else if principal.principal_key.is_some() || principal.auth_kind.is_some() {
+        Some(principal.canonical_agent_id())
+    } else {
+        None
+    };
+    match authenticated {
+        Some(auth) if auth == declared => None,
+        Some(auth) => Some((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "agent_identity_mismatch",
+                "declared_agent_id": declared,
+                "authenticated_agent_id": auth,
+            })),
+        )),
+        None => Some((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "agent_identity_required",
+                "declared_agent_id": declared,
+            })),
+        )),
+    }
+}
+
+fn is_roster_member(contract: &WorkContract, agent_id: &str) -> bool {
+    agent_id == contract.consolidator
+        || contract.team.iter().any(|m| m == agent_id)
+        || crate::transport::http::auth::Principal::capture().is_operator()
 }
 
 /// D-57: la persistencia de un contrato no puede fallar en silencio. La
@@ -302,6 +328,23 @@ pub async fn contract_create_handler(
     if let Some(response) = bound_agent_mismatch(declared_agent) {
         return response;
     }
+    // A-17: el creador no puede inventar un contrato ajeno: debe ser el
+    // consolidador o un miembro del equipo, y el consolidador debe estar
+    // en el equipo (si no, nadie legítimo puede cerrarlo ni entregar).
+    if req.team.is_empty()
+        || !req.team.iter().any(|m| m == &req.consolidator)
+        || !(declared_agent == req.consolidator
+            || req.team.iter().any(|m| m == declared_agent))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "creator_not_in_contract",
+                "declared_agent_id": declared_agent,
+                "consolidator": req.consolidator,
+            })),
+        );
+    }
     let id = format!("bwc-{}", uuid::Uuid::new_v4());
     let budget = req.budget.unwrap_or(15).clamp(1, 100);
     let contract = WorkContract {
@@ -341,12 +384,22 @@ pub async fn contract_create_handler(
 pub async fn contract_tick_handler(
     State(state): State<Arc<HttpState>>,
     Path(id): Path<String>,
-    Json(_req): Json<TickRequest>,
+    Json(req): Json<TickRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    // A-17: tick consume presupuesto; exige identidad actuante y roster.
+    if let Some(response) = bound_agent_mismatch(&req.agent_id) {
+        return response;
+    }
     let mut entry = match state.contract_registry.contracts.get_mut(&id) {
         Some(e) => e,
         None => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "contract not found"}))),
     };
+    if !is_roster_member(&entry, &req.agent_id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "agent not in contract roster", "agent_id": req.agent_id})),
+        );
+    }
 
     let remaining = entry.budget_remaining.fetch_sub(1, Ordering::AcqRel) - 1;
     if remaining < 0 {
@@ -720,10 +773,21 @@ pub async fn contract_context_add_decision_handler(
     Path(id): Path<String>,
     Json(req): Json<AddDecisionRequest>,
 ) -> impl IntoResponse {
-    if state.contract_registry.contracts.get(&id).is_none() {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({
-            "error": format!("contract '{id}' does not exist")
-        }))).into_response();
+    if let Some(response) = bound_agent_mismatch(req.agent_id.trim()) {
+        return response.into_response();
+    }
+    match state.contract_registry.contracts.get(&id) {
+        None => {
+            return (StatusCode::NOT_FOUND, Json(serde_json::json!({
+                "error": format!("contract '{id}' does not exist")
+            }))).into_response();
+        }
+        Some(c) if !is_roster_member(&c, req.agent_id.trim()) => {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                "error": "agent not in contract roster", "agent_id": req.agent_id
+            }))).into_response();
+        }
+        Some(_) => {}
     }
     if req.agent_id.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
@@ -748,10 +812,21 @@ pub async fn contract_context_add_pointer_handler(
     Path(id): Path<String>,
     Json(req): Json<AddPointerRequest>,
 ) -> impl IntoResponse {
-    if state.contract_registry.contracts.get(&id).is_none() {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({
-            "error": format!("contract '{id}' does not exist")
-        }))).into_response();
+    if let Some(response) = bound_agent_mismatch(req.agent_id.trim()) {
+        return response.into_response();
+    }
+    match state.contract_registry.contracts.get(&id) {
+        None => {
+            return (StatusCode::NOT_FOUND, Json(serde_json::json!({
+                "error": format!("contract '{id}' does not exist")
+            }))).into_response();
+        }
+        Some(c) if !is_roster_member(&c, req.agent_id.trim()) => {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                "error": "agent not in contract roster", "agent_id": req.agent_id
+            }))).into_response();
+        }
+        Some(_) => {}
     }
     if req.agent_id.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
