@@ -362,8 +362,9 @@ export function ApprovalsAndSecurityTab({
                       {a.can_approve && (
                         <button
                           type="button"
-                          disabled={isBusy}
-                          onClick={() => void runAction(a.id, 'approve', a.content_hash ? { expected_hash: a.content_hash } : undefined)}
+                          disabled={isBusy || !a.content_hash}
+                          title={a.content_hash ? undefined : 'Sin hash del efecto no se puede aprobar: refresca la lista'}
+                          onClick={() => void runAction(a.id, 'approve', { expected_hash: a.content_hash })}
                           className="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer disabled:opacity-50"
                         >
                           {t('approvals.grant')}

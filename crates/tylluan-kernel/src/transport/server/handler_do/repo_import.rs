@@ -47,7 +47,17 @@ pub async fn handle_repo_import_intent(
     // A-04: crear misión de importación es clase operador, igual que
     // POST /api/v1/repo-import. Guest/writer por intent no la crea.
     let principal = crate::transport::http::auth::Principal::capture();
-    if !principal.is_operator() {
+    let acl = crate::transport::http::auth::principal::load_acl().await;
+    if !crate::transport::http::auth::decide(
+        &crate::transport::http::auth::CanonicalRequest::new(
+            principal,
+            crate::transport::http::auth::Surface::do_prefix("repo_import", true),
+            None,
+        ),
+        &acl,
+    )
+    .allowed()
+    {
         return Some(Ok(crate::registry::proxy::error_result(
             "ACCESS_DENIED: repo import requires operator class",
         )));

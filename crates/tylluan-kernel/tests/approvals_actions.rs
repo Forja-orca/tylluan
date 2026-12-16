@@ -184,10 +184,20 @@ async fn approve_de_id_inexistente_es_404() {
     let state = support::test_state("apra-404").await;
     let app = support::build_test_app(state);
 
+    // 1.3: sin hash, 400 hash_required antes de mirar si existe.
     let (status, body) = post(
         &app,
         "/api/v1/approvals/no-existe-nada/approve",
         serde_json::json!({"grant_level": "this_time"}),
+        "buffy",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], "hash_required");
+    let (status, body) = post(
+        &app,
+        "/api/v1/approvals/no-existe-nada/approve",
+        serde_json::json!({"grant_level": "this_time", "expected_hash": "0".repeat(64)}),
         "buffy",
     )
     .await;
@@ -202,11 +212,12 @@ async fn approve_del_plan_propio_es_403_self_approval() {
     let state = support::test_state("apra-self").await;
     let app = support::build_test_app(state);
     seed("apr-approve-propio", "deep").await;
+    let hash = grants::get_plan("apr-approve-propio").await.expect("plan").content_hash;
 
     let (status, body) = post(
         &app,
         "/api/v1/approvals/apr-approve-propio/approve",
-        serde_json::json!({}),
+        serde_json::json!({"expected_hash": hash}),
         "deep",
     )
     .await;

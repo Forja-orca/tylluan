@@ -12,6 +12,11 @@ export type {
   QuarantineNode, QuarantineResponse, ReleaseQuarantineResponse,
 } from './lib/api-client';
 export { NexusBridge } from './lib/api-client';
+export {
+  getMasterToken, setMasterToken,
+  rememberPeerMdnsMarker, peerHasMdnsMarker, forgetPeerMarker,
+  purgeLegacyTokenCookie,
+} from './lib/token-storage';
 
 // Components
 export { StatusPill } from './components/ui/StatusPill';

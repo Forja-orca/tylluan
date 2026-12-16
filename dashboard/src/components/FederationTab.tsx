@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { usePolling } from '../hooks/usePolling';
+import {
+  getMasterToken, rememberPeerMdnsMarker, peerHasMdnsMarker, forgetPeerMarker,
+} from '../lib/nexus-bridge';
 import { 
  Network, 
  Plus, 
@@ -140,7 +143,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  const checkSinglePeerStatus = useCallback(async (url: string): Promise<{ online: boolean; nodesCount: number | null }> => {
  // Try detailed health first to get nodes count
  try {
- const token = localStorage.getItem('tylluan_token') || '';
+ const token = getMasterToken();
  const headers: HeadersInit = {};
  if (token) {
  headers['Authorization'] = `Bearer ${token}`;
@@ -395,8 +398,9 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  token: peerToken.trim()
  });
  
- // Store token locally in frontend to display mDNS auto badge if applicable
- localStorage.setItem(`peer_token_${peerName.trim()}`, peerToken.trim());
+ // 1.4: el token del peer NO se guarda en el navegador (lo custodia el
+ // kernel); solo un marcador sin secreto para la insignia mDNS.
+ rememberPeerMdnsMarker(peerName, peerToken);
  
  notify(`Successfully registered peer: ${peerName}`, 'info');
  
@@ -418,7 +422,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  if (!bridge) return;
  try {
  await bridge.removeFederationPeer(name);
- localStorage.removeItem(`peer_token_${name}`);
+ forgetPeerMarker(name);
  notify(`Removed peer node: ${name}`, 'info');
  setConfirmDeletePeer(null);
  fetchPeers();
@@ -483,8 +487,7 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  };
 
  const isPeerMdnsAuto = (peer: PeerInfo) => {
- const localToken = localStorage.getItem(`peer_token_${peer.name}`);
- return localToken === 'mdns-auto' || 
+ return peerHasMdnsMarker(peer.name) || 
  peer.name.toLowerCase().includes('mdns') || 
  peer.name.toLowerCase().startsWith('mdns-');
  };

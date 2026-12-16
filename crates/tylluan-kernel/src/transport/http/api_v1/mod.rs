@@ -421,12 +421,20 @@ async fn do_intent_handler(
         // Tool de guild por nombre directo: se resuelve en el kernel;
         // aquí solo se clasifica lo kernel/soverano. Una tool no
         // kernel sin guild conocida deniega a no operador.
+        let graph_write = tool == "tylluan_graph"
+            && matches!(
+                body_json
+                    .get("arguments")
+                    .and_then(|a| a.get("command").or_else(|| a.get("action")))
+                    .and_then(|v| v.as_str()),
+                Some("add_triple" | "retrograde_extract")
+            );
         if !crate::transport::server::logic::direct_tool_allowed(
+            &principal,
             &tool,
             is_kernel,
             None,
-            role,
-            principal.is_operator(),
+            graph_write,
             &acl,
         ) {
             return (

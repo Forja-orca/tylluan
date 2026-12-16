@@ -10,6 +10,7 @@ import * as scopes from './api/scopes';
 import * as system from './api/system';
 import * as memory from './api/memory';
 import * as security from './api/security';
+import { getMasterToken, setMasterToken } from './token-storage';
 export type { CollectiveSuggestResult } from './api/memory';
 
 // ============ CONTRACTS (TypeScript Interfaces) ============
@@ -407,18 +408,15 @@ export class NexusBridge {
     baseUrl?: string
   ) {
     this.baseUrl = baseUrl || window.location.origin;
-    this.token = localStorage.getItem('tylluan_token') || '';
+    // 1.4: sessionStorage, nunca localStorage persistente.
+    this.token = getMasterToken();
     this.onEventCallback = onEvent;
     this.onStatusCallback = onStatus;
   }
 
   setToken(token: string) {
     this.token = token.trim();
-    if (this.token) {
-      localStorage.setItem('tylluan_token', this.token);
-    } else {
-      localStorage.removeItem('tylluan_token');
-    }
+    setMasterToken(this.token);
   }
 
   getToken() {
@@ -754,7 +752,7 @@ export async function setSilvaShareable(bridge: NexusBridge, nodeId: string, sha
 
 export async function startGuild(name: string): Promise<{ status: string }> {
   const BASE = window.location.origin;
-  const token = localStorage.getItem('tylluan_token') || '';
+  const token = getMasterToken();
   const headers: HeadersInit = { 'Content-Type': 'application/json' };
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;

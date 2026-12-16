@@ -7,6 +7,7 @@ import {
 import { cn } from '../lib/utils';
 import type { NexusBridge, MetricsHistory } from '../lib/nexus-bridge';
 import { useNexus } from '../hooks/useNexus';
+import { setMasterToken, purgeLegacyTokenCookie } from '../lib/nexus-bridge';
 import { SparklineChart } from './SparklineChart';
 
 interface Props {
@@ -815,7 +816,7 @@ export function MaintenanceTab({ bridge, notify }: Props) {
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 const input = e.currentTarget as HTMLInputElement;
-                document.cookie = `nexus_token=${input.value}; path=/`;
+                purgeLegacyTokenCookie(); setMasterToken(input.value);
                 window.dispatchEvent(new CustomEvent('nexus_token_update', { detail: input.value }));
                 notify('Token actualizado en la sesión', 'info');
               }
@@ -827,7 +828,7 @@ export function MaintenanceTab({ bridge, notify }: Props) {
             onClick={() => {
               const i = document.getElementById('nexus-token-input') as HTMLInputElement;
               if (i) {
-                document.cookie = `nexus_token=${i.value}; path=/`;
+                purgeLegacyTokenCookie(); setMasterToken(i.value);
                 window.dispatchEvent(new CustomEvent('nexus_token_update', { detail: i.value }));
                 notify('Token actualizado en la sesión', 'info');
               }

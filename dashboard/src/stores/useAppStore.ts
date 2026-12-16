@@ -22,6 +22,8 @@ interface PendingGrant {
   tool: string;
   blockedReason: string;
   options: string[];
+  // 1.3: hash del efecto exacto; sin él el kernel deniega la aprobación.
+  contentHash?: string;
 }
 
 interface AppState {

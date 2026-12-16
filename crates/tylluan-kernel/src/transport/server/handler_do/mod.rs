@@ -178,24 +178,27 @@ async fn handle_nodo_prefix(
     })
 }
 
-/// Pentest A-04: clase mínima de cada prefijo determinista de
-/// `tylluan_do`, equivalente a su superficie REST. Antes las soberanas
-/// pasaban para cualquier autenticado y los prefijos daban a guest
-/// superficies de operador o de otros agentes.
-async fn require_class(
+/// Pentest A-04 + oleada 1.1: cada prefijo determinista de
+/// `tylluan_do` se juzga como superficie canónica en `decide()`, con
+/// su clase en DO_PREFIX_CLASSES (inventario 0.3). Un prefijo nuevo
+/// sin fila en la tabla deniega y pone rojo el test de inventario.
+async fn require_surface(
     principal: &crate::transport::http::auth::Principal,
-    min: crate::transport::http::auth::MinClass,
+    surface: crate::transport::http::auth::Surface,
     what: &str,
 ) -> Result<(), CallToolResult> {
+    use crate::transport::http::auth::decide::{decide, CanonicalRequest, Decision, DenyReason};
     let acl = crate::transport::http::auth::principal::load_acl().await;
-    if min.allows(principal, &acl) {
-        Ok(())
-    } else {
-        Err(error_result(&format!(
+    match decide(&CanonicalRequest::new(principal.clone(), surface, None), &acl) {
+        Decision::Allow => Ok(()),
+        Decision::Deny(DenyReason::InsufficientClass { min }) => Err(error_result(&format!(
             "ACCESS_DENIED: {what} requires {} class; role '{}' does not reach it.",
             min.label(),
             principal.role.as_deref().unwrap_or("guest")
-        )))
+        ))),
+        Decision::Deny(_) => Err(error_result(&format!(
+            "ACCESS_DENIED: {what} has no authorization classification and is denied by default."
+        ))),
     }
 }
 
@@ -257,16 +260,19 @@ pub async fn handle_tylluan_do(
     // Deterministic node/nodo prefix — Agent Node Router, bypasses semantic matcher
     if let Some(node_intent) = crate::memory::agent_nodes::parse_node_intent(intent.trim()) {
         use crate::memory::agent_nodes::NodeIntent;
-        use crate::transport::http::auth::MinClass;
         // A-04: nodos con clase mínima e identidad propia forzada. El
         // inbox que se drena es el de la credencial, no el declarado.
-        let min = match &node_intent {
-            NodeIntent::List | NodeIntent::PeekInbox | NodeIntent::DrainInbox => {
-                MinClass::AgentRead
-            }
-            _ => MinClass::AgentWrite,
-        };
-        if let Err(e) = require_class(&principal, min, "nodo").await {
+        let is_write = !matches!(
+            &node_intent,
+            NodeIntent::List | NodeIntent::PeekInbox | NodeIntent::DrainInbox
+        );
+        if let Err(e) = require_surface(
+            &principal,
+            crate::transport::http::auth::Surface::do_prefix("nodo", is_write),
+            "nodo",
+        )
+        .await
+        {
             return Ok(e);
         }
         let own_id = if principal.is_operator() {
@@ -308,9 +314,9 @@ pub async fn handle_tylluan_do(
     // T-DSH-114: interruptor del centinela por MCP (deterministico, sin guild,
     // sin herramienta nueva: CONTRACT-01 sigue con 6 sovereign tools).
     if sentinel_cmd::handle_sentinel_intent(&intent).is_some()
-        && let Err(e) = require_class(
+        && let Err(e) = require_surface(
             &principal,
-            crate::transport::http::auth::MinClass::AgentRead,
+            crate::transport::http::auth::Surface::do_prefix("sentinel", false),
             "sentinel",
         )
         .await
@@ -324,9 +330,9 @@ pub async fn handle_tylluan_do(
 
     // T-DSH-116: lectura del registro de puntos de inferencia (sin claves).
     if llama_cmd::handle_points_intent(&intent).await.is_some()
-        && let Err(e) = require_class(
+        && let Err(e) = require_surface(
             &principal,
-            crate::transport::http::auth::MinClass::AgentRead,
+            crate::transport::http::auth::Surface::do_prefix("inference_points", false),
             "inference points",
         )
         .await
@@ -339,9 +345,9 @@ pub async fn handle_tylluan_do(
 
     // T-DSH-115: intents de LECTURA del llama-server del usuario (sin arrancar).
     if llama_cmd::handle_llama_intent(server, &intent).await.is_some()
-        && let Err(e) = require_class(
+        && let Err(e) = require_surface(
             &principal,
-            crate::transport::http::auth::MinClass::AgentRead,
+            crate::transport::http::auth::Surface::do_prefix("llama_status", false),
             "llama status",
         )
         .await
@@ -357,7 +363,6 @@ pub async fn handle_tylluan_do(
     // until a new message arrives in the channel or the timeout expires.
     // Must run BEFORE handle_coloquio_prefix so @coloquio:wait is not treated as a channel named 'wait'.
     if intent.trim().starts_with("@coloquio") {
-        use crate::transport::http::auth::MinClass;
         // A-04: @coloquio con la clase de su equivalente REST y autor
         // forzado a la identidad efectiva (bound o declarada libre,
         // nunca una identidad vinculada ajena: eso lo corta H-35).
@@ -366,12 +371,13 @@ pub async fn handle_tylluan_do(
             || rest
                 .strip_prefix(':')
                 .is_some_and(|part| part.contains(':') && !part.starts_with("wait"));
-        let min = if is_write {
-            MinClass::AgentWrite
-        } else {
-            MinClass::AgentRead
-        };
-        if let Err(e) = require_class(&principal, min, "@coloquio").await {
+        if let Err(e) = require_surface(
+            &principal,
+            crate::transport::http::auth::Surface::do_prefix("coloquio", is_write),
+            "@coloquio",
+        )
+        .await
+        {
             return Ok(e);
         }
     }
@@ -567,9 +573,9 @@ pub async fn handle_tylluan_do(
         );
 
         if explicit_explore.is_some() || is_explore_intent {
-            if let Err(e) = require_class(
+            if let Err(e) = require_surface(
                 &principal,
-                crate::transport::http::auth::MinClass::AgentRead,
+                crate::transport::http::auth::Surface::do_prefix("explore", false),
                 "explore",
             )
             .await
@@ -616,9 +622,9 @@ pub async fn handle_tylluan_do(
             || lower.contains("registrar experiencia") || lower.contains("aprendí de esto")
             || lower.contains("log outcome");
         if is_record_exp {
-            if let Err(e) = require_class(
+            if let Err(e) = require_surface(
                 &principal,
-                crate::transport::http::auth::MinClass::AgentWrite,
+                crate::transport::http::auth::Surface::do_prefix("record_experience", true),
                 "record_experience",
             )
             .await
@@ -749,8 +755,9 @@ pub async fn handle_tylluan_do(
             "arguments": resolved.tool_args,
             "message": format!(
                 "Plan mode: would execute '{}' via guild '{}' tool '{}' (risk: {:?}). \
-                 To approve, call: tylluan_do(intent='approve action for plan {plan_id}') or \
-                 approve_action(requestId='{plan_id}', approved=true).",
+                 To approve, call approve_action(requestId='{plan_id}', approved=true, \
+                 expected_hash='{content_hash}') with the hash of the plan you reviewed; \
+                 approval without that exact hash is denied.",
                 intent, resolved.guild_name, resolved.tool_name, risk_level
             ),
         });

@@ -58,7 +58,9 @@ task_local! {
     pub static ACL_PRINCIPAL: String;
 }
 
+pub mod decide;
 pub mod principal;
+pub use decide::{decide, CanonicalRequest, Decision, DenyReason, Surface};
 pub use principal::{current_principal_key, MinClass, Principal};
 
 /// How an HTTP request was authenticated (ADR-019/OAuth Fase 1).
@@ -1173,10 +1175,11 @@ pub fn insufficient_scope_challenge(
     )
 }
 
-/// Layer applied INSIDE the bearer middleware (which installs ACL_AUTH_KIND
-/// and ACL_ROLE): enforces the H-02 route classification (`route_class`).
-/// Unclassified routes are denied; operator routes keep the historical
-/// 403/`insufficient_scope` responses.
+/// Layer applied INSIDE the bearer auth (which installs ACL_AUTH_KIND
+/// and ACL_ROLE): traduce la petición a la superficie canónica REST y
+/// la juzga la frontera única `decide()` (oleada 1.1), que incluye la
+/// clasificación H-02 y la allowlist de callback de guild (A-07).
+/// Las respuestas 403 históricas se conservan por motivo.
 pub async fn operator_gate_middleware(
     State(state): State<Arc<HttpState>>,
     request: Request,
@@ -1185,46 +1188,30 @@ pub async fn operator_gate_middleware(
     let method = request.method().to_string();
     let path = request.uri().path().to_string();
     let kind = current_auth_kind();
-    let guild_exception = matches!(kind, Some(AclAuthKind::GuildToken))
-        && guild_operator_exception(&method, &path);
     let class = route_class(&method, &path);
-    // Pentest A-07: la credencial de guild solo alcanza su allowlist
-    // mínima, sea cual sea la clase de la ruta (salvo la excepción
-    // auditada D-34, que ya está en la allowlist).
-    if matches!(kind, Some(AclAuthKind::GuildToken))
-        && class != Some(RouteClass::Public)
-    {
+    let acl = state.config.read().await.security.acl.clone();
+    let decision = decide(
+        &CanonicalRequest::new(Principal::capture(), Surface::rest(&method, &path), None),
+        &acl,
+    );
+    if decision.allowed() {
+        return next.run(request).await;
+    }
+    if decision == Decision::Deny(DenyReason::GuildScope) {
         let guild = current_bound_agent_id()
             .and_then(|b| b.strip_prefix("guild:").map(str::to_string))
             .unwrap_or_default();
-        let acl = state.config.read().await.security.acl.clone();
-        if !guild_route_allowed(&guild, &method, &path, &acl) {
-            warn!(
-                "🚫 GUILD_SCOPE: guild '{guild}' refused on {method} {path} (outside its minimal route scope)"
-            );
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "error": "guild_scope",
-                    "message": "This guild credential does not reach that route. Guild credentials are scoped to the routes their function needs; ask the operator to extend [security.acl.guild_route_scopes]."
-                })),
-            )
-                .into_response();
-        }
-        return next.run(request).await;
-    }
-    let allowed = match class {
-        // Deny-by-default: una ruta sin clasificar no se sirve a nadie.
-        None => false,
-        Some(RouteClass::Operator) if guild_exception => true,
-        Some(c @ (RouteClass::AgentRead | RouteClass::AgentWrite)) => {
-            let acl = state.config.read().await.security.acl.clone();
-            route_gate_allows(c, kind, current_acl_role().as_deref(), &acl)
-        }
-        Some(c) => route_gate_allows(c, kind, current_acl_role().as_deref(), &AclConfig::default()),
-    };
-    if allowed {
-        return next.run(request).await;
+        warn!(
+            "🚫 GUILD_SCOPE: guild '{guild}' refused on {method} {path} (outside its minimal route scope)"
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "guild_scope",
+                "message": "This guild credential does not reach that route. Guild credentials are scoped to the routes their function needs; ask the operator to extend [security.acl.guild_route_scopes]."
+            })),
+        )
+            .into_response();
     }
     warn!(
         "🚫 ROUTE_GATE: refusing {:?} auth (role {:?}) on {} {} (class {:?})",
@@ -1235,6 +1222,7 @@ pub async fn operator_gate_middleware(
         class
     );
     match class {
+
         None => (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -2753,10 +2741,14 @@ mod fase1_operator_tests {
     /// en la tabla pone este test en rojo (y en runtime recibe 403).
     #[test]
     fn h02_toda_ruta_registrada_esta_clasificada() {
-        const SOURCES: [&str; 3] = [
+        // Oleada 0.3: también a2a.rs (sus rutas se fusionan en el
+        // router de producción desde mod.rs; sin esta fuente, una
+        // ruta A2A nueva escapaba al inventario).
+        const SOURCES: [&str; 4] = [
             include_str!("api_v1/routes.rs"),
             include_str!("mod.rs"),
             include_str!("sse.rs"),
+            include_str!("a2a.rs"),
         ];
         // Mutantes que legítimamente no exigen rol: auth propia del handler
         // (enroll loopback, federación, OAuth) o transporte MCP (ACL dentro).

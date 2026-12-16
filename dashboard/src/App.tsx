@@ -19,6 +19,7 @@ import {
   RefreshCw
 } from 'lucide-react'
 import { useNexus } from './hooks/useNexus'
+import { setMasterToken } from './lib/nexus-bridge'
 import { useNexusSSE } from './hooks/useNexusSSE'
 import { usePolling } from './hooks/usePolling'
 import { useThemeManager } from './hooks/useThemeManager'
@@ -139,7 +140,8 @@ function App() {
     if (bridge) {
       bridge.setToken(token);
     } else {
-      localStorage.setItem('tylluan_token', token);
+      // 1.4: sessionStorage, nunca localStorage persistente.
+      setMasterToken(token);
     }
     setAuthModalOpen(false);
     notify('Token de autenticación guardado correctamente', 'info');

@@ -32,6 +32,71 @@ behavior and would need its own change.
 - Never write the token value in tracked files
 - To rotate: replace the token and restart the kernel (there is no online-rotation endpoint)
 
+### One authorization frontier: `decide()`
+
+Every agent-facing surface — REST routes, MCP kernel tools (direct,
+via `tylluan_do` intents, or via `POST /api/v1/do`), guild tools,
+deterministic `tylluan_do` prefixes (`@coloquio`, `@bg:`, …), MCP
+`tasks/*` methods, A2A methods, and guild callbacks presenting their
+per-guild credential — is translated to one canonical request and
+judged by one pure, fail-closed function:
+`decide()` in `crates/tylluan-kernel/src/transport/http/auth/decide.rs`.
+Identity and role come from the credential, never from the payload;
+declaring another agent's bound identity is denied on every surface.
+Each surface family has an explicit classification table
+(`ROUTE_CLASSES`, `KERNEL_TOOL_CLASSES`, `DO_PREFIX_CLASSES`,
+`MCP_METHOD_CLASSES`, `A2A_METHOD_CLASSES`); a new route, tool,
+prefix, or method without a table row is denied at runtime and fails
+the inventory tests in CI. Resource-level checks (node/task/job
+ownership, plan risk and self-approval, federation signatures) remain
+as a second lock inside their handlers — never a substitute for the
+class gate.
+
+### Effect gate: approval is bound to the exact hash (1.3)
+
+Approving a pending plan or a capability grant requires declaring
+`expected_hash` — the SHA-256 `content_hash` of the exact effect shown
+in the pending list (guild, tool, author, arguments with secrets
+redacted in the preview). No hash, or a hash for a different effect,
+denies the approval and leaves the item pending for re-review, on every
+surface: MCP `approve_action`, the `tylluan_do` approve intent, and
+`POST /api/v1/approvals/{id}/approve` (400 `hash_required`). Consumption
+is atomic and single-use: replaying the same approval finds nothing.
+Dispatch approvals already required their hash; plans and grants now do
+too. Limit: this binds approval to what was listed, it does not judge
+whether the effect itself is wise — that stays with the approver, the
+risk class, and the self-approval ban.
+
+### Deterministic guardian in the doctor (1.2, first closed sub-block)
+
+`security::guardian` evaluates versioned rules G-01..G-12 as pure
+functions over a data snapshot (no clock, no network, no LLM): the same
+snapshot yields the same report byte for byte. Evaluated today against
+the real route inventory and loaded config: G-01 (header-identity
+opt-in), G-02 (mutating routes without a sufficient class or a named
+inner gate/own auth), G-06 (duplicate routes), G-07 (malformed
+snapshot/config) and G-12 (config drift: `dev_mode`,
+`oauth_remembered_consent`, `capabilities_enforce=false`,
+`allow_query_token`, `expose_guild_tools`). Findings appear in
+`doctor_diagnose` / `GET /api/v1/doctor` in plain language and degrade
+the status; nothing is deleted and nothing self-heals. The remaining
+rules (G-03, G-04, G-05, G-08..G-11) are listed in every report as
+`not_evaluated_rules` — named, never silently green. The signed shadow
+watcher and bounded self-healing are the next 1.2 sub-block.
+
+### Panel secrets out of persistent storage (1.4)
+
+The dashboard master token lives only in `sessionStorage` (gone when
+the tab closes), never in persistent `localStorage` or a JS-written
+cookie; legacy `localStorage` master/peer tokens and the legacy
+`nexus_token` cookie are purged on use. Federation peer tokens are not
+stored in the browser at all — the kernel custodies them; only a
+secret-free mDNS marker remains. Honest limit: `sessionStorage` is
+still readable by same-origin JS, so an XSS could read it during the
+session; the full close is a kernel-issued HttpOnly session cookie.
+What this removes is the token at rest on disk, which was the declared
+residual.
+
 ### Federation Security
 
 Federation adds peer-to-peer attack surface beyond the local threat model. See [SECURITY_FEDERATION.md](SECURITY_FEDERATION.md) for the dedicated threat model covering:
