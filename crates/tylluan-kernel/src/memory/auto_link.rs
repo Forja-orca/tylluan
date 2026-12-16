@@ -395,9 +395,9 @@ impl AutoLinker {
         let mut per_node: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
         for (target_id, target_content) in &targets {
-            let target_lower = target_content.to_lowercase();
-            let target_words: std::collections::HashSet<&str> =
-                target_lower.split_whitespace().collect();
+            // D5: tokens Unicode, no split_whitespace (chino sin espacios).
+            let target_words: std::collections::HashSet<String> =
+                tylluan_common::text_tokenizer::tokenize(target_content).into_iter().collect();
             if target_words.is_empty() { continue; }
 
             let mut linked = 0usize;
@@ -407,9 +407,8 @@ impl AutoLinker {
                 let ncount = per_node.get(&neighbor.id).copied().unwrap_or(0);
                 if ncount >= max_per_node { continue; }
 
-                let neighbor_lower = neighbor.content.to_lowercase();
-                let neighbor_words: std::collections::HashSet<&str> =
-                    neighbor_lower.split_whitespace().collect();
+                let neighbor_words: std::collections::HashSet<String> =
+                    tylluan_common::text_tokenizer::tokenize(&neighbor.content).into_iter().collect();
                 let intersection = target_words.intersection(&neighbor_words).count();
                 let union = target_words.union(&neighbor_words).count();
                 let score = if union == 0 { 0.0 } else { intersection as f32 / union as f32 };

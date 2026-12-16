@@ -901,21 +901,28 @@ pub const LIKE_FALLBACK_WINDOW_ROWS: usize = 8000;
     /// terminos AND no termina (1000 terminos = 1,4 s). Con estos topes cualquier
     /// llamador queda acotado en milisegundos.
     pub const QUERY_MAX_CHARS: usize = 512;
-    pub const QUERY_MAX_TERMS: usize = 32;
+    /// D5: 32 → 64 porque una racha CJK emite unigramas+bigramas (~2
+    /// términos por carácter); 64 términos AND sigue muy por debajo del
+    /// coste medido de 1000 (1,4 s).
+    pub const QUERY_MAX_TERMS: usize = 64;
     /// Una busqueda que tarda mas de esto deja un warn! con el comienzo de la
     /// consulta: el QUIEN del proximo cuelgue.
     pub const SEARCH_SLOW_WARN_MS: u128 = 1000;
 
     fn sanitize_fts_query(query: &str) -> String {
-        let sanitized: String = query.chars()
-            .take(Self::QUERY_MAX_CHARS)
-            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-            .collect();
-        let terms: Vec<String> = sanitized.split_whitespace()
+        // D5: mismos tokens que el índice pre-tokenizado (CJK bigramas,
+        // hindi entero, árabe sin harakat). Para ES/EN produce los mismos
+        // términos que el sanitizador anterior (guiones/puntuación separan,
+        // nunca pegan: ver regresión "Portability round-trip" abajo).
+        let acotada: String = query.chars().take(Self::QUERY_MAX_CHARS).collect();
+        let terms: Vec<String> = tylluan_common::text_tokenizer::tokenize(&acotada)
+            .into_iter()
             .take(Self::QUERY_MAX_TERMS)
-            .map(|w| format!("\"{w}\""))
             .collect();
-        if terms.is_empty() { String::new() } else { terms.join(" AND ") }
+        // Bigramas CJK en OR (ver fts_match_query_terms): con AND, una
+        // consulta de palabras clave chinas concatenadas inventa bigramas
+        // de frontera y el recall cae a 0.
+        tylluan_common::text_tokenizer::fts_match_query_terms(&terms)
     }
 
     pub async fn search(
@@ -2051,5 +2058,109 @@ mod r3_tests {
             "el dato VIEJO (r3a, rowid 1) esta FUERA de la ventana: {:?}",
             ids
         );
+    }
+}
+
+/// D5 (OPORTUNIDADES-LOGS): recall léxico multilingüe en silva. Antes el
+/// chino sin espacios era un token FTS gigante (subfrase = 0 resultados) y
+/// el hindi se indexaba en fragmentos; ahora índice y consulta comparten
+/// el tokenizador Unicode (bigramas CJK, hindi entero, árabe sin harakat).
+#[cfg(test)]
+mod d5_tokenizer_tests {
+    use super::super::SilvaDB;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn search_encuentra_subfrases_en_ar_zh_hi_es_en() {
+        let db = SilvaDB::in_memory().await.unwrap();
+        let casos: &[(&str, &str, &str)] = &[
+            // (id, documento, consulta-subfrase)
+            ("es", "la lechuza vigila siempre la memoria de la familia", "lechuza vigila memoria"),
+            ("en", "the owl always watches over the family memory", "owl watches memory"),
+            ("ar", "البومة تراقب دائما ذاكرة العائلة", "البومة تراقب ذاكرة"),
+            // Árabe vocalizado en la consulta, sin vocalizar en el documento.
+            ("ar2", "المكتبة تفتح أيام السبت حتى وقت متأخر", "ٱلْمَكْتَبَةُ تَفْتَحُ ٱلسَّبْتِ"),
+            ("zh", "猫头鹰始终守护着家庭的记忆", "猫头鹰守护记忆"),
+            ("zh2", "图书馆星期六开到很晚", "星期六开到"),
+            ("hi", "उल्लू हमेशा परिवार की स्मृति की रक्षा करता है", "उल्लू स्मृति रक्षा"),
+            ("hi2", "ट्रेन सुबह स्टेशन पर पहुँचती है", "ट्रेन स्टेशन"),
+        ];
+        for (id, doc, _) in casos {
+            db.upsert_node(id, "note", doc, "{}").await.unwrap();
+        }
+        // Distractores en las mismas escrituras.
+        db.upsert_node("dx1", "note", "狗在房子的花园里睡觉", "{}").await.unwrap();
+        db.upsert_node("dx2", "note", "कुत्ता घर के बगीचे में सोता है", "{}").await.unwrap();
+        db.upsert_node("dx3", "note", "الكلب ينام في حديقة المنزل", "{}").await.unwrap();
+
+        for (id, _, consulta) in casos {
+            let r = db.search(consulta, 5, None).await.unwrap();
+            let ids: Vec<&str> = r.iter().map(|n| n.id.as_str()).collect();
+            assert!(
+                ids.contains(id),
+                "consulta {consulta:?} debe encontrar {id}; resultados={ids:?}"
+            );
+        }
+    }
+
+    /// Migración v30 → v31: una base con el índice viejo (texto crudo,
+    /// porter unicode61 sin tokenchars) se reindexa al abrir y la subfrase
+    /// china/hindi pasa a encontrarse.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn migracion_v31_reindexa_base_v30() {
+        let dir = std::env::temp_dir().join(format!(
+            "tylluan-d5-v31-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("silva.db");
+        {
+            // Base v30 realista: se crea con el esquema completo actual y
+            // se degrada solo el índice a como lo dejaba el kernel v30
+            // (porter unicode61 sin tokenchars, texto crudo indexado) con
+            // user_version=30. Un nodes mínimo sintético no vale: el resto
+            // del esquema v30 (índices/columnas) no existiría.
+            let db = SilvaDB::open(path.to_str().unwrap()).unwrap();
+            db.init().await.unwrap();
+            for (id, content) in [
+                ("zh", "猫头鹰始终守护着家庭的记忆"),
+                ("hi", "उल्लू हमेशा परिवार की स्मृति की रक्षा करता है"),
+                ("es", "la lechuza vigila siempre la memoria"),
+            ] {
+                db.upsert_node(id, "note", content, "{}").await.unwrap();
+            }
+            drop(db);
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE nodes_fts;
+                 CREATE VIRTUAL TABLE nodes_fts USING fts5(
+                     id UNINDEXED, content, metadata,
+                     content=nodes, content_rowid=rowid,
+                     tokenize='porter unicode61'
+                 );
+                 INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild');
+                 PRAGMA user_version = 30;",
+            )
+            .unwrap();
+        }
+        let db = SilvaDB::open(path.to_str().unwrap()).unwrap();
+        db.init().await.unwrap();
+        for (consulta, esperado) in [
+            ("猫头鹰守护记忆", "zh"),
+            ("उल्लू स्मृति रक्षा", "hi"),
+            ("lechuza vigila memoria", "es"),
+        ] {
+            let r = db.search(consulta, 5, None).await.unwrap();
+            let ids: Vec<&str> = r.iter().map(|n| n.id.as_str()).collect();
+            assert!(
+                ids.contains(&esperado),
+                "tras migrar a v31, {consulta:?} debe encontrar {esperado}; resultados={ids:?}"
+            );
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

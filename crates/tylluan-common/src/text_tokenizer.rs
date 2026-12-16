@@ -296,6 +296,14 @@ pub fn fts_tokenchars() -> String {
     out
 }
 
+/// Argumento `tokenize=` completo para las tablas FTS5 de memoria:
+/// porter (stemming ES/EN como hasta ahora) + unicode61 con las marcas
+/// combinantes como caracteres de token (D5: sin esto, unicode61 parte
+/// el hindi en fragmentos aunque el texto llegue pre-tokenizado).
+pub fn fts5_tokenize_arg() -> String {
+    format!("porter unicode61 tokenchars '{}'", fts_tokenchars())
+}
+
 /// Normalización por carácter antes de clasificar. `None` = se descarta
 /// sin partir la palabra (harakat, tatweel, ZWJ/ZWNJ).
 fn normalize(c: char) -> Option<char> {
@@ -385,6 +393,43 @@ pub fn tokenize(text: &str) -> Vec<String> {
 /// y consulta coinciden en cualquier escritura.
 pub fn fts_index_text(text: &str) -> String {
     tokenize(text).join(" ")
+}
+
+/// Consulta FTS5 MATCH sobre el índice pre-tokenizado.
+///
+/// Palabras y unigramas CJK van con AND (semántica de palabras clave,
+/// igual que ES/EN). Los bigramas CJK van en un grupo OR: exigirlos todos
+/// con AND rompe la consulta de palabras clave concatenadas
+/// («猫头鹰守护记忆» genera los bigramas de frontera 鹰守/护记, que no
+/// existen en un documento donde esas palabras no son adyacentes), pero
+/// como grupo OR aportan precisión vía bm25 — el documento con la frase
+/// contigua casa más bigramas y ordena antes.
+pub fn fts_match_query(text: &str) -> String {
+    fts_match_query_terms(&tokenize(text))
+}
+
+/// Igual que [`fts_match_query`] desde tokens ya calculados (para que el
+/// llamador pueda acotar el número de términos antes).
+pub fn fts_match_query_terms(tokens: &[String]) -> String {
+    let mut required: Vec<String> = Vec::new();
+    let mut bigrams: Vec<String> = Vec::new();
+    for tok in tokens {
+        let mut chars = tok.chars();
+        let is_bigram = match (chars.next(), chars.next(), chars.next()) {
+            (Some(a), Some(b), None) => is_cjk(a) && is_cjk(b),
+            _ => false,
+        };
+        if is_bigram {
+            bigrams.push(format!("\"{tok}\""));
+        } else {
+            required.push(format!("\"{tok}\""));
+        }
+    }
+    let mut parts = required;
+    if !bigrams.is_empty() {
+        parts.push(format!("({})", bigrams.join(" OR ")));
+    }
+    parts.join(" AND ")
 }
 
 /// Segmentación en grafemas aproximada a UAX #29 (sin dependencia):
@@ -529,6 +574,23 @@ mod tests {
         assert_eq!(grapheme_clusters("परिवार"), vec!["प", "रि", "वा", "र"]);
         assert_eq!(grapheme_clusters("café"), vec!["c", "a", "f", "é"]);
         assert_eq!(grapheme_clusters("e\u{0301}"), vec!["e\u{0301}"]);
+    }
+
+    #[test]
+    fn fts_match_query_bigramas_en_or_no_en_and() {
+        // Palabras clave CJK concatenadas: unigramas AND, bigramas OR.
+        // Con AND de bigramas, 鹰守/护记 (fronteras inventadas) daban
+        // recall 0 contra «猫头鹰始终守护着家庭的记忆».
+        assert_eq!(
+            fts_match_query("猫头鹰守护记忆"),
+            "\"猫\" AND \"头\" AND \"鹰\" AND \"守\" AND \"护\" AND \"记\" AND \"忆\" \
+             AND (\"猫头\" OR \"头鹰\" OR \"鹰守\" OR \"守护\" OR \"护记\" OR \"记忆\")"
+        );
+        // ES/EN: idéntico a la forma histórica, sin grupo OR.
+        assert_eq!(fts_match_query("lechuza vigila"), "\"lechuza\" AND \"vigila\"");
+        assert_eq!(fts_match_query("उल्लू स्मृति"), "\"उल्लू\" AND \"स्मृति\"");
+        assert_eq!(fts_match_query(""), "");
+        assert_eq!(fts_match_query("猫"), "\"猫\"");
     }
 
     /// Banco léxico mínimo por idioma: 8 documentos, 4 consultas-subfrase

@@ -1086,11 +1086,16 @@ impl GuildMatcher {
 
 }
 
-/// Tokenize a string into words for keyword matching (lowercase, min 2 chars).
+/// Tokenize a string into words for keyword matching (lowercase, min 2 bytes).
+///
+/// D5: delega en el tokenizador Unicode compartido — CJK sin espacios sale
+/// como unigramas+bigramas y el hindi no se parte en el virama; ES/EN da
+/// exactamente los mismos tokens que el split anterior. El filtro de
+/// longitud es el histórico (bytes, no caracteres).
 pub fn tokenize(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .map(|w: &str| w.to_lowercase())
-        .filter(|w: &String| w.len() >= 2)
+    tylluan_common::text_tokenizer::tokenize(text)
+        .into_iter()
+        .filter(|w| w.len() >= 2)
         .collect()
 }
 

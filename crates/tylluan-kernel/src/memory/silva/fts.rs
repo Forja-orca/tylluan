@@ -6,6 +6,12 @@
 //! `rowid`; los sitios que no lo hacían dejaban docids huérfanos (medido por
 //! DSH: 55,3 % del índice apuntaba a nodos ya borrados).
 //!
+//! D5: el texto se indexa **pre-tokenizado** con el tokenizador Unicode
+//! compartido (`tylluan_common::text_tokenizer::fts_index_text`: CJK como
+//! bigramas, hindi entero) y la consulta se construye con los mismos
+//! tokens; el comando `rebuild` de FTS5 reindexaría el texto crudo y
+//! desharía eso, así que aquí no se usa nunca.
+//!
 //! Este módulo es el **único** punto de borrado del índice: `delete_nodes_where`
 //! para borrados en lote y `fts_delete_rowids` para los que ya tienen su lista
 //! de `rowid` dentro de una transacción. `fts_rebuild` existe como comando
@@ -97,10 +103,17 @@ pub(crate) fn fts_refresh_row(
     old_content: &str,
     old_metadata: &str,
 ) -> rusqlite::Result<()> {
+    // D5: el índice guarda el texto pre-tokenizado; el 'delete' tiene que
+    // llevar los valores tal como se indexaron, no el texto crudo.
     conn.execute(
         "INSERT INTO nodes_fts(nodes_fts, rowid, id, content, metadata) \
          VALUES ('delete', ?1, ?2, ?3, ?4)",
-        rusqlite::params![rowid, id, old_content, old_metadata],
+        rusqlite::params![
+            rowid,
+            id,
+            tylluan_common::text_tokenizer::fts_index_text(old_content),
+            tylluan_common::text_tokenizer::fts_index_text(old_metadata)
+        ],
     )?;
     let (content, metadata): (String, String) = conn.query_row(
         "SELECT content, COALESCE(metadata, '{}') FROM nodes WHERE rowid = ?1",
@@ -109,7 +122,12 @@ pub(crate) fn fts_refresh_row(
     )?;
     conn.execute(
         "INSERT INTO nodes_fts(rowid, id, content, metadata) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![rowid, id, content, metadata],
+        rusqlite::params![
+            rowid,
+            id,
+            tylluan_common::text_tokenizer::fts_index_text(&content),
+            tylluan_common::text_tokenizer::fts_index_text(&metadata)
+        ],
     )?;
     Ok(())
 }
@@ -134,18 +152,58 @@ pub(crate) fn fts_desync_counts(conn: &Connection) -> Result<FtsDesync> {
     Ok(FtsDesync { orphan, missing })
 }
 
-/// Reconstruye el índice completo desde `nodes` (comando `rebuild` de FTS5).
+/// Reconstruye el índice completo desde `nodes`, pre-tokenizando (D5).
+/// No usa el comando `rebuild` de FTS5: ese reindexa el contenido crudo de
+/// `nodes` y el chino volvería a ser un token gigante y el hindi fragmentos.
 ///
-/// **No se llama en ningún camino de producción**: deja el índice correcto pero
-/// reescribe la tabla entera, y hacerlo sobre la base de un operador es una
-/// decisión suya, no un efecto de arrancar el kernel.
+/// **No se llama en ningún camino de producción** salvo la migración v31
+/// (una vez, al subir de esquema): reescribe la tabla entera, y hacerlo
+/// sobre la base de un operador es una decisión suya, no un efecto de
+/// arrancar el kernel cada vez.
 // Intencionadamente sin cablear a ningún arranque ni endpoint (D-23): el
 // operador decide cuándo reconstruir su índice. Se mantiene compilado y
 // probado para que el comando exista de verdad, no solo en documentación.
-#[allow(dead_code)]
 pub(crate) fn fts_rebuild(conn: &Connection) -> Result<()> {
-    conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')", [])?;
+    conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('delete-all')", [])?;
+    let rows: Vec<(i64, String, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT rowid, id, content, COALESCE(metadata, '{}') FROM nodes",
+        )?;
+        let mapped = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        mapped.filter_map(|r| r.ok()).collect()
+    };
+    let mut insert = conn.prepare(
+        "INSERT INTO nodes_fts(rowid, id, content, metadata) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (rowid, id, content, metadata) in &rows {
+        insert.execute(rusqlite::params![
+            rowid,
+            id,
+            tylluan_common::text_tokenizer::fts_index_text(content),
+            tylluan_common::text_tokenizer::fts_index_text(metadata)
+        ])?;
+    }
     Ok(())
+}
+
+/// SQL de creación de `nodes_fts` con el tokenizador D5 (porter +
+/// unicode61 con marcas combinantes como caracteres de token).
+pub(crate) fn create_nodes_fts_sql() -> String {
+    format!(
+        "CREATE VIRTUAL TABLE nodes_fts USING fts5(\
+            id UNINDEXED, content, metadata, \
+            content=nodes, content_rowid=rowid, \
+            tokenize=\"{}\"\
+         )",
+        tylluan_common::text_tokenizer::fts5_tokenize_arg()
+    )
 }
 
 impl SilvaDB {
@@ -181,17 +239,10 @@ mod tests {
                  type TEXT NOT NULL DEFAULT 'episode',
                  content TEXT NOT NULL DEFAULT '',
                  metadata TEXT DEFAULT '{}'
-             );
-             CREATE VIRTUAL TABLE nodes_fts USING fts5(
-                 id UNINDEXED,
-                 content,
-                 metadata,
-                 content=nodes,
-                 content_rowid=rowid,
-                 tokenize='porter unicode61'
              );",
         )
         .unwrap();
+        conn.execute_batch(&create_nodes_fts_sql()).unwrap();
         conn
     }
 
@@ -210,7 +261,11 @@ mod tests {
             .unwrap();
         conn.execute(
             "INSERT INTO nodes_fts(rowid, id, content, metadata) VALUES (?1, ?2, ?3, '{}')",
-            rusqlite::params![rowid, id, content],
+            rusqlite::params![
+                rowid,
+                id,
+                tylluan_common::text_tokenizer::fts_index_text(content)
+            ],
         )
         .unwrap();
     }

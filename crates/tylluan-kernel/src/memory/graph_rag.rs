@@ -228,7 +228,13 @@ impl GraphRagManager {
             if let Ok(rowid) = tx.query_row("SELECT rowid FROM nodes WHERE id = ?1", rusqlite::params![node_id], |r| r.get::<_, i64>(0)) {
                 let _ = tx.execute(
                     "INSERT INTO nodes_fts(rowid, id, content, metadata) VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![rowid, node_id, summary, metadata],
+                    // D5: índice pre-tokenizado (CJK bigramas, hindi entero).
+                    rusqlite::params![
+                        rowid,
+                        node_id,
+                        tylluan_common::text_tokenizer::fts_index_text(summary),
+                        tylluan_common::text_tokenizer::fts_index_text(&metadata)
+                    ],
                 );
             }
 

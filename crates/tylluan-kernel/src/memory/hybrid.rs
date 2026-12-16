@@ -170,14 +170,54 @@ impl HybridMemory {
                     metadata TEXT DEFAULT '{}',
                     embedding BLOB,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-                );
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS fts_documents USING fts5(
-                    content,
-                    content='documents',
-                    content_rowid='id'
                 );"
             )?;
+
+            // D5: el índice guarda texto pre-tokenizado; unicode61 necesita
+            // las marcas combinantes como tokenchars o fragmenta el hindi
+            // aunque llegue entero. Una tabla heredada sin tokenchars se
+            // recrea y reindexa una vez (idempotente: la nueva ya los
+            // lleva en su SQL). Sin porter: esta tabla nunca lo tuvo.
+            let create_fts = format!(
+                "CREATE VIRTUAL TABLE fts_documents USING fts5(\
+                    content, \
+                    content='documents', \
+                    content_rowid='id', \
+                    tokenize=\"unicode61 tokenchars '{}'\"\
+                 )",
+                tylluan_common::text_tokenizer::fts_tokenchars()
+            );
+            let existing_sql: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='fts_documents'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            match existing_sql {
+                None => conn.execute_batch(&create_fts)?,
+                Some(sql) if !sql.contains("tokenchars") => {
+                    conn.execute_batch("DROP TABLE fts_documents;")?;
+                    conn.execute_batch(&create_fts)?;
+                    let rows: Vec<(i64, String)> = {
+                        let mut stmt = conn.prepare("SELECT id, content FROM documents")?;
+                        let mapped = stmt.query_map([], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                        })?;
+                        mapped.filter_map(|r| r.ok()).collect()
+                    };
+                    let mut insert = conn.prepare(
+                        "INSERT INTO fts_documents(rowid, content) VALUES (?1, ?2)",
+                    )?;
+                    for (id, content) in &rows {
+                        insert.execute(params![
+                            id,
+                            tylluan_common::text_tokenizer::fts_index_text(content)
+                        ])?;
+                    }
+                }
+                Some(_) => {}
+            }
 
             Ok::<(), anyhow::Error>(())
         })?;
@@ -207,10 +247,11 @@ impl HybridMemory {
 
             let id = conn.last_insert_rowid();
 
-            // Insert into FTS index
+            // Insert into FTS index (D5: pre-tokenizado, CJK bigramas e
+            // hindi entero; la consulta usa los mismos tokens).
             conn.execute(
                 "INSERT INTO fts_documents (rowid, content) VALUES (?1, ?2)",
-                params![id, content],
+                params![id, tylluan_common::text_tokenizer::fts_index_text(content)],
             )?;
 
             Ok(id)
@@ -241,7 +282,10 @@ impl HybridMemory {
         );
         let safe_query = query.chars().take(1000).collect::<String>();
         let sanitized = sanitize_fts_query(&safe_query);
-        let tier = classify_query_tier(&sanitized);
+        // El tier se clasifica sobre los tokens, no sobre la forma FTS con
+        // AND entrecomillado (contaría los AND como palabras).
+        let plain = tylluan_common::text_tokenizer::fts_index_text(&safe_query);
+        let tier = classify_query_tier(&plain);
 
         match tier {
             RetrievalTier::Fast => self.search_fast(&sanitized).await,
@@ -516,15 +560,13 @@ impl HybridMemory {
     }
 }
 
-/// Remove FTS5 special characters from a query to prevent syntax errors.
+/// Construye la consulta FTS5 con los mismos tokens que el índice
+/// pre-tokenizado (D5: CJK bigramas, hindi entero, árabe sin harakat),
+/// entrecomillados y unidos con AND. Antes era la frase tal cual, que en
+/// FTS5 exige adyacencia: una subfrase china nunca coincidía.
 fn sanitize_fts_query(query: &str) -> String {
-    query
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    // Bigramas CJK en OR, resto AND (ver fts_match_query en tylluan-common).
+    tylluan_common::text_tokenizer::fts_match_query(query)
 }
 
 #[cfg(test)]
@@ -611,9 +653,33 @@ mod tests {
 
     #[test]
     fn test_sanitize_fts() {
-        assert_eq!(sanitize_fts_query("hello AND world"), "hello AND world");
-        assert_eq!(sanitize_fts_query("test(){}*"), "test");
-        assert_eq!(sanitize_fts_query("  spaces  "), "spaces");
+        assert_eq!(
+            sanitize_fts_query("hello world"),
+            "\"hello\" AND \"world\""
+        );
+        assert_eq!(sanitize_fts_query("test(){}*"), "\"test\"");
+        assert_eq!(sanitize_fts_query("  spaces  "), "\"spaces\"");
+        // D5: subfrase china = unigramas+bigramas; hindi entero.
+        assert_eq!(
+            sanitize_fts_query("猫头鹰"),
+            "\"猫\" AND \"头\" AND \"鹰\" AND (\"猫头\" OR \"头鹰\")"
+        );
+        assert_eq!(sanitize_fts_query("उल्लू स्मृति"), "\"उल्लू\" AND \"स्मृति\"");
+    }
+
+    /// D5: subfrase china (bigramas) e hindi entero en el FTS heredado;
+    /// sin tokenchars unicode61 fragmentaba el hindi al indexar.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_d5_zh_hi_subphrase_search() {
+        let mem = test_memory().await;
+        mem.add_document("猫头鹰始终守护着家庭的记忆", "{}", None).await.unwrap();
+        mem.add_document("उल्लू हमेशा परिवार की स्मृति की रक्षा करता है", "{}", None).await.unwrap();
+        mem.add_document("狗在房子的花园里睡觉", "{}", None).await.unwrap();
+
+        let zh = mem.search("猫头鹰守护记忆", None, 5).await.unwrap();
+        assert!(zh.iter().any(|d| d.content.contains("猫头鹰")), "zh: {zh:?}");
+        let hi = mem.search("उल्लू स्मृति रक्षा", None, 5).await.unwrap();
+        assert!(hi.iter().any(|d| d.content.contains("उल्लू")), "hi: {hi:?}");
     }
 
     /// P1-2: the Fast tier must actually be constructed for short,

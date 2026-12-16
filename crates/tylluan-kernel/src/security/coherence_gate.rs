@@ -91,10 +91,11 @@ fn compute_triggers(node: &GraphNode, cosim: f32, score: f32, query_words: &[Str
 }
 
 /// Tokenize query into lowercase words for keyword overlap (Zone D).
+/// D5: tokenizador Unicode compartido (CJK bigramas, hindi entero);
+/// ES/EN idéntico al split anterior, mismo filtro histórico de bytes.
 fn tokenize_query(query: &str) -> Vec<String> {
-    query.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .map(|w| w.to_string())
+    tylluan_common::text_tokenizer::tokenize(query)
+        .into_iter()
         .filter(|w| w.len() >= 2)
         .collect()
 }

@@ -4728,6 +4728,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tylluan-common",
 ]
 
 [[package]]
