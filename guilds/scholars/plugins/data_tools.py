@@ -79,7 +79,7 @@ if _MCP_AVAILABLE:
             output_path: Path where the merged YAML will be saved.
         """
         if not _YAML_AVAILABLE:
-            return "❌ YAML unavailable. Install: pip install pyyaml"
+            return "❌ YAML unavailable. Install: pip install --require-hashes -r guilds/requirements-hashes.txt"
         try:
             result: dict = {}
             for path in paths:
@@ -150,13 +150,13 @@ else:
     mcp = StubMCP()
     
     async def json_query(path: str, query: str) -> str:
-        return "❌ Data Tools guild unavailable. Install: pip install mcp fastmcp"
+        return "❌ Data Tools guild unavailable. Install: pip install --require-hashes -r guilds/requirements-hashes.txt"
     
     async def yaml_merge(paths: list[str], output_path: str) -> str:
-        return "❌ Data Tools guild unavailable. Install: pip install mcp fastmcp pyyaml"
+        return "❌ Data Tools guild unavailable. Install: pip install --require-hashes -r guilds/requirements-hashes.txt"
     
     async def csv_query(path: str, column: Optional[str] = None, filter_val: Optional[str] = None, limit: int = 20) -> str:
-        return "❌ Data Tools guild unavailable. Install: pip install mcp fastmcp"
+        return "❌ Data Tools guild unavailable. Install: pip install --require-hashes -r guilds/requirements-hashes.txt"
     
     if __name__ == "__main__":
-        print("Data Tools Guild: MCP not available. Install: pip install mcp fastmcp")
+        print("Data Tools Guild: MCP not available. Install: pip install --require-hashes -r guilds/requirements-hashes.txt")
