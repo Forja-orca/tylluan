@@ -114,12 +114,12 @@ pub fn queue_event(
             if d.auto_approve {
                 info!(
                     "[dispatch-queue] AUTO-APPROVED agent={} author={} channel={} turn={} hash={} — [wake].auto_approve=true, executor will claim on next poll",
-                    d.agent_id, d.author_id, d.channel, d.turn, &d.content_hash[..8]
+                    d.agent_id, d.author_id, d.channel, d.turn, crate::security::limits::truncate_bytes(&d.content_hash, 8)
                 );
             } else {
                 info!(
                     "[dispatch-queue] QUEUED agent={} author={} channel={} turn={} hash={} — awaiting human approval (hash-bound)",
-                    d.agent_id, d.author_id, d.channel, d.turn, &d.content_hash[..8]
+                    d.agent_id, d.author_id, d.channel, d.turn, crate::security::limits::truncate_bytes(&d.content_hash, 8)
                 );
             }
         } else {

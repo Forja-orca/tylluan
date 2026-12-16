@@ -282,7 +282,7 @@ pub async fn handle_tylluan_think(
                 } else {
                     display_name
                 };
-                let short_id = &hub_id[..hub_id.len().min(20)];
+                let short_id = crate::security::limits::truncate_bytes(hub_id, 20);
                 graph_insights.push_str(&format!(
                     "\n\n### Nodo Hub (más conectado)\n**{display_name}** ({degree} conexiones)\n*ref: {short_id}*"
                 ));

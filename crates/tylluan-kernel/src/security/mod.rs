@@ -7,6 +7,7 @@
 
 pub mod guard;
 pub mod rate_limiter;
+pub mod limits;
 pub mod circuit_breaker;
 pub mod grants;
 pub mod hooks;

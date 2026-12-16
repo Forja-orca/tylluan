@@ -69,6 +69,21 @@ impl PeerManager {
         }
     }
 
+    /// C-03 (pentest DOS): challenges pendientes acotados y con poda
+    /// por edad (antes solo se retiraban al verificar: flood de
+    /// handshakes = memoria sin cota en este listener heredado).
+    async fn insert_pending(&self, id: String, nonce: String) {
+        let mut pending = self.pending.write().await;
+        pending.retain(|_, (_, created)| created.elapsed().as_secs() <= 30);
+        if pending.len() >= 1024 {
+            // Desaloja el más antiguo; el handshake legítimo reintenta.
+            if let Some(oldest) = pending.iter().min_by_key(|(_, (_, c))| *c).map(|(k, _)| k.clone()) {
+                pending.remove(&oldest);
+            }
+        }
+        pending.insert(id, (nonce, Instant::now()));
+    }
+
     pub async fn create_challenge(&self, _peer_addr: SocketAddr) -> Challenge {
         use rand::Rng;
         let mut rng = rand::thread_rng();
@@ -80,7 +95,7 @@ impl PeerManager {
             nonce: nonce.clone(),
             node_id: self.node_id.clone(),
         };
-        self.pending.write().await.insert(challenge.id.clone(), (nonce.clone(), Instant::now()));
+        self.insert_pending(challenge.id.clone(), nonce.clone()).await;
         challenge
     }
 
@@ -117,7 +132,16 @@ impl PeerManager {
             connected_at: Instant::now(),
             verified: true,
         };
-        self.peers.write().await.insert(response.node_id.clone(), peer);
+        if response.node_id.len() > 128 {
+            return false;
+        }
+        {
+            let mut peers = self.peers.write().await;
+            if !peers.contains_key(&response.node_id) && peers.len() >= 1024 {
+                return false;
+            }
+            peers.insert(response.node_id.clone(), peer);
+        }
         info!("TylluanLink: Peer '{}' connected from {}", response.node_id, addr);
         true
     }
@@ -223,7 +247,7 @@ async fn handle_inbound(
             nonce: nonce_val.clone(),
             node_id: "server-node".to_string(),
         };
-        pm.pending.write().await.insert(challenge.id.clone(), (nonce_val.clone(), Instant::now()));
+        pm.insert_pending(challenge.id.clone(), nonce_val.clone()).await;
 
         let r = serde_json::json!({
             "type": "challenge",
