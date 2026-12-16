@@ -16,7 +16,24 @@ pub(crate) async fn handle_forget_shortcut(
     if node_id.is_empty() {
         return Some(Ok(error_result("forget: requires a node_id. Usage: forget: {node_id}")));
     }
-    // A-04: olvidar es del operador o del propietario del nodo.
+    // A-04 + oleada 1.1: clase del prefijo en decide(); olvidar es
+    // además del operador o del propietario del nodo (segunda cerradura).
+    {
+        use crate::transport::http::auth::decide::{decide, CanonicalRequest, Surface};
+        use crate::transport::http::auth::principal::load_acl;
+        let principal = crate::transport::http::auth::Principal::capture();
+        let acl = load_acl().await;
+        if !decide(
+            &CanonicalRequest::new(principal, Surface::do_prefix("forget", true), None),
+            &acl,
+        )
+        .allowed()
+        {
+            return Some(Ok(error_result(
+                "ACCESS_DENIED: forget requires the operator or the node's owner (writer+)",
+            )));
+        }
+    }
     {
         use crate::transport::http::auth::principal::{load_acl, node_mutation_allowed};
         let principal = crate::transport::http::auth::Principal::capture();

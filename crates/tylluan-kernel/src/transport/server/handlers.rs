@@ -29,10 +29,13 @@ impl TylluanServer {
                 "ACCESS_DENIED: no authorization context for this invocation",
             ));
         }
-        // Clase mínima por tool kernel, la misma en MCP directo, REST
-        // /api/v1/do e intents de tylluan_do (A-02/A-04/A-05).
+        // Oleada 1.1: la clase de la tool, la identidad declarada y
+        // los permisos por agente los juzga la frontera única
+        // decide(), la misma en MCP directo, REST /api/v1/do e
+        // intents de tylluan_do (A-02/A-04/A-05/H-35).
         {
-            use crate::transport::http::auth::principal::{load_acl, MinClass};
+            use crate::transport::http::auth::decide::{decide, CanonicalRequest, Decision, DenyReason, Surface};
+            use crate::transport::http::auth::principal::load_acl;
             let graph_write = name == "tylluan_graph"
                 && matches!(
                     arguments
@@ -41,29 +44,42 @@ impl TylluanServer {
                         .and_then(|v| v.as_str()),
                     Some("add_triple" | "retrograde_extract")
                 );
-            let min_class = match name {
-                "tylluan_do" | "approve_action" => MinClass::Authenticated,
-                "tylluan_recall" | "tylluan_think" | "tylluan_decide"
-                | "health" | "list_available_guilds" | "doctor_diagnose"
-                | "whoami" | "agent_bootstrap" | "agent_get_persona"
-                | "nodo_status" => MinClass::AgentRead,
-                "tylluan_graph" if !graph_write => MinClass::AgentRead,
-                "tylluan_remember" | "tylluan_ingest" | "register_identity"
-                | "agent_set_persona" | "undo_last_action" | "ponder" => {
-                    MinClass::AgentWrite
-                }
-                "tylluan_graph" => MinClass::AgentWrite,
-                // doctor_repair, list_pending_actions, request_guild,
-                // unload_guild y cualquier tool kernel desconocida.
-                _ => MinClass::Operator,
-            };
+            let declared = arguments
+                .as_ref()
+                .and_then(|a| a.get("agent_id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             let acl = load_acl().await;
-            if !min_class.allows(&principal, &acl) {
-                return Ok(error_result(&format!(
-                    "ACCESS_DENIED: tool '{name}' requires {} class; role '{}' does not reach it. Ask the operator for a role with access.",
-                    min_class.label(),
-                    principal.role.as_deref().unwrap_or("guest")
-                )));
+            let decision = decide(
+                &CanonicalRequest::new(
+                    principal.clone(),
+                    Surface::kernel_tool(name, graph_write),
+                    declared,
+                ),
+                &acl,
+            );
+            match decision {
+                Decision::Allow => {}
+                Decision::Deny(DenyReason::InsufficientClass { min }) => {
+                    return Ok(error_result(&format!(
+                        "ACCESS_DENIED: tool '{name}' requires {} class; role '{}' does not reach it. Ask the operator for a role with access.",
+                        min.label(),
+                        principal.role.as_deref().unwrap_or("guest")
+                    )));
+                }
+                Decision::Deny(DenyReason::Impersonation(agent)) => {
+                    return Ok(error_result(&format!(
+                        "ACCESS_DENIED: agent '{agent}' has its own bound credential; an unbound credential cannot declare that identity. Use that agent's token."
+                    )));
+                }
+                Decision::Deny(DenyReason::AgentToolDenied(msg)) => {
+                    return Ok(error_result(&msg));
+                }
+                Decision::Deny(_) => {
+                    return Ok(error_result(&format!(
+                        "ACCESS_DENIED: tool '{name}' has no authorization classification and is denied by default."
+                    )));
+                }
             }
         }
 

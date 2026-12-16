@@ -83,7 +83,24 @@ pub(crate) async fn handle_correct_prefix(
         Err(e) => return Some(Ok(error_result(&format!("Error reading node '{node_id}': {e}")))),
     };
 
-    // A-04: corregir es del operador o del propietario del nodo.
+    // A-04 + oleada 1.1: clase del prefijo en decide(); corregir es
+    // además del operador o del propietario del nodo.
+    {
+        use crate::transport::http::auth::decide::{decide, CanonicalRequest, Surface};
+        use crate::transport::http::auth::principal::load_acl;
+        let principal = crate::transport::http::auth::Principal::capture();
+        let acl = load_acl().await;
+        if !decide(
+            &CanonicalRequest::new(principal, Surface::do_prefix("correct", true), None),
+            &acl,
+        )
+        .allowed()
+        {
+            return Some(Ok(error_result(
+                "ACCESS_DENIED: @correct requires the operator or the node's owner (writer+)",
+            )));
+        }
+    }
     {
         use crate::transport::http::auth::principal::{load_acl, node_mutation_allowed};
         let principal = crate::transport::http::auth::Principal::capture();

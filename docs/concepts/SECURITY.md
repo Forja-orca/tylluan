@@ -32,6 +32,26 @@ behavior and would need its own change.
 - Never write the token value in tracked files
 - To rotate: replace the token and restart the kernel (there is no online-rotation endpoint)
 
+### One authorization frontier: `decide()`
+
+Every agent-facing surface — REST routes, MCP kernel tools (direct,
+via `tylluan_do` intents, or via `POST /api/v1/do`), guild tools,
+deterministic `tylluan_do` prefixes (`@coloquio`, `@bg:`, …), MCP
+`tasks/*` methods, A2A methods, and guild callbacks presenting their
+per-guild credential — is translated to one canonical request and
+judged by one pure, fail-closed function:
+`decide()` in `crates/tylluan-kernel/src/transport/http/auth/decide.rs`.
+Identity and role come from the credential, never from the payload;
+declaring another agent's bound identity is denied on every surface.
+Each surface family has an explicit classification table
+(`ROUTE_CLASSES`, `KERNEL_TOOL_CLASSES`, `DO_PREFIX_CLASSES`,
+`MCP_METHOD_CLASSES`, `A2A_METHOD_CLASSES`); a new route, tool,
+prefix, or method without a table row is denied at runtime and fails
+the inventory tests in CI. Resource-level checks (node/task/job
+ownership, plan risk and self-approval, federation signatures) remain
+as a second lock inside their handlers — never a substitute for the
+class gate.
+
 ### Federation Security
 
 Federation adds peer-to-peer attack surface beyond the local threat model. See [SECURITY_FEDERATION.md](SECURITY_FEDERATION.md) for the dedicated threat model covering:

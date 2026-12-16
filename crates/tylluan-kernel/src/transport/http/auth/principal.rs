@@ -25,7 +25,7 @@
 //!   vinculados, así que la flota normal no pierde su nombre.
 
 use super::{
-    acl_can_access, current_acl_context, current_acl_role, current_auth_kind,
+    current_acl_context, current_acl_role, current_auth_kind,
     current_bound_agent_id, operator_gate_allows, role_tier, AclAuthKind, AclContext,
     RoleTier, ACL_AGENT_ID, ACL_AUTH_KIND, ACL_CONTEXT, ACL_PRINCIPAL, ACL_ROLE,
 };
@@ -349,8 +349,8 @@ pub fn guild_tool_is_write(tool_name: &str) -> bool {
 
 /// ¿Puede el principal llamar directamente a esta tool de guild?
 /// Misma regla en MCP directo, REST directo y `tylluan_do` (A-06):
-/// ACL por guild, bash/filesystem directos solo operador (paridad C3),
-/// reader solo lectura, permisos por agente del agente efectivo.
+/// la juzga la frontera única `decide()` (oleada 1.1); aquí solo se
+/// traduce la denegación a mensaje.
 pub fn guild_tool_call_allowed(
     principal: &Principal,
     guild: &str,
@@ -358,22 +358,11 @@ pub fn guild_tool_call_allowed(
     effective_agent_id: &str,
     acl: &AclConfig,
 ) -> Result<(), String> {
-    if !principal.is_present() {
-        return Err("ACCESS_DENIED: no authorization context for this invocation".into());
-    }
-    if matches!(guild, "bash" | "filesystem") && !principal.is_operator() {
-        // La llamada DIRECTA a bash/filesystem salta intent/audit: solo
-        // operador, igual que REST C3. Por tylluan_do sigue mandando la
-        // ACL por guild del rol (ver `guild_intent_allowed`).
-        return Err(format!(
-            "ACCESS_DENIED: direct calls to guild '{guild}' require the operator class; use tylluan_do with a role that has access"
-        ));
-    }
-    guild_intent_allowed(principal, guild, tool_name, effective_agent_id, acl)
+    guild_decision(principal, guild, tool_name, effective_agent_id, acl, true)
 }
 
-/// Regla para despacho por intent (`tylluan_do`, `@bg:`): ACL por guild
-/// del rol, reader solo tools de lectura, permisos por agente.
+/// Regla para despacho por intent (`tylluan_do`, `@bg:`): misma
+/// frontera `decide()` sin la restricción de llamada directa.
 pub fn guild_intent_allowed(
     principal: &Principal,
     guild: &str,
@@ -381,28 +370,42 @@ pub fn guild_intent_allowed(
     effective_agent_id: &str,
     acl: &AclConfig,
 ) -> Result<(), String> {
-    if !principal.is_present() {
-        return Err("ACCESS_DENIED: no authorization context for this invocation".into());
-    }
-    if !principal.is_operator() {
-        let role = principal.role.as_deref().unwrap_or("guest");
-        if !acl_can_access(role, guild, acl) {
-            return Err(format!(
-                "ACCESS_DENIED: role '{role}' does not have access to guild '{guild}'"
-            ));
+    guild_decision(principal, guild, tool_name, effective_agent_id, acl, false)
+}
+
+fn guild_decision(
+    principal: &Principal,
+    guild: &str,
+    tool_name: &str,
+    effective_agent_id: &str,
+    acl: &AclConfig,
+    direct: bool,
+) -> Result<(), String> {
+    use super::decide::{decide, CanonicalRequest, Decision, DenyReason, Surface};
+    let req = CanonicalRequest::with_effective(
+        principal.clone(),
+        Surface::guild_tool(guild, tool_name, direct),
+        effective_agent_id.to_string(),
+    );
+    match decide(&req, acl) {
+        Decision::Allow => Ok(()),
+        Decision::Deny(DenyReason::NoContext) => {
+            Err("ACCESS_DENIED: no authorization context for this invocation".into())
         }
-        if principal.tier(acl) < RoleTier::Writer && guild_tool_is_write(tool_name) {
-            return Err(format!(
-                "ACCESS_DENIED: role '{role}' is read-only and tool '{tool_name}' writes; ask the operator for a writer role"
-            ));
-        }
+        Decision::Deny(DenyReason::DirectGuildOperatorOnly) => Err(format!(
+            "ACCESS_DENIED: direct calls to guild '{guild}' require the operator class; use tylluan_do with a role that has access"
+        )),
+        Decision::Deny(DenyReason::GuildAcl) => Err(format!(
+            "ACCESS_DENIED: role '{}' does not have access to guild '{guild}'",
+            principal.role.as_deref().unwrap_or("guest")
+        )),
+        Decision::Deny(DenyReason::ReadOnlyWriteTool) => Err(format!(
+            "ACCESS_DENIED: role '{}' is read-only and tool '{tool_name}' writes; ask the operator for a writer role",
+            principal.role.as_deref().unwrap_or("guest")
+        )),
+        Decision::Deny(DenyReason::AgentToolDenied(msg)) => Err(msg),
+        Decision::Deny(other) => Err(format!("ACCESS_DENIED: {other:?}")),
     }
-    if let Some(msg) =
-        super::check_agent_id_tool_allowed(effective_agent_id, tool_name, acl)
-    {
-        return Err(msg);
-    }
-    Ok(())
 }
 
 /// Fuerza los campos de identidad de unos args de guild a la identidad
