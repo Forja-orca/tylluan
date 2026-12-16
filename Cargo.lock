@@ -4753,6 +4753,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tylluan-common",
  "tylluan-kernel",
 ]
 
