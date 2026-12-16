@@ -451,17 +451,20 @@ async fn test_plan_remove_nonexistent_returns_false() {
 
 #[tokio::test]
 async fn test_plan_overwrite_replaces_existing() {
+    // K-03: un id existente NO se sobrescribe; el plan que el operador vio
+    // es el que se ejecuta o ninguno.
     tylluan_kernel::security::grants::init_plan_store();
-    let plan_id = "test-plan-003";
+    let plan_id = format!("test-plan-003-{}-{:x}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() % 0xffffff).unwrap_or(0));
+    let plan_id = plan_id.as_str();
     let args1 = serde_json::json!({ "query": "hello" });
     let args2 = serde_json::json!({ "query": "world" });
-    tylluan_kernel::security::grants::store_plan(
+    assert!(tylluan_kernel::security::grants::store_plan(
         plan_id, "memory", "tylluan_recall", &args1, "agent-a", "first",
-    ).await;
-    tylluan_kernel::security::grants::store_plan(
+    ).await);
+    assert!(!tylluan_kernel::security::grants::store_plan(
         plan_id, "memory", "tylluan_recall", &args2, "agent-b", "second",
-    ).await;
+    ).await, "K-03: sobrescribir un plan pendiente debe rechazarse");
     let plan = tylluan_kernel::security::grants::get_plan(plan_id).await.unwrap();
-    assert_eq!(plan.intent, "second", "overwrite should replace intent");
-    assert_eq!(plan.args.get("query").and_then(|v| v.as_str()), Some("world"), "overwrite should replace args");
+    assert_eq!(plan.intent, "first", "el plan original queda intacto");
+    assert_eq!(plan.args.get("query").and_then(|v| v.as_str()), Some("hello"));
 }

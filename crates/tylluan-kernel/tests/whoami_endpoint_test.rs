@@ -23,7 +23,7 @@ async fn test_whoami_endpoint_anonymous_default() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::empty())
         .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = support::agent_principal("anonymous").scope(async { app.oneshot(req).await.unwrap() }).await;
     assert_eq!(resp.status(), StatusCode::OK, "whoami should return 200");
 
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -45,7 +45,7 @@ async fn test_whoami_endpoint_with_header_and_timezone() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::empty())
         .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = support::agent_principal("antigravity-test-agent").scope(async { app.oneshot(req).await.unwrap() }).await;
     assert_eq!(resp.status(), StatusCode::OK, "whoami with header should return 200");
 
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -66,7 +66,7 @@ async fn test_whoami_endpoint_query_param_precedence() {
         .header("X-Agent-Id", "header-agent")
         .body(Body::empty())
         .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = support::agent_principal("explicit-query-agent").scope(async { app.oneshot(req).await.unwrap() }).await;
     assert_eq!(resp.status(), StatusCode::OK);
 
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();

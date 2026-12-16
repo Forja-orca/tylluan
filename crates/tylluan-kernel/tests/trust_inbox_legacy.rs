@@ -65,6 +65,7 @@ async fn inbox_legacy_payloads_are_marked_untrusted_by_read() {
     tylluan_kernel::security::grants::init_plan_store();
 
     let state = support::test_state_custom("t12", Some(MASTER_TOKEN.to_string()), false).await;
+    support::configure_acl(&state, "writer", &["*"]).await;
     let jwt = state.oauth.sign_jwt("t12-jti", 300);
     let app = build_router(state.clone());
     let silva = state.silva.clone();
@@ -151,8 +152,10 @@ async fn inbox_legacy_payloads_are_marked_untrusted_by_read() {
         "control negativo: un remitente local NO debe marcarse: {text_local}"
     );
 
-    // El flag declarado como `false` explícito se respeta (no se re-marca):
-    // el productor tomó la decisión y el criterio de lectura no la pisa.
+    // A-08: un remitente externo sin identidad local NO puede autodeclararse
+    // confiable con `untrusted: false`; el criterio de lectura marca igual.
+    // (Antes se respetaba el flag declarado: eso dejaba al atacante quitarse
+    // el banner a si mismo.)
     let explicit_false = serde_json::json!({
         "msg_type": "task",
         "body": "ZZEXPLICITFALSE cuerpo declarado limpio",
@@ -168,7 +171,7 @@ async fn inbox_legacy_payloads_are_marked_untrusted_by_read() {
         .unwrap();
     let text_false = recall_inbox(&app, &jwt, "victim-explicit-false").await;
     assert!(
-        text_false.contains("ZZEXPLICITFALSE") && !text_false.contains(BANNER),
-        "el flag declarado como false no se pisa: {text_false}"
+        text_false.contains("ZZEXPLICITFALSE") && text_false.contains(BANNER),
+        "A-08: externo autodeclarado limpio sigue marcado: {text_false}"
     );
 }

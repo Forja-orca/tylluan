@@ -42,6 +42,15 @@ async fn create_server(dir: &str) -> TylluanServer {
     TylluanServer::new(registry, matcher, silva, mailbox, doctor, node_router)
 }
 
+
+/// Frontera interna (stdio): el principal interno que produccion instala;
+/// sin el, handle_kernel_tool deniega por diseno (sin contexto).
+async fn call_tool(server: &TylluanServer, tool: &str, args: Option<JsonObject>) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    tylluan_kernel::transport::http::auth::Principal::internal()
+        .scope(server.handle_kernel_tool(tool, args))
+        .await
+}
+
 // ── Invariant ────────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -75,7 +84,7 @@ async fn test_tylluan_remember_works() {
     let server = create_server("./e2e_t3").await;
     let mut args = JsonObject::new();
     args.insert("content".to_string(), serde_json::Value::from("test fact"));
-    let result = server.handle_kernel_tool("tylluan_remember", Some(args)).await;
+    let result = call_tool(&server, "tylluan_remember", Some(args)).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(false));
@@ -86,7 +95,7 @@ async fn test_tylluan_remember_empty_content_returns_error() {
     let server = create_server("./e2e_t4").await;
     let mut args = JsonObject::new();
     args.insert("content".to_string(), serde_json::Value::from(""));
-    let result = server.handle_kernel_tool("tylluan_remember", Some(args)).await;
+    let result = call_tool(&server, "tylluan_remember", Some(args)).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(true), "Empty content must return error");
@@ -101,7 +110,7 @@ async fn test_tylluan_recall_works() {
     let server = create_server("./e2e_t5").await;
     let mut args = JsonObject::new();
     args.insert("query".to_string(), serde_json::Value::from("test"));
-    let result = server.handle_kernel_tool("tylluan_recall", Some(args)).await;
+    let result = call_tool(&server, "tylluan_recall", Some(args)).await;
     assert!(result.is_ok());
 }
 
@@ -110,7 +119,7 @@ async fn test_tylluan_recall_empty_query_returns_error() {
     let server = create_server("./e2e_t6").await;
     let mut args = JsonObject::new();
     args.insert("query".to_string(), serde_json::Value::from("   "));
-    let result = server.handle_kernel_tool("tylluan_recall", Some(args)).await;
+    let result = call_tool(&server, "tylluan_recall", Some(args)).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(true), "Blank query must return error");
@@ -124,14 +133,14 @@ async fn test_tylluan_remember_then_recall_roundtrip() {
     let marker = "sovereign_roundtrip_marker_xq9z";
     let mut rem_args = JsonObject::new();
     rem_args.insert("content".to_string(), serde_json::Value::from(marker));
-    let stored = server.handle_kernel_tool("tylluan_remember", Some(rem_args)).await.unwrap();
+    let stored = call_tool(&server, "tylluan_remember", Some(rem_args)).await.unwrap();
     assert_eq!(stored.is_error, Some(false), "remember must succeed");
 
     // Recall should return an Ok result (content may or may not include marker
     // since hybrid memory is BM25-based, but must not error)
     let mut rec_args = JsonObject::new();
     rec_args.insert("query".to_string(), serde_json::Value::from(marker));
-    let recalled = server.handle_kernel_tool("tylluan_recall", Some(rec_args)).await.unwrap();
+    let recalled = call_tool(&server, "tylluan_recall", Some(rec_args)).await.unwrap();
     assert_eq!(recalled.is_error, Some(false), "recall after store must succeed");
 }
 
@@ -142,7 +151,7 @@ async fn test_tylluan_do_empty_intent_returns_error() {
     let server = create_server("./e2e_t8").await;
     let mut args = JsonObject::new();
     args.insert("intent".to_string(), serde_json::Value::from(""));
-    let result = server.handle_kernel_tool("tylluan_do", Some(args)).await;
+    let result = call_tool(&server, "tylluan_do", Some(args)).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(true), "Empty intent must return error");
@@ -155,7 +164,7 @@ async fn test_tylluan_do_empty_intent_returns_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_unknown_tool_returns_mcp_error() {
     let server = create_server("./e2e_t9").await;
-    let result = server.handle_kernel_tool("not_a_sovereign_tool", None).await;
+    let result = call_tool(&server, "not_a_sovereign_tool", None).await;
     assert!(result.is_err(), "Unknown tool must return Err(McpError)");
 }
 
@@ -177,7 +186,7 @@ async fn test_tylluan_do_remember_false_default_accepted() {
     let mut args = JsonObject::new();
     args.insert("intent".to_string(), serde_json::Value::from("list files"));
     args.insert("remember".to_string(), serde_json::Value::Bool(false));
-    let result = server.handle_kernel_tool("tylluan_do", Some(args)).await;
+    let result = call_tool(&server, "tylluan_do", Some(args)).await;
     assert!(result.is_ok(), "tylluan_do with remember=false must not panic");
 }
 
@@ -191,7 +200,7 @@ async fn test_tylluan_do_guild_hint_valid_bypasses_router() {
     let mut args = JsonObject::new();
     args.insert("intent".to_string(), serde_json::Value::from("do something"));
     args.insert("guild".to_string(), serde_json::Value::from("bash"));
-    let result = server.handle_kernel_tool("tylluan_do", Some(args)).await;
+    let result = call_tool(&server, "tylluan_do", Some(args)).await;
     assert!(result.is_ok());
     // Must NOT return "No guild found" — the router was bypassed
     let r = result.unwrap();
@@ -205,7 +214,7 @@ async fn test_tylluan_do_guild_hint_unknown_returns_error() {
     let mut args = JsonObject::new();
     args.insert("intent".to_string(), serde_json::Value::from("do something"));
     args.insert("guild".to_string(), serde_json::Value::from("nonexistent_guild_xyz"));
-    let result = server.handle_kernel_tool("tylluan_do", Some(args)).await.unwrap();
+    let result = call_tool(&server, "tylluan_do", Some(args)).await.unwrap();
     assert_eq!(result.is_error, Some(true));
     let text = result.content.first().and_then(|c| c.as_text()).map(|t| t.text.as_str()).unwrap_or("");
     assert!(text.contains("Unknown guild"), "must report unknown guild: {text}");
@@ -219,7 +228,7 @@ async fn test_tylluan_ingest_empty_source_returns_error() {
     let mut args = JsonObject::new();
     args.insert("source".to_string(), serde_json::Value::from(""));
     args.insert("name".to_string(), serde_json::Value::from("test-guild"));
-    let result = server.handle_kernel_tool("tylluan_ingest", Some(args)).await;
+    let result = call_tool(&server, "tylluan_ingest", Some(args)).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(true), "Empty source must return error");
@@ -233,7 +242,7 @@ async fn test_tylluan_ingest_empty_name_returns_error() {
     let mut args = JsonObject::new();
     args.insert("source".to_string(), serde_json::Value::from("https://example.com/repo"));
     args.insert("name".to_string(), serde_json::Value::from(""));
-    let result = server.handle_kernel_tool("tylluan_ingest", Some(args)).await;
+    let result = call_tool(&server, "tylluan_ingest", Some(args)).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(true), "Empty name must return error");
@@ -248,7 +257,7 @@ async fn test_tylluan_ingest_nonexistent_local_path_returns_error() {
     args.insert("source".to_string(), serde_json::Value::from("/nonexistent/path/to/guild"));
     args.insert("name".to_string(), serde_json::Value::from("ghost-guild"));
     args.insert("ingest_type".to_string(), serde_json::Value::from("file"));
-    let result = server.handle_kernel_tool("tylluan_ingest", Some(args)).await;
+    let result = call_tool(&server, "tylluan_ingest", Some(args)).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(true), "Nonexistent path must return error");
@@ -283,7 +292,7 @@ async fn test_tylluan_remember_with_agent_id_succeeds() {
     let mut args = JsonObject::new();
     args.insert("content".to_string(), serde_json::Value::from("agent session fact"));
     args.insert("agent_id".to_string(), serde_json::Value::from("test-agent"));
-    let result = server.handle_kernel_tool("tylluan_remember", Some(args)).await;
+    let result = call_tool(&server, "tylluan_remember", Some(args)).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(false), "tylluan_remember with agent_id must succeed");
@@ -295,7 +304,7 @@ async fn test_tylluan_recall_with_agent_id_succeeds() {
     let mut args = JsonObject::new();
     args.insert("query".to_string(), serde_json::Value::from("session"));
     args.insert("agent_id".to_string(), serde_json::Value::from("test-agent"));
-    let result = server.handle_kernel_tool("tylluan_recall", Some(args)).await;
+    let result = call_tool(&server, "tylluan_recall", Some(args)).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(false), "tylluan_recall with agent_id must succeed");
@@ -311,13 +320,13 @@ async fn test_agent_session_roundtrip() {
     let mut rem_args = JsonObject::new();
     rem_args.insert("content".to_string(), serde_json::Value::from(marker));
     rem_args.insert("agent_id".to_string(), serde_json::Value::from(agent));
-    let stored = server.handle_kernel_tool("tylluan_remember", Some(rem_args)).await.unwrap();
+    let stored = call_tool(&server, "tylluan_remember", Some(rem_args)).await.unwrap();
     assert_eq!(stored.is_error, Some(false), "agent-tagged remember must succeed");
 
     let mut rec_args = JsonObject::new();
     rec_args.insert("query".to_string(), serde_json::Value::from("session marker"));
     rec_args.insert("agent_id".to_string(), serde_json::Value::from(agent));
-    let recalled = server.handle_kernel_tool("tylluan_recall", Some(rec_args)).await.unwrap();
+    let recalled = call_tool(&server, "tylluan_recall", Some(rec_args)).await.unwrap();
     assert_eq!(recalled.is_error, Some(false), "agent-filtered recall must succeed");
 }
 
@@ -328,7 +337,7 @@ async fn test_tylluan_do_agent_id_accepted_does_not_panic() {
     let mut args = JsonObject::new();
     args.insert("intent".to_string(), serde_json::Value::from("list files"));
     args.insert("agent_id".to_string(), serde_json::Value::from("test-agent"));
-    let result = server.handle_kernel_tool("tylluan_do", Some(args)).await;
+    let result = call_tool(&server, "tylluan_do", Some(args)).await;
     assert!(result.is_ok(), "tylluan_do with agent_id must not return Err: {result:?}");
 }
 
@@ -339,7 +348,7 @@ async fn test_tylluan_think_works() {
     let server = create_server("./e2e_t22").await;
     let mut args = JsonObject::new();
     args.insert("query".to_string(), serde_json::Value::from("test knowledge"));
-    let result = server.handle_kernel_tool("tylluan_think", Some(args)).await;
+    let result = call_tool(&server, "tylluan_think", Some(args)).await;
     assert!(result.is_ok(), "tylluan_think must not return Err: {result:?}");
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(false), "tylluan_think with valid query must succeed");
@@ -350,7 +359,7 @@ async fn test_tylluan_think_empty_query_returns_error() {
     let server = create_server("./e2e_t23").await;
     let mut args = JsonObject::new();
     args.insert("query".to_string(), serde_json::Value::from("  "));
-    let result = server.handle_kernel_tool("tylluan_think", Some(args)).await;
+    let result = call_tool(&server, "tylluan_think", Some(args)).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(true), "Blank query must return error");
@@ -376,7 +385,7 @@ async fn test_tylluan_graph_stats_works() {
     let server = create_server("./e2e_t25").await;
     let mut args = JsonObject::new();
     args.insert("command".to_string(), serde_json::Value::from("stats"));
-    let result = server.handle_kernel_tool("tylluan_graph", Some(args)).await;
+    let result = call_tool(&server, "tylluan_graph", Some(args)).await;
     assert!(result.is_ok(), "tylluan_graph stats must not return Err: {result:?}");
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(false), "tylluan_graph stats must succeed");
@@ -392,7 +401,7 @@ async fn test_tylluan_graph_add_triple_works() {
     args.insert("subject".to_string(), serde_json::Value::from("TestSubject"));
     args.insert("predicate".to_string(), serde_json::Value::from("has_property"));
     args.insert("object".to_string(), serde_json::Value::from("TestObject"));
-    let result = server.handle_kernel_tool("tylluan_graph", Some(args)).await;
+    let result = call_tool(&server, "tylluan_graph", Some(args)).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(false), "tylluan_graph add_triple must succeed");
@@ -405,7 +414,7 @@ async fn test_tylluan_graph_retrograde_extract_accepted() {
     let mut args = JsonObject::new();
     args.insert("command".to_string(), serde_json::Value::from("retrograde_extract"));
     args.insert("limit".to_string(), serde_json::Value::from(5));
-    let result = server.handle_kernel_tool("tylluan_graph", Some(args)).await;
+    let result = call_tool(&server, "tylluan_graph", Some(args)).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     assert_eq!(r.is_error, Some(false), "retrograde_extract must be accepted: {:?}", r.content);
@@ -416,7 +425,7 @@ async fn test_tylluan_graph_missing_command_returns_error() {
     // No "command" argument — must return a clear error.
     let server = create_server("./e2e_t28").await;
     let args = JsonObject::new();
-    let result = server.handle_kernel_tool("tylluan_graph", Some(args)).await;
+    let result = call_tool(&server, "tylluan_graph", Some(args)).await;
     assert!(result.is_ok());
     // stats is the default — should succeed silently rather than error
     let r = result.unwrap();
@@ -424,6 +433,7 @@ async fn test_tylluan_graph_missing_command_returns_error() {
     // Either stats result (default) or an error — both are valid; must not panic
     let _ = text;
 }
+
 
 // ── Invariant: no new sovereign tools added silently ─────────────────────────
 
@@ -455,7 +465,7 @@ async fn test_tylluan_decide_basic_evaluation() {
     args.insert("questions".into(), serde_json::Value::Object(questions));
     args.insert("contract".into(), serde_json::Value::String("scheduler_routing".into()));
 
-    let res = server.handle_kernel_tool("tylluan_decide", Some(args)).await.expect("handle tool");
+    let res = call_tool(&server, "tylluan_decide", Some(args)).await.expect("handle tool");
     assert_eq!(res.is_error, Some(false));
     let text = &res.content[0].as_text().expect("text content").text;
     let resp: serde_json::Value = serde_json::from_str(text).expect("valid json response");
@@ -480,7 +490,7 @@ async fn test_tylluan_decide_disabled_mode() {
     }));
     args.insert("questions".into(), serde_json::Value::Object(questions));
 
-    let res = server.handle_kernel_tool("tylluan_decide", Some(args)).await.expect("handle tool");
+    let res = call_tool(&server, "tylluan_decide", Some(args)).await.expect("handle tool");
     assert_eq!(res.is_error, Some(false));
     let text = &res.content[0].as_text().expect("text content").text;
     let resp: serde_json::Value = serde_json::from_str(text).expect("valid json response");
