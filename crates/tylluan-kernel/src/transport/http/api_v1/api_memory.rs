@@ -49,10 +49,47 @@ pub async fn memory_write_handler(State(state): State<Arc<HttpState>>, Json(req)
     // the real indexed `owner_scope` column (schema.rs v16), not buried in
     // the metadata JSON blob -- agent_id stays in metadata since there's no
     // dedicated column for it.
-    let agent_id = req.get("agent_id").and_then(|v| v.as_str());
+    // A-11: identidad forzada, owner_scope propio y tipos reservados
+    // solo operador. Declarar agent_id/owner_scope ajenos no atribuye
+    // ni privatiza en nombre de otro.
+    let principal = crate::transport::http::auth::Principal::capture();
+    let declared_agent = req.get("agent_id").and_then(|v| v.as_str());
+    let own_id = if principal.is_operator() {
+        declared_agent.unwrap_or("operator").to_string()
+    } else if let Some(bound) = &principal.bound_agent_id {
+        bound.clone()
+    } else if principal.guild_name() == Some("coloquio_digest") {
+        // Atribución de resúmenes al agente del canal: se guarda como
+        // atribución declarada, no como identidad (guild de confianza
+        // acotada por A-07).
+        declared_agent.unwrap_or("coloquio_digest").to_string()
+    } else {
+        principal.canonical_agent_id()
+    };
     let owner_scope = req.get("owner_scope").and_then(|v| v.as_str());
+    if !crate::transport::http::auth::principal::owner_scope_writable(
+        owner_scope,
+        &principal,
+        &own_id,
+    ) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+            "error": "access_denied",
+            "reason": "owner_scope is not writable by this credential",
+        }))).into_response();
+    }
     let node_type = req.get("node_type").and_then(|v| v.as_str()).unwrap_or("entity");
-    let metadata = serde_json::json!({ "agent_id": agent_id }).to_string();
+    const RESERVED_TYPES: &[&str] = &[
+        "identity", "agent_identity", "project_skill", "skill", "contract",
+        "work_contract", "canvas", "whiteboard", "job_result", "a2a_result",
+        "system", "config", "credential", "grant", "plan",
+    ];
+    if !principal.is_operator() && RESERVED_TYPES.contains(&node_type) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+            "error": "access_denied",
+            "reason": format!("node_type '{node_type}' is operator-only"),
+        }))).into_response();
+    }
+    let metadata = serde_json::json!({ "agent_id": own_id }).to_string();
     let opts = crate::memory::silva::NodeWriteOptions::new("agent_generated").owner_scope(owner_scope);
     match state.silva.upsert_node_with_validity(&node_id, node_type, content, &metadata, opts).await {
         Ok(_) => {
@@ -90,7 +127,29 @@ pub async fn memory_search_handler(State(state): State<Arc<HttpState>>, Query(p)
         })
         .ok()
     });
-    Json(state.silva.search_hybrid(query, query_embedding.as_deref(), limit, None, false).await.unwrap_or_default())
+    // A-11: filtrar por owner_scope visible para esta credencial.
+    let principal = crate::transport::http::auth::Principal::capture();
+    let own_id = principal
+        .bound_agent_id
+        .clone()
+        .unwrap_or_else(|| principal.canonical_agent_id());
+    let mut results = state
+        .silva
+        .search_hybrid(query, query_embedding.as_deref(), limit, None, false)
+        .await
+        .unwrap_or_default();
+    if !principal.is_operator() {
+        let ids: Vec<String> = results.iter().map(|(n, _)| n.id.clone()).collect();
+        let scopes = state.silva.node_owner_scopes(&ids).await;
+        results.retain(|(n, _)| {
+            crate::transport::http::auth::principal::owner_scope_visible(
+                scopes.get(&n.id).and_then(|s| s.as_deref()),
+                &principal,
+                &own_id,
+            )
+        });
+    }
+    Json(results)
 }
 
 pub async fn memory_retention_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
@@ -207,6 +266,11 @@ pub async fn agent_memories_handler(
     State(state): State<Arc<HttpState>>,
     Path(agent_id): Path<String>,
 ) -> impl IntoResponse {
+    // A-11: memorias de un agente solo él o el operador.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.owns_agent_resource(&agent_id) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "access_denied"}))).into_response();
+    }
     let mgr = crate::memory::agent_memory::AgentMemoryManager::new(state.silva.clone(), 20);
     let memories = mgr.get_memories(&agent_id, 50).await;
     let list: Vec<serde_json::Value> = memories.into_iter().map(|n| {
@@ -226,6 +290,10 @@ pub async fn agent_memories_summary_handler(
     State(state): State<Arc<HttpState>>,
     Path(agent_id): Path<String>,
 ) -> impl IntoResponse {
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.owns_agent_resource(&agent_id) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "access_denied"}))).into_response();
+    }
     let mgr = crate::memory::agent_memory::AgentMemoryManager::new(state.silva.clone(), 20);
     match mgr.get_summary(&agent_id).await {
         Some(node) => (StatusCode::OK, Json(serde_json::json!({
@@ -246,6 +314,10 @@ pub async fn agent_memories_delete_handler(
     State(state): State<Arc<HttpState>>,
     Path(agent_id): Path<String>,
 ) -> impl IntoResponse {
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.owns_agent_resource(&agent_id) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "access_denied"}))).into_response();
+    }
     match state.silva.forget_agent(&agent_id).await {
         Ok(deleted) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "deleted": deleted, "agent_id": agent_id }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "ok": false, "error": e.to_string(), "agent_id": agent_id }))).into_response(),

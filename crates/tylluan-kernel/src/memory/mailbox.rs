@@ -648,6 +648,36 @@ impl Mailbox {
         })
     }
 
+    /// Pentest A-08: un mensaje por ID, para comprobar destinatario
+    /// antes de marcarlo hecho.
+    pub async fn get_message(&self, msg_id: &str) -> Result<Option<MailMessage>> {
+        let msg_id = msg_id.to_string();
+        tokio::task::block_in_place(|| {
+            let conn = self.conn.blocking_lock();
+            let row = conn.query_row(
+                "SELECT message_id, sender_id, receiver_id, status, payload, ttl_secs, created_at
+                 FROM agent_mail WHERE message_id = ?1",
+                params![msg_id],
+                |row| {
+                    Ok(MailMessage {
+                        message_id: row.get(0)?,
+                        sender_id: row.get(1)?,
+                        receiver_id: row.get(2)?,
+                        status: row.get(3)?,
+                        payload: row.get(4)?,
+                        ttl_secs: row.get(5)?,
+                        created_at: row.get(6)?,
+                    })
+                },
+            );
+            match row {
+                Ok(m) => Ok(Some(m)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(anyhow::Error::from(e)),
+            }
+        })
+    }
+
     /// [BLACKBOARD] Marks a task as done and appends the result to the payload.
     pub async fn mark_task_done(&self, msg_id: &str, result_summary: &str) -> Result<()> {
         tokio::task::block_in_place(|| {

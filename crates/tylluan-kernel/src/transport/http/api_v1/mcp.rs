@@ -424,7 +424,18 @@ pub async fn mcp_handler(
             .and_then(|v| v.as_str())
             .unwrap_or("mcp-client")
             .to_string();
-        let sess_key = session_id.clone().unwrap_or_else(|| client_name.clone());
+        // A-09: la sesión se namespacea por credencial; otro token no
+        // hereda tool_count/last_intent ajenos declarando el mismo id.
+        let principal = crate::transport::http::auth::Principal::capture();
+        let raw_sess_key = session_id.clone().unwrap_or_else(|| client_name.clone());
+        let sess_key = if principal.is_operator() {
+            raw_sess_key
+        } else {
+            format!(
+                "{}:{raw_sess_key}",
+                principal.principal_key.as_deref().unwrap_or("public")
+            )
+        };
         crate::transport::http::create_or_update_session(&state.sessions, &sess_key, &client_name, Some(&client_name)).await;
         let client_supports_apps = crate::transport::http::mcp_apps::client_supports_mcp_apps(&payload);
         if client_supports_apps
@@ -541,6 +552,38 @@ pub async fn mcp_handler(
     };
     let server = server_arc.read().await;
 
+    // A-10: tier de tasks MCP precalculado (sin await en guard).
+    let tasks_tier_denied = if method.starts_with("tasks/") {
+        let principal = crate::transport::http::auth::Principal::capture();
+        let acl = crate::transport::http::auth::principal::load_acl().await;
+        let min = if method == "tasks/get" {
+            crate::transport::http::auth::MinClass::AgentRead
+        } else {
+            crate::transport::http::auth::MinClass::AgentWrite
+        };
+        !min.allows(&principal, &acl)
+    } else {
+        false
+    };
+    let job_owner_allowed = |payload_str: &str| -> bool {
+        let principal = crate::transport::http::auth::Principal::capture();
+        if principal.is_operator() {
+            return true;
+        }
+        let payload: serde_json::Value =
+            serde_json::from_str(payload_str).unwrap_or_default();
+        if let Some(owner) = payload.get("_owner_principal").and_then(|v| v.as_str()) {
+            return Some(owner) == principal.principal_key.as_deref();
+        }
+        if let Some(owner) = payload
+            .get("_owner_agent")
+            .or_else(|| payload.get("agent_id"))
+            .and_then(|v| v.as_str())
+        {
+            return principal.owns_agent_resource(owner);
+        }
+        false
+    };
     let mut response_json = match method {
         "initialize" | "ping" | "notifications/initialized" => unreachable!("handled above"),
         "tools/list" => {
@@ -890,12 +933,19 @@ pub async fn mcp_handler(
                 "id": id
             })
         }
+        // A-10: tasks MCP con tier y propiedad por credencial.
+        _ if tasks_tier_denied => {
+            serde_json::json!({ "jsonrpc": "2.0", "error": { "code": -32000, "message": "ACCESS_DENIED: tasks require reader+ (get) or writer+ (update/cancel)" }, "id": id })
+        }
         "tasks/get" => {
             let task_id = payload.get("params").and_then(|p| p.get("taskId").or_else(|| p.get("task_id"))).and_then(|v| v.as_str()).unwrap_or("");
             if task_id.is_empty() {
                 serde_json::json!({ "jsonrpc": "2.0", "error": { "code": -32602, "message": "taskId parameter is required" }, "id": id })
             } else {
                 match state.jobs.get_by_id(task_id) {
+                    Ok(Some(job)) if !job_owner_allowed(&job.payload) => {
+                        serde_json::json!({ "jsonrpc": "2.0", "error": { "code": -32000, "message": "ACCESS_DENIED: task belongs to another agent" }, "id": id })
+                    }
                     Ok(Some(job)) => {
                         let mcp_status = match job.status.as_str() {
                             "pending" | "running" => "working",
@@ -936,6 +986,7 @@ pub async fn mcp_handler(
                         match validate_task_status_transition(new_status, current_status) {
                             Err(msg) => serde_json::json!({ "jsonrpc": "2.0", "error": { "code": -32602, "message": msg }, "id": id }),
                             Ok(()) if existing.is_none() => serde_json::json!({ "jsonrpc": "2.0", "error": { "code": -32602, "message": format!("task '{}' not found for update", task_id) }, "id": id }),
+                            Ok(()) if !existing.as_ref().is_some_and(|j| job_owner_allowed(&j.payload)) => serde_json::json!({ "jsonrpc": "2.0", "error": { "code": -32000, "message": "ACCESS_DENIED: task belongs to another agent" }, "id": id }),
                             Ok(()) => match state.jobs.update_status(task_id, new_status, meta) {
                                 Ok(true) => {
                                     let updated = state.jobs.get_by_id(task_id).ok().flatten();
@@ -963,6 +1014,15 @@ pub async fn mcp_handler(
             let task_id = payload.get("params").and_then(|p| p.get("taskId").or_else(|| p.get("task_id"))).and_then(|v| v.as_str()).unwrap_or("");
             if task_id.is_empty() {
                 serde_json::json!({ "jsonrpc": "2.0", "error": { "code": -32602, "message": "taskId parameter is required" }, "id": id })
+            } else if !state
+                .jobs
+                .get_by_id(task_id)
+                .ok()
+                .flatten()
+                .is_some_and(|j| job_owner_allowed(&j.payload))
+                && !crate::transport::http::auth::Principal::capture().is_operator()
+            {
+                serde_json::json!({ "jsonrpc": "2.0", "error": { "code": -32000, "message": "ACCESS_DENIED: task belongs to another agent" }, "id": id })
             } else {
                 match state.jobs.cancel(task_id) {
                     Ok(true) => serde_json::json!({

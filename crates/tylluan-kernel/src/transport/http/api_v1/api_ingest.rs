@@ -163,17 +163,52 @@ pub async fn ingest_upload_handler(
     if file_bytes.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "empty body"}))).into_response();
     }
+    // A-11: subir exige ACL de la guild destino antes de escribir ni
+    // arrancar nada. Antes cualquier autenticado arrancaba vision/ingest.
+    let principal = crate::transport::http::auth::Principal::capture();
+    let ext_lower_early = extension.to_lowercase();
+    let is_image_early = matches!(ext_lower_early.as_str(), ".png" | ".jpg" | ".jpeg" | ".webp" | ".bmp" | ".gif");
+    {
+        use crate::transport::http::auth::principal::{guild_intent_allowed, load_acl};
+        let acl = load_acl().await;
+        let (guild, tool) = if is_image_early {
+            ("vision", "vision_analyze")
+        } else {
+            ("ingest", "ingest_file")
+        };
+        let effective = principal.effective_agent_id(None);
+        if guild_intent_allowed(&principal, guild, tool, &effective, &acl).is_err() {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                "error": "access_denied",
+                "reason": format!("role '{}' may not ingest via guild '{guild}'", principal.role.as_deref().unwrap_or("guest")),
+            }))).into_response();
+        }
+    }
     let ingest_dir = ingest_dir();
     if let Err(e) = fs::create_dir_all(&ingest_dir) {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("create_dir_all: {}", e)}))).into_response();
     }
     let base_name = original_name.rsplit_once('.').map(|(n, _)| n).unwrap_or(&original_name);
     let safe_name = base_name.chars().map(|c: char| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect::<String>();
-    let filename = format!("upload_{}_{}{}", chrono::Utc::now().timestamp_millis(), safe_name, extension);
+    // A-11: nombre no predecible (UUID) además de timestamp/nombre.
+    let filename = format!(
+        "upload_{}_{}_{}{}",
+        chrono::Utc::now().timestamp_millis(),
+        uuid::Uuid::new_v4().simple(),
+        safe_name,
+        extension
+    );
     let filepath = ingest_dir.join(&filename);
     if let Err(e) = fs::write(&filepath, &file_bytes) {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("write: {}", e)}))).into_response();
     }
+    // A-11: sidecar de propietario para servir solo a su credencial.
+    let sidecar = ingest_dir.join(format!("{filename}.owner.json"));
+    let owner_doc = serde_json::json!({
+        "_owner_principal": principal.principal_key,
+        "_owner_agent": principal.bound_agent_id.clone().unwrap_or_else(|| principal.canonical_agent_id()),
+    });
+    let _ = fs::write(&sidecar, owner_doc.to_string());
     let path_str = filepath.to_string_lossy().to_string();
     let ext_lower = extension.to_lowercase();
     let is_image = matches!(ext_lower.as_str(), ".png" | ".jpg" | ".jpeg" | ".webp" | ".bmp" | ".gif");
@@ -187,6 +222,8 @@ pub async fn ingest_upload_handler(
         return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": format!("ingest guild unavailable: {}", e)}))).into_response();
     }
     tokio::spawn(async move {
+        // El trabajo de ingest corre bajo la credencial que subió.
+        principal.scope(async move {
         if is_image {
             let params = CallToolRequestParams::new("vision_analyze").with_arguments(serde_json::json!({
                     "image_path": path_str,
@@ -202,6 +239,7 @@ pub async fn ingest_upload_handler(
                 tracing::error!("❌ text ingest failed: {}", e);
             }
         }
+        }).await;
     });
     (StatusCode::OK, Json(serde_json::json!({"status": "ingested", "file": filename, "original_name": original_name, "pipeline": if is_image { "vision" } else { "ingest" }}))).into_response()
 }
@@ -329,6 +367,37 @@ fn file_serving_headers(
 pub async fn serve_ingested_file_handler(
     Path(filename): Path<String>,
 ) -> impl IntoResponse {
+    // A-11: solo propietario u operador; el sidecar no se sirve y un
+    // fichero legado sin sidecar es solo del operador.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if filename.ends_with(".owner.json") {
+        return (StatusCode::FORBIDDEN, "access_denied").into_response();
+    }
+    if !principal.is_operator() {
+        let sidecar = ingest_dir().join(format!("{filename}.owner.json"));
+        let owner = std::fs::read_to_string(&sidecar)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        let allowed = match owner {
+            Some(doc) => {
+                if let Some(owner_principal) =
+                    doc.get("_owner_principal").and_then(|v| v.as_str())
+                {
+                    Some(owner_principal) == principal.principal_key.as_deref()
+                } else if let Some(owner_agent) =
+                    doc.get("_owner_agent").and_then(|v| v.as_str())
+                {
+                    principal.owns_agent_resource(owner_agent)
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if !allowed {
+            return (StatusCode::FORBIDDEN, "access_denied").into_response();
+        }
+    }
     let filepath = match resolve_ingest_file_path_in(&ingest_dir(), &filename) {
         Ok(path) => path,
         Err(status) => return (status, "Invalid filename").into_response(),
