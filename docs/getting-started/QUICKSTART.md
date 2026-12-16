@@ -21,13 +21,13 @@ Run the automated installer for your platform:
 
 ```bash
 # Linux (WSL included)
-curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/v0.17.4/install.sh | bash
 
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Forja-orca/tylluan/v0.17.4/install.ps1 | iex
 ```
 
-The installer downloads the pre-built release binaries (`tylluan-nexus` and `tylluan-cli`) into `~/.tylluan/bin/`, adds them to your PATH, creates `~/.tylluan/.venv` and installs the Python guild dependencies there from the hash-locked `guilds/requirements-hashes.txt` (one time, needs network, never into your system Python), writes a `tylluan.toml` with the `portable` profile and starts the kernel. Open a new terminal afterwards so the PATH change takes effect. `--no-start` writes the config without starting the kernel, and `--skip-guild-deps` / `-SkipGuildDeps` skips the Python dependencies.
+The installer downloads the pre-built release binaries (`tylluan-nexus` and `tylluan-cli`) into `~/.tylluan/bin/`, adds them to your PATH, creates `~/.tylluan/.venv` and installs the Python guild dependencies there from the hash-locked `guilds/requirements-hashes.txt` (one time, needs network, never into your system Python), writes a `tylluan.toml` with the `portable` profile and starts the kernel. Open a new terminal afterwards so the PATH change takes effect. `--no-start` writes the config without starting the kernel, and `--skip-guild-deps` / `-SkipGuildDeps` skips the Python dependencies. The commands above are pinned to the v0.17.4 release (not the moving `main` branch); the installer verifies the tarball's SHA-256 against the release's external `checksums.txt` manifest before extracting, and the published binary embeds the dashboard at <http://127.0.0.1:47004/> (source builds need `--features bundled-dashboard`).
 
 ### Option B: Build from Source
 
@@ -156,7 +156,7 @@ If a release ever ships without `requirements-hashes.txt`, the installer refuses
 curl http://127.0.0.1:47004/health
 
 # Silva memory graph statistics
-curl -H "Authorization: Bearer $(cat .tylluan-token)" http://127.0.0.1:47004/api/v1/silva/stats
+curl -H "Authorization: Bearer $(cat ~/.tylluan/.tylluan-token)" http://127.0.0.1:47004/api/v1/silva/stats
 
 # Diagnostics and self-audit
 tylluan-cli doctor

@@ -457,6 +457,11 @@ pub async fn agent_heartbeat_handler(
     State(state): State<Arc<HttpState>>,
     Json(req): Json<HeartbeatRequest>,
 ) -> axum::response::Response {
+    // A-09: heartbeat solo de la sesión propia u operador.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.owns_agent_resource(&req.agent_id) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "access_denied"}))).into_response();
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -527,14 +532,17 @@ pub async fn whoami_handler(
     axum::extract::Query(q): axum::extract::Query<WhoamiQuery>,
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
-    let agent_id = q.agent_id
+    // A-09: binding manda; X-Agent-Id no reclama identidad vinculada
+    // (handle_kernel_tool además corta la suplantación y exige reader+).
+    let principal = crate::transport::http::auth::Principal::capture();
+    let declared = q.agent_id
         .or_else(|| {
             headers.get("X-Agent-Id")
                 .or_else(|| headers.get("x-agent-id"))
                 .and_then(|v| v.to_str().ok())
                 .map(String::from)
-        })
-        .unwrap_or_else(|| "anonymous".to_string());
+        });
+    let agent_id = principal.effective_agent_id(declared.as_deref());
 
     let server_arc = match state.server.as_ref() {
         Some(s) => s,

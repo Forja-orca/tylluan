@@ -10,7 +10,8 @@ coloquio channels — shared message boards with persistent history.
   4. Both agents see the full conversation
 
 Prerequisites:
-  - Tylluan kernel running (default port resolved from data/active_port.json, env TYLLUAN_PORT, or 47004)
+  - Tylluan kernel running with auth on: token from $TYLLUAN_TOKEN or ~/.tylluan/.tylluan-token
+    (default port resolved from data/active_port.json, env TYLLUAN_PORT, or 47004)
 
 Usage:
   python examples/02_multi_agent_coloquio.py
@@ -42,20 +43,16 @@ def resolve_port(host: str, user_port: int = None) -> int:
             pass
     return 47004
 
-def load_token() -> str:
-    tok = os.environ.get("TYLLUAN_TOKEN")
-    if tok:
-        return tok.strip()
-    for candidate in (Path(".tylluan-token"), Path.home() / ".tylluan" / ".tylluan-token"):
-        if candidate.exists():
-            return candidate.read_text(encoding="utf-8").strip()
+
+def resolve_token() -> str:
+    """Bearer token: $TYLLUAN_TOKEN, else ~/.tylluan/.tylluan-token (installer location)."""
+    token = os.environ.get("TYLLUAN_TOKEN", "").strip()
+    if token:
+        return token
+    token_file = Path.home() / ".tylluan" / ".tylluan-token"
+    if token_file.exists():
+        return token_file.read_text().strip()
     return ""
-
-
-def auth_headers() -> dict:
-    tok = load_token()
-    return {"Authorization": f"Bearer {tok}"} if tok else {}
-
 
 def do(host: str, port: int, intent: str, agent_id: str = "unknown", guild: str = None) -> dict:
     payload = {"intent": intent, "agent_id": agent_id}
@@ -63,7 +60,7 @@ def do(host: str, port: int, intent: str, agent_id: str = "unknown", guild: str 
         payload["guild"] = guild
     url = f"http://{host}:{port}/api/v1/do"
     data = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **auth_headers()})
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", "Authorization": f"Bearer {resolve_token()}"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read())

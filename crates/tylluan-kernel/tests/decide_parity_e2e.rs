@@ -15,7 +15,19 @@ use std::collections::BTreeMap;
 use tower::ServiceExt;
 
 use tylluan_kernel::router::decision::api_types::*;
-use tylluan_kernel::transport::http::auth::operator_class_required;
+use tylluan_kernel::transport::http::auth::{AclAuthKind, AclContext, Principal, operator_class_required};
+
+/// Principal de agente para llamadas directas a handle_kernel_tool
+/// (pentest A: sin principal la superficie de agente deniega).
+fn principal_for(role: &str, agent: Option<&str>, key: &str) -> Principal {
+    Principal {
+        role: Some(role.to_string()),
+        auth_kind: Some(AclAuthKind::AgentToken),
+        bound_agent_id: agent.map(|a| a.to_string()),
+        principal_key: Some(key.to_string()),
+        context: Some(AclContext::HttpAuthenticated { role: role.to_string() }),
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_decide_mcp_rest_parity() {
@@ -66,9 +78,10 @@ async fn test_decide_mcp_rest_parity() {
     mcp_args.insert("contract".into(), serde_json::Value::String("scheduler_routing".into()));
     mcp_args.insert("max_latency_ms".into(), serde_json::json!(2000));
 
+    let principal = principal_for("writer", None, "token:decide-parity");
     let mcp_res = {
         let srv = server_arc.read().await;
-        srv.handle_kernel_tool("tylluan_decide", Some(mcp_args)).await.expect("mcp call ok")
+        principal.scope(srv.handle_kernel_tool("tylluan_decide", Some(mcp_args))).await.expect("mcp call ok")
     };
     assert_eq!(mcp_res.is_error, Some(false));
     let mcp_text = &mcp_res.content[0].as_text().expect("text content").text;

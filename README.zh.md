@@ -26,6 +26,9 @@
 
 > **⚠️ 翻译草稿：** 本文档是英文版 [README.md](README.md) 的中文翻译（初稿），尚未经过母语者审校 —— 审校与发布状态见 [ROADMAP.md](ROADMAP.md)。如中英文之间出现任何歧义或冲突，**一律以英文版为准**。
 
+
+> **⚠️ 本文档已过时（outdated）。** 它描述的是较早版本的 Tylluan：平台支持、安装命令、连接端点与令牌路径可能与当前版本（v0.17.4，仅 Windows/Linux x86_64，Streamable HTTP `/mcp`，令牌在 `~/.tylluan/.tylluan-token`）不符。请以英文版 [README.md](README.md) 为准；本译文在完成母语审校与事实同步之前不作为安装依据。
+
 ---
 
 ## 为什么会有 Tylluan
@@ -198,7 +201,7 @@ tylluan_decide    Ask a bounded typed question (choice / score / boolean): close
 
 [![CI](https://github.com/forja-orca/tylluan/actions/workflows/ci.yml/badge.svg)](https://github.com/forja-orca/tylluan/actions/workflows/ci.yml)
 
-2194 个测试（2105 个内核库测试 + 77 个 `tylluan-link` + 12 个 `tylluan-fsrs`）覆盖 Rust 内核（lib）、`tylluan-link` 与 `tylluan-fsrs` —— 全部通过。每次推送都会运行 Rust 构建 + 测试、clippy、`cargo-deny`（bans、licenses、advisories）、Python lint + 测试、仪表盘构建和安全审计套件。详情见 [STATUS.md](STATUS.md) 和 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)。
+2261 个测试（2172 个内核库测试 + 77 个 `tylluan-link` + 12 个 `tylluan-fsrs`）覆盖 Rust 内核（lib）、`tylluan-link` 与 `tylluan-fsrs` —— 全部通过。每次推送都会运行 Rust 构建 + 测试、clippy、`cargo-deny`（bans、licenses、advisories）、Python lint + 测试、仪表盘构建和安全审计套件。详情见 [STATUS.md](STATUS.md) 和 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)。
 
 ---
 

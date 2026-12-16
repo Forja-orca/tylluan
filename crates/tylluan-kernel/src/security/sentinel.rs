@@ -379,7 +379,7 @@ impl SentinelJudge {
                 last_used: Instant::now(),
                 job: None,
             }),
-            http: reqwest::Client::new(),
+            http: crate::security::limits::outbound_client(Duration::from_secs(30)),
             test_base: None,
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             verdicts: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
@@ -612,7 +612,7 @@ impl SentinelJudge {
                 return SentinelVerdict::Unavailable;
             }
         };
-        let raw = match resp.json::<serde_json::Value>().await {
+        let raw = match crate::security::limits::read_json_capped(resp, 1024 * 1024).await {
             Ok(v) => v
                 .get("choices")
                 .and_then(|c| c.get(0))
@@ -691,8 +691,7 @@ impl SentinelJudge {
             .await
             .map_err(|_| format!("write_gate_judge: timeout {}ms", self.cfg.timeout_ms))?
             .map_err(|e| format!("write_gate_judge: error HTTP: {e}"))?;
-        let json = resp
-            .json::<serde_json::Value>()
+        let json = crate::security::limits::read_json_capped(resp, 1024 * 1024)
             .await
             .map_err(|e| format!("write_gate_judge: respuesta no parseable: {e}"))?;
         let text = json

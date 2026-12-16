@@ -65,7 +65,8 @@ async fn inbox_legacy_payloads_are_marked_untrusted_by_read() {
     tylluan_kernel::security::grants::init_plan_store();
 
     let state = support::test_state_custom("t12", Some(MASTER_TOKEN.to_string()), false).await;
-    let jwt = state.oauth.sign_jwt("t12-jti", 300);
+    // Bearer maestro (operador): el JWT scope=mcp no tiene rol ACL y queda guest en las sovereign tools (A-07); lo que se prueba aqui es el banner, no la autenticacion.
+    let jwt = MASTER_TOKEN;
     let app = build_router(state.clone());
     let silva = state.silva.clone();
 
@@ -98,7 +99,7 @@ async fn inbox_legacy_payloads_are_marked_untrusted_by_read() {
         )
         .await
         .unwrap();
-    let text_ext = recall_inbox(&app, &jwt, "victim-legacy-ext").await;
+    let text_ext = recall_inbox(&app, jwt, "victim-legacy-ext").await;
     assert!(
         text_ext.contains("ZZLEGACYEXT"),
         "control: el mensaje debe aparecer: {text_ext}"
@@ -122,7 +123,7 @@ async fn inbox_legacy_payloads_are_marked_untrusted_by_read() {
         .send_mail_with_ttl("ext-declared", "victim-declared", &declared, 3600)
         .await
         .unwrap();
-    let text_declared = recall_inbox(&app, &jwt, "victim-declared").await;
+    let text_declared = recall_inbox(&app, jwt, "victim-declared").await;
     assert!(
         text_declared.contains("ZZDECLARED") && text_declared.contains(BANNER),
         "A3: el flag declarado debe respetarse (banner): {text_declared}"
@@ -141,7 +142,7 @@ async fn inbox_legacy_payloads_are_marked_untrusted_by_read() {
         .send_mail_with_ttl("local-t12", "victim-legacy-local", &legacy_local, 3600)
         .await
         .unwrap();
-    let text_local = recall_inbox(&app, &jwt, "victim-legacy-local").await;
+    let text_local = recall_inbox(&app, jwt, "victim-legacy-local").await;
     assert!(
         text_local.contains("ZZLEGACYLOCAL"),
         "control negativo: el mensaje local debe aparecer: {text_local}"
@@ -166,7 +167,7 @@ async fn inbox_legacy_payloads_are_marked_untrusted_by_read() {
         .send_mail_with_ttl("ext-explicit-false", "victim-explicit-false", &explicit_false, 3600)
         .await
         .unwrap();
-    let text_false = recall_inbox(&app, &jwt, "victim-explicit-false").await;
+    let text_false = recall_inbox(&app, jwt, "victim-explicit-false").await;
     assert!(
         text_false.contains("ZZEXPLICITFALSE") && !text_false.contains(BANNER),
         "el flag declarado como false no se pisa: {text_false}"

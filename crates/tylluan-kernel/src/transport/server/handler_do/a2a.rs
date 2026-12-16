@@ -1,4 +1,4 @@
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 use std::time::Duration;
 
 use crate::registry::proxy::error_result;
@@ -48,20 +48,21 @@ pub(crate) async fn handle_a2a_agent_prefix(
         return Some(Ok(error_result("Message too long (max 4000 chars).")));
     }
 
-    // ACL gate (same semantics as guild dispatch, virtual guild name "a2a").
-    if let Ok(config_lock) = crate::config::TylluanConfig::load_cached() {
-        let cfg = config_lock.read().await;
-        let acl = &cfg.security.acl;
-        // D-68: evaluate the virtual guild gate whenever an HTTP role is
-        // present, independent of whether roles/tokens were explicitly set.
-        if let Some(role) = crate::transport::http::auth::current_acl_role()
-            && !crate::transport::http::auth::acl_can_access(&role, "a2a", acl)
+    // A-04: despachar a un agente externo es escritura (writer+) y
+    // además la ACL virtual "a2a" con principal presente: sin
+    // contexto no hay paso (antes rol None = interno).
+    {
+        use crate::transport::http::auth::principal::{guild_intent_allowed, load_acl};
+        let principal = crate::transport::http::auth::Principal::capture();
+        let acl = load_acl().await;
+        let effective = principal.effective_agent_id(agent_id.as_deref());
+        if !principal.is_present()
+            || guild_intent_allowed(&principal, "a2a", "send_message", &effective, &acl).is_err()
         {
-            let msg = format!(
-                "ACCESS_DENIED: role '{role}' does not have access to 'a2a' external agents. \
-                 Contact your administrator to update [security.acl] in tylluan.toml."
-            );
-            return Some(Ok(error_result(&msg)));
+            return Some(Ok(error_result(&format!(
+                "ACCESS_DENIED: role '{}' does not have writer access to 'a2a' external agents.",
+                principal.role.as_deref().unwrap_or("guest")
+            ))));
         }
     }
 
@@ -107,10 +108,7 @@ pub(crate) async fn handle_a2a_agent_prefix(
                 task.resolved_state().as_str(),
                 text
             );
-            Some(Ok(CallToolResult {
-                content: vec![Content::text(report)],
-                is_error: Some(false),
-            }))
+            Some(Ok(CallToolResult::success(vec![ContentBlock::text(report)])))
         }
         Ok(Err(e)) => Some(Ok(error_result(&format!(
             "External agent '{}' failed after {}ms: {e}",

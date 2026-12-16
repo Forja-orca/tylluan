@@ -1,5 +1,6 @@
 # Configuration for OpenClaw / Hermes Agent
-# TylluanNexus must be running: .\\tylluan-mcp.bat
+# Tylluan must be running (tylluan-cli install --profile portable, then tylluan-cli start).
+# Token: contents of ~/.tylluan/.tylluan-token; export it as TYLLUAN_TOKEN or replace the placeholder.
 # NEVER use --host 0.0.0.0 with dev_mode=true (LAN RCE risk)
 
 mcp:

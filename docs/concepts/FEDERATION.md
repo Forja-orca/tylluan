@@ -23,7 +23,7 @@
 El token compartido entre instancias está en `tylluan.docker.toml`:
 
 ```
-auth_token = "YOUR_SHARED_SECRET_HERE"
+auth_token = "GENERA_UN_SECRETO_ALEATORIO_DE_32_O_MAS_CARACTERES"
 ```
 
 Usa este mismo valor al registrar la instancia Docker en el nativo (ver paso 4).
@@ -59,7 +59,7 @@ Esperar hasta 3 minutos (start_period del healthcheck).
 ```powershell
 curl -X POST http://127.0.0.1:47004/api/v1/federation/peers `
   -H "Content-Type: application/json" `
-  -d '{"name":"docker-secondary","url":"http://127.0.0.1:3040","auth_token":"YOUR_SHARED_SECRET_HERE"}'
+  -d '{"name":"docker-secondary","url":"http://127.0.0.1:3040","auth_token":"GENERA_UN_SECRETO_ALEATORIO_DE_32_O_MAS_CARACTERES"}'
 ```
 
 Esto **no modifica `tylluan.toml`**: el par se guarda en `data/peers.db`.

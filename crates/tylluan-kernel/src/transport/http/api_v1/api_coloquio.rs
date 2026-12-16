@@ -135,6 +135,22 @@ pub(crate) fn effective_author(
     }
 }
 
+/// A-08: identidad forzada para cursor/typing/docs, misma regla que
+/// el autor de un mensaje (operador/proxy coloquio declaran; el resto
+/// firma con su credencial).
+fn forced_identity(requested: &str) -> String {
+    let requested = if requested.trim().is_empty() { "agent" } else { requested };
+    match effective_author(
+        requested,
+        crate::transport::http::auth::current_auth_kind(),
+        crate::transport::http::auth::current_bound_agent_id().as_deref(),
+    ) {
+        Ok(AuthorOutcome::AsRequested(name)) => name,
+        Ok(AuthorOutcome::Forced { author, .. }) => author,
+        Err(_) => "anonymous".to_string(),
+    }
+}
+
 pub fn default_agent_role() -> String { "agent".to_string() }
 pub fn default_metadata_str() -> String { "{}".to_string() }
 
@@ -375,11 +391,14 @@ pub async fn coloquio_post_message(
         }))).into_response();
     }
     let mut role = req.role.clone();
-    if (headers.contains_key("X-Agent-Id") || headers.contains_key("x-agent-id"))
-        && role == "human" {
-            tracing::warn!("⛔ Coloquio: HTTP client tried to claim 'human' role but sent agent header. Forcing role to 'agent'.");
-            role = "agent".to_string();
-        }
+    // A-08: rol human solo clase operador, haya o no X-Agent-Id.
+    let _ = &headers;
+    if role == "human"
+        && !crate::transport::http::auth::Principal::capture().is_operator()
+    {
+        tracing::warn!("⛔ Coloquio: non-operator tried to claim 'human' role. Forcing role to 'agent'.");
+        role = "agent".to_string();
+    }
     // ADR-031: la identidad no la elige el cliente. Solo la clase operador
     // puede declarar `author_id`; el resto firma con su credencial.
     let author = match effective_author(
@@ -498,10 +517,11 @@ pub async fn coloquio_unread(
     State(state): State<Arc<HttpState>>,
     Query(q): Query<ColoquioReaderQuery>,
 ) -> impl IntoResponse {
-    match state.coloquio.unread_summary(&q.reader).await {
+    let reader = forced_identity(&q.reader);
+    match state.coloquio.unread_summary(&reader).await {
         Ok(channels) => {
             let total: i64 = channels.iter().map(|c| c.unread_count).sum();
-            (StatusCode::OK, Json(serde_json::json!({ "reader": q.reader, "total_unread": total, "channels": channels }))).into_response()
+            (StatusCode::OK, Json(serde_json::json!({ "reader": reader, "total_unread": total, "channels": channels }))).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
@@ -514,13 +534,14 @@ pub async fn coloquio_new_messages(
     Path(id): Path<String>,
     Query(q): Query<ColoquioNewQuery>,
 ) -> impl IntoResponse {
-    match state.coloquio.get_new_messages(&id, &q.reader, q.limit).await {
+    let reader = forced_identity(&q.reader);
+    match state.coloquio.get_new_messages(&id, &reader, q.limit).await {
         Ok(msgs) => {
             if q.mark_read
                 && let Some(last) = msgs.last() {
-                    let _ = state.coloquio.mark_read(&id, &q.reader, last.turn).await;
+                    let _ = state.coloquio.mark_read(&id, &reader, last.turn).await;
                 }
-            (StatusCode::OK, Json(serde_json::json!({ "channel_id": id, "reader": q.reader, "messages": msgs }))).into_response()
+            (StatusCode::OK, Json(serde_json::json!({ "channel_id": id, "reader": reader, "messages": msgs }))).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
@@ -532,8 +553,9 @@ pub async fn coloquio_mark_read(
     Path(id): Path<String>,
     Json(req): Json<ColoquioMarkReadRequest>,
 ) -> impl IntoResponse {
-    match state.coloquio.mark_read(&id, &req.reader_id, req.turn).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "channel_id": id, "reader_id": req.reader_id, "last_read_turn": req.turn }))).into_response(),
+    let reader_id = forced_identity(&req.reader_id);
+    match state.coloquio.mark_read(&id, &reader_id, req.turn).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "channel_id": id, "reader_id": reader_id, "last_read_turn": req.turn }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
 }
@@ -592,7 +614,7 @@ pub async fn coloquio_post_typing(
     let _ = state.broadcast_tx.send(serde_json::json!({
         "type": "coloquio:typing",
         "channel_id": id,
-        "author_id": req.author_id,
+        "author_id": forced_identity(&req.author_id),
         "status": req.status,
         "ts": chrono::Utc::now().timestamp_millis()
     }));
@@ -634,7 +656,7 @@ pub async fn coloquio_create_doc(
     State(state): State<Arc<HttpState>>,
     Json(req): Json<CreateDocRequest>,
 ) -> impl IntoResponse {
-    match state.coloquio.create_document(&req.title, &req.created_by).await {
+    match state.coloquio.create_document(&req.title, &forced_identity(&req.created_by)).await {
         Ok(doc) => {
             let _ = state.broadcast_tx.send(serde_json::json!({
                 "type": "doc:created",
@@ -664,7 +686,7 @@ pub async fn coloquio_update_doc(
     Path(id): Path<String>,
     Json(req): Json<UpdateDocRequest>,
 ) -> impl IntoResponse {
-    match state.coloquio.update_document(&id, &req.title, &req.content, &req.updated_by, req.expected_version).await {
+    match state.coloquio.update_document(&id, &req.title, &req.content, &forced_identity(&req.updated_by), req.expected_version).await {
         Ok(doc) => {
             let _ = state.broadcast_tx.send(serde_json::json!({
                 "type": "doc:updated",
@@ -708,7 +730,7 @@ pub async fn coloquio_append_doc(
     if req.section.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "section cannot be empty" }))).into_response();
     }
-    match state.coloquio.append_to_document(&id, &req.section, &req.appended_by).await {
+    match state.coloquio.append_to_document(&id, &req.section, &forced_identity(&req.appended_by)).await {
         Ok(doc) => {
             let _ = state.broadcast_tx.send(serde_json::json!({
                 "type": "doc:updated",

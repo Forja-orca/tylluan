@@ -19,7 +19,11 @@ pub struct FederationPeer {
     /// HTTP bearer token used to authenticate TO this peer (and FROM this peer on receive).
     #[serde(alias = "token")]
     pub auth_token: String,
-    /// ChaCha20-Poly1305 encryption key. Defaults to auth_token when empty (backwards compat).
+    /// Material del que se deriva (HKDF, ver `derive_encryption_key`) la
+    /// clave ChaCha20-Poly1305. Si está vacío se deriva del auth_token:
+    /// la clave resultante ya no es el token ni permite recuperarlo, pero
+    /// sigue compartiendo raíz — se recomienda fijar un secreto propio
+    /// o usar Noise con pubkey (H-15).
     #[serde(default)]
     pub shared_secret: String,
     pub last_sync: Option<i64>,
@@ -41,8 +45,9 @@ pub struct FederationPeer {
 }
 
 impl FederationPeer {
-    /// Key used for ChaCha20-Poly1305 payload encryption.
-    /// Uses shared_secret when set; falls back to auth_token for backwards compat.
+    /// Material de entrada para derivar la clave de cifrado (HKDF).
+    /// Usa shared_secret si está fijado; si no, el auth_token como raíz
+    /// (compatibilidad), nunca como clave directa.
     pub fn encryption_key(&self) -> &str {
         if self.shared_secret.is_empty() {
             &self.auth_token
@@ -234,11 +239,40 @@ impl PeerDb {
 
 // --- Crypto -----------------------------------------------------------------
 
-/// Encrypts payload with ChaCha20-Poly1305. Key = first 32 bytes of SHA-256(shared_secret).
-pub fn encrypt_payload(data: &[u8], shared_secret: &str) -> anyhow::Result<Vec<u8>> {
+/// Contexto HKDF de la clave de cifrado de federación (H-15). Separa la
+/// clave ChaCha20 del material de entrada: aunque un par legacy no tenga
+/// `shared_secret` y se derive del `auth_token`, la clave de cifrado no
+/// es el token, no sirve como credencial HTTP y no permite recuperarlo.
+const FEDERATION_KDF_INFO: &[u8] = b"tylluan-federation-encryption-v1";
+const FEDERATION_KDF_SALT: &[u8] = b"tylluan-federation-v1";
+
+/// HKDF-SHA256 (RFC 5869) de 32 bytes con contexto fijo. Sin dependencia
+/// nueva: `hmac`+`sha2` ya están en el árbol.
+pub fn derive_encryption_key(material: &str) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    // Extract: PRK = HMAC(salt, IKM)
+    let mut extract =
+        <HmacSha256 as Mac>::new_from_slice(FEDERATION_KDF_SALT).expect("HMAC acepta cualquier clave");
+    extract.update(material.as_bytes());
+    let prk = extract.finalize().into_bytes();
+    // Expand: T(1) = HMAC(PRK, info || 0x01); 32 bytes = un bloque.
+    let mut expand = <HmacSha256 as Mac>::new_from_slice(&prk).expect("HMAC acepta cualquier clave");
+    expand.update(FEDERATION_KDF_INFO);
+    expand.update(&[1u8]);
+    expand.finalize().into_bytes().into()
+}
+
+/// Clave legacy pre-H-15: SHA-256 directo del material. Solo para LEER
+/// payloads cifrados por versiones anteriores; nunca para cifrar.
+fn legacy_key(material: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    let key_bytes = Sha256::digest(shared_secret.as_bytes());
-    let cipher = ChaCha20Poly1305::new_from_slice(&key_bytes)?;
+    Sha256::digest(material.as_bytes()).into()
+}
+
+fn encrypt_with_key(data: &[u8], key_bytes: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
+    let cipher = ChaCha20Poly1305::new_from_slice(key_bytes)?;
     let mut nonce_bytes = [0u8; 12];
     OsRng.fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
@@ -250,17 +284,32 @@ pub fn encrypt_payload(data: &[u8], shared_secret: &str) -> anyhow::Result<Vec<u
     Ok(result)
 }
 
-pub fn decrypt_payload(data: &[u8], shared_secret: &str) -> anyhow::Result<Vec<u8>> {
-    use sha2::{Digest, Sha256};
-    if data.len() < 12 {
-        anyhow::bail!("payload too short");
-    }
-    let key_bytes = Sha256::digest(shared_secret.as_bytes());
-    let cipher = ChaCha20Poly1305::new_from_slice(&key_bytes)?;
+fn decrypt_with_key(data: &[u8], key_bytes: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
+    let cipher = ChaCha20Poly1305::new_from_slice(key_bytes)?;
     let nonce = Nonce::from_slice(&data[..12]);
     cipher
         .decrypt(nonce, &data[12..])
         .map_err(|e| anyhow::anyhow!("decrypt failed: {e}"))
+}
+
+/// Cifra con ChaCha20-Poly1305 y clave derivada por HKDF (H-15).
+/// Migración: un par con versión anterior no podrá descifrar payloads
+/// nuevos por la vía ChaCha (la vía Noise con pubkey no cambia); un par
+/// nuevo sí descifra los antiguos (lectura legacy en `decrypt_payload`).
+/// Actualizar ambos extremos, o fijar pubkey/Noise, antes de depender
+/// de la vía ChaCha entre versiones mezcladas.
+pub fn encrypt_payload(data: &[u8], shared_secret: &str) -> anyhow::Result<Vec<u8>> {
+    encrypt_with_key(data, &derive_encryption_key(shared_secret))
+}
+
+/// Descifra probando primero la clave HKDF y, si falla, la legacy
+/// SHA-256 directo (payloads de versiones anteriores a H-15).
+pub fn decrypt_payload(data: &[u8], shared_secret: &str) -> anyhow::Result<Vec<u8>> {
+    if data.len() < 12 {
+        anyhow::bail!("payload too short");
+    }
+    decrypt_with_key(data, &derive_encryption_key(shared_secret))
+        .or_else(|_| decrypt_with_key(data, &legacy_key(shared_secret)))
 }
 
 // --- Crypto dispatch: Noise NK when pubkey available, ChaCha20 fallback ----------
@@ -320,6 +369,32 @@ mod tests {
         let e1 = encrypt_payload(data, "key").unwrap();
         let e2 = encrypt_payload(data, "key").unwrap();
         assert_ne!(e1, e2);
+    }
+
+    #[test]
+    fn test_hkdf_key_is_not_token_nor_legacy_hash() {
+        // H-15: la clave derivada no es el material ni su SHA-256 directo,
+        // y es determinista (ambos extremos derivan la misma).
+        let k1 = derive_encryption_key("auth-tok");
+        let k2 = derive_encryption_key("auth-tok");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, legacy_key("auth-tok"));
+        assert_ne!(&k1[..8], b"auth-tok");
+        assert_ne!(derive_encryption_key("auth-tok"), derive_encryption_key("otro"));
+    }
+
+    #[test]
+    fn test_decrypt_legacy_payload_still_works() {
+        // H-15 migración: un payload cifrado por la versión anterior
+        // (clave = SHA-256 directo) se sigue leyendo.
+        let data = b"payload antiguo";
+        let legacy = encrypt_with_key(data, &legacy_key("secreto")).unwrap();
+        assert_eq!(decrypt_payload(&legacy, "secreto").unwrap(), data);
+        // Y el cifrado nuevo ya no usa la clave legacy: descifrarlo con
+        // ella a pelo falla.
+        let nuevo = encrypt_payload(data, "secreto").unwrap();
+        assert!(decrypt_with_key(&nuevo, &legacy_key("secreto")).is_err());
+        assert_eq!(decrypt_payload(&nuevo, "secreto").unwrap(), data);
     }
 
     #[test]

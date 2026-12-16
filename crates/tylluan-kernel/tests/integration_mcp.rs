@@ -15,10 +15,23 @@ use tylluan_kernel::memory::silva::SilvaDB;
 use tylluan_kernel::registry::guild_process::GuildRegistry;
 use tylluan_kernel::router::catalog::builtin_catalog;
 use tylluan_kernel::router::matcher::GuildMatcher;
+use tylluan_kernel::transport::http::auth::{AclAuthKind, AclContext, Principal};
 use tylluan_kernel::transport::server::TylluanServer;
 use rmcp::model::JsonObject;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+
+/// Principal de agente para llamadas directas a handle_kernel_tool
+/// (pentest A: sin principal la superficie de agente deniega).
+fn principal_for(role: &str, agent: Option<&str>, key: &str) -> Principal {
+    Principal {
+        role: Some(role.to_string()),
+        auth_kind: Some(AclAuthKind::AgentToken),
+        bound_agent_id: agent.map(|a| a.to_string()),
+        principal_key: Some(key.to_string()),
+        context: Some(AclContext::HttpAuthenticated { role: role.to_string() }),
+    }
+}
 
 fn test_dir(name: &str) -> String {
     format!("./target/mcp_int_{name}")
@@ -72,7 +85,8 @@ async fn test_integration_remember_recall_roundtrip() {
     // Remember
     let mut rem_args = JsonObject::new();
     rem_args.insert("content".to_string(), serde_json::Value::from(marker));
-    let stored = server.handle_kernel_tool("tylluan_remember", Some(rem_args)).await.unwrap();
+    let principal = principal_for("writer", None, "token:test-integration-mcp");
+    let stored = principal.scope(server.handle_kernel_tool("tylluan_remember", Some(rem_args))).await.unwrap();
     assert_eq!(stored.is_error, Some(false), "tylluan_remember must succeed");
 
     // Verify node exists in SilvaDB directly
@@ -87,7 +101,7 @@ async fn test_integration_remember_recall_roundtrip() {
     // Recall
     let mut rec_args = JsonObject::new();
     rec_args.insert("query".to_string(), serde_json::Value::from(marker));
-    let recalled = server.handle_kernel_tool("tylluan_recall", Some(rec_args)).await.unwrap();
+    let recalled = principal.scope(server.handle_kernel_tool("tylluan_recall", Some(rec_args))).await.unwrap();
     assert_eq!(recalled.is_error, Some(false), "tylluan_recall after store must succeed");
     let text = recalled.content.first()
         .and_then(|c| c.as_text())

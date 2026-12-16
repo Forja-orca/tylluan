@@ -13,6 +13,19 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use tower::ServiceExt;
 
+/// Credencial writer SIN binding, la misma forma que instala el middleware HTTP para un token de agente sin vinculo (src handlers Caso3): la tool whoami exige reader+ y sin principal deniega. No es internal(): whoami no debe resolverse como operador.
+fn principal_sin_vinculo() -> tylluan_kernel::transport::http::auth::Principal {
+    use tylluan_kernel::transport::http::auth::{AclAuthKind, AclContext, Principal};
+    Principal {
+        role: Some("writer".to_string()),
+        auth_kind: Some(AclAuthKind::AgentToken),
+        bound_agent_id: None,
+        principal_key: Some("token:sin-vinculo".to_string()),
+        context: Some(AclContext::HttpAuthenticated { role: "writer".to_string() }),
+    }
+}
+
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_whoami_endpoint_anonymous_default() {
     let state = support::test_state("whoami_anon").await;
@@ -23,12 +36,13 @@ async fn test_whoami_endpoint_anonymous_default() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::empty())
         .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = principal_sin_vinculo().scope(app.oneshot(req)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK, "whoami should return 200");
 
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["agent_id"], "anonymous");
+    // A-09: sin credencial ya no resuelve anonymous por HTTP; la identidad por defecto de una credencial sin binding es su canonica agent:<clave>. El anonymous-sin-principal lo niega la tool y lo fija el test src Caso3.
+    assert_eq!(json["agent_id"], "agent:sin-vinculo");
     assert!(json["now"]["utc"].is_string());
     assert!(json["now"]["unix_epoch"].is_number());
     assert!(json["world_grounding_hint"].is_string());
@@ -45,7 +59,7 @@ async fn test_whoami_endpoint_with_header_and_timezone() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::empty())
         .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = principal_sin_vinculo().scope(app.oneshot(req)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK, "whoami with header should return 200");
 
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -66,7 +80,7 @@ async fn test_whoami_endpoint_query_param_precedence() {
         .header("X-Agent-Id", "header-agent")
         .body(Body::empty())
         .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = principal_sin_vinculo().scope(app.oneshot(req)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();

@@ -17,7 +17,7 @@ Usage:
     python run.py                                      # echo mode, no LLM
     python run.py --llm-url http://localhost:1234/v1   # LM Studio
     python run.py --llm-url http://localhost:11434/v1  # Ollama
-    python run.py --kernel http://127.0.0.1:3030       # different port
+    python run.py --kernel http://127.0.0.1:47004       # different port
 
 Prerequisites:
     Tylluan kernel running. Start with: tylluan.bat  or  docker compose up -d
@@ -238,7 +238,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 def resolve_kernel(user_kernel: str) -> str:
-    if user_kernel and user_kernel != "http://127.0.0.1:3030":
+    if user_kernel and user_kernel != "http://127.0.0.1:47004":
         return user_kernel
     env_port = os.environ.get("TYLLUAN_PORT")
     if env_port:
@@ -247,16 +247,16 @@ def resolve_kernel(user_kernel: str) -> str:
     if port_file.exists():
         try:
             data = json.loads(port_file.read_text())
-            port = data.get("port", 3030)
+            port = data.get("port", 47004)
             return f"http://127.0.0.1:{port}"
         except Exception:
             pass
-    return user_kernel or "http://127.0.0.1:3030"
+    return user_kernel or "http://127.0.0.1:47004"
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Autonomous Multi-Model Coloquio Demo")
-    parser.add_argument("--kernel", default="http://127.0.0.1:3030",
-                        help="Tylluan kernel URL (default: auto-detected or http://127.0.0.1:3030)")
+    parser.add_argument("--kernel", default="http://127.0.0.1:47004",
+                        help="Tylluan kernel URL (default: auto-detected or http://127.0.0.1:47004)")
     parser.add_argument("--llm-url", default=None,
                         help="OpenAI-compatible LLM endpoint (LM Studio / Ollama)")
     parser.add_argument("--model", default="default",

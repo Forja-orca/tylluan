@@ -1,4 +1,4 @@
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 use serde_json;
 
 use crate::registry::proxy::error_result;
@@ -118,8 +118,5 @@ pub async fn handle_tylluan_ingest(
         "source": name,
     }).to_string();
 
-    Ok(CallToolResult {
-        content: vec![Content::text(response)],
-        is_error: Some(false),
-    })
+    Ok(CallToolResult::success(vec![ContentBlock::text(response)]))
 }

@@ -37,6 +37,103 @@ def _denegado() -> str:
     _raiz_ok, error = raiz_o_deniega()
     return f"🚫 {error}" if error else "🚫 BLOCKED: no hay raiz permitida configurada."
 
+# ─── H-04 (auditoria 2026-12-15): denylist de ESCRITURA ─────────────────────
+# `file_read` bloqueaba los ficheros sensibles (SKIP_FILES/SKIP_EXTENSIONS de
+# `guilds/core/_security.py`) pero `file_write` solo comprobaba que la ruta
+# estuviera bajo la raiz -- que por defecto es la raiz del repo/kernel. Un rol
+# con `filesystem` podia sobrescribir `.tylluan-token`, `tylluan.toml`,
+# `.tylluan/agents.toml` o el codigo de los guilds; la unica "proteccion" era
+# que el intent contuviera palabras como "overwrite"/"save", que escribe el
+# propio llamante. La escritura usa ahora la misma denylist que la lectura y
+# ademas, por ser mas destructiva: config del kernel, ficheros ocultos, claves
+# y el arbol de codigo (`guilds/`, `crates/`) cuando la raiz lo contiene.
+# La ruta llega ya resuelta (`Path.resolve()`: symlinks y `..` normalizados
+# ANTES de comprobar), asi que un enlace a un sensible se deniega por su
+# destino real, no por el nombre del enlace.
+_WRITE_DENY_NAMES = frozenset(
+    {n.lower() for n in SKIP_FILES}
+    | {
+        "tylluan.toml",
+        "agents.toml",
+        "identity.key",
+        "authorized_keys",
+        "credentials",
+        ".gitconfig",
+        ".netrc",
+    }
+)
+_WRITE_DENY_EXTS = frozenset(
+    {e.lower() for e in SKIP_EXTENSIONS}
+    | {".key", ".pem", ".p12", ".pfx", ".token", ".secret", ".sqlite3"}
+)
+# Directorios bajo la raiz donde nunca se escribe: control de versiones,
+# estado/config del kernel, credenciales y los SKIP compartidos.
+_WRITE_DENY_DIRS = frozenset(
+    {d.lower() for d in SKIP_DIRS} | {".tylluan", ".ssh", ".gnupg", ".aws"}
+)
+# Codigo ejecutable: si la raiz es el repo, escribir ahi es plantar codigo que
+# el kernel/guilds ejecutaran despues. Solo aplica si el directorio existe
+# bajo la raiz (en una raiz de datos sin codigo, `guilds/` es un nombre mas).
+_WRITE_DENY_CODE_DIRS = ("guilds", "crates")
+# Unicos ficheros ocultos escribibles: metadatos inofensivos y habituales.
+_WRITE_ALLOW_HIDDEN = frozenset({".gitignore", ".dockerignore", ".editorconfig"})
+
+# ─── Interruptor del operador: escritura de codigo (TAREA A, lote 59, T7659) ───
+# Por defecto NO activo. Con TYLLUAN_FS_ALLOW_CODE_WRITE=1 el operador permite
+# que file_write escriba en `guilds/`, `crates/` y ficheros ocultos. Mismo
+# patron que TYLLUAN_BASH_ALLOW_INTERPRETERS (bash.py:119): se lee de
+# os.environ en CADA llamada (sin cache ni estado modulo). Los sensibles
+# (tokens, `.env*`, `*.pem`, `*.key`, id_rsa, `*.db`, `*.sqlite*`, silva.db,
+# binarios), la config del kernel y los directorios protegidos (`.git/`,
+# `.tylluan/`, ...) SIGUEN denegados SIEMPRE: sus comprobaciones van antes
+# que la de ocultos/codigo, que son las unicas que este interruptor relaja.
+VARIABLE_OPT_IN = "TYLLUAN_FS_ALLOW_CODE_WRITE"
+
+
+def _opt_in_activo() -> bool:
+    return os.environ.get(VARIABLE_OPT_IN) == "1"
+
+
+def _motivo_escritura_denegada(file_path: Path, raiz: str) -> str | None:
+    """Motivo de denegacion de escritura, o None si se puede escribir.
+
+    `file_path` debe venir resuelto y dentro de `raiz` (lo garantiza
+    `validate_path` antes de llamar aqui).
+    """
+    try:
+        rel = file_path.relative_to(Path(raiz).resolve())
+    except ValueError:
+        return "la ruta resuelta queda fuera de la raiz permitida"
+    # Win32 ignora puntos/espacios finales y el sufijo `:stream` (ADS): el
+    # nombre que se comprueba es el que el sistema de ficheros abrira.
+    name = file_path.name.split(":")[0].rstrip(" .").lower()
+    if name in _WRITE_DENY_NAMES or name.startswith(".env"):
+        return f"'{file_path.name}' es un fichero sensible (token, clave o configuracion del kernel)"
+    if name.startswith("tylluan.") and name.endswith(".toml"):
+        return f"'{file_path.name}' es configuracion del kernel (tylluan*.toml)"
+    if name.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")):
+        return f"'{file_path.name}' parece una clave privada SSH"
+    suffix = Path(name).suffix
+    if suffix in _WRITE_DENY_EXTS or name.endswith((".db-wal", ".db-shm", ".db-journal")):
+        return f"'{file_path.name}' tiene una extension sensible o binaria ({suffix or 'sidecar de BD'})"
+    if name.startswith(".") and name not in _WRITE_ALLOW_HIDDEN and not _opt_in_activo():
+        return f"'{file_path.name}' es un fichero oculto; no se escribe"
+    parts = [part.lower() for part in rel.parts[:-1]]
+    for part in parts:
+        if part in _WRITE_DENY_DIRS:
+            return f"el directorio '{part}/' esta protegido (estado, credenciales o control de versiones)"
+    if (
+        parts
+        and parts[0] in _WRITE_DENY_CODE_DIRS
+        and (Path(raiz) / parts[0]).is_dir()
+        and not _opt_in_activo()
+    ):
+        return (
+            f"'{parts[0]}/' es codigo de guilds/kernel dentro de la raiz; "
+            "escribir ahi plantaria codigo ejecutable"
+        )
+    return None
+
 # ─── FS-FIND-FILES-IGNORA-RUTA-DEL-INTENT (encargo TL T4147) ────────────────
 # A natural-language intent can name the very directory that has to be listed
 # ("lista los ficheros de E:\tylluan\docs"). `find_files` used to look only at
@@ -181,6 +278,13 @@ async def file_write(
 ) -> str:
     """Write content to a file, creating parent directories if needed. [approval="always"]
 
+    Sensitive targets are always denied, whatever the intent says: tokens,
+    keys, `.env*`, kernel config (`tylluan*.toml`, `.tylluan/agents.toml`),
+    databases/binaries, and protected directories. Hidden files and code under
+    `guilds/`/`crates/` are denied by default (H-04); the operator can relax
+    only those two rules with TYLLUAN_FS_ALLOW_CODE_WRITE=1, read on every
+    call (same pattern as TYLLUAN_BASH_ALLOW_INTERPRETERS, bash.py:119).
+
     Args:
         path: Absolute or relative path to the file.
         content: The text content to write.
@@ -217,6 +321,13 @@ async def file_write(
         return _denegado()
     if not validate_path(raiz, str(file_path)):
         return f"🚫 BLOCKED: Path '{file_path}' is outside the allowed root '{raiz}'."
+
+    # H-04: la misma denylist de sensibles que `file_read`, mas estricta (ver
+    # `_motivo_escritura_denegada`). Va ANTES de la guarda de sobrescritura:
+    # ningun intent con "overwrite"/"save" puede autorizar un sensible.
+    motivo = _motivo_escritura_denegada(file_path, raiz)
+    if motivo:
+        return f"🚫 BLOCKED: no se escribe: {motivo}."
 
     # Safety guard: prevent accidental overwrites of existing non-empty files
     if file_path.exists() and file_path.stat().st_size > 0:

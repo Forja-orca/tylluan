@@ -290,6 +290,11 @@ jobs:
       # la predice sin toolchain cruzada. Estandar library solo.
       - name: Verify no unguarded fn is used only under dead cfg regions
         run: python3 scripts/check_cfg_deadcode.py
+      # H-07 (lote 59): el script anti-deriva SSE/3030 se añadia sin cablear
+      # (T6 del meta-test de verify.sh lo marco huerfano). Bloqueante a
+      # proposito: la deriva de docs debe fallar el CI, no solo informarse.
+      - name: Verify no legacy SSE/3030 drift in docs (H-07)
+        run: python3 scripts/check_no_legacy_sse.py
       # Cross-document claims guardian (H-24/H-25) moved here from the local
       # pre-push chain 2026-11-03 (T2590 punto 3, TL): ~146 s per push for a
       # report that never blocked anything. Advisory by design (continue-on-
@@ -364,7 +369,12 @@ jobs:
                          # the range to resolve (cheap, already the
                          # pattern docs-head-sync-check needs anyway)
       - name: Run ADR-013 non-predation gate (report-only)
-        run: bash scripts/check_no_predation.sh
+        # El gate es REPORT-ONLY por contrato (verify.sh y el propio script lo
+        # dicen; test_verify_semantics T2/T4 lo sellan): los hallazgos son
+        # entrada de triage, nunca un bloqueo mecanico. `continue-on-error` no
+        # basta en GitHub: el check-run agregado sigue saliendo FAILURE. El
+        # `|| exit 0` deja los hallazgos visibles en el log sin teñir el job.
+        run: bash scripts/check_no_predation.sh || exit 0
       # T1281/B3: the gate's range semantics (T1275) are locked by fixtures;
       # without them a silent regression of the gate itself would go
       # unnoticed precisely because the gate is report-only. The fixtures

@@ -28,7 +28,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 use serde_json::Value;
 use tylluan_kernel::registry::guild_process::enforce_capabilities;
 use tylluan_kernel::router::catalog::{builtin_catalog, extract_capabilities};
@@ -270,14 +270,15 @@ fn u96_lector_tolera_coma_final_y_comentarios() {
     assert_eq!(v["network_hosts"][0], serde_json::json!("x:443"));
 }
 
-fn params(tool: &str, args: &[(&str, &str)]) -> CallToolRequestParam {
+fn params(tool: &str, args: &[(&str, &str)]) -> CallToolRequestParams {
     let mut map = serde_json::Map::new();
     for (k, v) in args {
         map.insert((*k).to_string(), Value::String((*v).to_string()));
     }
-    CallToolRequestParam {
-        name: tool.to_string().into(),
-        arguments: if map.is_empty() { None } else { Some(map) },
+    {
+        let mut params = CallToolRequestParams::new(tool.to_string());
+        params.arguments = if map.is_empty() { None } else { Some(map) };
+        params
     }
 }
 

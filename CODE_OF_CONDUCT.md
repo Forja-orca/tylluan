@@ -75,7 +75,7 @@ Instances of abusive, harassing, or otherwise unacceptable behavior may be repor
 
 **Process for reporting:**
 1. Document the behavior with timestamps and context
-2. Contact the maintainers via the method specified in the project (TBD)
+2. Contact the maintainers privately via [GitHub Private Vulnerability Reporting](https://github.com/forja-orca/tylluan/security/advisories/new) (for sensitive reports) or open a thread in [GitHub Discussions](https://github.com/forja-orca/tylluan/discussions) for non-sensitive community matters. Do not report conduct issues in public issues.
 3. All reports will be handled with confidentiality
 
 Community leaders are obligated to respect the privacy and security of the reporter of any incident.

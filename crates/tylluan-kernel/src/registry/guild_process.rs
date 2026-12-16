@@ -12,7 +12,7 @@ use crate::registry::proxy::{McpProxy, HttpMcpProxy, SseMcpProxy, ProxyKind, err
 use crate::registry::tool_integrity::ToolIntegrity;
 use crate::config::{TimeoutsConfig, GuildTimeoutsConfig};
 use anyhow::{Result, bail};
-use rmcp::model::{CallToolRequestParam, CallToolResult, Tool};
+use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -149,6 +149,16 @@ fn guild_inherited_env(key: &str) -> bool {
         // `TYLLUAN_TOKEN` queda fuera a propósito (ver doc de D-34 arriba).
         "TYLLUAN_MODELS_DIR", "TYLLUAN_VISION_MODEL_DIR", "TYLLUAN_GLINER_MODEL_DIR",
         "TYLLUAN_PDF_ROOTS", "TYLLUAN_DATA_DIR", "TYLLUAN_ROOT_REQUIRED",
+        // U-TESTS-PRINCIPAL (T7645): builders/bash.py lee el opt-in del
+        // operador TYLLUAN_BASH_ALLOW_INTERPRETERS (defecto: solo lectura) y
+        // builders/database.py la raiz alternativa TYLLUAN_DB_ROOT. Ninguna
+        // es secreto; sin pasarlas la guild nunca veia el opt-in.
+        "TYLLUAN_BASH_ALLOW_INTERPRETERS", "TYLLUAN_DB_ROOT",
+        // U-FS-OPTIN (T7659): builders/filesystem.py lee el opt-in del
+        // operador TYLLUAN_FS_ALLOW_CODE_WRITE (defecto: guilds/, crates/ y
+        // ocultos denegados). Mismo patron que el de bash: sin pasarla la
+        // guild nunca veia el opt-in y el interruptor era inoperante.
+        "TYLLUAN_FS_ALLOW_CODE_WRITE",
     ];
     const PREFIXES: &[&str] = &["PYTHON", "LC_", "SSL_", "REQUESTS_", "CURL_", "OPENSSL_"];
     if EXACT.iter().any(|k| k.eq_ignore_ascii_case(key)) {
@@ -395,7 +405,7 @@ pub fn is_destructive_guild(caps: &serde_json::Value) -> bool {
 }
 
 /// Extract the first word (binary) from a tool call's "command" argument.
-fn extract_requested_binary(params: &CallToolRequestParam) -> Option<String> {
+fn extract_requested_binary(params: &CallToolRequestParams) -> Option<String> {
     params.arguments.as_ref()
         .and_then(|a| a.get("command"))
         .and_then(|v| v.as_str())
@@ -406,7 +416,7 @@ fn extract_requested_binary(params: &CallToolRequestParam) -> Option<String> {
 }
 
 /// Check if a tool name looks like it executes commands.
-fn is_exec_like_tool(params: &CallToolRequestParam) -> bool {
+fn is_exec_like_tool(params: &CallToolRequestParams) -> bool {
     let tn: &str = params.name.as_ref();
     tn.contains("execute") || tn.contains("run")
         || tn.contains("exec") || tn.contains("spawn")
@@ -433,7 +443,7 @@ fn declared_unit<'a>(declared: &'a serde_json::Value, key: &str) -> Option<&'a s
 /// genérico (el router lo siembra en toda llamada; lección T-DSH-43).
 fn extract_declared_binary(
     declared: &serde_json::Value,
-    params: &CallToolRequestParam,
+    params: &CallToolRequestParams,
 ) -> DeclaredBinary {
     let Some(arg_name) = declared_unit(declared, "command_arg") else {
         // Ejecuta lanzando un proceso sin comando del llamador: la allowlist no
@@ -467,7 +477,7 @@ fn extract_declared_binary(
 /// devuelve el nombre del argumento (el bypass se bloquea con la contención activa).
 fn allowlist_bypass_requested(
     declared: &serde_json::Value,
-    params: &CallToolRequestParam,
+    params: &CallToolRequestParams,
 ) -> Option<String> {
     let arg_name = declared_unit(declared, "allowlist_arg")?;
     let disabled = params
@@ -490,7 +500,7 @@ fn allowlist_bypass_requested(
 pub fn enforce_capabilities(
     guild_name: &str,
     caps: &serde_json::Value,
-    params: &CallToolRequestParam,
+    params: &CallToolRequestParams,
 ) -> Option<String> {
     let tool_name: &str = params.name.as_ref();
     let declared_exec_tools = caps.get("exec_tools").and_then(|v| v.as_object());
@@ -1017,14 +1027,14 @@ GuildLauncher::Python { module_path } => {
 
     /// Forward a tool call to this guild via McpProxy.
     /// Returns a valid CallToolResult in ALL error cases — never propagates raw errors.
-    pub async fn call_tool(&mut self, params: CallToolRequestParam) -> CallToolResult {
+    pub async fn call_tool(&mut self, params: CallToolRequestParams) -> CallToolResult {
         self.touch();
         self.call_tool_with_proxy(params).await
     }
     
     /// Call tool without requiring mutable self (for use from read locks)
     /// Returns a valid CallToolResult in ALL error cases — never propagates raw errors.
-    pub async fn call_tool_readonly(&self, params: CallToolRequestParam) -> CallToolResult {
+    pub async fn call_tool_readonly(&self, params: CallToolRequestParams) -> CallToolResult {
         self.call_tool_with_proxy(params).await
     }
 
@@ -1042,7 +1052,7 @@ GuildLauncher::Python { module_path } => {
     /// Returns Some(error_message) if the call should be blocked, None if allowed.
     /// Resolves the effective SandboxProfile via the hierarchical cascade:
     ///   session (agent_id) > guild > global
-    async fn check_capabilities(&self, params: &CallToolRequestParam) -> Option<String> {
+    async fn check_capabilities(&self, params: &CallToolRequestParams) -> Option<String> {
         let agent_id = params.arguments.as_ref()
             .and_then(|a| a.get("agent_id"))
             .and_then(|v| v.as_str())
@@ -1101,7 +1111,7 @@ GuildLauncher::Python { module_path } => {
     /// Returns `None` to proceed with the tool call, or `Some(result)` to abort.
     async fn handle_capabilities_grant(
         &self,
-        params: &CallToolRequestParam,
+        params: &CallToolRequestParams,
         blocked_msg: &str,
     ) -> Option<CallToolResult> {
         let agent_id = params.arguments.as_ref()
@@ -1116,6 +1126,8 @@ GuildLauncher::Python { module_path } => {
                 guild: self.name.clone(),
                 tool_name: tool_name.clone(),
                 agent_id: agent_id.to_string(),
+                author_principal: crate::transport::http::auth::current_principal_key()
+                    .unwrap_or_default(),
                 reason: blocked_msg.to_string(),
                 arguments: params.arguments.clone().unwrap_or_default(),
                 tx,
@@ -1176,7 +1188,7 @@ GuildLauncher::Python { module_path } => {
 
     /// Internal call with proxy - for use when lock is already held
     /// Returns a valid CallToolResult in ALL cases — never propagates errors.
-    pub async fn call_tool_with_proxy(&self, params: CallToolRequestParam) -> CallToolResult {
+    pub async fn call_tool_with_proxy(&self, params: CallToolRequestParams) -> CallToolResult {
         // Capability enforcement check with grant loop
         // If blocked, the grant engine (M30-P3) offers three escalation paths:
         //   this_time: run once without persisting
@@ -1220,10 +1232,7 @@ GuildLauncher::Python { module_path } => {
                             self.name, tool_name
                         );
                         info!("{}", msg);
-                        return CallToolResult {
-                            content: vec![rmcp::model::Content::text(msg)],
-                            is_error: Some(false),
-                        };
+                        return CallToolResult::success(vec![rmcp::model::ContentBlock::text(msg)]);
                     }
                 }
 
@@ -2061,7 +2070,7 @@ impl GuildRegistry {
                 .iter()
                 .filter(|t| {
                     domain_matches(&t.name.to_string().to_lowercase())
-                        || domain_matches(&t.description.to_lowercase())
+                        || domain_matches(&t.description.as_deref().unwrap_or_default().to_lowercase())
                 })
                 .map(|t| {
                     let tool_name = t.name.to_string();
@@ -4122,15 +4131,14 @@ mod tests {
 
     // ─── enforce_capabilities deterministic unit tests ───────────────────
 
-    fn make_params(name: &str, args: &[(&str, &str)]) -> CallToolRequestParam {
+    fn make_params(name: &str, args: &[(&str, &str)]) -> CallToolRequestParams {
         let mut m = serde_json::Map::new();
         for (k, v) in args {
             m.insert(k.to_string(), serde_json::Value::String(v.to_string()));
         }
-        CallToolRequestParam {
-            name: name.to_string().into(),
-            arguments: if m.is_empty() { None } else { Some(m) },
-        }
+        let mut params = CallToolRequestParams::new(name.to_string());
+        params.arguments = if m.is_empty() { None } else { Some(m) };
+        params
     }
 
     #[test]
@@ -4257,15 +4265,14 @@ mod tests {
     fn make_params_values(
         name: &str,
         args: &[(&str, serde_json::Value)],
-    ) -> CallToolRequestParam {
+    ) -> CallToolRequestParams {
         let mut m = serde_json::Map::new();
         for (k, v) in args {
             m.insert((*k).to_string(), v.clone());
         }
-        CallToolRequestParam {
-            name: name.to_string().into(),
-            arguments: if m.is_empty() { None } else { Some(m) },
-        }
+        let mut params = CallToolRequestParams::new(name.to_string());
+        params.arguments = if m.is_empty() { None } else { Some(m) };
+        params
     }
 
     #[test]

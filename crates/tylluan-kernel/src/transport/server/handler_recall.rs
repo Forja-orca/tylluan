@@ -1,4 +1,4 @@
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 use serde_json;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -146,7 +146,7 @@ pub async fn handle_tylluan_recall(
     let result = handle_tylluan_recall_inner(server, arguments).await;
     let result = result.map(|mut r| {
         for content in r.content.iter_mut() {
-            if let RawContent::Text(text) = &mut **content {
+            if let rmcp::model::ContentBlock::Text(text) = content {
                 text.text = crate::security::poison_patterns::sanitize_display_text(&text.text);
             }
         }
@@ -230,10 +230,7 @@ async fn handle_tylluan_recall_inner(
         };
 
         return match messages {
-            Ok(msgs) if msgs.is_empty() => Ok(CallToolResult {
-                content: vec![Content::text("Inbox is empty.")],
-                is_error: Some(false),
-            }),
+            Ok(msgs) if msgs.is_empty() => Ok(CallToolResult::success(vec![ContentBlock::text("Inbox is empty.")])),
             Ok(msgs) => {
                 // D-18/T-DSH-12: un payload anterior a D-18 no trae la clave
                 // `untrusted` (el `#[serde(default)]` del struct lo deja en
@@ -277,7 +274,7 @@ async fn handle_tylluan_recall_inner(
                     }
                 }
                 let text = lines.join("\n");
-                Ok(CallToolResult { content: vec![Content::text(text)], is_error: Some(false) })
+                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             },
             Err(e) => Ok(error_result(&format!("Inbox retrieval failed: {e}"))),
         };
@@ -295,18 +292,12 @@ async fn handle_tylluan_recall_inner(
                 Err(e) => return Ok(error_result(&format!("Coloquio error: {e}"))),
             };
             if channels.is_empty() {
-                return Ok(CallToolResult {
-                    content: vec![Content::text("No channels yet. Create one with `crea canal <name>`.")],
-                    is_error: Some(false),
-                });
+                return Ok(CallToolResult::success(vec![ContentBlock::text("No channels yet. Create one with `crea canal <name>`.")]));
             }
             let text = channels.iter().map(|c| {
                 format!("- **#{}**: {} messages (last turn: {})", c.channel_id, c.message_count, c.last_turn)
             }).collect::<Vec<_>>().join("\n");
-            return Ok(CallToolResult {
-                content: vec![Content::text(format!("## Coloquio Channels\n\n{text}"))],
-                is_error: Some(false),
-            });
+            return Ok(CallToolResult::success(vec![ContentBlock::text(format!("## Coloquio Channels\n\n{text}"))]));
         }
         if trimmed == "@coloquio:unread" || trimmed == "@coloquio:whats_new" {
             let reader_id = rec_agent_id.as_deref().unwrap_or("agent");
@@ -331,15 +322,9 @@ async fn handle_tylluan_recall_inner(
                         }
             }
             if results.is_empty() {
-                return Ok(CallToolResult {
-                    content: vec![Content::text("No unread messages.")],
-                    is_error: Some(false),
-                });
+                return Ok(CallToolResult::success(vec![ContentBlock::text("No unread messages.")]));
             }
-            return Ok(CallToolResult {
-                content: vec![Content::text(format!("## Unread Coloquio Messages\n\n{}", results.join("\n")))],
-                is_error: Some(false),
-            });
+            return Ok(CallToolResult::success(vec![ContentBlock::text(format!("## Unread Coloquio Messages\n\n{}", results.join("\n")))]));
         }
         if let Some(search_term) = trimmed.strip_prefix("@coloquio:search:") {
             if search_term.is_empty() {
@@ -358,15 +343,9 @@ async fn handle_tylluan_recall_inner(
                 }
             }
             if results.is_empty() {
-                return Ok(CallToolResult {
-                    content: vec![Content::text(format!("No matches for '{search_term}' in any channel."))],
-                    is_error: Some(false),
-                });
+                return Ok(CallToolResult::success(vec![ContentBlock::text(format!("No matches for '{search_term}' in any channel."))]));
             }
-            return Ok(CallToolResult {
-                content: vec![Content::text(format!("## Search: '{}'\n\n{}", search_term, results.join("\n\n")))],
-                is_error: Some(false),
-            });
+            return Ok(CallToolResult::success(vec![ContentBlock::text(format!("## Search: '{}'\n\n{}", search_term, results.join("\n\n")))]));
         }
         if let Some(channel_id) = trimmed.strip_prefix("@coloquio:") {
             let parts: Vec<&str> = channel_id.split(':').collect();
@@ -382,10 +361,7 @@ async fn handle_tylluan_recall_inner(
                         Err(e) => return Ok(error_result(&format!("Coloquio read error: {e}"))),
                     };
                     if msgs.is_empty() {
-                        return Ok(CallToolResult {
-                            content: vec![Content::text(format!("No new messages in #{cid}"))],
-                            is_error: Some(false),
-                        });
+                        return Ok(CallToolResult::success(vec![ContentBlock::text(format!("No new messages in #{cid}"))]));
                     }
                     let text = msgs.iter().map(|m| {
                         format!("[T{}] **@{}**: {}", m.turn, m.author_id, m.content)
@@ -395,10 +371,7 @@ async fn handle_tylluan_recall_inner(
                     if max_turn > 0 {
                         let _ = coloquio.mark_read(cid, reader_id, max_turn).await;
                     }
-                    return Ok(CallToolResult {
-                        content: vec![Content::text(format!("## #{cid} — Unread Messages\n\n{text}"))],
-                        is_error: Some(false),
-                    });
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(format!("## #{cid} — Unread Messages\n\n{text}"))]));
                 } else {
                     let keyword = parts[1];
                     let msgs = match coloquio.search_messages(cid, keyword, limit as i64).await {
@@ -406,18 +379,12 @@ async fn handle_tylluan_recall_inner(
                         Err(e) => return Ok(error_result(&format!("Coloquio search error: {e}"))),
                     };
                     if msgs.is_empty() {
-                        return Ok(CallToolResult {
-                            content: vec![Content::text(format!("No matches for '{keyword}' in #{cid}"))],
-                            is_error: Some(false),
-                        });
+                        return Ok(CallToolResult::success(vec![ContentBlock::text(format!("No matches for '{keyword}' in #{cid}"))]));
                     }
                     let text = msgs.iter().map(|m| {
                         format!("[T{}] @{}: {}", m.turn, m.author_id, m.content)
                     }).collect::<Vec<_>>().join("\n\n");
-                    return Ok(CallToolResult {
-                        content: vec![Content::text(format!("## #{cid} — Search: '{keyword}'\n\n{text}"))],
-                        is_error: Some(false),
-                    });
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(format!("## #{cid} — Search: '{keyword}'\n\n{text}"))]));
                 }
             }
             // Tail-Offset Querying:
@@ -446,18 +413,12 @@ async fn handle_tylluan_recall_inner(
                 ),
             };
             if msgs.is_empty() {
-                return Ok(CallToolResult {
-                    content: vec![Content::text(format!("#{cid} is empty."))],
-                    is_error: Some(false),
-                });
+                return Ok(CallToolResult::success(vec![ContentBlock::text(format!("#{cid} is empty."))]));
             }
             let text = msgs.iter().map(|m| {
                 format!("[T{}] **@{}**: {}", m.turn, m.author_id, m.content)
             }).collect::<Vec<_>>().join("\n\n");
-            return Ok(CallToolResult {
-                content: vec![Content::text(format!("## #{cid} — Messages (Limit: {limit}, Offset: {offset_label})\n\n{text}"))],
-                is_error: Some(false),
-            });
+            return Ok(CallToolResult::success(vec![ContentBlock::text(format!("## #{cid} — Messages (Limit: {limit}, Offset: {offset_label})\n\n{text}"))]));
         }
     }
 
@@ -497,7 +458,7 @@ if let Some(ref mut s) = stmt {
                 } else {
                     format!("Actividad de agentes (ultimas 2h):\n{}", context_lines.join("\n"))
                 };
-                return Ok(CallToolResult { content: vec![Content::text(context_text)], is_error: Some(false) });
+                return Ok(CallToolResult::success(vec![ContentBlock::text(context_text)]));
             }
         }
 
@@ -583,7 +544,7 @@ if let Some(ref mut s) = stmt {
                 format!("TAREAS COMPLETADAS (24h) ({})\n\n{}", count, task_lines.join("\n"))
             };
 
-            return Ok(CallToolResult { content: vec![Content::text(response)], is_error: Some(false) });
+            return Ok(CallToolResult::success(vec![ContentBlock::text(response)]));
         }
     }
 
@@ -642,7 +603,7 @@ if let Some(ref mut s) = stmt {
                 // under 8 agents invisible for weeks. With the default
                 // unbounded budget config this branch is unreachable.
                 tracing::warn!("recall embed rejected by inference budget (saturation) — surfacing explicit error");
-                return Err(rmcp::Error::internal_error(
+                return Err(rmcp::ErrorData::internal_error(
                     "inference budget saturated: embedding queue full after max_queue_wait — retry shortly (Retry-After: 2s)",
                     None,
                 ));
@@ -791,7 +752,7 @@ if let Some(cached) = cached_docs {
         }
 
         let prefix = session_context.unwrap_or_default();
-        return Ok(CallToolResult { content: vec![Content::text(format!("{prefix}{summary}"))], is_error: Some(false) });
+        return Ok(CallToolResult::success(vec![ContentBlock::text(format!("{prefix}{summary}"))]));
     }
 
     // M6: Dual-level retrieval (LightRAG pattern) — opt-in via mode="dual"
@@ -899,10 +860,7 @@ if let Some(cached) = cached_docs {
     };
 
     match docs {
-        Ok(docs) if docs.is_empty() => Ok(CallToolResult {
-            content: vec![Content::text(NO_MEMORIES_FOUND)],
-            is_error: Some(false),
-        }),
+        Ok(docs) if docs.is_empty() => Ok(CallToolResult::success(vec![ContentBlock::text(NO_MEMORIES_FOUND)])),
         Ok(docs) => {
             // Cache the full results before filtering
             server.recall_cache.lock().await.put(effective_query.clone(), include_archived, docs.clone());
@@ -1188,10 +1146,7 @@ if let Some(cached) = cached_docs {
                 }
             }
 
-            Ok(CallToolResult {
-                content: vec![Content::text(full_summary)],
-                is_error: Some(false),
-            })
+            Ok(CallToolResult::success(vec![ContentBlock::text(full_summary)]))
         }
         Err(e) => Ok(error_result(&format!("Memory search failed: {e}"))),
     }

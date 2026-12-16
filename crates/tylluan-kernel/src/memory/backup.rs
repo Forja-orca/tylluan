@@ -41,12 +41,13 @@ impl BackupManager {
         // D4986: decir QUE bases faltan. Antes se saltaban en silencio (`continue`) y un
         // backup vacio parecia un backup correcto — el operador se enteraba el dia que
         // lo necesitaba.
-        let mut faltantes: Vec<&str> = Vec::new();
+        let mut faltantes: Vec<String> = Vec::new();
+        let mut manifiesto: Vec<(String, String, u64)> = Vec::new();
 
         for (label, src_path) in &databases {
             let src_path = src_path.as_path();
             if !src_path.exists() {
-                faltantes.push(label);
+                faltantes.push(label.clone());
                 continue;
             }
 
@@ -83,6 +84,11 @@ impl BackupManager {
             if !vacuum_success {
                 BackupManager::fallback_backup(label, src_path, &target_path).await;
             }
+            if let Ok(bytes) = fs::read(&target_path) {
+                use sha2::{Digest, Sha256};
+                let hash = format!("{:x}", Sha256::digest(&bytes));
+                manifiesto.push((label.clone(), hash, bytes.len() as u64));
+            }
         }
 
         if !faltantes.is_empty() {
@@ -96,6 +102,18 @@ impl BackupManager {
             );
         }
 
+        // P0 seguridad pasiva: manifiesto con SHA-256 por copia, para poder
+        // verificar la copia antes de restaurar y detectar manipulación.
+        let manifest_path = self.backup_dir.join(format!("manifest_{day_of_week}.json"));
+        let entries: Vec<String> = manifiesto.iter()
+            .map(|(label, hash, size)| format!("{{\"label\":\"{label}\",\"sha256\":\"{hash}\",\"bytes\":{size}}}"))
+            .collect();
+        let manifest = format!("{{\"day\":{day_of_week},\"files\":[{}]}}\n", entries.join(","));
+        if let Err(e) = fs::write(&manifest_path, manifest) {
+            warn!("⚠️ [BackupManager] No se pudo escribir el manifiesto {}: {}", manifest_path.display(), e);
+        }
+        warn!("⚠️ [BackupManager] Copia en el mismo disco{}: protégela con cifrado de disco o cópiala fuera (3-2-1).",
+            if cfg!(feature = "encryption") { "" } else { " y sin cifrar (binario sin SQLCipher)" });
         info!("💾 [BackupManager] Brain backup cycle completed (Rotating 7-day slot: {}).", day_of_week);
         Ok(())
     }
@@ -148,11 +166,25 @@ impl BackupManager {
 /// (D4986). Antes eran literales `"data/..."` relativos al cwd, así que una
 /// instancia con `TYLLUAN_DATA_DIR` propio hacía el backup de **otra** carpeta (o de
 /// ninguna) y lo daba por bueno.
-pub fn database_sources() -> Vec<(&'static str, std::path::PathBuf)> {
-    [("silva", "silva.db"), ("tylluan", "tylluan.db"), ("mailbox", "mailbox.db"), ("audit", "audit.db")]
-        .iter()
-        .map(|(label, file)| (*label, crate::config::data_file(file)))
-        .collect()
+pub fn database_sources() -> Vec<(String, std::path::PathBuf)> {
+    // P0 seguridad pasiva: antes solo 4 bases fijas de ~15; ahora se
+    // descubren todas las .db del DATA_DIR (las 4 críticas siempre, aunque
+    // falten, para que el aviso de faltantes siga existiendo).
+    let mut out: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for (label, file) in [("silva", "silva.db"), ("tylluan", "tylluan.db"), ("mailbox", "mailbox.db"), ("audit", "audit.db")] {
+        out.push((label.to_string(), crate::config::data_file(file)));
+    }
+    if let Ok(entries) = fs::read_dir(crate::config::data_dir()) {
+        let mut extra: Vec<(String, std::path::PathBuf)> = entries.flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "db").unwrap_or(false))
+            .filter_map(|p| p.file_stem().map(|s| (s.to_string_lossy().to_string(), p.clone())))
+            .filter(|(label, _)| !out.iter().any(|(l, _)| l == label))
+            .collect();
+        extra.sort();
+        out.extend(extra);
+    }
+    out
 }
 
 /// Helper to run a full system integrity check at startup.
@@ -161,7 +193,7 @@ pub async fn run_startup_integrity_check() -> Result<()> {
     
     let critical = database_sources()
         .into_iter()
-        .filter(|(label, _)| *label == "silva" || *label == "tylluan")
+        .filter(|(label, _)| label == "silva" || label == "tylluan")
         .map(|(_, path)| path)
         .collect::<Vec<_>>();
     for db in critical {
@@ -232,7 +264,7 @@ mod tests {
             None => unsafe { std::env::remove_var("TYLLUAN_DATA_DIR") },
         }
 
-        assert_eq!(fuentes.len(), 4, "silva, tylluan, mailbox, audit");
+        assert!(fuentes.len() >= 4, "silva, tylluan, mailbox, audit como mínimo");
         for (label, path) in &fuentes {
             assert!(
                 path.starts_with("D:/tmp/instancia-backup"),

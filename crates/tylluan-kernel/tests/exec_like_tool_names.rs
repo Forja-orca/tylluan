@@ -467,16 +467,17 @@ fn exec_like_heuristic_measured_over_real_core_tools() {
         "falsos negativos medidos hoy sobre guilds/core"
     );
     let fragile_expected = vec![
-        "browser:81 ensure_browser_running",
-        "browser:112 send_cdp_command",
-        "coloquio:336 _truncate",
+        "browser:108 ensure_browser_running",
+        "browser:139 send_cdp_command",
+        "coloquio:376 _truncate",
         "coloquio_digest:279 _run_reasoning_background",
-        "scheduler:171 _run_deepeval_once",
-        "utils:84 run_command",
-        "utils:268 find_executable",
-        "utils:280 truncate_output",
-        "utils:375 safe_mcp_run",
-        "vision:338 _run_vision",
+        "scheduler:130 _run_at_for",
+        "scheduler:209 _run_deepeval_once",
+        "utils:85 run_command",
+        "utils:269 find_executable",
+        "utils:286 truncate_output",
+        "utils:381 safe_mcp_run",
+        "vision:357 _run_vision",
     ];
     let fragile_keys: Vec<String> = fragile
         .iter()

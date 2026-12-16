@@ -42,13 +42,37 @@ impl JobQueue {
     }
 
     pub fn enqueue(&self, task_type: &str, payload: &Value) -> Result<String> {
+        // C-06 (pentest DOS): cuota de cola — payload acotado, pendientes
+        // acotados y poda de terminados antiguos. Sin esto todo lo que un
+        // agente encolaba crecía hasta llenar el disco.
+        const MAX_JOB_PAYLOAD: usize = 256 * 1024;
+        const MAX_PENDING_JOBS: i64 = 10_000;
+        if task_type.len() > 128 {
+            anyhow::bail!("task_type too long");
+        }
+        let payload_str = serde_json::to_string(payload)?;
+        if payload_str.len() > MAX_JOB_PAYLOAD {
+            anyhow::bail!("job payload exceeds {MAX_JOB_PAYLOAD} bytes");
+        }
         let id = format!("job:{}:{}", task_type, Uuid::new_v4().to_string().split('-').next().unwrap_or("x"));
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-        let payload_str = serde_json::to_string(payload)?;
         let conn = self.conn.lock().unwrap_or_else(|e| {
             tracing::warn!("JobQueue mutex poisoned, recovering");
             e.into_inner()
         });
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(30))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let _ = conn.execute(
+            "DELETE FROM tylluan_jobs WHERE status IN ('done','failed') AND updated_at < ?1",
+            rusqlite::params![cutoff],
+        );
+        let pending: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tylluan_jobs WHERE status IN ('pending','running')",
+            [], |r| r.get(0),
+        )?;
+        if pending >= MAX_PENDING_JOBS {
+            anyhow::bail!("job queue full ({MAX_PENDING_JOBS} pending/running)");
+        }
         conn.execute(
             "INSERT INTO tylluan_jobs (id, task_type, payload, status, created_at, updated_at) VALUES (?1, ?2, ?3, 'pending', ?4, ?5)",
             rusqlite::params![id, task_type, payload_str, now, now],
@@ -294,5 +318,19 @@ mod tests {
         assert!(ok_cancel);
         let cancelled = q.get_by_id(&id).unwrap().unwrap();
         assert_eq!(cancelled.status, "cancelled");
+    }
+}
+
+#[cfg(test)]
+mod c06_tests {
+    use super::*;
+
+    #[test]
+    fn c06_job_queue_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = JobQueue::open(&dir.path().join("jobs.db")).unwrap();
+        let big = serde_json::json!({"x": "a".repeat(300 * 1024)});
+        assert!(q.enqueue("t", &big).is_err(), "payload gigante rechazado");
+        assert!(q.enqueue("t", &serde_json::json!({"x": 1})).is_ok());
     }
 }

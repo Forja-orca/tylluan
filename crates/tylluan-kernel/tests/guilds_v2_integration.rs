@@ -18,6 +18,7 @@ use tylluan_kernel::memory::silva::SilvaDB;
 use tylluan_kernel::registry::guild_process::GuildRegistry;
 use tylluan_kernel::router::catalog::{builtin_catalog, GuildCategory};
 use tylluan_kernel::router::matcher::{GuildContext, GuildMatcher};
+use tylluan_kernel::transport::http::auth::{AclAuthKind, AclContext, Principal};
 use tylluan_kernel::transport::server::TylluanServer;
 use rmcp::model::JsonObject;
 use std::sync::Arc;
@@ -53,6 +54,18 @@ async fn create_test_server(dir: &str) -> TylluanServer {
     ));
     let node_router = tylluan_kernel::memory::agent_nodes::AgentNodeRouter::new(tokio::sync::broadcast::channel(1).0);
     TylluanServer::new(registry, matcher, silva, mailbox, doctor, node_router)
+}
+
+/// Principal de agente para llamadas directas a handle_kernel_tool
+/// (pentest A: sin principal la superficie de agente deniega).
+fn principal_for(role: &str, agent: Option<&str>, key: &str) -> Principal {
+    Principal {
+        role: Some(role.to_string()),
+        auth_kind: Some(AclAuthKind::AgentToken),
+        bound_agent_id: agent.map(|a| a.to_string()),
+        principal_key: Some(key.to_string()),
+        context: Some(AclContext::HttpAuthenticated { role: role.to_string() }),
+    }
 }
 
 fn test_matcher() -> GuildMatcher {
@@ -258,10 +271,10 @@ fn test_guilds_v2_routing_garbage_intent_returns_none() {
 #[test]
 fn test_guilds_v2_high_confidence_trigger_beats_context() {
     let matcher = test_matcher();
-    // Trigger: "cargo test" → bash (0.95) — must NOT be overridden by scholar context
+    // Trigger phrase "run cargo" → bash (0.95) — must NOT be overridden by scholar context. H-03 quito test/build de la descripcion de bash, asi que el intent sin "run" ya no gana: mismo arreglo que el test src matcher.rs:1524.
     let ctx = GuildContext::from_agent_id("scholar-researcher");
     let result = matcher.match_guild_with_context(
-        "cargo test -p tylluan-kernel",
+        "run cargo test -p tylluan-kernel",
         None,
         0.2,
         Some(&ctx),
@@ -344,7 +357,8 @@ async fn test_guilds_v2_tylluan_do_with_backend_agent_id_does_not_panic() {
     let mut args = JsonObject::new();
     args.insert("intent".to_string(), serde_json::Value::from("list files in src/"));
     args.insert("agent_id".to_string(), serde_json::Value::from("agent-backend-dev"));
-    let result = server.handle_kernel_tool("tylluan_do", Some(args)).await;
+    let principal = principal_for("writer", Some("agent-backend-dev"), "token:gv2-backend-dev");
+    let result = principal.scope(server.handle_kernel_tool("tylluan_do", Some(args))).await;
     assert!(result.is_ok(), "tylluan_do with backend-dev agent_id must not return Err: {result:?}");
 }
 
@@ -354,7 +368,8 @@ async fn test_guilds_v2_tylluan_do_with_guardian_agent_id_does_not_panic() {
     let mut args = JsonObject::new();
     args.insert("intent".to_string(), serde_json::Value::from("audit system health check"));
     args.insert("agent_id".to_string(), serde_json::Value::from("guardian-warden"));
-    let result = server.handle_kernel_tool("tylluan_do", Some(args)).await;
+    let principal = principal_for("writer", Some("guardian-warden"), "token:gv2-guardian");
+    let result = principal.scope(server.handle_kernel_tool("tylluan_do", Some(args))).await;
     assert!(result.is_ok(), "tylluan_do with guardian agent_id must not return Err: {result:?}");
 }
 
@@ -364,7 +379,8 @@ async fn test_guilds_v2_tylluan_do_no_guild_match_returns_error_not_panic() {
     let mut args = JsonObject::new();
     // Extremely high threshold to force a NO_GUILD_MATCH
     args.insert("intent".to_string(), serde_json::Value::from("xzyzqnonexistentqqzxyz"));
-    let result = server.handle_kernel_tool("tylluan_do", Some(args)).await;
+    let principal = principal_for("writer", None, "token:gv2-anon");
+    let result = principal.scope(server.handle_kernel_tool("tylluan_do", Some(args))).await;
     assert!(result.is_ok(), "NO_GUILD_MATCH must be an Ok(error_result), not a panic");
     let r = result.unwrap();
     // Must be an error result (guild not found)
