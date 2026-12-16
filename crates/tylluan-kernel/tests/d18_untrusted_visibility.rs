@@ -186,10 +186,11 @@ async fn external_mail_is_marked_at_write_and_visible_in_inbox() {
     // 3) `@inbox` (verbatim, sin gate) muestra el banner solo en el externo.
     let server = {
         let guard = state.server.as_ref().expect("server present").read().await;
-        guard.handle_kernel_tool(
+        tylluan_kernel::transport::http::auth::Principal::internal()
+            .scope(guard.handle_kernel_tool(
             "tylluan_recall",
             Some(serde_json::json!({ "query": "@inbox", "agent_id": reader }).as_object().cloned().unwrap()),
-        )
+        ))
         .await
         .expect("recall @inbox")
     };

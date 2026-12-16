@@ -148,6 +148,21 @@ async fn fake_mcp_handler(
     }
 }
 
+
+/// D-89: una tool externa nueva nace en cuarentena hasta que el operador
+/// aprueba su fingerprint; sin eso guild.tools queda vacio y el despacho
+/// ni audita. El test aprueba como haria el operador.
+async fn approve_baseline(state: &std::sync::Arc<tylluan_kernel::transport::http::HttpState>, server: &str, tool: &str) {
+    let srv = state.server.clone().expect("server presente");
+    let tylluan_server = srv.write().await;
+    let mut reg = tylluan_server.registry.write().await;
+    let guild = reg.guilds.get_mut(server).expect("guild registrado");
+    let fp = guild.tool_integrity.quarantine_fingerprint(tool).expect("tool en cuarentena D-89").to_string();
+    assert!(guild.tool_integrity.approve(tool, &fp).await, "aprobar baseline");
+    guild.refresh_tools().await.expect("refresh tools");
+    assert!(!guild.tools.is_empty(), "tool activa tras aprobar baseline");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn mb7_rows_2_and_4_write_audit_rows() {
     // Seam de audit: DB temporal única de este proceso (un solo #[test] por binario).
@@ -170,6 +185,10 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     let canonical_allowed = format!(
         "oauth:{}",
         &tylluan_kernel::transport::http::auth::acl_token_sha256(&jwt_allowed)[7..23]
+    );
+    let canonical_outside = format!(
+        "oauth:{}",
+        &tylluan_kernel::transport::http::auth::acl_token_sha256(&jwt_outside)[7..23]
     );
 
     // Servidor MCP falso en loopback.
@@ -215,6 +234,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
             .await
             .expect("el MCP falso debe conectar (initialize + tools/list)");
     }
+    approve_baseline(&state, SERVER, FAKE_TOOL).await;
 
     let app = build_router(state.clone());
     let mut failures: Vec<String> = Vec::new();
@@ -348,6 +368,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
             .await
             .expect("el MCP falso sin schema debe conectar");
     }
+    approve_baseline(&state, NOSCHEMA_SERVER, NOSCHEMA_TOOL).await;
 
     let unique_rejected = format!(
         "{NOSCHEMA_SERVER} rechazado {} {}",
@@ -497,7 +518,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
         &db,
         "SELECT intent, guild, tool_name, agent_id, status FROM guild_audit_log \
          WHERE result_preview LIKE '%(REST guild path)%' AND agent_id = ?1 LIMIT 1",
-        "mb7-outside",
+        &canonical_outside,
     )
     .await
     .is_none()

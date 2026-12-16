@@ -140,7 +140,9 @@ fn build_test_app(state: Arc<HttpState>) -> axum::Router {
 async fn post_json(app: &axum::Router, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
     // Identidad autenticada por agente (sin middleware en el harness, el
     // principal se instala como lo haria bearer_auth_middleware).
-    let who = body.get("agent_id").and_then(|v| v.as_str()).unwrap_or("load-test").to_string();
+    let who = body.get("agent_id").and_then(|v| v.as_str()).map(str::to_string)
+        .or_else(|| uri.strip_prefix("/api/v1/journal/").and_then(|r| r.split('/').next()).map(str::to_string))
+        .unwrap_or_else(|| "load-test".to_string());
     let req = Request::builder()
         .method("POST")
         .uri(uri)
