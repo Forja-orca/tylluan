@@ -30,6 +30,9 @@ pub async fn handle_tylluan_graph(
             // D-32 (V5): `add_triple` escribe DOS nodos con texto del llamante y no
             // tenía capa 1 ni juez. Se marca cada nodo con SU propio contenido
             // (subject y object pueden diferir) y se lanza el juez tras escribir.
+            // Oleada 1.5: credencial del principal, no del agent_id declarado.
+            let channel_credential =
+                crate::transport::http::auth::Principal::capture().agent_write_credential();
             for (node, text) in [(&subject, subject.as_str()), (&object, object.as_str())] {
                 let mut meta_value = metadata.clone();
                 crate::security::trust::mark_if_layer1_flagged(
@@ -37,9 +40,11 @@ pub async fn handle_tylluan_graph(
                     text,
                     "tylluan_graph:add_triple",
                 );
+                let opts = crate::memory::silva::NodeWriteOptions::new("agent_generated")
+                    .with_credential(channel_credential.clone());
                 if server
                     .silva
-                    .upsert_node_with_provenance(node, "concept", text, &meta_value.to_string(), "agent_generated")
+                    .upsert_node_with_validity(node, "concept", text, &meta_value.to_string(), opts)
                     .await
                     .is_ok()
                 {

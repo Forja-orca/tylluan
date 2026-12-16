@@ -16,6 +16,13 @@ use super::{GraphNode, NodeTrace};
 /// (1.0, None, None, None) — same fallback as the per-id getters.
 pub type ConfidenceSourceRow = (f64, Option<String>, Option<String>, Option<String>);
 
+/// Fila de autoridad de un padre de linaje (oleada 1.5).
+type ParentAuthorityRow = (String, i64, Option<String>, Option<String>, Option<String>, i64, Option<String>);
+/// Fila de autoridad del nodo existente en un upsert (oleada 1.5/1.6).
+type ExistingAuthorityRow = (String, i64, Option<String>, Option<String>, Option<String>, i64, Option<String>, Option<i64>, Option<i64>);
+/// Fila de autoridad/vigencia en `update_node_content` (oleada 1.6).
+type UpdateAuthorityRow = (i64, Option<String>, Option<String>, i64, Option<i64>, Option<i64>, Option<String>);
+
 /// One quarantined node as the operator panel sees it (D-12).
 /// `created_at` is already epoch seconds: the column is TEXT, the contract is int.
 pub struct QuarantinedNodeRow {
@@ -306,7 +313,7 @@ impl super::SilvaDB {
             // y derivar de revocado nace revocado.
             let mut parent_revoked = false;
             for parent in &parents {
-                let prow: Option<(String, i64, Option<String>, Option<String>, Option<String>, i64, Option<String>)> = tx
+                let prow: Option<ParentAuthorityRow> = tx
                     .query_row(
                         "SELECT content_hash, authority, origin, channel, confirmed_by, auth_revoked, auth_signature
                          FROM nodes WHERE id = ?1",
@@ -339,7 +346,7 @@ impl super::SilvaDB {
             // que había) y cambiar el contenido pierde la confirmación.
             // Mismo contenido sin padres nuevos: idempotente, conserva
             // autoridad/firma/confirmación tal cual.
-            let existing: Option<(String, i64, Option<String>, Option<String>, Option<String>, i64, Option<String>, Option<i64>, Option<i64>)> = tx
+            let existing: Option<ExistingAuthorityRow> = tx
                 .query_row(
                     "SELECT content_hash, authority, origin, channel, confirmed_by, auth_revoked, auth_signature, valid_from, valid_until
                      FROM nodes WHERE id = ?1",
@@ -590,11 +597,30 @@ impl super::SilvaDB {
             // Oleada 1.5: contenido nuevo = autoridad nueva. La fusión
             // interna no hereda confirmación ni autoridad de hogar:
             // techo Agent, confirmed_by limpio y re-firmado en la misma tx.
-            let (eauth, eorigin, echannel, erevoked): (i64, Option<String>, Option<String>, i64) = tx.query_row(
-                "SELECT authority, origin, channel, auth_revoked FROM nodes WHERE id = ?1",
-                rusqlite::params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
+            let (eauth, eorigin, echannel, erevoked, evalid_from, evalid_until, ehash):
+                UpdateAuthorityRow =
+                tx.query_row(
+                    "SELECT authority, origin, channel, auth_revoked, valid_from, valid_until, content_hash
+                     FROM nodes WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                )?;
+            // Revisión F (1.6): la fusión respeta tumbas igual que el
+            // upsert — ni el id olvidado ni contenido olvidado vuelven
+            // por esta puerta lateral.
+            {
+                let tomb: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM node_tombstones
+                     WHERE id = ?1 OR (content_hash = ?2 AND content_hash != '')",
+                    rusqlite::params![id, content_hash],
+                    |r| r.get(0),
+                ).unwrap_or(0);
+                if tomb > 0 && ehash.as_deref() != Some(content_hash.as_str()) {
+                    anyhow::bail!(
+                        "tumba: '{id}' o este contenido fue olvidado; update_node_content no resucita"
+                    );
+                }
+            }
             let new_authority = crate::memory::authority::Authority::from_i64(eauth)
                 .min(crate::memory::authority::Authority::Agent);
             let parents: Vec<String> = {
@@ -634,6 +660,33 @@ impl super::SilvaDB {
                     tylluan_common::text_tokenizer::fts_index_text(&old_metadata)
                 ],
             )?;
+            // Revisión F (1.6): la fusión DCR también es una versión
+            // bitemporal — antes cambiaba el contenido sin dejar versión
+            // y la historia mentía sobre qué se creyó y cuándo.
+            if ehash.as_deref() != Some(content_hash.as_str()) {
+                let now = Utc::now().timestamp();
+                tx.execute(
+                    "UPDATE node_history SET recorded_until = ?1
+                     WHERE node_id = ?2 AND recorded_until IS NULL",
+                    rusqlite::params![now, id],
+                )?;
+                let next_version: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(version), 0) + 1 FROM node_history WHERE node_id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO node_history
+                     (node_id, version, content, content_hash, valid_from, valid_until,
+                      recorded_from, recorded_until, authority, origin)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
+                    rusqlite::params![
+                        id, next_version, content, content_hash,
+                        evalid_from, evalid_until, now,
+                        new_authority.as_i64(), eorigin
+                    ],
+                )?;
+            }
             tx.commit()?;
             Ok::<(), anyhow::Error>(())
         })

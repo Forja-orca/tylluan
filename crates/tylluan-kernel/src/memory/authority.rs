@@ -64,6 +64,15 @@ impl Authority {
             _ => Authority::Untrusted,
         }
     }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Authority::Untrusted => "untrusted",
+            Authority::External => "external",
+            Authority::Agent => "agent",
+            Authority::Household => "household",
+            Authority::Confirmed => "confirmed",
+        }
+    }
     /// Mínimo para gobernar un efecto consecuente.
     pub fn can_govern(self) -> bool {
         self >= Authority::Household
@@ -129,11 +138,24 @@ impl ChannelCredential {
     pub(crate) fn new(channel: Channel, origin: impl Into<String>) -> Self {
         Self { channel, origin: origin.into() }
     }
+    /// Canal operador directo (escritura dictada por el operador).
+    /// Hoy la elevación de producto es confirmación sobre hash; este
+    /// constructor queda para la superficie de escritura del operador.
+    #[allow(dead_code)]
     pub(crate) fn operator(origin: impl Into<String>) -> Self {
         Self::new(Channel::Operator, origin)
     }
     pub(crate) fn agent(origin: impl Into<String>) -> Self {
         Self::new(Channel::Agent, origin)
+    }
+    pub(crate) fn guild(name: &str) -> Self {
+        Self::new(Channel::Guild, format!("guild:{name}"))
+    }
+    pub(crate) fn federation(peer: &str) -> Self {
+        Self::new(Channel::Federation, format!("peer:{peer}"))
+    }
+    pub(crate) fn import(origin: impl Into<String>) -> Self {
+        Self::new(Channel::Import, origin)
     }
     pub fn channel(&self) -> Channel {
         self.channel
@@ -287,10 +309,13 @@ pub(crate) fn sign_record(
 
 /// Techo conservador para las rutas históricas que solo traen la etiqueta
 /// `provenance` (código interno del kernel, nunca payload): jamás
-/// `Confirmed`; lo desconocido es `Untrusted`.
+/// `Confirmed` ni `Household` — una etiqueta no acredita que hablara un
+/// miembro del hogar (revisión F, 1.5: `user_direct` baja a techo Agent;
+/// lo de hogar/confirmado solo entra por credencial de canal autenticada
+/// o confirmación del operador). Lo desconocido es `Untrusted`.
 pub(crate) fn provenance_ceiling(provenance: &str) -> (Authority, Channel) {
     match provenance {
-        "user_direct" => (Authority::Household, Channel::Household),
+        "user_direct" => (Authority::Agent, Channel::Agent),
         "agent_generated" => (Authority::Agent, Channel::Agent),
         "federation_peer" => (Authority::External, Channel::Federation),
         "guild_output" => (Authority::Untrusted, Channel::Guild),
@@ -470,6 +495,27 @@ impl SilvaDB {
             .await?
             .map(|v| v.can_govern_effect)
             .unwrap_or(false))
+    }
+
+    /// Veredictos en lote para la superficie de recall (una adquisición
+    /// del mutex): autoridad + `can_govern_effect` por resultado, sin
+    /// N consultas. Ids inexistentes simplemente no aparecen.
+    pub async fn authority_verdicts_batch(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, AuthorityVerdict>> {
+        let ids = ids.to_vec();
+        let key = self.authority_key.clone();
+        tokio::task::block_in_place(|| {
+            let conn = self.conn.blocking_lock();
+            let mut out = std::collections::HashMap::new();
+            for id in &ids {
+                if let Some(rec) = read_record(&conn, id)? {
+                    out.insert(id.clone(), verdict_of(&key, &conn, id, &rec)?);
+                }
+            }
+            Ok::<_, anyhow::Error>(out)
+        })
     }
 
     /// Única elevación: el operador confirma el hash exacto que vio.
@@ -886,6 +932,11 @@ mod tests {
             db.verify_memory_authority("h2").await.unwrap().unwrap().authority,
             Authority::Untrusted
         );
+        // Revisión F: la etiqueta user_direct ya no acredita hogar.
+        db.upsert_node_with_provenance("h4", "note", "nota", "{}", "user_direct").await.unwrap();
+        let v = db.verify_memory_authority("h4").await.unwrap().unwrap();
+        assert_eq!(v.authority, Authority::Agent);
+        assert!(!v.can_govern_effect);
         // Metadata untrusted_content fuerza Untrusted aunque la ruta diga agente.
         db.upsert_node_with_provenance(
             "h3",

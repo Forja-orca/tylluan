@@ -73,6 +73,11 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/system/status", get(system_status_handler))
         .route("/api/v1/memory/reindex", post(reindex_handler))
         .route("/api/v1/memory/write", post(memory_write_handler))
+        // Oleada 1.5/1.6: superficie del operador (confirm/revoke/revive).
+        .route("/api/v1/memory/authority/node/{node_id}", get(memory_authority_handler))
+        .route("/api/v1/memory/authority/confirm", post(memory_authority_confirm_handler))
+        .route("/api/v1/memory/authority/revoke-source", post(memory_authority_revoke_source_handler))
+        .route("/api/v1/memory/authority/revive", post(memory_authority_revive_handler))
         .route("/api/v1/memory/search", any(memory_search_handler))
         // M31-P1: Audit trail query by agent_id
         .route("/api/v1/audit", get(audit_log_handler))

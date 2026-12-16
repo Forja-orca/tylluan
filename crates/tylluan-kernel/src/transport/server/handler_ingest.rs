@@ -87,6 +87,10 @@ pub async fn handle_tylluan_ingest(
 
     let chunk_type = if ingest_type == "text" { "ingested" } else { "chunk" };
 
+    // Oleada 1.5: ingesta = importado, techo Untrusted (credencial del
+    // principal; guild si la credencial es de guild).
+    let ingest_cred = crate::transport::http::auth::Principal::capture()
+        .import_write_credential("ingest");
     for (idx, chunk) in chunks.iter().enumerate() {
         let node_id = format!("ingested:{name}:{idx}");
         let meta = serde_json::json!({
@@ -95,7 +99,13 @@ pub async fn handle_tylluan_ingest(
             "total_chunks": chunks.len(),
         }).to_string();
 
-        if let Err(e) = server.silva.upsert_node(&node_id, chunk_type, chunk, &meta).await {
+        let opts = crate::memory::silva::NodeWriteOptions::new("unverified")
+            .with_credential(ingest_cred.clone());
+        if let Err(e) = server
+            .silva
+            .upsert_node_with_validity(&node_id, chunk_type, chunk, &meta, opts)
+            .await
+        {
             tracing::warn!("Failed to insert chunk {}: {}", node_id, e);
             continue;
         }

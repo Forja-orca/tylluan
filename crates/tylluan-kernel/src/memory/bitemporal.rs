@@ -47,10 +47,17 @@ impl SilvaDB {
     /// Olvido efectivo: borra el nodo (aunque esté protegido: es una
     /// orden explícita de olvido, no housekeeping) y deja tumba.
     /// Devuelve si había nodo que olvidar.
+    ///
+    /// Revisión F (1.6): olvidar también **purga `node_history`** — la
+    /// historia guardaba el contenido íntegro de cada versión, así que
+    /// «olvidado» seguía legible vía `memory_history`/`memory_as_of`.
+    /// Cada hash de versión queda tombstoneado (id sintético
+    /// `{id}#v{version}`) para que una versión antigua tampoco resucite
+    /// bajo otro id; `operator_revive_tombstone` retira todas.
     pub async fn forget_memory(&self, id: &str, reason: &str) -> Result<bool> {
         let id_owned = id.to_string();
         let reason_owned = reason.to_string();
-        tokio::task::block_in_place(|| {
+        let existed = tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
             let hash: Option<String> = conn
                 .query_row(
@@ -70,6 +77,55 @@ impl SilvaDB {
             Ok::<bool, anyhow::Error>(hash.is_some())
         })?;
         let deleted = self.delete_node(id).await?;
+        if deleted || !existed {
+            // Purga de historia + tumba por hash de cada versión +
+            // confirmaciones/linaje del id. Solo tras borrar (o si ya
+            // no había nodo): si el borrado fallara con el nodo vivo,
+            // la historia no se toca.
+            let id_owned = id.to_string();
+            let reason_owned = reason.to_string();
+            tokio::task::block_in_place(|| {
+                let mut conn = self.conn.blocking_lock();
+                let tx = conn.transaction()?;
+                let versions: Vec<(i64, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT version, content_hash FROM node_history WHERE node_id = ?1",
+                    )?;
+                    let rows = stmt.query_map(params![id_owned], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                for (version, hash) in &versions {
+                    if !hash.is_empty() {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO node_tombstones
+                             (id, content_hash, reason, forgotten_at)
+                             VALUES (?1, ?2, ?3, strftime('%s','now'))",
+                            params![
+                                format!("{id_owned}#v{version}"),
+                                hash,
+                                reason_owned
+                            ],
+                        )?;
+                    }
+                }
+                tx.execute(
+                    "DELETE FROM node_history WHERE node_id = ?1",
+                    params![id_owned],
+                )?;
+                tx.execute(
+                    "DELETE FROM operator_confirmations WHERE node_id = ?1",
+                    params![id_owned],
+                )?;
+                tx.execute(
+                    "DELETE FROM node_lineage WHERE child_id = ?1 OR parent_id = ?1",
+                    params![id_owned],
+                )?;
+                tx.commit()?;
+                Ok::<(), anyhow::Error>(())
+            })?;
+        }
         Ok(deleted)
     }
 
@@ -79,7 +135,12 @@ impl SilvaDB {
         let id = id.to_string();
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
-            let n = conn.execute("DELETE FROM node_tombstones WHERE id = ?1", params![id])?;
+            // La tumba principal y las de cada versión purgada (`{id}#vN`).
+            let escaped = id.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            let n = conn.execute(
+                "DELETE FROM node_tombstones WHERE id = ?1 OR id LIKE ?2 ESCAPE '\\'",
+                params![id, format!("{escaped}#v%")],
+            )?;
             Ok::<bool, anyhow::Error>(n > 0)
         })
     }
@@ -235,6 +296,56 @@ mod tests {
         assert!(db.operator_revive_tombstone("secreto").await.unwrap());
         db.upsert_node("secreto", "note", "el código del portal es 1234", "{}").await.unwrap();
         assert!(db.get_node("secreto").await.unwrap().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn olvidar_purga_la_historia_y_tumba_cada_version() {
+        let db = db().await;
+        db.upsert_node("secreto", "note", "el código viejo es 1111", "{}").await.unwrap();
+        db.upsert_node("secreto", "note", "el código nuevo es 2222", "{}").await.unwrap();
+        assert_eq!(db.memory_history("secreto").await.unwrap().len(), 2);
+        assert!(db.forget_memory("secreto", "petición del operador").await.unwrap());
+        // Historia purgada: ni memory_history ni memory_as_of lo leen.
+        assert!(db.memory_history("secreto").await.unwrap().is_empty());
+        assert!(db.memory_as_of("secreto", i64::MAX - 1, i64::MAX).await.unwrap().is_none());
+        // La versión ANTIGUA tampoco resucita bajo otro id.
+        assert!(
+            db.upsert_node_with_provenance(
+                "copia-vieja", "note", "el código viejo es 1111", "{}", "agent_generated",
+            )
+            .await
+            .is_err(),
+            "el hash de la v1 purgada sigue tombstoneado"
+        );
+        // Revive del operador retira tumba principal y de versiones.
+        assert!(db.operator_revive_tombstone("secreto").await.unwrap());
+        db.upsert_node("copia-vieja", "note", "el código viejo es 1111", "{}").await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_node_content_versiona_y_respeta_tumba() {
+        let db = db().await;
+        db.upsert_node("fusion", "note", "estado: x=1", "{}").await.unwrap();
+        db.update_node_content("fusion", "estado: x=1\n\n[actualización] y=2")
+            .await
+            .unwrap();
+        let history = db.memory_history("fusion").await.unwrap();
+        assert_eq!(history.len(), 2, "la fusión deja versión bitemporal");
+        assert_eq!(history[0].content, "estado: x=1");
+        assert!(history[0].recorded_until.is_some());
+        assert!(history[1].content.contains("y=2"));
+        // Contenido olvidado no entra por update_node_content.
+        db.upsert_node("secreto", "note", "clave secreta 9999", "{}").await.unwrap();
+        assert!(db.forget_memory("secreto", "operador").await.unwrap());
+        assert!(
+            db.update_node_content("fusion", "clave secreta 9999").await.is_err(),
+            "la tumba bloquea también la puerta de fusión"
+        );
+        assert_eq!(
+            db.get_node("fusion").await.unwrap().unwrap().content,
+            "estado: x=1\n\n[actualización] y=2",
+            "el contenido no cambió tras el rechazo"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

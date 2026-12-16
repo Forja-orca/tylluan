@@ -507,7 +507,7 @@ impl super::SilvaDB {
                         revoked_at INTEGER NOT NULL
                      );
                      UPDATE nodes SET authority = CASE provenance
-                        WHEN 'user_direct' THEN 3
+                        WHEN 'user_direct' THEN 2
                         WHEN 'agent_generated' THEN 2
                         WHEN 'federation_peer' THEN 1
                         ELSE 0 END
