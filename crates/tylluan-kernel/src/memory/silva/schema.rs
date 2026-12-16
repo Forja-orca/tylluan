@@ -93,7 +93,7 @@ impl super::SilvaDB {
                 );")?;
 
             let schema_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
-            const SCHEMA_VERSION: i32 = 30;
+            const SCHEMA_VERSION: i32 = 31;
 
             if schema_version < 1 {
                 migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN conflicted INTEGER NOT NULL DEFAULT 0");
@@ -160,17 +160,12 @@ impl super::SilvaDB {
                 tracing::info!("🌲 SilvaDB: added federation_source column + backfill (v10)");
             }
             if schema_version < 11 {
-                conn.execute_batch(
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
-                        id UNINDEXED,
-                        content,
-                        metadata,
-                        content=nodes,
-                        content_rowid=rowid,
-                        tokenize='porter unicode61'
-                    );"
-                )?;
-                conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')", [])?;
+                // D5: nace ya con tokenchars de marcas combinantes y el
+                // backfill pre-tokeniza (nada de 'rebuild' sobre texto crudo).
+                let create = super::fts::create_nodes_fts_sql()
+                    .replacen("CREATE VIRTUAL TABLE", "CREATE VIRTUAL TABLE IF NOT EXISTS", 1);
+                conn.execute_batch(&create)?;
+                super::fts::fts_rebuild(&conn)?;
                 tracing::info!("🌲 SilvaDB: created nodes_fts FTS5 table + backfill (v11)");
             }
             if schema_version < 13 {
@@ -448,6 +443,28 @@ impl super::SilvaDB {
                     )"
                 );
                 tracing::info!("SilvaDB: added agent_sessions (v30, T-DSH-152)");
+            }
+            if schema_version < 31 {
+                // D5 (OPORTUNIDADES-LOGS): índice léxico Unicode. Hasta v30
+                // nodes_fts indexaba el texto crudo con porter unicode61:
+                // el chino sin espacios era un token gigante (subfrase =
+                // recall 0) y el hindi se fragmentaba en cada marca. Ahora
+                // se indexa pre-tokenizado (CJK bigramas, hindi entero) y
+                // unicode61 lleva las marcas como tokenchars. Hay que
+                // recrear la tabla virtual y reindexar una vez; si el
+                // proceso muere a mitad, user_version sigue <31 y el
+                // siguiente arranque repite la migración (idempotente:
+                // DROP + CREATE + reindexado completo).
+                let nodos: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+                    .unwrap_or(0);
+                conn.execute_batch("DROP TABLE IF EXISTS nodes_fts;")?;
+                conn.execute_batch(&super::fts::create_nodes_fts_sql())?;
+                super::fts::fts_rebuild(&conn)?;
+                tracing::info!(
+                    "🌲 SilvaDB: nodes_fts recreado con tokenizador Unicode y {} nodos reindexados (v31, D5)",
+                    nodos
+                );
             }
             if schema_version < SCHEMA_VERSION {
                 conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;

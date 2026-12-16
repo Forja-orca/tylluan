@@ -26,9 +26,9 @@ impl super::SilvaDB {
         // de palabras de abajo recorreria millones de ellas.
         if content.len() > Self::LINK_MAX_CONTENT_BYTES { return Ok(0); }
         let candidates = self.search(content, 20, None).await?;
-        let query_lower = content.to_lowercase();
-        let query_words: std::collections::HashSet<&str> =
-            query_lower.split_whitespace().collect();
+        // D5: tokens Unicode, no split_whitespace (chino sin espacios).
+        let query_words: std::collections::HashSet<String> =
+            tylluan_common::text_tokenizer::tokenize(content).into_iter().collect();
         let mut count = 0usize;
 
         for node in &candidates {
@@ -37,9 +37,8 @@ impl super::SilvaDB {
             }
             if node.node_type == "routing_anchor" { continue; }
             if node.content.len() > Self::LINK_MAX_CONTENT_BYTES { continue; }
-            let node_lower = node.content.to_lowercase();
-            let content_words: std::collections::HashSet<&str> =
-                node_lower.split_whitespace().collect();
+            let content_words: std::collections::HashSet<String> =
+                tylluan_common::text_tokenizer::tokenize(&node.content).into_iter().collect();
             let intersection = query_words.intersection(&content_words).count();
             let union = query_words.union(&content_words).count();
             let score = if union == 0 { 0.0 } else { intersection as f32 / union as f32 };

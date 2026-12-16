@@ -294,7 +294,13 @@ impl super::SilvaDB {
             if let Ok(rowid) = tx.query_row("SELECT rowid FROM nodes WHERE id = ?1", params![id], |r| r.get::<_, i64>(0)) {
                 let _ = tx.execute(
                     "INSERT INTO nodes_fts(rowid, id, content, metadata) VALUES (?1, ?2, ?3, ?4)",
-                    params![rowid, id, content, metadata],
+                    // D5: índice pre-tokenizado (CJK bigramas, hindi entero).
+                    params![
+                        rowid,
+                        id,
+                        tylluan_common::text_tokenizer::fts_index_text(content),
+                        tylluan_common::text_tokenizer::fts_index_text(metadata)
+                    ],
                 );
             }
             tx.commit()?;
@@ -351,14 +357,26 @@ impl super::SilvaDB {
                 "UPDATE nodes SET content = ?1, content_hash = ?2, updated_at = datetime('now') WHERE id = ?3",
                 rusqlite::params![content, content_hash, id],
             )?;
+            // D5: el 'delete' lleva los valores tal como se indexaron
+            // (pre-tokenizados), no el texto crudo.
             tx.execute(
                 "INSERT INTO nodes_fts(nodes_fts, rowid, id, content, metadata) \
                  VALUES ('delete', ?1, ?2, ?3, ?4)",
-                rusqlite::params![rowid, old_id, old_content, old_metadata],
+                rusqlite::params![
+                    rowid,
+                    old_id,
+                    tylluan_common::text_tokenizer::fts_index_text(&old_content),
+                    tylluan_common::text_tokenizer::fts_index_text(&old_metadata)
+                ],
             )?;
             tx.execute(
                 "INSERT INTO nodes_fts(rowid, id, content, metadata) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![rowid, id, content, old_metadata],
+                rusqlite::params![
+                    rowid,
+                    id,
+                    tylluan_common::text_tokenizer::fts_index_text(content),
+                    tylluan_common::text_tokenizer::fts_index_text(&old_metadata)
+                ],
             )?;
             tx.commit()?;
             Ok::<(), anyhow::Error>(())
@@ -584,14 +602,25 @@ impl super::SilvaDB {
                 "UPDATE nodes SET metadata = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
                 params![metadata, node_id],
             )?;
+            // D5: valores pre-tokenizados, como se indexaron.
             tx.execute(
                 "INSERT INTO nodes_fts(nodes_fts, rowid, id, content, metadata) \
                  VALUES ('delete', ?1, ?2, ?3, ?4)",
-                params![rowid, old_id, old_content, old_metadata],
+                params![
+                    rowid,
+                    old_id,
+                    tylluan_common::text_tokenizer::fts_index_text(&old_content),
+                    tylluan_common::text_tokenizer::fts_index_text(&old_metadata)
+                ],
             )?;
             tx.execute(
                 "INSERT INTO nodes_fts(rowid, id, content, metadata) VALUES (?1, ?2, ?3, ?4)",
-                params![rowid, node_id, old_content, metadata],
+                params![
+                    rowid,
+                    node_id,
+                    tylluan_common::text_tokenizer::fts_index_text(&old_content),
+                    tylluan_common::text_tokenizer::fts_index_text(&metadata)
+                ],
             )?;
             tx.commit()?;
             Ok(())

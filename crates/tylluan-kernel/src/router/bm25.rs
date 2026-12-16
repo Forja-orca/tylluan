@@ -18,14 +18,20 @@ use std::collections::HashMap;
 
 use super::catalog::GuildDescriptor;
 
-/// Tokenizador del banco (idéntico al prototipo para que las cifras sean
-/// comparables): minúsculas, `_` → espacio, palabras de ≥2 caracteres.
+/// Tokenizador del banco: minúsculas, palabras de ≥2 caracteres.
+///
+/// D5: delega en el tokenizador Unicode compartido. Para ES/EN es idéntico
+/// al prototipo del banco (las cifras siguen comparables: `_` y demás
+/// puntuación separan igual); CJK sin espacios entra como bigramas (los
+/// unigramas se filtran por el mínimo de 2 caracteres, salvo consulta de
+/// un solo carácter CJK, que se conserva) y el hindi va entero.
 pub fn tokenize(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .replace('_', " ")
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 2)
-        .map(str::to_string)
+    tylluan_common::text_tokenizer::tokenize(text)
+        .into_iter()
+        .filter(|w| {
+            w.chars().count() >= 2
+                || w.chars().next().is_some_and(tylluan_common::text_tokenizer::is_cjk)
+        })
         .collect()
 }
 
