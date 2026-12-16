@@ -30,25 +30,6 @@ use tylluan_kernel::transport::http::build_router;
 const MASTER: &str = "master-test-token";
 const BANNER: &str = "[CONTENIDO NO CONFIABLE - origen:";
 
-async fn post_json(app: &Router, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(uri)
-                .header(header::AUTHORIZATION, format!("Bearer {MASTER}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .expect("oneshot");
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
-}
-
 /// A-07/D-18: principal que el middleware instalaría para una credencial de
 /// agente. Con `bound: None` la identidad es la canónica (y el buzón marca el
 /// mensaje); con binding, la credencial firma con su identidad y es confiable.
