@@ -175,6 +175,10 @@ fn test_real_health_response_struct_matches_schema() {
         guilds_down: vec![],
         // D4993: aviso de Python no disponible (None = hay Python usable); es aditivo y opcional.
         python: None,
+        // D7: sesiones degradadas (None = recuperadas); aditivo y opcional.
+        sesiones: None,
+        // D2: estado del reranker (None = sin inicializar); aditivo y opcional.
+        reranker: None,
     };
 
     // 2. Serialize real struct instance

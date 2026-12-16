@@ -69,6 +69,7 @@ En `~/.tylluan/tylluan.toml` verifica, como mínimo:
 host = "127.0.0.1"        # loopback siempre; exposición vía proxy TLS (§6)
 port = 47004
 dev_mode = false          # nunca true en producción (bypass de auth local)
+# oauth_remembered_consent = false  # A-12: true = consentimiento OAuth recordado emite sin credencial (riesgo de suplantacion local; defecto seguro false)
 transport = ["http", "sse"]   # sin "stdio" en servicio: EOF apaga el kernel
 
 [memory]

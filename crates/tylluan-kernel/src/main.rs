@@ -930,8 +930,11 @@ async fn main() -> anyhow::Result<()> {
     // 3) Reranker (Jina): misma condición que antes (ORT compatible + config).
     // catch_unwind dentro de la tarea = misma defensa que tenía el `main`
     // antes (no-op bajo panic="abort", pero convierte un panic en Err en debug).
-    let rerank_enabled =
-        onnx_runtime_ort_compatible() && config.silva.reranker_enabled;
+    // D2: separar las causas. Antes config apagada y dylib incompatible
+    // salian con el MISMO warn («dylib missing or incompatible») y /health
+    // no decia nada: el operador no sabia si habia un fallo o una decision.
+    let ort_compatible = onnx_runtime_ort_compatible();
+    let rerank_enabled = ort_compatible && config.silva.reranker_enabled;
     let rerank_handle = if rerank_enabled {
         let device = engine_device.clone();
         Some(tokio::task::spawn_blocking(move || {
@@ -1184,17 +1187,25 @@ async fn main() -> anyhow::Result<()> {
     // catch_unwind dentro de la tarea). Aquí solo se espera: si estaba
     // deshabilitado no hay handle y se conserva el warn original; si falló,
     // el mismo mensaje de fallback a RRF de antes.
-    let reranker = if !rerank_enabled {
-        warn!("⚠️ Reranker: ONNX Runtime dylib missing or incompatible with the pinned ort (checked before calling into ort) -- fallback a RRF puro");
+    let reranker = if !config.silva.reranker_enabled {
+        info!("🔀 Reranker desactivado por config ([silva] reranker_enabled=false): el recall ordena solo con RRF. No es un fallo.");
+        reranker_slot.marcar_desactivado();
+        None
+    } else if !ort_compatible {
+        reranker_slot.marcar_fallback(
+            tylluan_kernel::router::embeddings::RerankerCausa::OnnxAusenteOIncompatible,
+            "la sonda de compatibilidad ONNX/ort no paso al arrancar".to_string(),
+        );
         None
     } else if let Some(handle) = rerank_handle {
         match await_engine_load(handle).await {
             EngineLoadOutcome::Loaded(r) => {
-                info!("🔀 Reranker BGE listo");
+                info!("🔀 Reranker listo y activo");
                 Some(Arc::new(r))
             }
             EngineLoadOutcome::Failed(e) => {
-                warn!("⚠️ Reranker no disponible (fallback a RRF puro): {e}");
+                let causa = tylluan_kernel::router::embeddings::clasificar_fallo_reranker(&e);
+                reranker_slot.marcar_fallback(causa, e);
                 None
             }
         }
@@ -1664,6 +1675,11 @@ async fn main() -> anyhow::Result<()> {
     server.reranker = reranker_slot.clone();
     if let Some(r) = reranker {
         reranker_slot.install(r);
+    }
+    // D2: el loader se instala siempre que la config lo quiere, tambien si la
+    // carga inicial fallo (dylib/pesos): antes un fallback al arrancar era
+    // para siempre, aunque el operador arreglara la causa sin reiniciar.
+    if config.silva.reranker_enabled {
         let rerank_device = engine_device.clone();
         reranker_slot.set_loader(std::sync::Arc::new(move || {
             RerankEngine::load_with_device(&rerank_device)

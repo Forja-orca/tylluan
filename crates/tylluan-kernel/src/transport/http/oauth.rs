@@ -50,6 +50,10 @@ pub struct OAuthState {
     operator_credential: Option<String>,
     /// Fase 2 (D-15): consentimientos recordados + peticiones vivas.
     consents: Arc<super::oauth_consent::ConsentStore>,
+    /// A-12 (pentest): el consentimiento recordado solo emite sin humano si
+    /// el operador lo activo a proposito ([nexus] oauth_remembered_consent).
+    /// Por defecto false: client_id+redirect conocidos no prueban identidad.
+    remembered_consent: bool,
 }
 
 struct OAuthInner {
@@ -93,7 +97,18 @@ impl OAuthState {
             dev_mode: false,
             operator_credential: None,
             consents: Arc::new(super::oauth_consent::ConsentStore::in_memory()),
+            remembered_consent: false,
         }
+    }
+
+    /// A-12: opt-in explicito del operador al consentimiento recordado.
+    pub fn with_remembered_consent(mut self, enabled: bool) -> Self {
+        self.remembered_consent = enabled;
+        self
+    }
+
+    pub fn remembered_consent(&self) -> bool {
+        self.remembered_consent
     }
 
     /// Fase 1-a: opt in to the auto-approving authorize flow (dev_mode=true).
@@ -290,7 +305,8 @@ pub struct AuthorizeQuery {
     /// Fase 2 (D-15): espacio de scopes pedido. Solo `mcp` es concebible;
     /// `operator` se rechaza SIEMPRE con `invalid_scope` (R11).
     pub scope: Option<String>,
-    // response_type accepted but not validated (public client)
+    /// A-12: si viene, tiene que ser `code` (antes se aceptaba sin validar).
+    pub response_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -571,6 +587,31 @@ fn validate_authorization(
         )));
     }
 
+    // A-12: response_type, si viene, es `code` y nada mas.
+    if let Some(rt) = params.response_type.as_deref()
+        && rt != "code"
+    {
+        return Err(Box::new(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_response_type",
+            "only response_type=code is supported",
+        )));
+    }
+
+    // A-12: formato del code_challenge PKCE (RFC 7636: 43-128 caracteres
+    // no reservados). Antes cualquier cadena valia y el canje comparaba
+    // contra ella sin que el reto tuviera entropia exigible.
+    let cc = &params.code_challenge;
+    if !(43..=128).contains(&cc.len())
+        || !cc.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+    {
+        return Err(Box::new(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "code_challenge must be 43-128 unreserved characters (RFC 7636)",
+        )));
+    }
+
     // Only S256 supported
     if params.code_challenge_method.as_deref().unwrap_or("S256") != "S256" {
         return Err(Box::new(oauth_error(
@@ -767,10 +808,17 @@ pub async fn authorize_handler(
         );
     };
 
-    if oauth
-        .consents()
-        .valid_consent(&client_id, &prepared.redirect_uri)
-        .is_some()
+    // A-12: el consentimiento recordado NO emite sin humano salvo opt-in
+    // explicito del operador. client_id es autodeclarado y sin secreto, y el
+    // redirect es loopback: un proceso local que conozca el par y escuche en
+    // ese puerto cuando el cliente legitimo no escucha obtendria un code y
+    // lo canjearia con su propio PKCE. Sin opt-in se pide la credencial
+    // cada vez (el registro sigue sirviendo para nombre/revocacion).
+    if oauth.remembered_consent()
+        && oauth
+            .consents()
+            .valid_consent(&client_id, &prepared.redirect_uri)
+            .is_some()
     {
         info!(
             "[OAuth] Consent remembered for client {client_id} (redirect {}, scopes {:?})",
@@ -1152,12 +1200,13 @@ mod fase1_tests {
     fn q(redirect: &str) -> AuthorizeQuery {
         AuthorizeQuery {
             redirect_uri: redirect.to_string(),
-            code_challenge: "abc".to_string(),
+            code_challenge: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             code_challenge_method: Some("S256".to_string()),
             state: None,
             resource: None,
             client_id: None,
             scope: None,
+            response_type: None,
         }
     }
 
@@ -1222,12 +1271,13 @@ mod fase2_tests {
     fn q(redirect: &str, resource: Option<&str>) -> AuthorizeQuery {
         AuthorizeQuery {
             redirect_uri: redirect.to_string(),
-            code_challenge: "abc".to_string(),
+            code_challenge: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             code_challenge_method: Some("S256".to_string()),
             state: None,
             resource: resource.map(str::to_string),
             client_id: None,
             scope: None,
+            response_type: None,
         }
     }
 
@@ -1435,6 +1485,7 @@ mod fase2_tests {
                 resource: Some(format!("{BASE}/mcp")),
                 client_id: None,
                 scope: None,
+                response_type: None,
             }),
         )
         .await;
@@ -1471,6 +1522,78 @@ mod fase2_tests {
         let token = v["access_token"].as_str().expect("access_token");
         assert_eq!(claims(token)["aud"], BASE);
         assert!(st.validate_bearer(token), "the freshly issued token must validate");
+    }
+
+    /// A-12: con consentimiento recordado pero SIN opt-in del operador, un
+    /// authorize con el mismo client_id+redirect (el ataque: proceso local
+    /// que conoce el par) NO emite code: vuelve a pedir la credencial (P1).
+    /// Con opt-in explicito, el comportamiento comodo de antes se mantiene.
+    #[tokio::test]
+    async fn a12_remembered_consent_needs_operator_opt_in() {
+        let redirect = "http://127.0.0.1:53111/cb";
+        let mk_query = || AuthorizeQuery {
+            redirect_uri: redirect.to_string(),
+            code_challenge: "a".repeat(43),
+            code_challenge_method: Some("S256".to_string()),
+            state: None,
+            resource: None,
+            client_id: Some("cliente-conocido".to_string()),
+            scope: None,
+            response_type: Some("code".to_string()),
+        };
+
+        // Sin opt-in (defecto): ni con consentimiento vigente hay code.
+        let st = Arc::new(
+            OAuthState::new(BASE.to_string())
+                .with_operator_credential(Some("credencial-operador".to_string())),
+        );
+        assert!(!st.remembered_consent(), "defecto seguro");
+        st.consents().record_consent("cliente-conocido", "Cliente", redirect, &["mcp".to_string()]);
+        let resp = authorize_handler(State(st), HeaderMap::new(), Query(mk_query())).await;
+        assert_eq!(resp.status(), StatusCode::OK, "vuelve a P1, no emite");
+        assert!(resp.headers().get(LOCATION).is_none(), "sin code sin humano");
+
+        // Con opt-in del operador: 302 directo como antes (riesgo aceptado).
+        let st = Arc::new(
+            OAuthState::new(BASE.to_string())
+                .with_operator_credential(Some("credencial-operador".to_string()))
+                .with_remembered_consent(true),
+        );
+        st.consents().record_consent("cliente-conocido", "Cliente", redirect, &["mcp".to_string()]);
+        let resp = authorize_handler(State(st), HeaderMap::new(), Query(mk_query())).await;
+        assert!(resp.status().is_redirection(), "opt-in: {}", resp.status());
+    }
+
+    /// A-12 menor: response_type distinto de code y code_challenge corto o
+    /// con caracteres invalidos se rechazan antes de emitir nada.
+    #[tokio::test]
+    async fn a12_response_type_and_challenge_format_validated() {
+        let base = |rt: Option<&str>, cc: String| AuthorizeQuery {
+            redirect_uri: "http://127.0.0.1:9999/cb".to_string(),
+            code_challenge: cc,
+            code_challenge_method: Some("S256".to_string()),
+            state: None,
+            resource: None,
+            client_id: Some("c".to_string()),
+            scope: None,
+            response_type: rt.map(str::to_string),
+        };
+        for query in [
+            base(Some("token"), "a".repeat(43)),
+            base(Some("code"), "abc".to_string()),
+            base(Some("code"), "a".repeat(42) + "+"),
+            base(None, "a".repeat(129)),
+        ] {
+            let resp = authorize_handler(State(state(true)), HeaderMap::new(), Query(query)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+        let ok = authorize_handler(
+            State(state(true)),
+            HeaderMap::new(),
+            Query(base(Some("code"), "a".repeat(43))),
+        )
+        .await;
+        assert!(ok.status().is_redirection(), "valido sigue pasando: {}", ok.status());
     }
 
     fn host_headers(host: &str) -> HeaderMap {
