@@ -281,6 +281,16 @@ reader = ["knowledge", "coloquio", "monitor", "websearch"]
 writer = ["knowledge", "coloquio", "monitor", "websearch", "filesystem", "git", "code_analysis"]
 admin = ["*"]
 
+# Guild credentials (A-07): each guild process gets its own ephemeral
+# credential, scoped to the minimal routes its function needs (Silva
+# node/edge, embed, search, plus per-guild families like coloquio).
+# Its ACL role is default_role CAPPED at writer (never admin/*).
+# Override per guild only if a guild really needs more:
+# [security.acl.guild_roles]
+# coordinator = "writer"
+# [security.acl.guild_route_scopes]
+# my_guild = ["GET /api/v1/monitor"]
+
 # Map specific tokens to roles (use in place of or alongside default_role)
 # [security.acl.tokens]
 # "my-reader-token-here" = "reader"

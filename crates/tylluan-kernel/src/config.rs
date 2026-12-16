@@ -2819,6 +2819,17 @@ pub struct AclConfig {
     /// memory_isolation: if true, tylluan_recall only returns this agent's own episodes
     #[serde(default)]
     pub agent_permissions: HashMap<String, AgentPermission>,
+    /// Pentest A-07: rol ACL por guild para su credencial interna.
+    /// Sin entrada, la guild usa `default_role` CAPADO a writer (nunca
+    /// admin ni `*`): una guild comprometida no hereda la flota entera
+    /// porque el operador dejara `default_role = "admin"`.
+    #[serde(default)]
+    pub guild_roles: HashMap<String, String>,
+    /// Pentest A-07: rutas REST extra que una guild puede alcanzar con
+    /// su credencial, además de la allowlist mínima integrada. Formato:
+    /// `"/api/v1/prefijo"` (cualquier método) o `"POST /api/v1/prefijo"`.
+    #[serde(default)]
+    pub guild_route_scopes: HashMap<String, Vec<String>>,
 }
 
 impl Default for AclConfig {
@@ -2830,6 +2841,8 @@ impl Default for AclConfig {
             token_agent_bindings: HashMap::new(),
             trust_agent_id_header: false,
             agent_permissions: HashMap::new(),
+            guild_roles: HashMap::new(),
+            guild_route_scopes: HashMap::new(),
         }
     }
 }

@@ -52,7 +52,14 @@ task_local! {
     /// operator-class gate requires this to be MasterToken/DevBypass;
     /// absence is fail-closed.
     pub static ACL_AUTH_KIND: AclAuthKind;
+    /// Pentest A/K-02: clave estable de la credencial (hash truncado,
+    /// nunca el secreto). Distingue tokens y une identidades Sybil que
+    /// comparten credencial. Vacío = sin principal instalado.
+    pub static ACL_PRINCIPAL: String;
 }
+
+pub mod principal;
+pub use principal::{current_principal_key, MinClass, Principal};
 
 /// How an HTTP request was authenticated (ADR-019/OAuth Fase 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -911,8 +918,12 @@ pub fn route_gate_allows(
             match kind {
                 Some(AclAuthKind::MasterToken)
                 | Some(AclAuthKind::MasterTokenQuery)
-                | Some(AclAuthKind::DevBypass)
-                | Some(AclAuthKind::GuildToken) => true,
+                | Some(AclAuthKind::DevBypass) => true,
+                // Pentest A-07: la credencial de guild NO satisface la
+                // clase agente en general. Solo alcanza la allowlist
+                // mínima de su función (`guild_route_allowed`), que el
+                // middleware comprueba con el nombre de la guild.
+                Some(AclAuthKind::GuildToken) => false,
                 Some(AclAuthKind::AgentToken) | Some(AclAuthKind::OAuthJwt) => {
                     role.is_some_and(|r| role_tier(r, acl) >= min)
                 }
@@ -1024,6 +1035,107 @@ pub fn guild_operator_exception(method: &str, path: &str) -> bool {
     method.eq_ignore_ascii_case("POST") && path == "/api/v1/silva/edge"
 }
 
+/// Pentest A-07: alcance mínimo de la credencial de guild. Una guild
+/// comprometida o con prompt injection solo alcanza las rutas que su
+/// función necesita (las que las guilds del repo llaman de verdad),
+/// nunca memoria/mailbox/nodos/A2A/`/api/v1/do` genéricos. El operador
+/// puede ampliar por guild con `[security.acl.guild_route_scopes]`.
+pub fn guild_route_allowed(guild: &str, method: &str, path: &str, acl: &AclConfig) -> bool {
+    let m = method.to_ascii_uppercase();
+    let exact = |want_m: &str, want_p: &str| m == want_m && path == want_p;
+    let prefix = |want_p: &str| {
+        path == want_p
+            || path
+                .strip_prefix(want_p)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    // Mínimo común: triples/nodos Silva (silva_utils, D-34), embeddings
+    // y búsqueda web, que es para lo que el kernel emite la credencial.
+    if exact("POST", "/api/v1/silva/edge")
+        || exact("POST", "/api/v1/silva/node")
+        || exact("POST", "/api/v1/embed")
+        || exact("GET", "/api/v1/search")
+    {
+        return true;
+    }
+    let g = guild.to_ascii_lowercase();
+    let coloquio_family = matches!(
+        g.as_str(),
+        "coloquio" | "colo_guard" | "coloquio_digest" | "coloquio_watcher"
+            | "scheduler" | "check_coloquio"
+    ) || g.ends_with("_watcher");
+    if coloquio_family && prefix("/api/v1/coloquio") {
+        return true;
+    }
+    let allowed = match g.as_str() {
+        // Orquestadoras: despachan intents por la puerta normal, donde
+        // la ACL por guild de su rol (capado) sigue aplicando.
+        "coordinator" | "benchmark_routing" | "coloquio_watcher" => {
+            exact("POST", "/api/v1/do")
+        }
+        "coloquio_digest" => {
+            exact("POST", "/api/v1/do")
+                || exact("POST", "/api/v1/memory/write")
+                || exact("GET", "/api/v1/silva/recent")
+        }
+        "repo_import" => m == "GET" && prefix("/api/v1/repo-import"),
+        "night_reasoner" => {
+            exact("POST", "/api/v1/guilds/llama_backend/tools/query_model")
+        }
+        "memory" | "memory_bridge" | "knowledge" | "search" | "ingest" => {
+            exact("POST", "/api/v1/graph/add")
+                || exact("POST", "/api/v1/memory/search")
+                || exact("POST", "/api/v1/memory/write")
+                || exact("POST", "/api/v1/silva/context")
+        }
+        _ if g.ends_with("_watcher") => {
+            prefix("/api/v1/agents/session")
+                || exact("POST", "/api/v1/agents/heartbeat")
+                || exact("GET", "/api/v1/events")
+                || prefix("/api/v1/work-contracts")
+        }
+        _ => false,
+    };
+    if allowed {
+        return true;
+    }
+    // Ampliación explícita del operador: "/prefijo" o "POST /prefijo".
+    acl.guild_route_scopes
+        .get(guild)
+        .map(|scopes| {
+            scopes.iter().any(|scope| {
+                let scope = scope.trim();
+                match scope.split_once(' ') {
+                    Some((want_m, want_p)) => {
+                        m.eq_ignore_ascii_case(want_m) && prefix(want_p.trim())
+                    }
+                    None => prefix(scope),
+                }
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Pentest A-07: rol ACL de una guild. `guild_roles` manda si existe;
+/// si no, `default_role`. En ambos casos CAPADO: nunca admin ni un rol
+/// con `*` (eso sería la flota entera para un proceso guild).
+pub fn guild_role_for(guild: &str, acl: &AclConfig) -> String {
+    let wanted = acl
+        .guild_roles
+        .get(guild)
+        .cloned()
+        .unwrap_or_else(|| acl.default_role.clone());
+    if role_tier(&wanted, acl) >= RoleTier::Admin {
+        if acl.roles.contains_key("writer") {
+            "writer".to_string()
+        } else {
+            "guest".to_string()
+        }
+    } else {
+        wanted
+    }
+}
+
 /// Resolve the guild that issued a bearer, if it is a guild credential.
 fn guild_authenticated_guild(token: Option<&str>) -> Option<String> {
     token.and_then(crate::security::guild_credential::authenticate)
@@ -1075,6 +1187,31 @@ pub async fn operator_gate_middleware(
     let guild_exception = matches!(kind, Some(AclAuthKind::GuildToken))
         && guild_operator_exception(&method, &path);
     let class = route_class(&method, &path);
+    // Pentest A-07: la credencial de guild solo alcanza su allowlist
+    // mínima, sea cual sea la clase de la ruta (salvo la excepción
+    // auditada D-34, que ya está en la allowlist).
+    if matches!(kind, Some(AclAuthKind::GuildToken))
+        && class != Some(RouteClass::Public)
+    {
+        let guild = current_bound_agent_id()
+            .and_then(|b| b.strip_prefix("guild:").map(str::to_string))
+            .unwrap_or_default();
+        let acl = state.config.read().await.security.acl.clone();
+        if !guild_route_allowed(&guild, &method, &path, &acl) {
+            warn!(
+                "🚫 GUILD_SCOPE: guild '{guild}' refused on {method} {path} (outside its minimal route scope)"
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "guild_scope",
+                    "message": "This guild credential does not reach that route. Guild credentials are scoped to the routes their function needs; ask the operator to extend [security.acl.guild_route_scopes]."
+                })),
+            )
+                .into_response();
+        }
+        return next.run(request).await;
+    }
     let allowed = match class {
         // Deny-by-default: una ruta sin clasificar no se sirve a nadie.
         None => false,
@@ -1440,9 +1577,11 @@ pub async fn bearer_auth_middleware(
     };
     let acl_role = if let Some(role) = acl_role_for_auth_kind(auth_kind) {
         role.to_string()
-    } else if guild_identity.is_some() {
+    } else if let Some(guild) = guild_identity.as_deref() {
+        // Pentest A-07: rol de guild capado (nunca admin/* heredado de
+        // un default_role amplio).
         let config = state.config.read().await;
-        config.security.acl.default_role.clone()
+        guild_role_for(guild, &config.security.acl)
     } else {
         resolve_acl_role(&state, bearer_token.as_deref(), agent_id.as_deref()).await
     };
@@ -1457,10 +1596,26 @@ pub async fn bearer_auth_middleware(
         }
     };
 
+    // Pentest A/K-02: clave de principal derivada de la credencial.
+    // Nunca el secreto: hash truncado. Une identidades Sybil que
+    // comparten token y distingue tokens que declaran el mismo agente.
+    let principal_key = match auth_kind {
+        AclAuthKind::MasterToken
+        | AclAuthKind::MasterTokenQuery
+        | AclAuthKind::DevBypass => "operator".to_string(),
+        AclAuthKind::GuildToken => acl_agent_id.clone(),
+        AclAuthKind::PublicBypass => "public".to_string(),
+        AclAuthKind::AgentToken | AclAuthKind::OAuthJwt => match bearer_token.as_deref() {
+            Some(token) => format!("token:{}", &acl_token_sha256(token)[7..23]),
+            None => "token:anon".to_string(),
+        },
+    };
     ACL_AUTH_KIND.scope(auth_kind, async move {
         ACL_ROLE.scope(acl_role, async move {
             ACL_AGENT_ID.scope(acl_agent_id, async move {
-                next.run(request).await
+                ACL_PRINCIPAL.scope(principal_key, async move {
+                    next.run(request).await
+                }).await
             }).await
         }).await
     }).await
@@ -2434,6 +2589,62 @@ mod fase1_operator_tests {
         assert!(!guild_operator_exception("POST", "/api/v1/silva/node"));
         assert!(!guild_operator_exception("POST", "/api/v1/admin/shutdown"));
         assert!(!guild_operator_exception("POST", "/api/v1/maintenance/purge"));
+    }
+
+    /// Pentest A-07: la credencial de guild ya no es todoterreno.
+    #[test]
+    fn a07_guild_token_alcance_minimo_por_guild() {
+        let mut acl = AclConfig::default();
+        acl.roles.insert("writer".into(), vec!["knowledge".into()]);
+        acl.roles.insert("admin".into(), vec!["*".into()]);
+        // Mínimo común.
+        assert!(guild_route_allowed("bash", "POST", "/api/v1/silva/edge", &acl));
+        assert!(guild_route_allowed("bash", "POST", "/api/v1/silva/node", &acl));
+        // Una guild inocua no alcanza superficies de agente.
+        for (m, path) in [
+            ("GET", "/api/v1/coloquio/channels"),
+            ("POST", "/api/v1/do"),
+            ("POST", "/a2a"),
+            ("GET", "/api/v1/memory/search"),
+            ("POST", "/api/v1/mailbox/send"),
+            ("GET", "/api/v1/nodes/victima/inbox"),
+            ("POST", "/mcp"),
+        ] {
+            assert!(!guild_route_allowed("bash", m, path, &acl), "{m} {path}");
+        }
+        // Cada familia alcanza solo lo suyo.
+        assert!(guild_route_allowed("coloquio", "POST", "/api/v1/coloquio/channels/general/post", &acl));
+        assert!(!guild_route_allowed("coloquio", "POST", "/api/v1/do", &acl));
+        assert!(guild_route_allowed("coordinator", "POST", "/api/v1/do", &acl));
+        assert!(!guild_route_allowed("coordinator", "GET", "/api/v1/coloquio/channels", &acl));
+        assert!(guild_route_allowed("repo_import", "GET", "/api/v1/repo-import/x", &acl));
+        assert!(!guild_route_allowed("repo_import", "POST", "/api/v1/repo-import", &acl));
+        // Ampliación explícita del operador.
+        acl.guild_route_scopes
+            .insert("bash".into(), vec!["GET /api/v1/monitor".into()]);
+        assert!(guild_route_allowed("bash", "GET", "/api/v1/monitor/cpu", &acl));
+        assert!(!guild_route_allowed("bash", "POST", "/api/v1/monitor/cpu", &acl));
+        // La clase agente ya no la satisface por sí sola.
+        assert!(!route_gate_allows(
+            RouteClass::AgentWrite,
+            Some(AclAuthKind::GuildToken),
+            Some("writer"),
+            &acl
+        ));
+    }
+
+    /// Pentest A-07: default_role amplio no se hereda como admin.
+    #[test]
+    fn a07_rol_de_guild_capado_nunca_admin() {
+        let mut acl = AclConfig::default();
+        acl.default_role = "admin".into();
+        acl.roles.insert("writer".into(), vec!["knowledge".into()]);
+        acl.roles.insert("admin".into(), vec!["*".into()]);
+        assert_eq!(guild_role_for("bash", &acl), "writer");
+        acl.guild_roles.insert("coordinator".into(), "admin".into());
+        assert_eq!(guild_role_for("coordinator", &acl), "writer");
+        acl.guild_roles.insert("coloquio".into(), "reader".into());
+        assert_eq!(guild_role_for("coloquio", &acl), "reader");
     }
 
     /// H-02: TODA ruta registrada (api_v1 + mod.rs + sse.rs, todos los
