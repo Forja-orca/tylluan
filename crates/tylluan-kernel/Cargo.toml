@@ -49,6 +49,11 @@ rmcp = { version = "2.1", features = ["transport-io", "transport-child-process",
 
 # HTTP Server
 axum = { version = "0.8", features = ["tokio", "multipart", "macros", "ws"] }
+# C-04 (pentest DOS): accept loop propio sobre hyper para fijar
+# header_read_timeout y semáforo de conexiones (axum::serve no expone
+# ninguna de las dos cosas). Ya eran dependencias transitivas de axum.
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace", "fs", "compression-br", "compression-gzip"] }
 

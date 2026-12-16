@@ -271,6 +271,13 @@ pub fn verify_download(downloaded: u64, sha256_hex: &str, meta: &ModelMeta) -> R
     Ok(())
 }
 
+/// C-05/C-06 (pentest DOS): cota absoluta de descarga de modelo. Antes,
+/// con `size_expected = 0` en el manifiesto (escribible por guilds), un
+/// host permitido que sirviera un flujo infinito llenaba el disco; y un
+/// tamaño declarado absurdo también. 16 GiB cubre pesos grandes sin
+/// dejar el disco de una familia a merced del manifiesto.
+pub const MAX_MODEL_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 #[derive(Clone)]
 pub struct ModelDownloader {
     client: Client,
@@ -288,6 +295,11 @@ impl ModelDownloader {
         Self {
             client: Client::builder()
                 .user_agent("TylluanNexus/3.0 (Sovereign Auto-Downloader)")
+                // C-05: sin timeout total (descarga grande legítima),
+                // pero conexión e inactividad acotadas: un host que
+                // gotea para siempre no cuelga el descargador.
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(60))
                 // H-12: las redirecciones se siguen a mano revalidando
                 // cada salto contra la allow-list; nunca en automático.
                 .redirect(reqwest::redirect::Policy::none())
@@ -302,6 +314,11 @@ impl ModelDownloader {
         Self {
             client: Client::builder()
                 .user_agent("TylluanNexus/3.0 (Sovereign Auto-Downloader)")
+                // C-05: sin timeout total (descarga grande legítima),
+                // pero conexión e inactividad acotadas: un host que
+                // gotea para siempre no cuelga el descargador.
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(60))
                 // H-12: las redirecciones se siguen a mano revalidando
                 // cada salto contra la allow-list; nunca en automático.
                 .redirect(reqwest::redirect::Policy::none())
@@ -398,6 +415,20 @@ impl ModelDownloader {
             break;
         }
         let response = response.expect("bucle de redirecciones con respuesta o error");
+        // C-06: ni declarado ni servido por encima de la cota absoluta.
+        let cap = if meta.size_expected > 0 {
+            meta.size_expected.min(MAX_MODEL_DOWNLOAD_BYTES)
+        } else {
+            MAX_MODEL_DOWNLOAD_BYTES
+        };
+        if meta.size_expected > MAX_MODEL_DOWNLOAD_BYTES
+            || response.content_length().is_some_and(|len| len > cap)
+        {
+            return Err(anyhow!(
+                "descarga de '{}' supera la cota de {} bytes",
+                meta.name, MAX_MODEL_DOWNLOAD_BYTES
+            ));
+        }
         let total_size = response.content_length().unwrap_or(meta.size_expected);
         if meta.size_expected > 0
             && let Some(len) = response.content_length()
@@ -421,10 +452,10 @@ impl ModelDownloader {
             while let Some(item) = stream.next().await {
                 let chunk = item.map_err(|e| anyhow!("Download error: {e}"))?;
                 downloaded += chunk.len() as u64;
-                if meta.size_expected > 0 && downloaded > meta.size_expected {
+                if downloaded > cap {
                     return Err(anyhow!(
-                        "descarga de '{}' supera el tamaño declarado ({} bytes)",
-                        meta.name, meta.size_expected
+                        "descarga de '{}' supera la cota de {} bytes",
+                        meta.name, cap
                     ));
                 }
                 hasher.update(&chunk);

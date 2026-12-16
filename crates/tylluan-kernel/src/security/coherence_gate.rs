@@ -556,7 +556,8 @@ pub(crate) async fn call_judge_inner(
         body["model"] = serde_json::Value::String(model.to_string());
     }
 
-    let client = reqwest::Client::new();
+    // C-05: timeout (por petición, abajo) y sin redirecciones con bearer.
+    let client = crate::security::limits::outbound_client(timeout);
     // Real bug found live 2026-08-12 (external audit): this call had no
     // Authorization header, so it 401'd against itself the moment auth was
     // actually enabled (dev_mode=false) -- Layer 4 classification silently
@@ -592,7 +593,9 @@ pub(crate) async fn call_judge_inner(
 
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = crate::security::limits::read_body_capped(resp, 64 * 1024).await
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         let kind = classify_judge_failure(status, &body_text);
         outcome(kind);
         if kind == JudgeOutcome::BackendError {
@@ -601,7 +604,7 @@ pub(crate) async fn call_judge_inner(
         return Err(format!("HTTP error: judge returned status {status}"));
     }
 
-    let json: serde_json::Value = match resp.json().await {
+    let json: serde_json::Value = match crate::security::limits::read_json_capped(resp, 1024 * 1024).await {
         Ok(j) => j,
         Err(e) => {
             outcome(JudgeOutcome::ParseError);
