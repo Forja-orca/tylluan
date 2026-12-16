@@ -128,8 +128,18 @@ pub(super) async fn resolve_and_prepare_tool_call(
         // D-96: an external MCP server is also a guild, so naming it in
         // `guild_hint` (or resolving it directly) would otherwise skip the
         // external ACL, which only ran on the dispatch fallback path.
+        // A-06: la ACL externa mira la identidad AUTENTICADA (bound o
+        // canónica), no el nombre declarado que el llamador elija.
+        let principal_ext = crate::transport::http::auth::Principal::capture();
+        let ext_identity = if principal_ext.is_operator() {
+            agent_id.clone()
+        } else if let Some(bound) = &principal_ext.bound_agent_id {
+            Some(bound.clone())
+        } else {
+            Some(principal_ext.canonical_agent_id())
+        };
         if cfg.external_mcp.iter().any(|e| e.name == guild_name)
-            && !cfg.security.external_acl.allows(agent_id.as_deref(), &guild_name)
+            && !cfg.security.external_acl.allows(ext_identity.as_deref(), &guild_name)
         {
             let aid = agent_id.as_deref().unwrap_or("anonymous");
             let msg = format!(
@@ -418,6 +428,32 @@ pub(super) async fn resolve_and_prepare_tool_call(
                 penalize_lesson_fn(intent, server.silva.clone());
                 return Err(error_result(&format!("{}{msg}", error_prefixes::MISSING_ARGS)));
             }
+        }
+    }
+
+    // A-06: compuerta completa sobre la tool RESUELTA (rol, ACL de
+    // guild, reader solo lectura, permisos por agente sobre la tool
+    // real) e identidad forzada en los args. Sin principal no hay
+    // paso: «None = interno» era la costura del pentest.
+    {
+        use crate::transport::http::auth::principal::{
+            force_identity_fields, guild_intent_allowed, load_acl,
+        };
+        let principal = crate::transport::http::auth::Principal::capture();
+        let acl = load_acl().await;
+        let effective = principal.effective_agent_id(agent_id.as_deref());
+        if !principal.is_present()
+            || guild_intent_allowed(&principal, &guild_name, &tool_name, &effective, &acl).is_err()
+        {
+            return Err(error_result(&format!(
+                "ACCESS_DENIED: role '{}' may not call '{tool_name}' on guild '{guild_name}'",
+                principal.role.as_deref().unwrap_or("guest")
+            )));
+        }
+        if !principal.is_operator()
+            && let Some(obj) = tool_args.as_object_mut()
+        {
+            force_identity_fields(obj, &effective);
         }
     }
 

@@ -16,6 +16,22 @@ pub(crate) async fn handle_forget_shortcut(
     if node_id.is_empty() {
         return Some(Ok(error_result("forget: requires a node_id. Usage: forget: {node_id}")));
     }
+    // A-04: olvidar es del operador o del propietario del nodo.
+    {
+        use crate::transport::http::auth::principal::{load_acl, node_mutation_allowed};
+        let principal = crate::transport::http::auth::Principal::capture();
+        let node = server.silva.get_node(&node_id).await.ok().flatten();
+        let scope = server.silva.node_owner_scope(&node_id).await;
+        let acl = load_acl().await;
+        let allowed = node.as_ref().is_some_and(|n| {
+            node_mutation_allowed(&principal, &n.metadata, scope.as_deref(), &acl)
+        });
+        if !allowed {
+            return Some(Ok(error_result(
+                "ACCESS_DENIED: forget requires the operator or the node's owner (writer+)",
+            )));
+        }
+    }
     Some(match server.silva.delete_node(&node_id).await {
         Ok(true) => Ok(CallToolResult::success(vec![ContentBlock::text(format!("Forgotten: node '{node_id}' deleted."))])),
         Ok(false) => Ok(error_result(&format!(

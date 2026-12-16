@@ -178,6 +178,27 @@ async fn handle_nodo_prefix(
     })
 }
 
+/// Pentest A-04: clase mínima de cada prefijo determinista de
+/// `tylluan_do`, equivalente a su superficie REST. Antes las soberanas
+/// pasaban para cualquier autenticado y los prefijos daban a guest
+/// superficies de operador o de otros agentes.
+async fn require_class(
+    principal: &crate::transport::http::auth::Principal,
+    min: crate::transport::http::auth::MinClass,
+    what: &str,
+) -> Result<(), CallToolResult> {
+    let acl = crate::transport::http::auth::principal::load_acl().await;
+    if min.allows(principal, &acl) {
+        Ok(())
+    } else {
+        Err(error_result(&format!(
+            "ACCESS_DENIED: {what} requires {} class; role '{}' does not reach it.",
+            min.label(),
+            principal.role.as_deref().unwrap_or("guest")
+        )))
+    }
+}
+
 pub async fn handle_tylluan_do(
     server: &TylluanServer,
     arguments: Option<serde_json::Map<String, serde_json::Value>>,
@@ -188,9 +209,20 @@ pub async fn handle_tylluan_do(
     let remember = arguments.as_ref()
         .and_then(|a| a.get("remember")).and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let agent_id: Option<String> = arguments.as_ref()
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.is_present() {
+        return Ok(error_result(
+            "ACCESS_DENIED: no authorization context for this invocation",
+        ));
+    }
+    let declared_agent_id: Option<String> = arguments.as_ref()
         .and_then(|a| a.get("agent_id")).and_then(|v| v.as_str())
         .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    // Identidad vinculada manda: el payload no renombra (A-04/A-06).
+    let agent_id: Option<String> = match &principal.bound_agent_id {
+        Some(bound) => Some(bound.clone()),
+        None => declared_agent_id.clone(),
+    };
     let mut guild_hint = arguments.as_ref()
         .and_then(|a| a.get("guild")).and_then(|v| v.as_str())
         .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -225,7 +257,26 @@ pub async fn handle_tylluan_do(
     // Deterministic node/nodo prefix — Agent Node Router, bypasses semantic matcher
     if let Some(node_intent) = crate::memory::agent_nodes::parse_node_intent(intent.trim()) {
         use crate::memory::agent_nodes::NodeIntent;
-        let aid = agent_id.as_deref().unwrap_or("unknown");
+        use crate::transport::http::auth::MinClass;
+        // A-04: nodos con clase mínima e identidad propia forzada. El
+        // inbox que se drena es el de la credencial, no el declarado.
+        let min = match &node_intent {
+            NodeIntent::List | NodeIntent::PeekInbox | NodeIntent::DrainInbox => {
+                MinClass::AgentRead
+            }
+            _ => MinClass::AgentWrite,
+        };
+        if let Err(e) = require_class(&principal, min, "nodo").await {
+            return Ok(e);
+        }
+        let own_id = if principal.is_operator() {
+            agent_id.clone().unwrap_or_else(|| "unknown".to_string())
+        } else if let Some(bound) = &principal.bound_agent_id {
+            bound.clone()
+        } else {
+            principal.canonical_agent_id()
+        };
+        let aid = own_id.as_str();
         let router = &server.node_router;
         let result = match node_intent {
             NodeIntent::Register => router.register(aid).await,
@@ -256,17 +307,48 @@ pub async fn handle_tylluan_do(
 
     // T-DSH-114: interruptor del centinela por MCP (deterministico, sin guild,
     // sin herramienta nueva: CONTRACT-01 sigue con 6 sovereign tools).
+    if sentinel_cmd::handle_sentinel_intent(&intent).is_some() {
+        if let Err(e) = require_class(
+            &principal,
+            crate::transport::http::auth::MinClass::AgentRead,
+            "sentinel",
+        )
+        .await
+        {
+            return Ok(e);
+        }
+    }
     if let Some(result) = sentinel_cmd::handle_sentinel_intent(&intent) {
         let is_err = result.get("ok") == Some(&serde_json::json!(false));
         return Ok({ let mut __r = CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result).unwrap_or_default())]); __r.is_error = Some(is_err); __r });
     }
 
     // T-DSH-116: lectura del registro de puntos de inferencia (sin claves).
+    if llama_cmd::handle_points_intent(&intent).await.is_some()
+        && let Err(e) = require_class(
+            &principal,
+            crate::transport::http::auth::MinClass::AgentRead,
+            "inference points",
+        )
+        .await
+    {
+        return Ok(e);
+    }
     if let Some(result) = llama_cmd::handle_points_intent(&intent).await {
         return Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result).unwrap_or_default())]));
     }
 
     // T-DSH-115: intents de LECTURA del llama-server del usuario (sin arrancar).
+    if llama_cmd::handle_llama_intent(server, &intent).await.is_some()
+        && let Err(e) = require_class(
+            &principal,
+            crate::transport::http::auth::MinClass::AgentRead,
+            "llama status",
+        )
+        .await
+    {
+        return Ok(e);
+    }
     if let Some(result) = llama_cmd::handle_llama_intent(server, &intent).await {
         let is_err = result.get("ok") == Some(&serde_json::json!(false));
         return Ok({ let mut __r = CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result).unwrap_or_default())]); __r.is_error = Some(is_err); __r });
@@ -275,6 +357,25 @@ pub async fn handle_tylluan_do(
     // Coloquio long-poll wait (turn 498/500 design): blocks this MCP call
     // until a new message arrives in the channel or the timeout expires.
     // Must run BEFORE handle_coloquio_prefix so @coloquio:wait is not treated as a channel named 'wait'.
+    if intent.trim().starts_with("@coloquio") {
+        use crate::transport::http::auth::MinClass;
+        // A-04: @coloquio con la clase de su equivalente REST y autor
+        // forzado a la identidad efectiva (bound o declarada libre,
+        // nunca una identidad vinculada ajena: eso lo corta H-35).
+        let rest = intent.trim().strip_prefix("@coloquio").unwrap_or("").trim();
+        let is_write = rest.starts_with(":create:")
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|part| part.contains(':') && !part.starts_with("wait"));
+        let min = if is_write {
+            MinClass::AgentWrite
+        } else {
+            MinClass::AgentRead
+        };
+        if let Err(e) = require_class(&principal, min, "@coloquio").await {
+            return Ok(e);
+        }
+    }
     if let Some(result) = coloquio_wait::handle_coloquio_wait_prefix(server, &intent, &agent_id).await {
         return Ok(result);
     }
@@ -431,6 +532,12 @@ pub async fn handle_tylluan_do(
             let tool_name = if let Some(plan_id) = &approve_plan_id {
                 kernel_args.insert("requestId".to_string(), serde_json::Value::String(plan_id.clone()));
                 kernel_args.insert("approved".to_string(), serde_json::Value::Bool(true));
+                // K-01: por intent solo se aprueban PLANES. El
+                // grant_level del llamador no viaja (un grant por
+                // intent queda denegado en approve_action).
+                kernel_args.remove("grant_level");
+                kernel_args.remove("decision");
+                kernel_args.insert("_via_intent".to_string(), serde_json::Value::Bool(true));
                 "approve_action"
             } else if is_bootstrap {
                 "agent_bootstrap"
@@ -461,6 +568,15 @@ pub async fn handle_tylluan_do(
         );
 
         if explicit_explore.is_some() || is_explore_intent {
+            if let Err(e) = require_class(
+                &principal,
+                crate::transport::http::auth::MinClass::AgentRead,
+                "explore",
+            )
+            .await
+            {
+                return Ok(e);
+            }
             let target_domain = explicit_explore.unwrap_or_else(|| {
                 let cleaned = lower
                     .replace("explore", "")
@@ -501,6 +617,15 @@ pub async fn handle_tylluan_do(
             || lower.contains("registrar experiencia") || lower.contains("aprendí de esto")
             || lower.contains("log outcome");
         if is_record_exp {
+            if let Err(e) = require_class(
+                &principal,
+                crate::transport::http::auth::MinClass::AgentWrite,
+                "record_experience",
+            )
+            .await
+            {
+                return Ok(e);
+            }
             let aid = agent_id.as_deref().unwrap_or("anonymous");
             if aid == "anonymous" {
                 return Ok(error_result("record_experience requires an agent_id (experiences are stored per-agent)."));
@@ -620,9 +745,12 @@ pub async fn handle_tylluan_do(
                 intent, resolved.guild_name, resolved.tool_name, risk_level
             ),
         });
-        crate::security::grants::store_plan(
+        // K-02: el autor del plan es la credencial (principal), no
+        // solo el nombre declarado.
+        crate::security::grants::store_plan_with_principal(
             &plan_id, &resolved.guild_name, &resolved.tool_name, &resolved.tool_args,
             agent_id.as_deref().unwrap_or("anonymous"), &intent,
+            principal.principal_key.as_deref(),
         ).await;
         let result_text = serde_json::to_string_pretty(&plan_info).unwrap_or_default();
         return Ok(CallToolResult::success(vec![ContentBlock::text(result_text)]));
@@ -688,6 +816,7 @@ pub async fn handle_tylluan_do(
                         log.insert(
                             agent_id.clone().unwrap_or_else(|| "anonymous".to_string()),
                             super::types::ReversibleAction {
+                                owner_principal: principal.principal_key.clone(),
                                 guild: resolved.guild_name.clone(),
                                 tool: resolved.tool_name.clone(),
                                 rollback_spec: rollback_spec.clone(),

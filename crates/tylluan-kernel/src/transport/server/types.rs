@@ -224,6 +224,9 @@ pub struct BridgeEntry {
 /// scheduler the schedule_id IS the raw result of `schedule()`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ReversibleAction {
+    /// Pentest A-04: credencial que ejecutó la acción. Solo ella (o el
+    /// operador) puede deshacerla; declarar el agent_id no basta.
+    pub owner_principal: Option<String>,
     pub guild: String,
     pub tool: String,
     pub rollback_spec: String,

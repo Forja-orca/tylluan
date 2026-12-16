@@ -57,6 +57,17 @@ async fn test_server() -> TylluanServer {
     )
 }
 
+/// Los tests directos instalan contexto interno explícito, como
+/// stdio/CLI en producción (pentest A-01).
+async fn do_trusted(
+    server: &TylluanServer,
+    args: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    crate::transport::http::auth::Principal::internal()
+        .scope(handle_tylluan_do(server, args))
+        .await
+}
+
 #[test]
 fn test_lesson_key_format() {
     let intent = "analyze the system health";
@@ -106,7 +117,7 @@ fn test_lesson_key_long_intent_truncated() {
 async fn natural_language_reaches_list_available_guilds() {
     let server = test_server().await;
     for phrase in ["list available guilds", "qué guilds hay disponibles", "guild capabilities"] {
-        let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
+        let result = do_trusted(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
         assert!(result.is_ok(), "'{phrase}' should route successfully");
         let r = result.unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -130,7 +141,7 @@ async fn long_intent_containing_bootstrap_phrase_is_not_hijacked() {
         "relleno ".repeat(5)
     );
     assert!(long_intent.len() > 60, "test intent must exceed the short-intent threshold");
-    let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": long_intent}).as_object().unwrap().clone())).await;
+    let result = do_trusted(&server, Some(serde_json::json!({"intent": long_intent}).as_object().unwrap().clone())).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -145,7 +156,7 @@ async fn natural_language_reaches_agent_bootstrap() {
     crate::security::grants::init();
     let server = test_server().await;
     for phrase in ["agent bootstrap", "orientame", "qué estaba haciendo"] {
-        let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": phrase, "agent_id": "test-agent"}).as_object().unwrap().clone())).await;
+        let result = do_trusted(&server, Some(serde_json::json!({"intent": phrase, "agent_id": "test-agent"}).as_object().unwrap().clone())).await;
         assert!(result.is_ok(), "'{phrase}' should route successfully");
         let r = result.unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -163,7 +174,7 @@ async fn natural_language_reaches_health_not_bash() {
     // making a routing miss look like a legitimate result.
     let server = test_server().await;
     for phrase in ["health", "kernel health", "estado del kernel"] {
-        let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
+        let result = do_trusted(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
         assert!(result.is_ok(), "'{phrase}' should route successfully");
         let r = result.unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -179,7 +190,7 @@ async fn natural_language_reaches_list_pending_actions() {
     crate::security::grants::init();
     let server = test_server().await;
     for phrase in ["list pending actions", "acciones pendientes", "pending approvals"] {
-        let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
+        let result = do_trusted(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
         assert!(result.is_ok(), "'{phrase}' should route successfully");
         let r = result.unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -199,7 +210,7 @@ async fn natural_language_reaches_doctor_diagnose_not_sequential_thinking() {
     // disguised as a tool-usage error.
     let server = test_server().await;
     for phrase in ["doctor_diagnose", "doctor diagnose", "diagnóstico del kernel"] {
-        let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
+        let result = do_trusted(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
         assert!(result.is_ok(), "'{phrase}' should route successfully");
         let r = result.unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -217,7 +228,7 @@ async fn natural_language_reaches_doctor_repair_with_clear_error_when_target_mis
     // target surfaces handlers.rs's real guidance message instead of drifting
     // to an unrelated guild.
     let server = test_server().await;
-    let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": "doctor repair"}).as_object().unwrap().clone())).await;
+    let result = do_trusted(&server, Some(serde_json::json!({"intent": "doctor repair"}).as_object().unwrap().clone())).await;
     assert!(result.is_ok(), "'doctor repair' should route successfully");
     let r = result.unwrap();
     let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -236,7 +247,7 @@ async fn natural_language_reaches_undo_last_action() {
     // semantic router sending it somewhere unrelated.
     let server = test_server().await;
     for phrase in ["undo last action", "undo my last action", "deshacer última acción", "deshacer la ultima"] {
-        let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": phrase, "agent_id": "test-agent"}).as_object().unwrap().clone())).await;
+        let result = do_trusted(&server, Some(serde_json::json!({"intent": phrase, "agent_id": "test-agent"}).as_object().unwrap().clone())).await;
         assert!(result.is_ok(), "'{phrase}' should route successfully");
         let r = result.unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -260,7 +271,7 @@ async fn long_intent_containing_undo_phrase_is_not_hijacked() {
         "relleno ".repeat(5)
     );
     assert!(long_intent.len() > 60, "test intent must exceed the short-intent threshold");
-    let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": long_intent, "agent_id": "test-agent"}).as_object().unwrap().clone())).await;
+    let result = do_trusted(&server, Some(serde_json::json!({"intent": long_intent, "agent_id": "test-agent"}).as_object().unwrap().clone())).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -328,7 +339,7 @@ async fn test_lesson_penalty_on_failure() {
     let mut args = serde_json::Map::new();
     args.insert("intent".to_string(), serde_json::json!(intent));
 
-    let _result = handle_tylluan_do(&server, Some(args)).await.unwrap();
+    let _result = do_trusted(&server, Some(args)).await.unwrap();
 
     // Poll for the spawned background task to record its trace, instead of
     // a fixed sleep -- under full-suite parallel load (500+ concurrent
@@ -500,7 +511,7 @@ async fn test_forget_shortcut_deletes_node() {
     let args: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
         r#"{"intent": "forget: forget:test:node"}"#
     ).unwrap();
-    let result = handle_tylluan_do(&server, Some(args)).await.unwrap();
+    let result = do_trusted(&server, Some(args)).await.unwrap();
     assert!(result.is_error != Some(true));
     let text = result.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<Vec<_>>().join("");
     assert!(text.contains("Forgotten"), "Expected 'Forgotten' in: {text}");
@@ -1322,4 +1333,42 @@ async fn d28_tylluan_do_without_agent_id_audits_anonymous_not_empty() {
         agent, "anonymous",
         "sin agent_id el audit debe registrar 'anonymous', nunca cadena vacia (got {agent:?})"
     );
+}
+
+/// A-04: guest no alcanza prefijos de operador ni de escritura.
+#[tokio::test(flavor = "multi_thread")]
+async fn a04_guest_prefijos_denegados() {
+    use crate::transport::http::auth::{AclAuthKind, AclContext, Principal};
+    let server = test_server().await;
+    let guest = Principal {
+        role: Some("guest".to_string()),
+        auth_kind: Some(AclAuthKind::AgentToken),
+        bound_agent_id: None,
+        principal_key: Some("token:guest-a04".to_string()),
+        context: Some(AclContext::HttpAuthenticated { role: "guest".to_string() }),
+    };
+    for intent in [
+        "doctor repair",
+        "list pending actions",
+        "forget: algun-nodo",
+        "@skill:save:x: contenido",
+        "@skill:delete:x",
+        "importa el repo https://github.com/org/repo.git",
+        "@coloquio:general:hola",
+        "whoami",
+        "register_identity",
+        "@bg:analyze the system",
+    ] {
+        let args = serde_json::json!({ "intent": intent, "agent_id": "guest-a04" })
+            .as_object().unwrap().clone();
+        let result = guest
+            .scope(handle_tylluan_do(&server, Some(args)))
+            .await
+            .unwrap();
+        let text = result.content.iter()
+            .filter_map(|c| c.as_text()).map(|t| t.text.clone())
+            .collect::<Vec<_>>().join("\n");
+        assert_eq!(result.is_error, Some(true), "{intent}: {text}");
+        assert!(text.contains("ACCESS_DENIED"), "{intent}: {text}");
+    }
 }

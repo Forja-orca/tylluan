@@ -44,6 +44,32 @@ pub(super) async fn try_external_mcp_dispatch(
         return None;
     }
 
+    // A-06: el dispatch externo no salta la ACL de guild ni el tier.
+    // La identidad para external_acl es la autenticada (bound o
+    // canónica), no el nombre declarado.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.is_present() {
+        return Some(error_result(
+            "ACCESS_DENIED: no authorization context for external MCP dispatch",
+        ));
+    }
+    let acl = crate::transport::http::auth::principal::load_acl().await;
+    let effective = principal.effective_agent_id(agent_id);
+    let auth_identity = if principal.is_operator() {
+        agent_id.map(|a| a.to_string())
+    } else if let Some(bound) = &principal.bound_agent_id {
+        Some(bound.clone())
+    } else {
+        Some(principal.canonical_agent_id())
+    };
+    let allowed = |name: &str, tool: &str| {
+        crate::transport::http::auth::principal::guild_intent_allowed(
+            &principal, name, tool, &effective, &acl,
+        )
+        .is_ok()
+            && external_acl.allows(auth_identity.as_deref(), name)
+    };
+
     let intent_lower = intent.to_lowercase();
     let tokens = tokenize(intent);
 
@@ -51,7 +77,7 @@ pub(super) async fn try_external_mcp_dispatch(
     for name in &external_servers {
         let name_lower = name.to_lowercase();
         if intent_lower.contains(&name_lower) || intent_lower.contains(&name_lower.replace('_', " ")) {
-            if !external_acl.allows(agent_id, name) {
+            if !allowed(name, "external_call") {
                 return Some(
                     deny_external_call(
                         server,
@@ -90,7 +116,7 @@ pub(super) async fn try_external_mcp_dispatch(
     }
 
     if let Some((server_name, tool_name)) = best {
-        if !external_acl.allows(agent_id, &server_name) {
+        if !allowed(&server_name, &tool_name) {
             return Some(
                 deny_external_call(
                     server,

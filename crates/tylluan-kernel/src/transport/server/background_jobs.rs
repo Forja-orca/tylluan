@@ -112,6 +112,24 @@ pub async fn handle_bg_prefix(
         }).unwrap_or_default()
     };
 
+    // A-03: encolar exige la misma autorización que ejecutar ahora.
+    // Antes @bg: encolaba cualquier guild sin ACL y el worker la
+    // ejecutaba fuera de contexto como interno.
+    let principal = crate::transport::http::auth::Principal::capture();
+    let effective_agent = principal.effective_agent_id(agent_id.as_deref());
+    {
+        use crate::transport::http::auth::principal::{guild_intent_allowed, load_acl};
+        let acl = load_acl().await;
+        if !principal.is_present()
+            || guild_intent_allowed(&principal, &guild_name, &tool_name, &effective_agent, &acl).is_err()
+        {
+            return Some(Ok(error_result(&format!(
+                "ACCESS_DENIED: role '{}' may not enqueue '{tool_name}' on guild '{guild_name}' via @bg:",
+                principal.role.as_deref().unwrap_or("guest")
+            ))));
+        }
+    }
+
     let tool_args = serde_json::json!({
         "command": actual_intent,
         "intent": actual_intent,
@@ -126,10 +144,15 @@ pub async fn handle_bg_prefix(
 
     let payload = serde_json::json!({
         "intent": actual_intent,
-        "agent_id": agent_id.as_deref().unwrap_or("anonymous"),
+        "agent_id": effective_agent,
         "guild_name": guild_name,
         "tool_name": tool_name,
         "tool_args": tool_args,
+        // A-03: la credencial viaja con el job; el worker revalida
+        // contra la ACL actual y ejecuta bajo este principal.
+        "_principal": principal.to_parts(),
+        "_owner_principal": principal.principal_key,
+        "_owner_agent": effective_agent,
     });
 
     let job_id = match jobs.enqueue(BG_TASK_TYPE, &payload) {
@@ -144,7 +167,7 @@ pub async fn handle_bg_prefix(
         "job_id": job_id,
         "guild": guild_name,
         "intent": actual_intent,
-        "agent_id": agent_id.as_deref().unwrap_or("anonymous"),
+        "agent_id": effective_agent,
         "ts": chrono::Utc::now().timestamp_millis()
     }));
 
@@ -179,9 +202,43 @@ pub async fn handle_job_status(
         )));
     }
 
+    // A-03/A-10: el resultado es de su propietario (credencial) o del
+    // operador. Job legado sin propietario: solo operador.
+    let principal = crate::transport::http::auth::Principal::capture();
+    {
+        use crate::transport::http::auth::principal::{load_acl, MinClass};
+        let acl = load_acl().await;
+        if !MinClass::AgentRead.allows(&principal, &acl) {
+            return Some(Ok(error_result(
+                "ACCESS_DENIED: @job: requires agent-read (reader+) or operator class",
+            )));
+        }
+    }
+    let job_visible = |node: &crate::memory::silva::GraphNode| -> bool {
+        if principal.is_operator() {
+            return true;
+        }
+        let meta: serde_json::Value =
+            serde_json::from_str(&node.metadata).unwrap_or_default();
+        let owner_principal = meta.get("_owner_principal").and_then(|v| v.as_str());
+        if owner_principal.is_some() {
+            return owner_principal == principal.principal_key.as_deref();
+        }
+        let owner_agent = meta
+            .get("_owner_agent")
+            .or_else(|| meta.get("agent_id"))
+            .and_then(|v| v.as_str());
+        owner_agent.is_some_and(|owner| principal.owns_agent_resource(owner))
+    };
+
     // Try SilvaDB for completed job results (full job ID)
     let full_id = format!("job:{query}");
     if let Ok(Some(node)) = server.silva.get_node(&full_id).await {
+        if !job_visible(&node) {
+            return Some(Ok(error_result(
+                "ACCESS_DENIED: this job belongs to another agent",
+            )));
+        }
         return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Job '{}' completed:\n{}",
                 query, node.content
@@ -191,6 +248,11 @@ pub async fn handle_job_status(
     // Try with bg_guild_call prefix (job:bg_guild_call:<short_id>)
     let alt_id = format!("job:bg_guild_call:{query}");
     if let Ok(Some(node)) = server.silva.get_node(&alt_id).await {
+        if !job_visible(&node) {
+            return Some(Ok(error_result(
+                "ACCESS_DENIED: this job belongs to another agent",
+            )));
+        }
         return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Job '{}' completed:\n{}",
                 query, node.content
@@ -249,7 +311,10 @@ pub fn spawn_background_worker(state: BackgroundWorkerState) {
                 );
                 let meta = serde_json::json!({
                     "job_id": job.id, "intent": job_intent, "status": "failed",
-                    "error": "no_guild_or_tool", "completed_at": chrono::Utc::now().to_rfc3339(),
+                    "error": "no_guild_or_tool",
+                    "_owner_principal": payload.get("_owner_principal").cloned(),
+                    "_owner_agent": payload.get("_owner_agent").cloned(),
+                    "completed_at": chrono::Utc::now().to_rfc3339(),
                 });
                 let _ = state.silva.upsert_node(
                     &format!("job:bg_guild_call:{short_id}"), "job_result", &err_content, &meta.to_string(),
@@ -259,6 +324,70 @@ pub fn spawn_background_worker(state: BackgroundWorkerState) {
                 continue;
             }
 
+            // A-03: revalidar contra la ACL ACTUAL con el principal
+            // persistido. Job legado sin principal: no se ejecuta
+            // (antes corría como interno sin ACL).
+            let principal = payload
+                .get("_principal")
+                .map(crate::transport::http::auth::Principal::from_parts)
+                .unwrap_or_else(|| crate::transport::http::auth::Principal {
+                    role: None,
+                    auth_kind: None,
+                    bound_agent_id: None,
+                    principal_key: None,
+                    context: None,
+                });
+            let owner_principal = payload
+                .get("_owner_principal")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let owner_agent = payload
+                .get("_owner_agent")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            {
+                use crate::transport::http::auth::principal::{
+                    guild_intent_allowed, load_acl,
+                };
+                let acl = load_acl().await;
+                let effective = principal.effective_agent_id(agent_id.as_deref());
+                if !principal.is_present()
+                    || guild_intent_allowed(
+                        &principal,
+                        &guild_name,
+                        &tool_name,
+                        &effective,
+                        &acl,
+                    )
+                    .is_err()
+                {
+                    let err_content = format!(
+                        "Job {short_id} denied: the enqueuing credential no longer has access to '{tool_name}' on guild '{guild_name}'."
+                    );
+                    let meta = serde_json::json!({
+                        "job_id": job.id, "intent": job_intent, "status": "failed",
+                        "error": "access_denied", "agent_id": agent_id,
+                        "_owner_principal": owner_principal,
+                        "_owner_agent": owner_agent,
+                        "completed_at": chrono::Utc::now().to_rfc3339(),
+                    });
+                    let _ = state.silva.upsert_node(
+                        &format!("job:bg_guild_call:{short_id}"), "job_result", &err_content, &meta.to_string(),
+                    ).await;
+                    let _ = state.jobs.mark_failed(&job.id);
+                    emit_job_complete(&state.notifier, &job.id, &guild_name, "failed", &err_content);
+                    continue;
+                }
+            }
+
+            let mut tool_args = tool_args;
+            if !principal.is_operator() {
+                let effective = principal.effective_agent_id(agent_id.as_deref());
+                crate::transport::http::auth::principal::force_identity_fields(
+                    &mut tool_args,
+                    &effective,
+                );
+            }
             let call_params = CallToolRequestParams::new(tool_name.clone()).with_arguments(tool_args);
 
             let effective_timeout = crate::transport::server::handler_do::guild_effective_timeout(&guild_name, false);
@@ -266,7 +395,7 @@ pub fn spawn_background_worker(state: BackgroundWorkerState) {
 
             let result: CallToolResult = match tokio::time::timeout(
                 std::time::Duration::from_millis(call_timeout_ms),
-                async {
+                principal.scope(async {
                     let reg = state.registry.read().await;
                     if let Some(guild) = reg.guilds.get(&guild_name) {
                         guild.call_tool_readonly(call_params).await
@@ -275,7 +404,7 @@ pub fn spawn_background_worker(state: BackgroundWorkerState) {
                                 format!("Guild '{guild_name}' not found or not running.")
                             )])
                     }
-                }
+                })
             ).await {
                 Ok(res) => res,
                 Err(_) => CallToolResult::error(vec![ContentBlock::text(format!(
@@ -309,6 +438,8 @@ pub fn spawn_background_worker(state: BackgroundWorkerState) {
                 "guild": guild_name,
                 "tool": tool_name,
                 "agent_id": agent_id,
+                "_owner_principal": owner_principal,
+                "_owner_agent": owner_agent,
                 "status": status_str,
                 "latency_ms": latency_ms,
                 "completed_at": chrono::Utc::now().to_rfc3339(),
@@ -372,7 +503,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_bg_prefix_enqueues_job() {
         let server = test_server().await;
-        let result = handle_bg_prefix(&server, "@bg:analyze the system", &None).await;
+        let result = crate::transport::http::auth::Principal::internal().scope(handle_bg_prefix(&server, "@bg:analyze the system", &None)).await;
         assert!(result.is_some());
         let r = result.unwrap().unwrap();
         assert_eq!(r.is_error, Some(false));
@@ -388,7 +519,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_bg_empty_intent_returns_error() {
         let server = test_server().await;
-        let result = handle_bg_prefix(&server, "@bg:", &None).await;
+        let result = crate::transport::http::auth::Principal::internal().scope(handle_bg_prefix(&server, "@bg:", &None)).await;
         assert!(result.is_some());
         let r = result.unwrap().unwrap();
         assert_eq!(r.is_error, Some(true));
@@ -404,7 +535,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_job_status_nonexistent() {
         let server = test_server().await;
-        let result = handle_job_status(&server, "@job:nonexistent").await;
+        let result = crate::transport::http::auth::Principal::internal().scope(handle_job_status(&server, "@job:nonexistent")).await;
         assert!(result.is_some());
         let r = result.unwrap().unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -420,7 +551,7 @@ mod tests {
         }).to_string();
         server.silva.upsert_node("job:bg_guild_call:test123", "job_result", "Analysis complete.", &meta).await.unwrap();
 
-        let result = handle_job_status(&server, "@job:bg_guild_call:test123").await;
+        let result = crate::transport::http::auth::Principal::internal().scope(handle_job_status(&server, "@job:bg_guild_call:test123")).await;
         assert!(result.is_some());
         let r = result.unwrap().unwrap();
         assert_eq!(r.is_error, Some(false));
@@ -437,7 +568,7 @@ mod tests {
         }).to_string();
         server.silva.upsert_node("job:bg_guild_call:abc123", "job_result", "Short ID lookup works.", &meta).await.unwrap();
 
-        let result = handle_job_status(&server, "@job:abc123").await;
+        let result = crate::transport::http::auth::Principal::internal().scope(handle_job_status(&server, "@job:abc123")).await;
         assert!(result.is_some());
         let r = result.unwrap().unwrap();
         assert_eq!(r.is_error, Some(false));
@@ -450,6 +581,50 @@ mod tests {
         let server = test_server().await;
         let result = handle_job_status(&server, "list files").await;
         assert!(result.is_none());
+    }
+
+    /// A-03: guest no encola; job ajeno no se lee.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a03_guest_no_encola_y_job_ajeno_no_se_lee() {
+        use crate::transport::http::auth::{AclAuthKind, AclContext, Principal};
+        let server = test_server().await;
+        let guest = Principal {
+            role: Some("guest".to_string()),
+            auth_kind: Some(AclAuthKind::AgentToken),
+            bound_agent_id: None,
+            principal_key: Some("token:guest-bg".to_string()),
+            context: Some(AclContext::HttpAuthenticated { role: "guest".to_string() }),
+        };
+        let result = guest
+            .scope(handle_bg_prefix(&server, "@bg:analyze the system", &None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(server.jobs.as_ref().unwrap().pending_count().unwrap(), 0);
+
+        let meta = serde_json::json!({
+            "job_id": "job:bg_guild_call:ajeno1",
+            "status": "completed",
+            "_owner_principal": "token:dueno",
+            "_owner_agent": "dueno",
+        }).to_string();
+        server.silva.upsert_node("job:bg_guild_call:ajeno1", "job_result", "secreto", &meta).await.unwrap();
+        let reader = Principal {
+            role: Some("reader".to_string()),
+            auth_kind: Some(AclAuthKind::AgentToken),
+            bound_agent_id: Some("otro".to_string()),
+            principal_key: Some("token:otro".to_string()),
+            context: Some(AclContext::HttpAuthenticated { role: "reader".to_string() }),
+        };
+        let result = reader
+            .scope(handle_job_status(&server, "@job:ajeno1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let text = result.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
+        assert!(!text.contains("secreto"), "{text}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

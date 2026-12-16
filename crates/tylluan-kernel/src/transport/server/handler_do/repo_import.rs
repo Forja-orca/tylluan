@@ -44,6 +44,14 @@ pub async fn handle_repo_import_intent(
     agent_id: &Option<String>,
 ) -> Option<Result<CallToolResult, McpError>> {
     let url = extract_repo_import_intent(intent)?;
+    // A-04: crear misión de importación es clase operador, igual que
+    // POST /api/v1/repo-import. Guest/writer por intent no la crea.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.is_operator() {
+        return Some(Ok(crate::registry::proxy::error_result(
+            "ACCESS_DENIED: repo import requires operator class",
+        )));
+    }
     let aid = crate::transport::http::auth::current_bound_agent_id()
         .or_else(|| agent_id.clone())
         .unwrap_or_else(|| "unknown".to_string());

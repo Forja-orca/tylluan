@@ -19,6 +19,54 @@ impl TylluanServer {
         name: &str,
         mut arguments: Option<JsonObject>,
     ) -> Result<CallToolResult, McpError> {
+        // Pentest A: sin principal no hay superficie de agente. Antes la
+        // ausencia de task-locals (spawn A2A/@bg) se leía como interno
+        // sin ACL; ahora lo interno instala su contexto explícito en su
+        // frontera (stdio/CLI) y todo lo demás deniega.
+        let principal = crate::transport::http::auth::Principal::capture();
+        if !principal.is_present() {
+            return Ok(error_result(
+                "ACCESS_DENIED: no authorization context for this invocation",
+            ));
+        }
+        // Clase mínima por tool kernel, la misma en MCP directo, REST
+        // /api/v1/do e intents de tylluan_do (A-02/A-04/A-05).
+        {
+            use crate::transport::http::auth::principal::{load_acl, MinClass};
+            let graph_write = name == "tylluan_graph"
+                && matches!(
+                    arguments
+                        .as_ref()
+                        .and_then(|a| a.get("command").or_else(|| a.get("action")))
+                        .and_then(|v| v.as_str()),
+                    Some("add_triple" | "retrograde_extract")
+                );
+            let min_class = match name {
+                "tylluan_do" | "approve_action" => MinClass::Authenticated,
+                "tylluan_recall" | "tylluan_think" | "tylluan_decide"
+                | "health" | "list_available_guilds" | "doctor_diagnose"
+                | "whoami" | "agent_bootstrap" | "agent_get_persona"
+                | "nodo_status" => MinClass::AgentRead,
+                "tylluan_graph" if !graph_write => MinClass::AgentRead,
+                "tylluan_remember" | "tylluan_ingest" | "register_identity"
+                | "agent_set_persona" | "undo_last_action" | "ponder" => {
+                    MinClass::AgentWrite
+                }
+                "tylluan_graph" => MinClass::AgentWrite,
+                // doctor_repair, list_pending_actions, request_guild,
+                // unload_guild y cualquier tool kernel desconocida.
+                _ => MinClass::Operator,
+            };
+            let acl = load_acl().await;
+            if !min_class.allows(&principal, &acl) {
+                return Ok(error_result(&format!(
+                    "ACCESS_DENIED: tool '{name}' requires {} class; role '{}' does not reach it. Ask the operator for a role with access.",
+                    min_class.label(),
+                    principal.role.as_deref().unwrap_or("guest")
+                )));
+            }
+        }
+
         // Auto-checkin to crash-safe journal
         let mut agent_id: String = arguments.as_ref()
             .and_then(|a| a.get("agent_id"))
@@ -290,6 +338,16 @@ impl TylluanServer {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if decision.eq_ignore_ascii_case("hold") {
+                    // Poner en duda es un juicio: guest/OAuth sin rol de
+                    // agente no marca planes ajenos.
+                    {
+                        use crate::transport::http::auth::principal::{load_acl, MinClass};
+                        if !MinClass::AgentWrite.allows(&principal, &load_acl().await) {
+                            return Ok(error_result(
+                                "ACCESS_DENIED: hold requires agent-write (writer+) or operator class",
+                            ));
+                        }
+                    }
                     let reason = arguments
                         .as_ref()
                         .and_then(|a| a.get("reason"))
@@ -319,24 +377,70 @@ impl TylluanServer {
                     .and_then(|a| a.get("grant_level"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("this_time");
+                let via_intent = arguments
+                    .as_ref()
+                    .and_then(|a| a.get("_via_intent"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let mut resolved;
                 if approved {
-                    let level = match grant_level {
-                        "this_session" => crate::security::grants::GrantLevel::ThisSession,
-                        "always_for_guild" => crate::security::grants::GrantLevel::AlwaysForGuild,
-                        _ => crate::security::grants::GrantLevel::ThisTime,
-                    };
-                    resolved = crate::security::grants::resolve(request_id, level).await;
+                    // K-01: un grant de capacidades solo lo resuelve el
+                    // operador, y nunca por intent (el intent es para
+                    // planes; `grant_level` del llamador no viaja ahí).
+                    // Antes el agente bloqueado se autoaprobaba con
+                    // always_for_guild persistido en config.
+                    if crate::security::grants::grant_exists(request_id).await {
+                        if via_intent {
+                            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                                serde_json::json!({
+                                    "error": "operator_required",
+                                    "request_id": request_id,
+                                    "hint": "capability grants are approved by the operator only, not by intent",
+                                })
+                                .to_string(),
+                            )]));
+                        }
+                        let level = match grant_level {
+                            "this_session" => crate::security::grants::GrantLevel::ThisSession,
+                            "always_for_guild" => crate::security::grants::GrantLevel::AlwaysForGuild,
+                            _ => crate::security::grants::GrantLevel::ThisTime,
+                        };
+                        match crate::security::grants::resolve_checked(
+                            request_id,
+                            level,
+                            principal.is_operator(),
+                        )
+                        .await
+                        {
+                            crate::security::grants::GrantResolveOutcome::Resolved => {
+                                resolved = true;
+                            }
+                            crate::security::grants::GrantResolveOutcome::OperatorRequired { owner } => {
+                                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                                    serde_json::json!({
+                                        "error": "operator_required",
+                                        "request_id": request_id,
+                                        "author": owner,
+                                        "hint": "capability grants (including always_for_guild) are operator decisions",
+                                    })
+                                    .to_string(),
+                                )]));
+                            }
+                            crate::security::grants::GrantResolveOutcome::NotFound => {
+                                resolved = false;
+                            }
+                        }
+                    } else {
+                        resolved = false;
+                    }
                 } else {
                     // H-20261116 APPROVE-ACTION-REJECT-SIN-COMPUERTA (P1): rechazar
                     // llamaba a `remove` a secas, así que cualquier autenticado
                     // cancelaba el grant o el plan de otro y no quedaba rastro.
                     // `reject_checked` compara con el autor (o exige clase operador) y
                     // devuelve los datos para la fila de auditoría.
-                    let operator = crate::transport::http::auth::operator_gate_allows(
-                        crate::transport::http::auth::current_auth_kind(),
-                    );
-                    match crate::security::grants::reject_checked(request_id, &agent_id, operator).await {
+                    let operator = principal.is_operator();
+                    match crate::security::grants::reject_checked_principal(request_id, &agent_id, principal.principal_key.as_deref(), operator).await {
                         crate::security::grants::JudgementOutcome::Removed { guild, tool, owner } => {
                             resolved = true;
                             // Fila de auditoría del rechazo: quién decidió, qué se
@@ -378,11 +482,15 @@ impl TylluanServer {
                     // NOT consumed on refusal: it stays pending for a real
                     // approver. Operator credentials (master token / dev bypass)
                     // are exempt — a human can always approve anything.
-                    let operator = crate::transport::http::auth::operator_gate_allows(
-                        crate::transport::http::auth::current_auth_kind(),
-                    );
+                    let operator = principal.is_operator();
                     let is_anonymous = |who: &str| who.is_empty() || who == "anonymous";
-                    let is_self = plan.agent_id == agent_id
+                    // K-02: el autor es la CREDENCIAL, no el string
+                    // declarado. Dos agent_id Sybil con el mismo token
+                    // son el mismo autor aunque se llamen distinto.
+                    let same_principal = plan.author_principal.is_some()
+                        && plan.author_principal == principal.principal_key;
+                    let is_self = same_principal
+                        || plan.agent_id == agent_id
                         || (is_anonymous(&plan.agent_id) && is_anonymous(&agent_id));
                     if is_self && !operator {
                         return Ok(CallToolResult::error(vec![ContentBlock::text(
@@ -395,6 +503,30 @@ impl TylluanServer {
                                 })
                                 .to_string(),
                             )]));
+                    }
+                    // K-02: aprobación por par solo para planes de
+                    // riesgo bajo y con rol writer+. Riesgo medio/alto
+                    // es decisión del operador (antes cualquier
+                    // credencial con otro string ejecutaba el plan).
+                    if !operator {
+                        use crate::transport::http::auth::principal::{load_acl, MinClass};
+                        let acl = load_acl().await;
+                        let risk = self.check_tool_risk(&plan.tool).await;
+                        if !MinClass::AgentWrite.allows(&principal, &acl)
+                            || risk != crate::registry::tools::RiskLevel::Low
+                        {
+                            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                                serde_json::json!({
+                                    "error": "operator_required",
+                                    "request_id": request_id,
+                                    "author": plan.agent_id,
+                                    "approver": agent_id,
+                                    "risk": format!("{risk:?}"),
+                                    "hint": "peer approval is only for low-risk plans by a writer+ agent; medium/high risk needs the operator token",
+                                })
+                                .to_string(),
+                            )]));
+                        }
                     }
                     let approval_t0 = std::time::Instant::now();
                     let call_params = CallToolRequestParams::new(plan.tool.clone()).with_arguments(plan.args.clone());
@@ -475,10 +607,8 @@ impl TylluanServer {
                     // que `reject_checked` es el camino correcto (el plan sigue
                     // pendiente si no es suyo).
                     if !resolved {
-                        let operator = crate::transport::http::auth::operator_gate_allows(
-                            crate::transport::http::auth::current_auth_kind(),
-                        );
-                        match crate::security::grants::reject_checked(request_id, &agent_id, operator).await {
+                        let operator = principal.is_operator();
+                        match crate::security::grants::reject_checked_principal(request_id, &agent_id, principal.principal_key.as_deref(), operator).await {
                             crate::security::grants::JudgementOutcome::Removed { guild, tool, owner } => {
                                 resolved = true;
                                 handler_do::audit::audit_or_warn(
@@ -566,15 +696,27 @@ impl TylluanServer {
                 // momentarily unloaded KEEPS the entry so the agent can request_guild
                 // and retry; a real rollback call consumes the entry whether it
                 // succeeded or failed (the attempt happened).
-                let target_id = arguments.as_ref()
+                // A-04: deshacer es de la credencial que actuó. Declarar
+                // el agent_id de otro no da su undo; el operador sí puede
+                // deshacer por agent_id.
+                let declared_target = arguments.as_ref()
                     .and_then(|a| a.get("agent_id"))
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&agent_id)
                     .to_string();
-                let action = {
+                let (target_id, action) = {
                     let log = self.undo_log.lock().map_err(|_| McpError::internal_error("undo_log poisoned", None))?;
-                    log.get(&target_id).cloned()
+                    if principal.is_operator() {
+                        (declared_target.clone(), log.get(&declared_target).cloned())
+                    } else if let Some((key, act)) = log.iter().find(|(_, a)| {
+                        a.owner_principal.is_some()
+                            && a.owner_principal == principal.principal_key
+                    }) {
+                        (key.clone(), Some(act.clone()))
+                    } else {
+                        (declared_target.clone(), None)
+                    }
                 };
                 let Some(action) = action else {
                     return Ok(error_result(&format!(
@@ -913,8 +1055,30 @@ mod tests {
         if let Some(a) = agent {
             args.insert("agent_id".to_string(), serde_json::json!(a));
         }
-        server
-            .handle_kernel_tool("approve_action", Some(args))
+        // K-02: cada agente aprueba con SU credencial writer vinculada;
+        // sin agente, credencial writer anónima distinta.
+        use crate::transport::http::auth::{AclAuthKind, AclContext, Principal};
+        let name = agent.unwrap_or("anonymous");
+        let principal = Principal {
+            role: Some("writer".to_string()),
+            auth_kind: Some(AclAuthKind::AgentToken),
+            bound_agent_id: agent.map(|a| a.to_string()),
+            principal_key: Some(format!("token:{name}")),
+            context: Some(AclContext::HttpAuthenticated {
+                role: "writer".to_string(),
+            }),
+        };
+        // Si el test ya instaló clase operador (MasterToken), se respeta.
+        if crate::transport::http::auth::current_auth_kind()
+            == Some(AclAuthKind::MasterToken)
+        {
+            return server
+                .handle_kernel_tool("approve_action", Some(args))
+                .await
+                .expect("approve_action must not fail at the transport level");
+        }
+        principal
+            .scope(server.handle_kernel_tool("approve_action", Some(args)))
             .await
             .expect("approve_action must not fail at the transport level")
     }
@@ -935,14 +1099,18 @@ mod tests {
         // OnceLock::set, so calling them from every test is safe.
         crate::security::grants::init();
         crate::security::grants::init_plan_store();
-        let args = serde_json::json!({ "command": "echo d13" });
-        crate::security::grants::store_plan(
+        let args = serde_json::json!({ "query": "d13" });
+        // K-02: plan de riesgo bajo (memory_search) con principal autor;
+        // la aprobación por par writer+ sigue siendo el camino válido.
+        let author_principal = author.map(|a| format!("token:{a}"));
+        crate::security::grants::store_plan_with_principal(
             id,
             "d13-no-such-guild",
-            "d13_noop",
+            "memory_search",
             &args,
             author.unwrap_or("anonymous"),
             intent,
+            author_principal.as_deref(),
         )
         .await;
     }
@@ -1246,6 +1414,7 @@ mod tests {
         server.undo_log.lock().unwrap().insert(
             "test-agent".to_string(),
             crate::transport::server::types::ReversibleAction {
+                owner_principal: None,
                 guild: "scheduler".to_string(),
                 tool: "schedule".to_string(),
                 rollback_spec: "cancel_schedule(schedule_id)".to_string(),
@@ -1286,6 +1455,7 @@ mod tests {
         server.undo_log.lock().unwrap().insert(
             "test-agent".to_string(),
             crate::transport::server::types::ReversibleAction {
+                owner_principal: None,
                 guild: "scheduler".to_string(),
                 tool: "schedule".to_string(),
                 rollback_spec: "no_parens_spec".to_string(),
@@ -1636,4 +1806,134 @@ mod tests {
         );
     }
 
+    // ── Pentest A/K: regresiones de autorización ─────────────────────
+
+    fn principal_for(role: &str, agent: Option<&str>, key: &str) -> crate::transport::http::auth::Principal {
+        use crate::transport::http::auth::{AclAuthKind, AclContext, Principal};
+        Principal {
+            role: Some(role.to_string()),
+            auth_kind: Some(AclAuthKind::AgentToken),
+            bound_agent_id: agent.map(|a| a.to_string()),
+            principal_key: Some(key.to_string()),
+            context: Some(AclContext::HttpAuthenticated { role: role.to_string() }),
+        }
+    }
+
+    /// K-02: dos agent_id Sybil con la misma credencial no se aprueban.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn k02_sybil_misma_credencial_no_se_autoaprueba() {
+        let server = test_server().await;
+        crate::security::grants::init();
+        crate::security::grants::init_plan_store();
+        let args = serde_json::json!({ "query": "k02" });
+        crate::security::grants::store_plan_with_principal(
+            "k02-sybil", "knowledge", "memory_search", &args,
+            "sybil-uno", "k02:test", Some("token:misma-credencial"),
+        ).await;
+        let mut approve_args = serde_json::Map::new();
+        approve_args.insert("requestId".into(), serde_json::json!("k02-sybil"));
+        approve_args.insert("approved".into(), serde_json::json!(true));
+        approve_args.insert("agent_id".into(), serde_json::json!("sybil-dos"));
+        let principal = principal_for("writer", Some("sybil-dos"), "token:misma-credencial");
+        let result = principal
+            .scope(server.handle_kernel_tool("approve_action", Some(approve_args)))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(tool_text(&result).contains("self_approval"), "{}", tool_text(&result));
+        assert!(crate::security::grants::get_plan("k02-sybil").await.is_some());
+        crate::security::grants::remove_plan("k02-sybil").await;
+    }
+
+    /// K-02: plan de riesgo medio por par writer+ exige operador.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn k02_plan_riesgo_medio_solo_operador() {
+        let server = test_server().await;
+        crate::security::grants::init();
+        crate::security::grants::init_plan_store();
+        let args = serde_json::json!({ "content": "x" });
+        crate::security::grants::store_plan_with_principal(
+            "k02-medio", "memory", "memory_write", &args,
+            "autor-k02", "k02:medio", Some("token:autor-k02"),
+        ).await;
+        let result = call_approve(&server, "k02-medio", Some("par-k02")).await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(tool_text(&result).contains("operator_required"), "{}", tool_text(&result));
+        assert!(crate::security::grants::get_plan("k02-medio").await.is_some());
+        crate::security::grants::remove_plan("k02-medio").await;
+    }
+
+    /// K-01: grant always_for_guild por intent/no-operador denegado.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn k01_grant_no_se_autoaprueba_ni_por_intent() {
+        let server = test_server().await;
+        crate::security::grants::init();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let grant_id = crate::security::grants::register(
+            crate::security::grants::GrantRequest {
+                guild: "bash".to_string(),
+                tool_name: "bash_execute".to_string(),
+                agent_id: "bloqueado".to_string(),
+                author_principal: "token:bloqueado".to_string(),
+                reason: "k01".to_string(),
+                arguments: serde_json::Map::new(),
+                tx,
+                expires_at: tokio::time::Instant::now()
+                    + std::time::Duration::from_secs(60),
+            },
+        ).await;
+        for via_intent in [false, true] {
+            let mut args = serde_json::Map::new();
+            args.insert("requestId".into(), serde_json::json!(grant_id));
+            args.insert("approved".into(), serde_json::json!(true));
+            args.insert("agent_id".into(), serde_json::json!("bloqueado"));
+            args.insert("grant_level".into(), serde_json::json!("always_for_guild"));
+            if via_intent {
+                args.insert("_via_intent".into(), serde_json::json!(true));
+            }
+            let principal = principal_for("writer", Some("bloqueado"), "token:bloqueado");
+            let result = principal
+                .scope(server.handle_kernel_tool("approve_action", Some(args)))
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(true), "via_intent={via_intent}");
+            assert!(tool_text(&result).contains("operator_required"), "{}", tool_text(&result));
+            assert!(crate::security::grants::grant_exists(&grant_id).await);
+        }
+        crate::security::grants::remove(&grant_id).await;
+    }
+
+    /// A-05: guest fuera de soberanas de memoria; reader no escribe.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a05_guest_fuera_de_memoria_soberana() {
+        let server = test_server().await;
+        for (role, tool) in [
+            ("guest", "tylluan_recall"),
+            ("guest", "tylluan_remember"),
+            ("guest", "tylluan_think"),
+            ("reader", "tylluan_remember"),
+            ("guest", "doctor_repair"),
+            ("guest", "list_pending_actions"),
+        ] {
+            let principal = principal_for(role, None, &format!("token:{role}"));
+            let result = principal
+                .scope(server.handle_kernel_tool(tool, Some(serde_json::Map::new())))
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(true), "{role} {tool}");
+            assert!(tool_text(&result).contains("ACCESS_DENIED"), "{role} {tool}: {}", tool_text(&result));
+        }
+    }
+
+    /// A-01: sin principal no hay superficie (spawn que pierde ACL).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a01_sin_principal_deniega() {
+        let server = test_server().await;
+        let result = server
+            .handle_kernel_tool("tylluan_do", Some(serde_json::Map::new()))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(tool_text(&result).contains("no authorization context"));
+    }
 }

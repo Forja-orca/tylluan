@@ -27,6 +27,31 @@ pub(crate) async fn handle_skill_prefix(
 
     let after_prefix = trimmed.strip_prefix("@skill").unwrap_or("").trim();
 
+    // A-04: una skill se lee luego como instrucción del proyecto.
+    // Guardar/borrar es clase operador (igual que REST skills);
+    // listar/leer exige reader+.
+    {
+        use crate::transport::http::auth::principal::{load_acl, MinClass};
+        let principal = crate::transport::http::auth::Principal::capture();
+        let is_mutation = after_prefix.starts_with(":save:")
+            || after_prefix.starts_with("save:")
+            || after_prefix.starts_with(":delete:")
+            || after_prefix.starts_with("delete:");
+        let min = if is_mutation {
+            MinClass::Operator
+        } else {
+            MinClass::AgentRead
+        };
+        let acl = load_acl().await;
+        if !min.allows(&principal, &acl) {
+            return Some(Ok(error_result(&format!(
+                "ACCESS_DENIED: @skill {} requires {} class",
+                if is_mutation { "save/delete" } else { "list/get" },
+                min.label()
+            ))));
+        }
+    }
+
     // @skill:list (also bare @skill)
     if after_prefix.is_empty() || after_prefix == ":list" || after_prefix == "list" {
         let results = server.silva.get_nodes_by_types(&["project_skill"], 100).await.unwrap_or_default();
