@@ -178,8 +178,8 @@ Endpoint único: Streamable HTTP en `http://127.0.0.1:47004/mcp` con
 `Authorization: Bearer <token>`. El token maestro está en
 `~/.tylluan/.tylluan-token`; para agentes, emite un token vinculado con el
 rol mínimo. Ejemplos por cliente en `integrations/` (todos a `/mcp` con
-token). No uses `/sse` sin cabecera ni el puerto 3030 de ejemplos antiguos:
-no conectan contra la configuración actual.
+token). El transporte SSE heredado sin cabecera y el puerto antiguo de los
+ejemplos viejos no conectan contra la configuración actual.
 
 ## 6. Exposición fuera de loopback (solo si es imprescindible)
 

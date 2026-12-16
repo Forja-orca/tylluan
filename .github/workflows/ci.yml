@@ -326,6 +326,10 @@ jobs:
       - name: README claims vs tree (report-only)
         run: bash scripts/check_readme_claims.sh
         continue-on-error: true
+      # Connection-funnel gate (H-07/C-10), blocking: user-facing surfaces
+      # must not reintroduce legacy SSE or the old 3030 port.
+      - name: Connection funnel — no legacy SSE in user surfaces
+        run: python3 scripts/check_no_legacy_sse.py
 
   contracts-check:
     name: Pilar 2 — schemas valid, live endpoints checked if reachable

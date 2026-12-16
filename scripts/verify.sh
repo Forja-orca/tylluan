@@ -404,6 +404,20 @@ if [ "$RUN_DOCS" = "1" ]; then
         fail "Pilar 2 contract gate — see scripts/check_contracts.sh output above"
     fi
 
+    # Connection-funnel gate (H-07/C-10): user-facing surfaces must not
+    # reintroduce the legacy SSE transport or the old 3030 port; the
+    # canonical endpoint is /mcp with a Bearer token. Blocking, same
+    # python3-probe pattern as the REGLA 13 gate above.
+    SSE_PY=""
+    for cand in python3 python; do
+        if command -v "$cand" >/dev/null 2>&1; then SSE_PY="$cand"; break; fi
+    done
+    if [ -n "$SSE_PY" ] && "$SSE_PY" scripts/check_no_legacy_sse.py; then
+        ok "connection funnel: no legacy SSE/3030 in user surfaces (check_no_legacy_sse.py)"
+    else
+        fail "connection funnel drift — see scripts/check_no_legacy_sse.py output above"
+    fi
+
     # Build-lock PARE window gate (T2977 v2, deep, 2026-11-07): while PARE.flag exists
     # `build_lock.sh take|force` must refuse (exit 5), `release|status` must keep working,
     # and ad-hoc locks with owner.txt must be readable and releasable by their real owner.

@@ -1061,9 +1061,11 @@ mod tests {
     }
 
     /// D6: slot y manifiesto nacen cerrados en Unix (600).
-    #[cfg(unix)]
+    /// REGLA 13: el #[test] compila en todos los SO; se gatea el cuerpo.
     #[tokio::test]
     async fn slot_y_manifiesto_con_permisos_600() {
+        #[cfg(unix)]
+        {
         use std::os::unix::fs::PermissionsExt;
         let temp_dir = tempfile::tempdir().unwrap();
         let backup_dir = temp_dir.path().join("backups");
@@ -1094,6 +1096,7 @@ mod tests {
                 0o600,
                 "{name} debe ser 600"
             );
+        }
         }
     }
 }

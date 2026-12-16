@@ -3080,9 +3080,11 @@ mod tests {
 
     /// D7 inyectado: Python 3.12 SIN mcp -> el preflight frena el spawn con
     /// deps_missing y el arreglo en el error, sin llegar al handshake.
-    #[cfg(unix)]
+    /// REGLA 13: el #[test] compila en todos los SO; se gatea el cuerpo.
     #[tokio::test]
     async fn d7_sin_mcp_el_preflight_frena_el_spawn() {
+        #[cfg(unix)]
+        {
         let _guard = U55B_PYTHON_OVERRIDE_TEST_LOCK.lock().await;
         let tmp = std::env::temp_dir().join(format!("d7_sin_mcp_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3111,6 +3113,7 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("pip install"), "el error lleva el arreglo: {msg}");
         assert!(guild.last_error.is_some());
+        }
     }
 
     #[test]
