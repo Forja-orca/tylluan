@@ -173,6 +173,76 @@ impl Principal {
         self.canonical_agent_id() == owner
     }
 
+    /// Identidad de origen estable para autoridad/revocación: binding >
+    /// clave de credencial > contexto local. Nunca un nombre declarado
+    /// en el payload (eso sería suplantable y no revocable por fuente).
+    pub fn origin_id(&self) -> String {
+        if let Some(bound) = &self.bound_agent_id {
+            return bound.clone();
+        }
+        if self.principal_key.is_some() {
+            return self.canonical_agent_id();
+        }
+        match self.context {
+            Some(AclContext::StdioLocalTrusted) => "agent:stdio-local".to_string(),
+            Some(AclContext::InternalTrusted) => "agent:internal".to_string(),
+            Some(AclContext::DevBypass) => "agent:dev-bypass".to_string(),
+            _ if self.is_operator() => "operator:local".to_string(),
+            _ => "unauthenticated".to_string(),
+        }
+    }
+
+    /// Identidad del operador para confirmaciones (solo tiene sentido
+    /// si `is_operator()`; el llamante lo exige antes).
+    pub fn operator_id(&self) -> String {
+        if let Some(bound) = &self.bound_agent_id {
+            return format!("operator:{bound}");
+        }
+        match self.context {
+            Some(AclContext::StdioLocalTrusted) => "operator:stdio-local".to_string(),
+            Some(AclContext::InternalTrusted) => "operator:internal".to_string(),
+            Some(AclContext::DevBypass) => "operator:dev-bypass".to_string(),
+            _ => match &self.principal_key {
+                Some(k) => format!(
+                    "operator:{}",
+                    k.rsplit(':').next().unwrap_or(k)
+                ),
+                None => "operator:local".to_string(),
+            },
+        }
+    }
+
+    /// Credencial de canal para una escritura de memoria por superficie
+    /// de AGENTE (`tylluan_remember`, REST `memory/write`): techo Agent
+    /// aunque la credencial sea clase operador (stdio/master) — quien
+    /// escribe ahí es el arnés, no el operador dictando; lo confirmado
+    /// solo nace de `confirm_memory_by_operator`. Guild ⇒ techo Guild.
+    /// Sin principal: Import no confiable (fail-closed, nunca Agent).
+    pub fn agent_write_credential(&self) -> crate::memory::authority::ChannelCredential {
+        use crate::memory::authority::ChannelCredential;
+        if let Some(guild) = self.guild_name() {
+            return ChannelCredential::guild(guild);
+        }
+        if !self.is_present() {
+            return ChannelCredential::import("unauthenticated");
+        }
+        ChannelCredential::agent(self.origin_id())
+    }
+
+    /// Credencial para ingesta de documentos/nodos (`ingest`, REST
+    /// `silva/node`): el contenido es importado aunque lo suba el
+    /// operador — techo Import; si la credencial es de guild, Guild.
+    pub fn import_write_credential(
+        &self,
+        surface: &str,
+    ) -> crate::memory::authority::ChannelCredential {
+        use crate::memory::authority::ChannelCredential;
+        if let Some(guild) = self.guild_name() {
+            return ChannelCredential::guild(guild);
+        }
+        ChannelCredential::import(format!("import:{surface}:{}", self.origin_id()))
+    }
+
     /// Partes primitivas para persistir el principal en un payload
     /// (worker `@bg:` A-03, tareas A2A): nunca el secreto.
     pub fn to_parts(&self) -> serde_json::Value {
@@ -630,6 +700,42 @@ mod tests {
         assert!(owner_scope_visible(None, &writer, "w1"));
         assert!(!owner_scope_writable(Some("user:alice/session:s1/agent:victima"), &writer, "w1"));
         assert!(owner_scope_writable(Some("agent:w1/notas"), &writer, "w1"));
+    }
+
+    #[test]
+    fn credencial_de_canal_desde_principal_real() {
+        use crate::memory::authority::{Authority, Channel};
+        // Agente vinculado: techo Agent, origen = binding (no declarado).
+        let agent = principal("writer", AclAuthKind::AgentToken, Some("muse"), "token:m");
+        let cred = agent.agent_write_credential();
+        assert_eq!(cred.channel(), Channel::Agent);
+        assert_eq!(cred.channel().ceiling(), Authority::Agent);
+        assert_eq!(cred.origin(), "muse");
+        // Guild: techo Untrusted.
+        let guild = principal("writer", AclAuthKind::GuildToken, Some("guild:knowledge"), "token:g");
+        let cred = guild.agent_write_credential();
+        assert_eq!(cred.channel(), Channel::Guild);
+        assert_eq!(cred.origin(), "guild:knowledge");
+        // Clase operador escribiendo por superficie de agente: sigue Agent
+        // (el arnés no confirma por dictado; confirma el operador aparte).
+        let cred = Principal::internal().agent_write_credential();
+        assert_eq!(cred.channel(), Channel::Agent);
+        assert_eq!(cred.origin(), "agent:internal");
+        // Sin principal: Import no confiable, jamás Agent.
+        let anon = Principal {
+            role: None,
+            auth_kind: None,
+            bound_agent_id: None,
+            principal_key: None,
+            context: None,
+        };
+        let cred = anon.agent_write_credential();
+        assert_eq!(cred.channel(), Channel::Import);
+        assert_eq!(cred.channel().ceiling(), Authority::Untrusted);
+        // Ingesta: Import aunque sea operador.
+        let cred = Principal::internal().import_write_credential("ingest");
+        assert_eq!(cred.channel(), Channel::Import);
+        assert!(cred.origin().starts_with("import:ingest:"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

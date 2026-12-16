@@ -206,11 +206,31 @@ pub async fn harvest_failures_from_audit(
 pub struct AgentMemoryManager {
     silva: Arc<SilvaDB>,
     max_memories_before_summary: usize,
+    /// Oleada 1.5 (revisión F): credencial de canal de la frontera que
+    /// escribe (remember/REST). Sin ella, las rutas internas históricas
+    /// quedan con el techo conservador de la etiqueta `provenance`.
+    credential: Option<crate::memory::authority::ChannelCredential>,
 }
 
 impl AgentMemoryManager {
     pub fn new(silva: Arc<SilvaDB>, max_memories: usize) -> Self {
-        Self { silva, max_memories_before_summary: max_memories }
+        Self { silva, max_memories_before_summary: max_memories, credential: None }
+    }
+
+    pub fn with_credential(
+        mut self,
+        cred: crate::memory::authority::ChannelCredential,
+    ) -> Self {
+        self.credential = Some(cred);
+        self
+    }
+
+    fn write_opts<'a>(&self, scope: &'a str) -> NodeWriteOptions<'a> {
+        let opts = NodeWriteOptions::new("agent_generated").owner_scope(Some(scope));
+        match &self.credential {
+            Some(cred) => opts.with_credential(cred.clone()),
+            None => opts,
+        }
     }
 
     /// Record a memory for an agent.
@@ -290,7 +310,7 @@ impl AgentMemoryManager {
         crate::security::trust::mark_if_layer1_flagged(&mut meta_value, content, "agent_memory");
         let meta = meta_value.to_string();
         let scope = format!("agent:{agent_id}");
-        let opts = NodeWriteOptions::new("agent_generated").owner_scope(Some(&scope));
+        let opts = self.write_opts(&scope);
 
         if self.silva.upsert_node_with_validity(&node_id, "agent_memory", &tagged, &meta, opts).await.is_ok() {
             let weight = importance.clamp(0.1, 5.0);
@@ -338,7 +358,7 @@ impl AgentMemoryManager {
         crate::security::trust::mark_if_layer1_flagged(&mut meta_value, &content, "agent_experience");
         let meta = meta_value.to_string();
         let scope = format!("agent:{agent_id}");
-        let opts = NodeWriteOptions::new("agent_generated").owner_scope(Some(&scope));
+        let opts = self.write_opts(&scope);
         if self.silva.upsert_node_with_validity(&node_id, "experience", &content, &meta, opts).await.is_ok() {
             // Reflexion weighting: failures persist longest (they're the
             // actionable "don't do this again" lessons), partial next, wins least.

@@ -90,7 +90,11 @@ pub async fn memory_write_handler(State(state): State<Arc<HttpState>>, Json(req)
         }))).into_response();
     }
     let metadata = serde_json::json!({ "agent_id": own_id }).to_string();
-    let opts = crate::memory::silva::NodeWriteOptions::new("agent_generated").owner_scope(owner_scope);
+    // Oleada 1.5: credencial de canal desde el principal autenticado
+    // (guild ⇒ Untrusted; agente/operador-por-superficie-de-agente ⇒ Agent).
+    let opts = crate::memory::silva::NodeWriteOptions::new("agent_generated")
+        .owner_scope(owner_scope)
+        .with_credential(principal.agent_write_credential());
     match state.silva.upsert_node_with_validity(&node_id, node_type, content, &metadata, opts).await {
         Ok(_) => {
             // D-17: capa 2 (juez LLM, fire-and-forget) también aquí — B-9 midió
@@ -425,6 +429,175 @@ pub async fn quarantine_release_handler(
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "not_found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+
+// ── Oleada 1.5/1.6 (revisión F): superficie del operador ─────────────
+//
+// Confirmar/revocar/revivir son decisiones del operador, no del agente:
+// clase operador exigida en cada handler (master/stdio/dev), además del
+// middleware. Sin esta superficie, confirm/revoke/revive existían solo
+// como métodos internos sin cableado de producto.
+//
+//   GET  /api/v1/memory/authority/node/{node_id}        -> veredicto
+//   POST /api/v1/memory/authority/confirm          {node_id, content_hash}
+//   POST /api/v1/memory/authority/revoke-source    {origin, reason?}
+//   POST /api/v1/memory/authority/revive           {node_id}
+
+#[allow(clippy::result_large_err)] // Response de axum; boxearla no aporta aquí.
+fn operator_only() -> Result<crate::transport::http::auth::Principal, axum::response::Response> {
+    let principal = crate::transport::http::auth::Principal::capture();
+    if principal.is_operator() {
+        Ok(principal)
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "access_denied",
+                "reason": "memory authority surface is operator-only",
+            })),
+        )
+            .into_response())
+    }
+}
+
+pub async fn memory_authority_handler(
+    State(state): State<Arc<HttpState>>,
+    Path(node_id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(resp) = operator_only() {
+        return resp;
+    }
+    match state.silva.verify_memory_authority(&node_id).await {
+        Ok(Some(v)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "node_id": node_id,
+                "authority": v.authority.as_str(),
+                "origin": v.origin,
+                "channel": v.channel,
+                "signature_valid": v.signature_valid,
+                "revoked": v.revoked,
+                "can_govern_effect": v.can_govern_effect,
+            })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "not_found", "node_id": node_id })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn memory_authority_confirm_handler(
+    State(state): State<Arc<HttpState>>,
+    Json(req): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let principal = match operator_only() {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let (Some(node_id), Some(content_hash)) = (
+        req.get("node_id").and_then(|v| v.as_str()),
+        req.get("content_hash").and_then(|v| v.as_str()),
+    ) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "node_id and content_hash are required" })),
+        )
+            .into_response();
+    };
+    // La confirmación va ligada al hash exacto que el operador vio:
+    // sin hash no hay elevación (confirm_memory_by_operator lo exige).
+    match state
+        .silva
+        .confirm_memory_by_operator(node_id, content_hash, &principal.operator_id())
+        .await
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "confirmed": true,
+                "node_id": node_id,
+                "can_govern_effect": state
+                    .silva
+                    .memory_can_govern_effect(node_id)
+                    .await
+                    .unwrap_or(false),
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": e.to_string(), "node_id": node_id })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn memory_authority_revoke_source_handler(
+    State(state): State<Arc<HttpState>>,
+    Json(req): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    if let Err(resp) = operator_only() {
+        return resp;
+    }
+    let Some(origin) = req.get("origin").and_then(|v| v.as_str()).filter(|o| !o.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "origin is required" })),
+        )
+            .into_response();
+    };
+    let reason = req.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+    match state.silva.revoke_memory_source(origin, reason).await {
+        Ok(revoked) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "origin": origin, "revoked": revoked })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn memory_authority_revive_handler(
+    State(state): State<Arc<HttpState>>,
+    Json(req): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    if let Err(resp) = operator_only() {
+        return resp;
+    }
+    let Some(node_id) = req.get("node_id").and_then(|v| v.as_str()).filter(|o| !o.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "node_id is required" })),
+        )
+            .into_response();
+    };
+    match state.silva.operator_revive_tombstone(node_id).await {
+        Ok(revived) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "node_id": node_id, "revived": revived })),
         )
             .into_response(),
         Err(e) => (

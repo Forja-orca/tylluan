@@ -211,7 +211,11 @@ pub async fn ingest_from_peer(
         return IngestOutcome::Skipped(reason);
     }
 
-    let opts = crate::memory::silva::NodeWriteOptions::new("federation_peer").federation_ingest();
+    // Oleada 1.5: credencial de federación con origen = peer autenticado
+    // (la metadata untrusted de D-18 sigue forzando Untrusted hoy).
+    let opts = crate::memory::silva::NodeWriteOptions::new("federation_peer")
+        .federation_ingest()
+        .with_credential(crate::memory::authority::ChannelCredential::federation(&peer.name));
     match state.silva.upsert_node_with_validity(node_id, node_type, content, &meta_str, opts).await {
         Ok(_) => IngestOutcome::Received,
         Err(e) => {

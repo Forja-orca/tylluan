@@ -258,6 +258,9 @@ pub struct SilvaDB {
     /// T1277-D observability: candidates actually dropped (only when the
     /// filter flag is ON).
     pub(crate) fp_excluded: std::sync::atomic::AtomicU64,
+    /// Clave HMAC solo-kernel que firma la autoridad de cada recuerdo
+    /// (oleada 1.5). En disco junto a la BD (0600); efímera in-memory.
+    pub(crate) authority_key: crate::memory::authority::AuthorityKey,
 }
 
 impl SilvaDB {
@@ -347,6 +350,9 @@ impl SilvaDB {
             fp_would_exclude_model: std::sync::atomic::AtomicU64::new(0),
             fp_would_exclude_dim: std::sync::atomic::AtomicU64::new(0),
             fp_excluded: std::sync::atomic::AtomicU64::new(0),
+            authority_key: crate::memory::authority::AuthorityKey::load_or_create(
+                std::path::Path::new(db_path),
+            ),
         };
         Ok(db)
     }
@@ -531,6 +537,7 @@ impl SilvaDB {
             fp_would_exclude_model: std::sync::atomic::AtomicU64::new(0),
             fp_would_exclude_dim: std::sync::atomic::AtomicU64::new(0),
             fp_excluded: std::sync::atomic::AtomicU64::new(0),
+            authority_key: crate::memory::authority::AuthorityKey::ephemeral(),
         };
         db.init_schema().await?;
         tokio::task::block_in_place(|| {

@@ -1085,7 +1085,11 @@ async fn silva_create_node_handler(State(state): State<Arc<HttpState>>, Json(p):
         metadata_out = meta_value.to_string();
     }
 
-    match state.silva.upsert_node(&node_id, &p.node_type, &p.content, &metadata_out).await {
+    // Oleada 1.5: esta es la vía guild/upload — credencial Guild si la
+    // credencial es de guild, Import en caso contrario (nunca Agent+).
+    let opts = crate::memory::silva::NodeWriteOptions::new("unverified")
+        .with_credential(principal.import_write_credential("silva-node"));
+    match state.silva.upsert_node_with_validity(&node_id, &p.node_type, &p.content, &metadata_out, opts).await {
         Ok(_) => {
             if let Some(w) = p.weight {
                 let _ = tokio::task::block_in_place(|| {
@@ -1307,14 +1311,17 @@ async fn silva_delete_node_handler(
             }))).into_response();
         }
     }
-    match state.silva.delete_node(&node_id).await {
+    // Oleada 1.6 (revisión F): DELETE REST = olvido efectivo con tumba
+    // y purga de historia (la propiedad ya se exigió arriba, A-04/A-11),
+    // no un delete_node que permitía resucitar el id/contenido.
+    match state.silva.forget_memory(&node_id, "rest delete").await {
         Ok(true) => (
             StatusCode::OK,
-            Json(serde_json::json!({"deleted": true, "node_id": node_id})),
+            Json(serde_json::json!({"deleted": true, "forgotten": true, "node_id": node_id})),
         ).into_response(),
         Ok(false) => (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "Node not found or is protected", "node_id": node_id})),
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "Node not found", "node_id": node_id})),
         ).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

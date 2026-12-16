@@ -160,9 +160,16 @@ pub(crate) async fn handle_correct_prefix(
         obj.insert("topic".to_string(), serde_json::Value::String(tk.clone()));
     }
 
-    if let Err(e) = silva.upsert_node_with_provenance(
-        &new_id, &node.node_type, &new_content, &meta.to_string(), "agent_generated",
-    ).await {
+    // Oleada 1.5: corrección por superficie de agente — credencial del
+    // principal (techo Agent; corregir no eleva lo corregido).
+    let opts = crate::memory::silva::NodeWriteOptions::new("agent_generated")
+        .with_credential(
+            crate::transport::http::auth::Principal::capture().agent_write_credential(),
+        );
+    if let Err(e) = silva
+        .upsert_node_with_validity(&new_id, &node.node_type, &new_content, &meta.to_string(), opts)
+        .await
+    {
         return Some(Ok(error_result(&format!("Failed to create corrected node: {e}"))));
     }
 

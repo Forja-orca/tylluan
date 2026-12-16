@@ -452,6 +452,10 @@ fn operator_class_required_legacy(method: &str, path: &str) -> bool {
     if path.starts_with("/api/v1/memory/quarantine") {
         return true;
     }
+    // Oleada 1.5/1.6: confirmar/revocar/revivir memoria es del operador.
+    if path.starts_with("/api/v1/memory/authority") {
+        return true;
+    }
     if m == "POST" && (path == "/api/v1/silva/edge" || path == "/api/v1/silva/consolidate") {
         return true;
     }
@@ -702,6 +706,10 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("POST", "/api/v1/mcp/external/{name}/tools/{tool}/approve", RouteClass::Operator),
     ("POST", "/api/v1/mcp/import", RouteClass::Operator),
     ("GET", "/api/v1/mcp/probe", RouteClass::Public),
+    ("GET", "/api/v1/memory/authority/node/{node_id}", RouteClass::Operator),
+    ("POST", "/api/v1/memory/authority/confirm", RouteClass::Operator),
+    ("POST", "/api/v1/memory/authority/revoke-source", RouteClass::Operator),
+    ("POST", "/api/v1/memory/authority/revive", RouteClass::Operator),
     ("GET", "/api/v1/memory/quarantine", RouteClass::Operator),
     ("POST", "/api/v1/memory/quarantine/{id}/release", RouteClass::Operator),
     ("GET", "/api/v1/memory/recall-feedback/stats", RouteClass::AgentRead),

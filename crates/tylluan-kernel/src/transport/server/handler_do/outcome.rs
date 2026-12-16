@@ -278,8 +278,15 @@ pub(super) async fn post_process_outcome(
             let rt = result_text.clone();
             let lid = lesson_id.clone();
             let aid_s = aid.to_string();
+            // Oleada 1.5: texto producido por una guild — techo Guild.
+            let guild_cred = crate::memory::authority::ChannelCredential::guild(guild_name);
             tokio::spawn(async move {
-                if let Ok(()) = silva_c.upsert_node(&lid, "lesson", &rt, &meta).await {
+                let opts = crate::memory::silva::NodeWriteOptions::new("guild_output")
+                    .with_credential(guild_cred);
+                if let Ok(()) = silva_c
+                    .upsert_node_with_validity(&lid, "lesson", &rt, &meta, opts)
+                    .await
+                {
                     let _ = silva_c.touch_node(&lid, &aid_s, "lesson_drain").await;
                 }
             });
@@ -312,8 +319,14 @@ pub(super) async fn post_process_outcome(
             }).to_string();
             let silva_c = server.silva.clone();
             let lk = lesson_key.clone();
+            let guild_cred = crate::memory::authority::ChannelCredential::guild(guild_name);
             tokio::spawn(async move {
-                if let Err(e) = silva_c.upsert_node(&lk, "lesson", &content, &meta).await {
+                let opts = crate::memory::silva::NodeWriteOptions::new("guild_output")
+                    .with_credential(guild_cred);
+                if let Err(e) = silva_c
+                    .upsert_node_with_validity(&lk, "lesson", &content, &meta, opts)
+                    .await
+                {
                     warn!("⚠️ routing lesson save failed: {}", e);
                 }
             });
@@ -353,7 +366,14 @@ pub(super) async fn persist_remember(
     // F1 ROADMAP_O3:58: dual-write híbrido cerrado — el episodio se persiste solo
     // en SilvaDB (upsert + embedding, más abajo).
     let node_id = format!("memory:{}", chrono::Utc::now().timestamp_millis());
-    if let Err(e) = server.silva.upsert_node(&node_id, "episode", &trace, &meta).await {
+    // Oleada 1.5: el episodio contiene la salida de la guild — techo Guild.
+    let opts = crate::memory::silva::NodeWriteOptions::new("guild_output")
+        .with_credential(crate::memory::authority::ChannelCredential::guild(guild_name));
+    if let Err(e) = server
+        .silva
+        .upsert_node_with_validity(&node_id, "episode", &trace, &meta, opts)
+        .await
+    {
         warn!("⚠️ tylluan_do remember: silva graph write failed: {}", e);
     } else {
         let aid = agent_id.as_deref().unwrap_or("anonymous");

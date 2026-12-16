@@ -537,6 +537,14 @@ async fn test_forget_shortcut_deletes_node() {
     let text = result.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<Vec<_>>().join("");
     assert!(text.contains("Forgotten"), "Expected 'Forgotten' in: {text}");
     assert!(server.silva.get_node("forget:test:node").await.unwrap().is_none());
+    // Oleada 1.6: olvidar deja tumba y purga historia; no resucita.
+    assert!(server.silva.is_tombstoned("forget:test:node").await.unwrap());
+    assert!(server.silva.memory_history("forget:test:node").await.unwrap().is_empty());
+    assert!(server
+        .silva
+        .upsert_node("forget:test:node", "concept", "de vuelta", "{}")
+        .await
+        .is_err());
 }
 
 #[test]

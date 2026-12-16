@@ -653,12 +653,13 @@ mod tests {
 
     #[test]
     fn test_sanitize_fts() {
+        // BM25-es (1.7): la consulta va con stem, igual que el índice.
         assert_eq!(
             sanitize_fts_query("hello world"),
-            "\"hello\" AND \"world\""
+            "\"hell\" AND \"world\""
         );
         assert_eq!(sanitize_fts_query("test(){}*"), "\"test\"");
-        assert_eq!(sanitize_fts_query("  spaces  "), "\"spaces\"");
+        assert_eq!(sanitize_fts_query("  spaces  "), "\"spaz\"");
         // D5: subfrase china = unigramas+bigramas; hindi entero.
         assert_eq!(
             sanitize_fts_query("猫头鹰"),
