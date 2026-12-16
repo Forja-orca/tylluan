@@ -1441,7 +1441,13 @@ mod tests {
             "reads a file".to_string(),
             Arc::new(serde_json::json!({"type": "object"}).as_object().unwrap().clone()),
         );
+        // K-04 sin TOFU: descubrir cuarentena; aprueba el operador.
+        let seeded = guild.tool_integrity.evaluate(std::slice::from_ref(&tool)).await;
+        assert!(seeded.active.is_empty());
+        let fp = guild.tool_integrity.quarantine_fingerprint("read").unwrap().to_string();
+        assert!(guild.tool_integrity.approve("read", &fp).await);
         guild.tools = guild.tool_integrity.evaluate(&[tool]).await.active;
+        assert_eq!(guild.tools.len(), 1);
 
         let view = tool_integrity_view(&guild);
         assert_eq!(view["persistence"], "silva");
