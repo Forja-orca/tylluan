@@ -78,6 +78,8 @@ fn make_acl(roles: HashMap<String, Vec<String>>) -> AclConfig {
         token_agent_bindings: HashMap::new(),
         agent_permissions: HashMap::new(),
         trust_agent_id_header: false,
+        // Campos A-07 (guild_roles/guild_route_scopes): por defecto.
+        ..Default::default()
     }
 }
 
@@ -140,6 +142,8 @@ fn test_acl_default_role_applied_to_unknown_token() {
         token_agent_bindings: HashMap::new(),
         agent_permissions: HashMap::new(),
         trust_agent_id_header: false,
+        // Campos A-07 (guild_roles/guild_route_scopes): por defecto.
+        ..Default::default()
     };
     // Unknown token falls back to default_role="reader"
     // acl_can_access uses role name directly; default_role is applied upstream.
@@ -266,6 +270,8 @@ fn test_agent_id_tool_allowed_denied_tools_blocks() {
         token_agent_bindings: HashMap::new(),
         agent_permissions: perms,
         trust_agent_id_header: false,
+        // Campos A-07 (guild_roles/guild_route_scopes): por defecto.
+        ..Default::default()
     };
     assert!(
         check_agent_id_tool_allowed("agent-reader", "tylluan_remember", &acl).is_none(),
@@ -296,6 +302,8 @@ fn test_agent_id_read_only_scope_blocks_write_tools() {
         token_agent_bindings: HashMap::new(),
         agent_permissions: perms,
         trust_agent_id_header: false,
+        // Campos A-07 (guild_roles/guild_route_scopes): por defecto.
+        ..Default::default()
     };
     // Read-only scope blocks tylluan_remember, tylluan_do, tylluan_graph
     assert!(
@@ -341,6 +349,8 @@ fn test_agent_id_memory_isolation_flag() {
         token_agent_bindings: HashMap::new(),
         agent_permissions: perms,
         trust_agent_id_header: false,
+        // Campos A-07 (guild_roles/guild_route_scopes): por defecto.
+        ..Default::default()
     };
     assert!(agent_has_memory_isolation("agent-isolated", &acl), "isolated agent should have isolation");
     assert!(!agent_has_memory_isolation("agent-open", &acl), "open agent should NOT have isolation");
@@ -358,6 +368,8 @@ fn test_resolve_agent_id_for_token_returns_binding() {
         token_agent_bindings: bindings,
         agent_permissions: HashMap::new(),
         trust_agent_id_header: false,
+        // Campos A-07 (guild_roles/guild_route_scopes): por defecto.
+        ..Default::default()
     };
     assert_eq!(
         resolve_agent_id_for_token("token-abc", &acl),
@@ -380,6 +392,8 @@ fn test_agent_id_tool_allowed_unknown_agent_is_permitted() {
         token_agent_bindings: HashMap::new(),
         agent_permissions: HashMap::new(),
         trust_agent_id_header: false,
+        // Campos A-07 (guild_roles/guild_route_scopes): por defecto.
+        ..Default::default()
     };
     assert!(
         check_agent_id_tool_allowed("unknown-agent", "tylluan_remember", &acl).is_none(),
