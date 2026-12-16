@@ -285,16 +285,38 @@ pub struct McpSession {
     pub last_active_unix: u64,
 }
 
+/// C-03 (pentest DOS): tope de sesiones MCP/SSE en memoria. La clave la
+/// elige el cliente; sin tope cabían miles por IP dentro de la ventana de
+/// caducidad y cada heartbeat las persistía todas en SQLite.
+pub const MAX_SESSIONS: usize = 1024;
+/// C-03: longitud máxima de session_id/client_name/agent_id guardados.
+pub const MAX_SESSION_KEY_BYTES: usize = 128;
+
 /// Upsert a session: insert if new, update client_name/agent_id/last_active if existing.
 /// Consolidates 3 formerly-duplicated upsert sites (api_v1.rs ×2, sse.rs).
+/// C-03: claves acotadas a 128 bytes y mapa acotado a `MAX_SESSIONS`
+/// (poda de inactivas >600 s y, si aún está lleno, desalojo de la menos
+/// recientemente activa).
 pub async fn create_or_update_session(
     sessions: &Arc<tokio::sync::RwLock<std::collections::HashMap<String, McpSession>>>,
     key: &str,
     client_name: &str,
     agent_id: Option<&str>,
 ) {
+    let key_owned = crate::security::limits::bounded_key(key, MAX_SESSION_KEY_BYTES);
+    let key = key_owned.as_str();
+    let client_name = crate::security::limits::truncate_bytes(client_name, MAX_SESSION_KEY_BYTES);
+    let agent_id = agent_id.map(|s| crate::security::limits::truncate_bytes(s, MAX_SESSION_KEY_BYTES));
     let mut guard = sessions.write().await;
     let now = Instant::now();
+    if !guard.contains_key(key) && guard.len() >= MAX_SESSIONS {
+        guard.retain(|_, s| now.duration_since(s.last_active) <= std::time::Duration::from_secs(600));
+        if guard.len() >= MAX_SESSIONS
+            && let Some(oldest) = guard.iter().min_by_key(|(_, s)| s.last_active).map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+    }
     let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let entry = guard.entry(key.to_string()).or_insert_with(|| McpSession {
         id: key.to_string(),
@@ -573,16 +595,104 @@ fn previous_kernel_shutdown_request(
 /// como no-loopback (fail-closed, igual que `auth::peer_is_loopback`).
 pub fn health_verbose_allowed(
     peer_loopback: bool,
+    host_allowed: bool,
     bearer: Option<&str>,
     master_token: Option<&str>,
 ) -> bool {
-    peer_loopback
+    // A-18: peer loopback NO basta — en DNS rebinding el peer TCP es la
+    // propia máquina y el Host es el dominio atacante. Hace falta además
+    // un Host permitido (loopback/configurado/allowed_hosts), o el token
+    // maestro por cabecera.
+    (peer_loopback && host_allowed)
         || match (bearer, master_token) {
             (Some(b), Some(m)) if !m.is_empty() => {
                 crate::security::guard::ExecutionGuard::secure_compare(b, m)
             }
             _ => false,
         }
+}
+
+/// C-04 (pentest DOS): tope de conexiones HTTP simultáneas. Sin él, un
+/// slowloris (conexiones mudas o goteando cabeceras) acumulaba sockets y
+/// tareas sin límite: `axum::serve` no configura ni timeout de cabeceras
+/// ni concurrencia. El listener P2P Noise ya tenía este patrón (64).
+pub const MAX_HTTP_CONNECTIONS: usize = 256;
+
+/// Accept loop propio sobre hyper (C-04): `header_read_timeout` contra
+/// slowloris, buffer de cabeceras acotado, streams HTTP/2 acotados y
+/// semáforo de conexiones (la que sobra se cierra al aceptar, no se
+/// encola). Inserta `ConnectInfo` igual que
+/// `into_make_service_with_connect_info`. Al cancelar `shutdown` deja de
+/// aceptar y da 5 s a las conexiones vivas antes de abortarlas (un SSE
+/// eterno no puede colgar el apagado).
+async fn serve_hardened(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: tokio_util::sync::CancellationToken,
+    header_read_timeout: std::time::Duration,
+    max_connections: usize,
+) -> std::io::Result<()> {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder;
+    use hyper_util::service::TowerToHyperService;
+    use tower::ServiceExt as _;
+
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections.max(1)));
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            accepted = listener.accept() => {
+                let (stream, addr) = match accepted {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!("HTTP accept error: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                    warn!("HTTP connection from {addr} rejected: {max_connections} connections already open");
+                    drop(stream);
+                    continue;
+                };
+                let app = app.clone();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    let svc = tower::service_fn(move |req: axum::http::Request<hyper::body::Incoming>| {
+                        let app = app.clone();
+                        async move {
+                            let (mut parts, body) = req.into_parts();
+                            parts.extensions.insert(axum::extract::ConnectInfo(addr));
+                            let req = axum::http::Request::from_parts(parts, axum::body::Body::new(body));
+                            app.oneshot(req).await
+                        }
+                    });
+                    let mut builder = Builder::new(TokioExecutor::new());
+                    builder.http1()
+                        .header_read_timeout(header_read_timeout)
+                        .max_buf_size(128 * 1024);
+                    builder.http2()
+                        .enable_connect_protocol()
+                        .max_concurrent_streams(64u32);
+                    if let Err(e) = builder
+                        .serve_connection_with_upgrades(TokioIo::new(stream), TowerToHyperService::new(svc))
+                        .await
+                    {
+                        tracing::debug!("HTTP connection from {addr} ended: {e}");
+                    }
+                });
+            }
+        }
+        // Recoger tareas terminadas para que el JoinSet no crezca.
+        while connections.try_join_next().is_some() {}
+    }
+    // Parada ordenada con gracia acotada.
+    let drain = async { while connections.join_next().await.is_some() {} };
+    if tokio::time::timeout(std::time::Duration::from_secs(5), drain).await.is_err() {
+        connections.abort_all();
+    }
+    Ok(())
 }
 
 pub async fn start_http_server(
@@ -615,7 +725,8 @@ pub async fn start_http_server(
     // shutdown a nosotros mismos en cuanto el listener existia (B-31).
     if let Some(op) = instance::shutdown_target(old_port, port, previous_kernel_alive) {
         info!("🔌 Pidiendo shutdown al kernel anterior en :{} (active_port.json)...", op);
-        let client = reqwest::Client::new();
+        // C-05: sin redirecciones con el token maestro (loopback).
+        let client = crate::security::limits::outbound_client(std::time::Duration::from_secs(3));
         match tokio::time::timeout(
             std::time::Duration::from_secs(3),
             previous_kernel_shutdown_request(&client, op, master_token.as_deref()).send(),
@@ -657,11 +768,13 @@ pub async fn start_http_server(
     // en cuanto se cancela el token de apagado, en vez de seguir aceptando hasta
     // que el proceso muere. El token lo cancela POST /api/v1/admin/shutdown y el
     // camino de apagado de main.rs.
-    axum::serve(
+    serve_hardened(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        app,
+        shutdown_token,
+        std::time::Duration::from_secs(10),
+        MAX_HTTP_CONNECTIONS,
     )
-    .with_graceful_shutdown(async move { shutdown_token.cancelled().await })
     .await?;
     Ok(())
 }
@@ -1103,7 +1216,9 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                     None => continue,
                 };
                 let url = format!("http://{}/api/v1/gossip", peer_entry.addr);
-                let client = reqwest::Client::new();
+                // C-05: timeout y sin redirecciones; respuesta acotada abajo.
+                let client = crate::security::limits::outbound_client(
+                    std::time::Duration::from_secs(gossip_timeout));
                 match client.post(&url)
                     .header("Content-Type", content_type)
                     .body(wire_body)
@@ -1113,7 +1228,7 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                 {
                     Ok(resp) => {
                         gossip_state.gossip_engine.write().await.record_peer_clock(&peer_entry.node_id, clock);
-                        let resp_bytes = match resp.bytes().await {
+                        let resp_bytes = match crate::security::limits::read_body_capped(resp, 8 * 1024 * 1024).await {
                             Ok(b) => b,
                             Err(_) => continue,
                         };
@@ -1172,7 +1287,7 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                     .await
                 {
                     Ok(resp) => {
-                        let resp_bytes = match resp.bytes().await {
+                        let resp_bytes = match crate::security::limits::read_body_capped(resp, 8 * 1024 * 1024).await {
                             Ok(b) => b,
                             Err(_) => continue,
                         };
@@ -1779,6 +1894,10 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
         .layer(middleware::from_fn(sanitize_500_middleware))
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(cors)
+        // C-04/A-15: rate limit por IP de la superficie pública/bypass
+        // (federación, enroll, OAuth, health...). Interior al guard de
+        // Host: un rebinding rechazado no consume cuota.
+        .layer(middleware::from_fn(auth::public_surface_rate_limit_middleware))
         // T-DSH-86: MCP/SSE Origin/Host guard. Added AFTER `cors` so it is the
         // outermost layer (runs before CORS and before the auth layers inside
         // `protected_routes`); the middleware itself filters by path so the rest
@@ -2103,7 +2222,16 @@ async fn health_handler(
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
         let peer_loopback = auth::peer_is_loopback(&request);
-        if !health_verbose_allowed(peer_loopback, bearer, state.auth_token.as_deref()) {
+        let host_allowed = match headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()) {
+            None => true, // sin Host (HTTP/1.0 local): manda el peer
+            Some(host) => {
+                let (configured, allowed) = state.config.try_read()
+                    .map(|c| (c.nexus.host.clone(), c.nexus.allowed_hosts.clone()))
+                    .unwrap_or_else(|_| ("127.0.0.1".to_string(), Vec::new()));
+                auth::host_is_allowed(host, &configured, &allowed)
+            }
+        };
+        if !health_verbose_allowed(peer_loopback, host_allowed, bearer, state.auth_token.as_deref()) {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({
@@ -2405,12 +2533,16 @@ mod tests {
 
     #[test]
     fn h13_health_verbose_solo_loopback_o_maestro() {
-        assert!(health_verbose_allowed(true, None, Some("maestro")));
-        assert!(health_verbose_allowed(false, Some("maestro"), Some("maestro")));
-        assert!(!health_verbose_allowed(false, None, Some("maestro")));
-        assert!(!health_verbose_allowed(false, Some("guest"), Some("maestro")));
-        assert!(!health_verbose_allowed(false, Some("maestro"), None));
-        assert!(!health_verbose_allowed(false, Some(""), Some("")));
+        assert!(health_verbose_allowed(true, true, None, Some("maestro")));
+        assert!(health_verbose_allowed(false, false, Some("maestro"), Some("maestro")));
+        assert!(!health_verbose_allowed(false, true, None, Some("maestro")));
+        assert!(!health_verbose_allowed(false, true, Some("guest"), Some("maestro")));
+        assert!(!health_verbose_allowed(false, true, Some("maestro"), None));
+        assert!(!health_verbose_allowed(false, true, Some(""), Some("")));
+        // A-18: rebinding — peer loopback pero Host atacante: denegado.
+        assert!(!health_verbose_allowed(true, false, None, Some("maestro")));
+        // Con token maestro el Host no importa (cliente autenticado).
+        assert!(health_verbose_allowed(true, false, Some("maestro"), Some("maestro")));
     }
 
     #[test]
@@ -2908,6 +3040,51 @@ mod tests {
         let json = r#"{"node_id":"x","addr":"127.0.0.1:1","capabilities":[],"clock":1}"#;
         let entry: tylluan_link::gossip::GossipEntry = serde_json::from_str(json).unwrap();
         assert_eq!(entry.ed25519_pubkey, None);
+    }
+
+    /// C-04: slowloris — una conexión que gotea cabeceras se cierra por
+    /// header_read_timeout, y el semáforo rechaza conexiones por encima
+    /// del tope en vez de encolarlas.
+    #[tokio::test]
+    async fn c04_slowloris_y_tope_de_conexiones() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/health", get(|| async { "ok" }));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = tokio::spawn(serve_hardened(
+            listener,
+            app,
+            shutdown.clone(),
+            std::time::Duration::from_millis(300),
+            1,
+        ));
+
+        // Conexión 1: cabeceras incompletas (slowloris), ocupa el único hueco.
+        let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n").await.unwrap();
+        // Conexión 2: por encima del tope -> cerrada al aceptar.
+        let mut extra = tokio::net::TcpStream::connect(addr).await.unwrap();
+        extra.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut buf = Vec::new();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(3), extra.read_to_end(&mut buf))
+            .await.expect("la conexion extra no debe colgar").unwrap_or(0);
+        assert_eq!(n, 0, "conexion sobre el tope debe cerrarse sin respuesta: {:?}", String::from_utf8_lossy(&buf));
+
+        // La slowloris muere por header_read_timeout (300 ms), no cuelga.
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), slow.read_to_end(&mut buf))
+            .await.expect("slowloris debe cerrarse por timeout de cabeceras");
+
+        // Y una petición normal sigue funcionando tras liberar el hueco.
+        let mut ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ok.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut buf = Vec::new();
+        ok.read_to_end(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf).contains("200"), "{}", String::from_utf8_lossy(&buf));
+
+        shutdown.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server).await;
     }
 
     #[tokio::test]

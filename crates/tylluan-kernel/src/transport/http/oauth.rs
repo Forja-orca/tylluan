@@ -22,7 +22,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tracing::info;
 
@@ -55,8 +55,20 @@ pub struct OAuthState {
 struct OAuthInner {
     secret: Vec<u8>,
     codes: Mutex<HashMap<String, PendingCode>>,
-    revoked: Mutex<HashSet<String>>,
+    /// A-13 (pentest): jti -> exp del token revocado. Antes era un
+    /// HashSet sin tope ni expiración, alimentable sin firma por
+    /// cualquiera (DoS de memoria + revocación de tokens ajenos), y
+    /// volátil: tras reiniciar, un JWT revocado volvía a valer porque
+    /// el secreto de firma sí persiste.
+    revoked: Mutex<HashMap<String, i64>>,
+    /// A-13: fichero `oauth_revoked.json` junto al secreto persistido.
+    revoked_path: Option<std::path::PathBuf>,
 }
+
+/// A-13: tope de jti revocados vivos. Solo entran tokens con firma
+/// válida (emitidos por nosotros), así que llenarlo exige miles de
+/// tokens legítimos; en el tope se desaloja el que antes expira.
+const MAX_REVOKED: usize = 4096;
 
 struct PendingCode {
     code_challenge: String,
@@ -75,7 +87,8 @@ impl OAuthState {
             inner: Arc::new(OAuthInner {
                 secret,
                 codes: Mutex::new(HashMap::new()),
-                revoked: Mutex::new(HashSet::new()),
+                revoked: Mutex::new(HashMap::new()),
+                revoked_path: None,
             }),
             dev_mode: false,
             operator_credential: None,
@@ -122,10 +135,15 @@ impl OAuthState {
     pub fn with_persisted_secret(mut self, dir: &std::path::Path) -> Self {
         match load_or_create_jwt_secret(dir) {
             Ok(secret) => {
+                // A-13: las revocaciones persisten junto al secreto; sin
+                // esto un reinicio resucitaba tokens revocados.
+                let revoked_path = dir.join("oauth_revoked.json");
+                let revoked = load_revoked(&revoked_path);
                 self.inner = Arc::new(OAuthInner {
                     secret,
                     codes: Mutex::new(HashMap::new()),
-                    revoked: Mutex::new(HashSet::new()),
+                    revoked: Mutex::new(revoked),
+                    revoked_path: Some(revoked_path),
                 });
             }
             Err(e) => tracing::warn!(
@@ -220,7 +238,7 @@ impl OAuthState {
             return false;
         }
         if let Ok(revoked) = self.inner.revoked.lock()
-            && revoked.contains(jti) {
+            && revoked.get(jti).is_some_and(|exp| *exp > chrono::Utc::now().timestamp()) {
                 return false;
             }
         // Fase 2 (D-2, RFC 8707): audiencia. Un token cuyo `aud` no es el
@@ -1022,7 +1040,7 @@ pub async fn token_handler(
     let ttl = 3600_i64;
     let access_token = oauth.sign_jwt(&jti, ttl);
 
-    info!("[OAuth] Token issued (jti prefix: {})", &jti[..8]);
+    info!("[OAuth] Token issued (jti prefix: {})", crate::security::limits::truncate_bytes(&jti, 8));
     Json(TokenResponse {
         access_token,
         token_type: "bearer",
@@ -1031,21 +1049,98 @@ pub async fn token_handler(
     .into_response()
 }
 
+/// A-13: carga revocaciones persistidas (jti -> exp), descartando las
+/// ya expiradas. Fichero ausente/corrupto = conjunto vacío (solo afecta
+/// a tokens revocados antes del reinicio, nunca al arranque).
+fn load_revoked(path: &std::path::Path) -> HashMap<String, i64> {
+    let now = chrono::Utc::now().timestamp();
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<HashMap<String, i64>>(&s).ok())
+        .map(|m| m.into_iter().filter(|(_, exp)| *exp > now).take(MAX_REVOKED).collect())
+        .unwrap_or_default()
+}
+
+fn persist_revoked(path: &std::path::Path, revoked: &HashMap<String, i64>) {
+    if let Ok(json) = serde_json::to_string(revoked) {
+        // 0600: los jti no son secreto, pero no hay razón para exponerlos.
+        let _ = crate::config::write_secret_file(path, &json);
+    }
+}
+
+impl OAuthState {
+    /// A-13: revoca SOLO un token con firma HS256 válida nuestra y aún
+    /// no expirado. Devuelve true si quedó registrado. Antes bastaba
+    /// inventar un jti en un payload sin firmar para hacer crecer el
+    /// conjunto sin límite o revocar el token de otro.
+    pub fn revoke_token(&self, token: &str) -> bool {
+        if token.len() > 8192 {
+            return false;
+        }
+        let parts: Vec<&str> = token.splitn(3, '.').collect();
+        if parts.len() != 3 {
+            return false;
+        }
+        let alg_ok = URL_SAFE_NO_PAD
+            .decode(parts[0])
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|h| h.get("alg").and_then(|a| a.as_str()) == Some("HS256"));
+        if !alg_ok {
+            return false;
+        }
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        let mut mac = HmacSha256::new_from_slice(&self.inner.secret).expect("valid HMAC key");
+        mac.update(signing_input.as_bytes());
+        let expected_sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        if !crate::security::guard::ExecutionGuard::secure_compare(&expected_sig, parts[2]) {
+            return false;
+        }
+        let Some(v) = URL_SAFE_NO_PAD.decode(parts[1]).ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        else {
+            return false;
+        };
+        let now = chrono::Utc::now().timestamp();
+        let exp = v.get("exp").and_then(|e| e.as_i64()).unwrap_or(0);
+        let Some(jti) = v.get("jti").and_then(|j| j.as_str()) else {
+            return false;
+        };
+        if jti.is_empty() || jti.len() > 128 || exp <= now {
+            return false; // ya expirado: no hay nada que revocar ni guardar
+        }
+        let Ok(mut revoked) = self.inner.revoked.lock() else {
+            return false;
+        };
+        revoked.retain(|_, e| *e > now);
+        if revoked.len() >= MAX_REVOKED && !revoked.contains_key(jti)
+            && let Some(oldest) = revoked.iter().min_by_key(|(_, e)| **e).map(|(k, _)| k.clone())
+        {
+            revoked.remove(&oldest);
+        }
+        revoked.insert(jti.to_string(), exp);
+        if let Some(path) = &self.inner.revoked_path {
+            persist_revoked(path, &revoked);
+        }
+        info!("[OAuth] Token revoked (jti prefix: {})", crate::security::limits::truncate_bytes(jti, 8));
+        true
+    }
+
+    /// Número de revocaciones vivas (tests/diagnóstico).
+    pub fn revoked_count(&self) -> usize {
+        self.inner.revoked.lock().map(|r| r.len()).unwrap_or(0)
+    }
+}
+
 /// POST /oauth/revoke  — adds jti to revoked set
 pub async fn revoke_handler(
     State(oauth): State<Arc<OAuthState>>,
     Form(form): Form<RevokeForm>,
 ) -> impl IntoResponse {
-    let parts: Vec<&str> = form.token.splitn(3, '.').collect();
-    if parts.len() == 3
-        && let Ok(bytes) = URL_SAFE_NO_PAD.decode(parts[1])
-            && let Ok(s) = std::str::from_utf8(&bytes)
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(s)
-                    && let Some(jti) = v.get("jti").and_then(|j| j.as_str())
-                        && let Ok(mut revoked) = oauth.inner.revoked.lock() {
-                            revoked.insert(jti.to_string());
-                            info!("[OAuth] Token revoked (jti prefix: {})", &jti[..8.min(jti.len())]);
-                        }
+    // A-13: solo firma válida nuestra; la respuesta es 200 siempre
+    // (RFC 7009: no filtrar si el token existía).
+    let _ = oauth.revoke_token(&form.token);
     StatusCode::OK
 }
 
@@ -1524,6 +1619,55 @@ mod persisted_secret_tests {
         let text = std::fs::read_to_string(dir.join(JWT_SECRET_FILE)).unwrap();
         assert_eq!(text.trim().len(), 64);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-13: sin firma válida no se revoca nada ni crece el conjunto
+    /// (antes cualquier jti inventado entraba sin tope).
+    #[test]
+    fn a13_revoke_requires_valid_signature() {
+        let st = OAuthState::new("http://localhost:3030".into());
+        let token = st.sign_jwt("jti-victima", 3600);
+        assert!(st.validate_bearer(&token));
+        // Payload con el jti de la víctima pero firma inventada.
+        let forged_payload = URL_SAFE_NO_PAD.encode(
+            serde_json::json!({"jti": "jti-victima", "exp": 9999999999i64}).to_string());
+        let forged = format!("{}.{}.firma-inventada",
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#), forged_payload);
+        assert!(!st.revoke_token(&forged));
+        assert_eq!(st.revoked_count(), 0);
+        assert!(st.validate_bearer(&token), "el token ajeno sigue vivo");
+        // Flood de jti inventados: el conjunto no crece.
+        for i in 0..100 {
+            let p = URL_SAFE_NO_PAD.encode(
+                serde_json::json!({"jti": format!("inventado-{i}"), "exp": 9999999999i64}).to_string());
+            assert!(!st.revoke_token(&format!("e30.{p}.x")));
+        }
+        assert_eq!(st.revoked_count(), 0);
+        // El token real sí se revoca.
+        assert!(st.revoke_token(&token));
+        assert!(!st.validate_bearer(&token));
+        assert_eq!(st.revoked_count(), 1);
+    }
+
+    /// A-13: la revocación sobrevive a un reinicio (secreto persistido).
+    #[test]
+    fn a13_revocation_survives_restart() {
+        let dir = tmp("revoked");
+        let a = OAuthState::new("http://localhost:3030".into()).with_persisted_secret(&dir);
+        let token = a.sign_jwt("jti-revocado", 3600);
+        assert!(a.revoke_token(&token));
+        let b = OAuthState::new("http://localhost:3030".into()).with_persisted_secret(&dir);
+        assert!(!b.validate_bearer(&token), "revocado antes del reinicio, revocado despues");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-13: un token ya expirado no ocupa sitio en el conjunto.
+    #[test]
+    fn a13_expired_token_not_stored() {
+        let st = OAuthState::new("http://localhost:3030".into());
+        let expired = st.sign_jwt("jti-expirado", -10);
+        assert!(!st.revoke_token(&expired));
+        assert_eq!(st.revoked_count(), 0);
     }
 
     #[test]

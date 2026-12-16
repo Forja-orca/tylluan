@@ -564,9 +564,18 @@ impl HttpMcpProxy {
             use futures_util::StreamExt;
             let mut stream = init_resp.bytes_stream();
             let mut first_event = String::new();
-            if let Some(chunk_result) = stream.next().await {
-                let chunk = chunk_result.map_err(|e| anyhow::anyhow!("SSE stream error: {e}"))?;
-                first_event = String::from_utf8_lossy(&chunk).to_string();
+            // C-05: acumular hasta fin de evento con cota dura.
+            while !first_event.contains("\n\n") {
+                match stream.next().await {
+                    Some(chunk_result) => {
+                        let chunk = chunk_result.map_err(|e| anyhow::anyhow!("SSE stream error: {e}"))?;
+                        if first_event.len() + chunk.len() > 16 * 1024 * 1024 {
+                            return Err(anyhow::anyhow!("SSE init event exceeds 16 MiB for '{guild_name}'"));
+                        }
+                        first_event.push_str(&String::from_utf8_lossy(&chunk));
+                    }
+                    None => break,
+                }
             }
             
             // Standard SSE format: data: {...}\n\n
@@ -580,7 +589,9 @@ impl HttpMcpProxy {
                 anyhow::anyhow!("SSE JSON parse error for '{guild_name}': {e} (raw: {json_str})")
             })?
         } else {
-            init_resp.json().await.map_err(|e| {
+            // C-05: respuesta acotada por chunks (un guild comprometido
+            // o un DNS secuestrado no puede OOMear el kernel).
+            crate::security::limits::read_json_capped(init_resp, 16 * 1024 * 1024).await.map_err(|e| {
                 anyhow::anyhow!("Initialize response parse error for '{guild_name}': {e}")
             })?
         };
@@ -664,9 +675,17 @@ impl HttpMcpProxy {
             use futures_util::StreamExt;
             let mut stream = resp.bytes_stream();
             let mut first_event = String::new();
-            if let Some(chunk_result) = stream.next().await {
-                let chunk = chunk_result.map_err(|e| anyhow::anyhow!("SSE stream error during '{method}': {e}"))?;
-                first_event = String::from_utf8_lossy(&chunk).to_string();
+            while !first_event.contains("\n\n") {
+                match stream.next().await {
+                    Some(chunk_result) => {
+                        let chunk = chunk_result.map_err(|e| anyhow::anyhow!("SSE stream error during '{method}': {e}"))?;
+                        if first_event.len() + chunk.len() > 16 * 1024 * 1024 {
+                            return Err(anyhow::anyhow!("SSE event exceeds 16 MiB calling '{method}' on '{}'", self.guild_name));
+                        }
+                        first_event.push_str(&String::from_utf8_lossy(&chunk));
+                    }
+                    None => break,
+                }
             }
             
             let json_str = first_event
@@ -679,7 +698,7 @@ impl HttpMcpProxy {
                 anyhow::anyhow!("SSE JSON parse error for '{}' call to '{}': {} (raw: {})", method, self.guild_name, e, json_str)
             })?
         } else {
-            resp.json().await.map_err(|e| {
+            crate::security::limits::read_json_capped(resp, 16 * 1024 * 1024).await.map_err(|e| {
                 anyhow::anyhow!(
                     "Response parse error calling '{}' on '{}': {}",
                     method,
@@ -844,6 +863,12 @@ impl SseMcpProxy {
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
+                        // C-05: el evento endpoint no puede crecer sin cota.
+                        if accumulated.len() + chunk.len() > 64 * 1024 {
+                            return Err(anyhow::anyhow!(
+                                "SSE endpoint event exceeds 64 KiB for '{guild_name}'"
+                            ));
+                        }
                         accumulated.push_str(&String::from_utf8_lossy(&chunk));
                         if let Some(sid) = Self::extract_session_id(&accumulated) {
                             break sid;
@@ -1031,6 +1056,13 @@ impl SseMcpProxy {
                     chunk = stream.next() => {
                         match chunk {
                             Some(Ok(bytes)) => {
+                                // C-05: un evento SSE sin terminar no puede
+                                // hacer crecer el buffer sin cota: se corta
+                                // y se reconecta.
+                                if buf.len() + bytes.len() > 16 * 1024 * 1024 {
+                                    warn!("SSE listener '{}': event exceeds 16 MiB, reconnecting", guild_name);
+                                    break;
+                                }
                                 buf.push_str(&String::from_utf8_lossy(&bytes));
                                 Self::process_sse_buffer(&buf, &pending, &mut last_event_id).await;
                                 // Keep only the last incomplete event in the buffer
@@ -1144,6 +1176,12 @@ impl SseMcpProxy {
         let (tx, rx) = oneshot::channel();
         {
             let mut map = self.pending.lock().await;
+            // C-03: llamadas en vuelo acotadas por guild SSE.
+            if map.len() >= 256 {
+                return Err(anyhow::anyhow!(
+                    "too many in-flight calls on SSE guild '{}'", self.guild_name
+                ));
+            }
             map.insert(id, tx);
         }
 

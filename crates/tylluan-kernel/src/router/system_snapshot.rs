@@ -53,7 +53,7 @@ impl SystemSnapshot {
     /// `{commit[..10]}/{config_hash[..12]}`. Two boots with the same commit
     /// but different configs produce different IDs — that is the point.
     pub fn id(&self) -> String {
-        format!("{}/{}", &self.commit[..self.commit.len().min(10)], &self.config_hash[..self.config_hash.len().min(12)])
+        format!("{}/{}", crate::security::limits::truncate_bytes(&self.commit, 10), crate::security::limits::truncate_bytes(&self.config_hash, 12))
     }
 
     pub fn to_json(&self) -> serde_json::Value {

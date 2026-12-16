@@ -18,6 +18,15 @@ use tracing::info;
 
 pub const NODE_INBOX_CAPACITY: usize = 256;
 pub const NODE_INBOX_MAX_PAYLOAD: usize = 8192;
+/// C-03 (pentest DOS): tope de nodos registrados. Sin él, nodos ilimitados
+/// × inbox de 256×8 KiB = memoria sin cota elegida por el cliente.
+pub const MAX_NODES: usize = 512;
+/// C-03: longitud máxima de agent_id (la clave del mapa).
+pub const MAX_AGENT_ID_BYTES: usize = 128;
+/// C-03: un nodo sin actividad en 24 h caduca al registrar otro.
+pub const NODE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+/// C-03: reglas por programa de nodo.
+pub const MAX_NODE_RULES: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeMessage {
@@ -74,10 +83,33 @@ impl AgentNodeRouter {
     }
 
     /// Registrar un nodo para un agente. Idempotente — re-registrar resetea last_active.
+    /// C-03: agent_id acotado, nodos caducados podados y tope duro
+    /// `MAX_NODES` (con desalojo del nodo inactivo más antiguo con el
+    /// inbox vacío; si todos tienen correo pendiente, se rechaza).
     pub async fn register(&self, agent_id: &str) -> serde_json::Value {
         let now = chrono::Utc::now().timestamp_millis();
+        if agent_id.is_empty() || agent_id.len() > MAX_AGENT_ID_BYTES {
+            return serde_json::json!({
+                "status": "error",
+                "error": format!("agent_id must be 1..={MAX_AGENT_ID_BYTES} bytes"),
+            });
+        }
         let mut nodes = self.nodes.write().await;
+        nodes.retain(|id, s| id == agent_id || now - s.last_active < NODE_TTL_MS);
         let existing = nodes.contains_key(agent_id);
+        if !existing && nodes.len() >= MAX_NODES {
+            let evict = nodes.iter()
+                .filter(|(_, s)| s.inbox.is_empty())
+                .min_by_key(|(_, s)| s.last_active)
+                .map(|(id, _)| id.clone());
+            match evict {
+                Some(id) => { nodes.remove(&id); }
+                None => return serde_json::json!({
+                    "status": "error",
+                    "error": format!("node registry full ({MAX_NODES} nodes with pending mail)"),
+                }),
+            }
+        }
         nodes.entry(agent_id.to_string()).or_insert_with(|| NodeState {
             inbox: Vec::new(),
             rules: Vec::new(),
@@ -103,16 +135,16 @@ impl AgentNodeRouter {
     /// Enviar mensaje directo de un nodo a otro.
     pub async fn send(&self, from: &str, to: &str, payload: &str, msg_type: &str) -> Result<serde_json::Value, String> {
         let payload = if payload.len() > NODE_INBOX_MAX_PAYLOAD {
-            &payload[..NODE_INBOX_MAX_PAYLOAD]
+            crate::security::limits::truncate_bytes(payload, NODE_INBOX_MAX_PAYLOAD)
         } else {
             payload
         };
 
         let msg = NodeMessage {
             id: uuid::Uuid::new_v4().to_string(),
-            from: from.to_string(),
+            from: crate::security::limits::truncate_bytes(from, MAX_AGENT_ID_BYTES).to_string(),
             to: to.to_string(),
-            msg_type: msg_type.to_string(),
+            msg_type: crate::security::limits::truncate_bytes(msg_type, 32).to_string(),
             payload: payload.to_string(),
             ts: chrono::Utc::now().timestamp_millis(),
         };
@@ -142,7 +174,7 @@ impl AgentNodeRouter {
             "to": to,
             "msg_id": msg_id,
             "msg_type": msg_type,
-            "preview": &payload[..payload.len().min(80)],
+            "preview": crate::security::limits::truncate_bytes(payload, 80),
             "ts": chrono::Utc::now().timestamp_millis(),
         }));
 
@@ -157,7 +189,7 @@ impl AgentNodeRouter {
     pub async fn broadcast(&self, from: &str, payload: &str) -> serde_json::Value {
         let now = chrono::Utc::now().timestamp_millis();
         let payload = if payload.len() > NODE_INBOX_MAX_PAYLOAD {
-            &payload[..NODE_INBOX_MAX_PAYLOAD]
+            crate::security::limits::truncate_bytes(payload, NODE_INBOX_MAX_PAYLOAD)
         } else {
             payload
         };
@@ -170,7 +202,7 @@ impl AgentNodeRouter {
             if let Some(state) = nodes.get_mut(id) {
                 let msg = NodeMessage {
                     id: uuid::Uuid::new_v4().to_string(),
-                    from: from.to_string(),
+                    from: crate::security::limits::truncate_bytes(from, MAX_AGENT_ID_BYTES).to_string(),
                     to: id.clone(),
                     msg_type: "broadcast".to_string(),
                     payload: payload.to_string(),
@@ -186,7 +218,7 @@ impl AgentNodeRouter {
             "type": "node:broadcast",
             "from": from,
             "recipients": delivered,
-            "preview": &payload[..payload.len().min(80)],
+            "preview": crate::security::limits::truncate_bytes(payload, 80),
             "ts": now,
         }));
 
@@ -217,6 +249,9 @@ impl AgentNodeRouter {
 
     /// Definir el programa (reglas deterministas) de un nodo.
     pub async fn set_program(&self, agent_id: &str, rules: Vec<NodeRule>) -> serde_json::Value {
+        if rules.len() > MAX_NODE_RULES {
+            return serde_json::json!({ "error": format!("too many rules (max {MAX_NODE_RULES})") });
+        }
         let mut nodes = self.nodes.write().await;
         if let Some(state) = nodes.get_mut(agent_id) {
             let n = rules.len();
@@ -432,4 +467,42 @@ mod tests {
         // Debe tener los mensajes mas recientes
         assert!(inbox.last().unwrap().payload.contains(&(NODE_INBOX_CAPACITY + 9).to_string()));
     }
+    /// C-01: payload multibyte en las fronteras 80/8192 no panica (con
+    /// panic=abort abortaba el kernel) ni en send ni en broadcast.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multibyte_payload_at_boundaries_does_not_panic() {
+        let (tx, _) = broadcast::channel(16);
+        let router = AgentNodeRouter::new(tx);
+        router.register("alice").await;
+        router.register("bob").await;
+        // Byte 80 dentro de 'á' (preview) y byte 8192 dentro de 'á'.
+        let p80 = format!("a{}", "á".repeat(40));
+        assert!(router.send("alice", "bob", &p80, "direct").await.is_ok());
+        let p8192 = format!("{}á{}", "a".repeat(8191), "b".repeat(100));
+        assert!(router.send("alice", "bob", &p8192, "direct").await.is_ok());
+        let res = router.broadcast("alice", &p8192).await;
+        assert_eq!(res["recipients"].as_u64().unwrap(), 1);
+        let inbox = router.drain_inbox("bob").await;
+        assert!(inbox.iter().all(|m| m.payload.len() <= NODE_INBOX_MAX_PAYLOAD));
+    }
+
+    /// C-03: tope de nodos + agent_id acotado.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_registry_is_capped() {
+        let (tx, _) = broadcast::channel(16);
+        let router = AgentNodeRouter::new(tx);
+        assert_eq!(router.register(&"x".repeat(MAX_AGENT_ID_BYTES + 1)).await["status"], "error");
+        for i in 0..MAX_NODES {
+            let r = router.register(&format!("node-{i}")).await;
+            assert_ne!(r["status"], "error", "node-{i}: {r}");
+        }
+        // En el tope: desaloja el inactivo más antiguo con inbox vacío,
+        // el registro nuevo entra y el total no crece.
+        let r = router.register("node-nuevo").await;
+        assert_ne!(r["status"], "error", "{r}");
+        assert_eq!(router.node_count(), MAX_NODES);
+        // Re-registrar uno existente siempre funciona.
+        assert_ne!(router.register("node-nuevo").await["status"], "error");
+    }
+
 }

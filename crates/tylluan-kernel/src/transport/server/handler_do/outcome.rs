@@ -252,7 +252,7 @@ pub(super) async fn post_process_outcome(
         let failure_id = routing_failure_id(intent);
         let failure_content = format!(
             "ROUTING_FAILURE guild={} intent={} error={}",
-            guild_name, &intent[..intent.len().min(100)], err_msg
+            guild_name, crate::security::limits::truncate_bytes(intent, 100), err_msg
         );
         let _ = server.silva.upsert_node(
             &failure_id, "lesson", &failure_content, "{}"

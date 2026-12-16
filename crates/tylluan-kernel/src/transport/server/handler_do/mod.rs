@@ -150,7 +150,7 @@ async fn handle_nodo_prefix(
             let mut report = format!("Buzón de {} ({} mensajes):\n", aid, msgs.len());
             for (i, m) in msgs.iter().enumerate() {
                 let preview = if m.payload.len() > 120 {
-                    format!("{}...", &m.payload[..120])
+                    format!("{}...", crate::security::limits::truncate_bytes(&m.payload, 120))
                 } else { m.payload.clone() };
                 report.push_str(&format!("{}. [{}] {}: {}\n", i + 1, m.msg_type, m.from, preview));
             }

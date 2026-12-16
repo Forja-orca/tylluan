@@ -670,7 +670,7 @@ pub async fn mcp_handler(
                     let mut sessions = state.sessions.write().await;
                     if let Some(entry) = sessions.get_mut(&mcp_agent_id) {
                         entry.tool_count += 1;
-                        if !intent.is_empty() { entry.last_intent = Some(intent.clone()); }
+                        if !intent.is_empty() { entry.last_intent = Some(crate::security::limits::truncate_bytes(&intent, 512).to_string()); }
                     }
                 }
             }

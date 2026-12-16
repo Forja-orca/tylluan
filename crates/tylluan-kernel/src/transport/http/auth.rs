@@ -1357,7 +1357,9 @@ pub async fn bearer_auth_middleware(
     // caller can omit it or rotate a fresh value on every request to fully
     // evade that limiter. This check is keyed by the actual TCP peer address
     // instead, so it can't be bypassed the same way. Bypass paths (health,
-    // static assets, federation endpoints with their own auth) are exempt,
+    // static assets, federation endpoints with their own auth) are exempt
+    // HERE because `public_surface_rate_limit_middleware` los limita con
+    // su propio bucket por IP (C-04: eximir del bearer no exime del límite).
     // same as bearer auth itself.
     if !is_public_bypass_path(uri)
         && let Some(axum::extract::ConnectInfo(addr)) =
@@ -1502,9 +1504,34 @@ pub async fn bearer_auth_middleware(
             let config = state.config.read().await;
             config.limits.max_requests_per_agent_per_min
         };
-        
+
+        // C-03: el mapa por agent_id (valor elegido por el cliente) nunca
+        // se podaba: rotar ids lo hacía crecer para siempre, con la clave
+        // completa guardada. Clave acotada/hash, poda amortizada de
+        // entradas caducadas y tope duro; en el tope se deja pasar esta
+        // capa (el limiter por IP sigue aplicando) antes que insertar.
+        let aid_key = crate::security::limits::bounded_key(aid, 128);
         let now = Instant::now();
-        let mut limiter_entry = state.agent_rate_limiter.entry(aid.clone()).or_insert((0, now));
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            if CALLS.fetch_add(1, Ordering::Relaxed) % 1024 == 0
+                && state.agent_rate_limiter.len() > 1000
+            {
+                state.agent_rate_limiter
+                    .retain(|_, (_, last_reset)| now.duration_since(*last_reset) <= Duration::from_secs(60));
+            }
+        }
+        if !state.agent_rate_limiter.contains_key(&aid_key)
+            && state.agent_rate_limiter.len() >= 10_000
+        {
+            state.agent_rate_limiter
+                .retain(|_, (_, last_reset)| now.duration_since(*last_reset) <= Duration::from_secs(60));
+        }
+        if state.agent_rate_limiter.contains_key(&aid_key)
+            || state.agent_rate_limiter.len() < 10_000
+        {
+        let mut limiter_entry = state.agent_rate_limiter.entry(aid_key).or_insert((0, now));
         let (count, last_reset) = limiter_entry.value_mut();
         
         if now.duration_since(*last_reset) > Duration::from_secs(60) {
@@ -1523,6 +1550,7 @@ pub async fn bearer_auth_middleware(
                     })),
                 ).into_response();
             }
+        }
         }
     }
 
@@ -1682,7 +1710,7 @@ fn origin_is_allowed(origin: &str, allowed: &[String]) -> bool {
 /// Called for every guarded path, in both bindings: in loopback the caller turns
 /// a rejection into 403; outside loopback it goes through the D-147 staged mode
 /// (observe by default, 403 only with `enforce_host_guard_nonloopback`).
-fn host_is_allowed(host_header: &str, configured_host: &str, allowed: &[String]) -> bool {
+pub(crate) fn host_is_allowed(host_header: &str, configured_host: &str, allowed: &[String]) -> bool {
     let host = hostname_from_authority(host_header);
     is_loopback_hostname(host)
         || host.eq_ignore_ascii_case(configured_host.trim())
@@ -1761,12 +1789,80 @@ fn needs_origin_guard(path: &str, method: &axum::http::Method) -> bool {
             ))
 }
 
-/// BUF-D4: ¿esta petición necesita validación de `Host`? (DNS rebinding)
+/// BUF-D4 + A-18 (pentest): ¿esta petición necesita validación de `Host`?
+/// (DNS rebinding)
 ///
-/// Toda la API REST, **también los GET/HEAD**: un rebinding no necesita escribir nada para
-/// leer la memoria del operador. Más MCP/SSE, como antes.
-fn needs_host_guard(path: &str) -> bool {
-    path.starts_with("/api/v1/") || MCP_ORIGIN_GUARD_PATHS.contains(&path)
+/// TODA la superficie, también la pública (`/health`, `/discovery`,
+/// `/metrics`, `/.well-known/*`, `/oauth/*`, estáticos/fallback): antes el
+/// guard no cubría esas rutas y una página rebindeada leía
+/// `/health?verbose=true` (el peer TCP es la propia máquina) y `/metrics`
+/// como same-origin aparente. En binding loopback un Host ajeno es 403;
+/// fuera de loopback manda el modo escalonado D-147 (observar salvo
+/// `enforce_host_guard_nonloopback`), igual que en la API.
+fn needs_host_guard(_path: &str) -> bool {
+    true
+}
+
+/// C-04/A-15 (pentest DOS/federación): clase de rate limit de la
+/// superficie pública/bypass. Eximir del bearer no es eximir del límite:
+/// antes un remoto sin credenciales mandaba cuerpos de 16 MiB en bucle a
+/// `sync/receive` y probaba tokens de peer sin freno. Devuelve
+/// (bucket, límite/min por IP); `None` = sin límite extra (estáticos del
+/// dashboard, ya acotados por concurrencia de conexiones).
+fn public_rate_limit_class(path: &str) -> Option<(&'static str, u32)> {
+    match path {
+        "/api/v1/federation/sync/receive" | "/api/v1/federation/sync/export" => Some(("federation-sync", 60)),
+        "/api/v1/federation/ping" => Some(("federation-ping", 120)),
+        "/api/v1/acl/enroll" | "/api/v1/acl/enroll/claim" => Some(("enroll", 30)),
+        "/oauth/token" | "/oauth/revoke" | "/oauth/authorize" => Some(("oauth", 60)),
+        "/health" | "/discovery" | "/metrics" | "/api/v1/mcp/probe" => Some(("public", 600)),
+        _ if path.starts_with("/.well-known/") => Some(("public", 600)),
+        _ => None,
+    }
+}
+
+/// Limiters por bucket (proceso único en producción; sin ConnectInfo —
+/// tests oneshot — no se cuenta, igual que el limiter por IP existente).
+fn public_rate_limiter(bucket: &str) -> &'static crate::security::rate_limiter::RateLimiter {
+    use std::sync::OnceLock;
+    macro_rules! limiter {
+        ($name:ident, $limit:expr) => {{
+            static $name: OnceLock<crate::security::rate_limiter::RateLimiter> = OnceLock::new();
+            $name.get_or_init(|| crate::security::rate_limiter::RateLimiter::new(Some($limit)))
+        }};
+    }
+    match bucket {
+        "federation-sync" => limiter!(FED_SYNC, 60),
+        "federation-ping" => limiter!(FED_PING, 120),
+        "enroll" => limiter!(ENROLL, 30),
+        "oauth" => limiter!(OAUTH, 60),
+        _ => limiter!(PUBLIC, 600),
+    }
+}
+
+pub async fn public_surface_rate_limit_middleware(
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    if let Some((bucket, limit)) = public_rate_limit_class(path)
+        && let Some(axum::extract::ConnectInfo(addr)) =
+            request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    {
+        let ip_key = addr.ip().to_string();
+        if public_rate_limiter(bucket).check_and_record(&ip_key).is_err() {
+            warn!("RATE_LIMIT: superficie publica '{bucket}' IP '{ip_key}' supero {limit}/min");
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": "rate_limit",
+                    "scope": bucket,
+                    "retry_after_secs": 10
+                })),
+            ).into_response();
+        }
+    }
+    next.run(request).await
 }
 
 pub async fn validate_mcp_origin_host_middleware(
@@ -2934,10 +3030,29 @@ mod mcp_origin_guard_tests {
         assert!(needs_origin_guard("/sse", &Method::GET));
         assert!(needs_host_guard("/sse/download"));
 
-        // Fuera de la API: nada (health y el dashboard no se tocan).
-        assert!(!needs_host_guard("/health"));
+        // A-18: la superficie pública también valida Host (rebinding leía
+        // /health?verbose y /metrics); el Origin sigue sin exigirse en GET.
+        assert!(needs_host_guard("/health"));
         assert!(!needs_origin_guard("/health", &Method::GET));
-        assert!(!needs_host_guard("/"));
+        assert!(needs_host_guard("/"));
+        assert!(needs_host_guard("/metrics"));
+        assert!(needs_host_guard("/.well-known/oauth-authorization-server"));
+        assert!(needs_host_guard("/oauth/revoke"));
+        assert!(needs_host_guard("/discovery"));
+    }
+
+    /// C-04/A-15: la superficie bypass/pública tiene bucket de rate limit;
+    /// los estáticos del dashboard no (concurrencia de conexiones aparte).
+    #[test]
+    fn c04_superficie_publica_con_rate_limit() {
+        assert_eq!(public_rate_limit_class("/api/v1/federation/sync/receive"), Some(("federation-sync", 60)));
+        assert_eq!(public_rate_limit_class("/api/v1/federation/sync/export"), Some(("federation-sync", 60)));
+        assert_eq!(public_rate_limit_class("/api/v1/acl/enroll/claim"), Some(("enroll", 30)));
+        assert_eq!(public_rate_limit_class("/oauth/revoke"), Some(("oauth", 60)));
+        assert_eq!(public_rate_limit_class("/health"), Some(("public", 600)));
+        assert_eq!(public_rate_limit_class("/.well-known/agent-card.json"), Some(("public", 600)));
+        assert_eq!(public_rate_limit_class("/assets/index.js"), None);
+        assert_eq!(public_rate_limit_class("/api/v1/memory/search"), None);
     }
 
     /// BUF-D4: la cadena completa corta el rebinding en un GET de lectura.

@@ -4784,6 +4784,8 @@ dependencies = [
  "flate2",
  "futures-util",
  "hmac",
+ "hyper",
+ "hyper-util",
  "image",
  "instant-distance",
  "keyring",
