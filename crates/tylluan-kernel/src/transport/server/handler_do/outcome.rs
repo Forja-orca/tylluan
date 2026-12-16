@@ -154,7 +154,7 @@ pub(super) async fn post_process_outcome(
                         let b_rate = best["rate"].as_f64().unwrap_or(0.0);
                         if b_aid != *aid && b_rate > 0.6 {
                             let hint = format!("Hint: Agent {} has higher success rate ({:.1}%) in domain '{}'.", b_aid, b_rate * 100.0, guild_name);
-                            result.content.push(rmcp::model::Content::text(hint));
+                            result.content.push(rmcp::model::ContentBlock::text(hint));
                         }
                     }
                 p_store.is_new_agent(aid)
@@ -252,7 +252,7 @@ pub(super) async fn post_process_outcome(
         let failure_id = routing_failure_id(intent);
         let failure_content = format!(
             "ROUTING_FAILURE guild={} intent={} error={}",
-            guild_name, &intent[..intent.len().min(100)], err_msg
+            guild_name, crate::security::limits::truncate_bytes(intent, 100), err_msg
         );
         let _ = server.silva.upsert_node(
             &failure_id, "lesson", &failure_content, "{}"

@@ -2140,6 +2140,50 @@ impl super::SilvaDB {
         })
     }
 
+    /// Pentest A-11: owner_scope de un nodo (None si no existe o es
+    /// colectivo), para compuertas de visibilidad/propiedad sin
+    /// ensanchar `GraphNode`.
+    pub async fn node_owner_scope(&self, id: &str) -> Option<String> {
+        let id = id.to_string();
+        tokio::task::block_in_place(|| {
+            let conn = self.conn.blocking_lock();
+            conn.query_row(
+                "SELECT owner_scope FROM nodes WHERE id = ?1",
+                rusqlite::params![id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+        })
+    }
+
+    /// Pentest A-11: owner_scope de varios nodos de una vez, para
+    /// filtrar resultados de búsqueda sin N consultas.
+    pub async fn node_owner_scopes(
+        &self,
+        ids: &[String],
+    ) -> std::collections::HashMap<String, Option<String>> {
+        let ids = ids.to_vec();
+        tokio::task::block_in_place(|| {
+            let conn = self.conn.blocking_lock();
+            let mut out = std::collections::HashMap::new();
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT owner_scope FROM nodes WHERE id = ?1")
+            {
+                for id in &ids {
+                    let scope = stmt
+                        .query_row(rusqlite::params![id], |row| {
+                            row.get::<_, Option<String>>(0)
+                        })
+                        .ok()
+                        .flatten();
+                    out.insert(id.clone(), scope);
+                }
+            }
+            out
+        })
+    }
+
     /// Paginated node fetch ordered by id for stable export.
     pub async fn get_nodes_paginated(&self, limit: usize, offset: usize) -> Result<Vec<GraphNode>> {
         tokio::task::block_in_place(|| {

@@ -1,9 +1,89 @@
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 use tracing::warn;
 use crate::registry::proxy::error_result;
 use crate::registry::tools::RiskLevel;
 use crate::security::guard::ExecutionGuard;
 
+
+/// H-35 (costura verificada en vivo 2026-12-15): ocultar una tool en
+/// `tools/list` no es autorizacion. Antes, cualquier credencial autenticada
+/// (p. ej. un token `guest` sin guilds) podia llamar directamente a tools
+/// ocultas del kernel (`unload_guild`, `request_guild`, `approve_action`...)
+/// y a tools de guild (`bash_execute`) saltandose la ACL de `tylluan_do`/REST.
+/// Esta puerta clasifica TODA llamada directa igual que su equivalente:
+/// soberanas para autenticados (su ACL interna sigue aplicando), lectura
+/// inocua para reader+, resto de kernel solo operador, y tool de guild solo
+/// si el rol tiene acceso a esa guild. Deny-by-default.
+pub fn direct_tool_allowed(
+    tool_name: &str,
+    is_kernel_tool: bool,
+    guild_name: Option<&str>,
+    role: &str,
+    operator: bool,
+    acl: &crate::config::AclConfig,
+) -> bool {
+    if operator {
+        return true;
+    }
+    // Pentest A-05: las soberanas de memoria no son para cualquier
+    // autenticado. Guest/OAuth sin rol de agente no lee ni escribe
+    // memoria por MCP, igual que por REST (H-02). `tylluan_do` sigue
+    // autenticado porque sus prefijos y la ACL de guild deciden dentro
+    // (A-04); el resto exige reader (lectura) o writer (escritura).
+    {
+        use crate::transport::http::auth::{role_tier, RoleTier};
+        let tier = role_tier(role, acl);
+        let sovereign_min = match tool_name {
+            "tylluan_do" => Some(RoleTier::Guest),
+            "tylluan_recall" | "tylluan_think" | "tylluan_graph"
+            | "tylluan_decide" => Some(RoleTier::Reader),
+            "tylluan_remember" | "tylluan_ingest" => Some(RoleTier::Writer),
+            _ => None,
+        };
+        if let Some(min) = sovereign_min {
+            return tier >= min;
+        }
+    }
+    if is_kernel_tool {
+        use crate::transport::http::auth::{role_tier, RoleTier};
+        let tier = role_tier(role, acl);
+        const READ_ONLY: [&str; 7] = [
+            "health", "list_available_guilds", "whoami", "agent_bootstrap",
+            "doctor_diagnose", "nodo_status", "agent_get_persona",
+        ];
+        if READ_ONLY.contains(&tool_name) {
+            return tier >= RoleTier::Reader;
+        }
+        // approve_action: writer+ entra y la compuerta interna decide
+        // (grant solo operador, plan par solo riesgo bajo, K-01/K-02).
+        // Reader/guest ni entra: era A-02.
+        if tool_name == "approve_action" {
+            return tier >= RoleTier::Writer;
+        }
+        const WRITE: [&str; 4] = [
+            "register_identity", "agent_set_persona", "undo_last_action", "ponder",
+        ];
+        if WRITE.contains(&tool_name) {
+            return tier >= RoleTier::Writer;
+        }
+        return false;
+    }
+    match guild_name {
+        // Pentest A-06: paridad con REST C3 — llamada directa a
+        // bash/filesystem solo operador, aunque el rol tenga la guild.
+        // Por tylluan_do manda la ACL del rol.
+        Some("bash" | "filesystem") => false,
+        Some(guild) => {
+            crate::transport::http::auth::acl_can_access(role, guild, acl)
+                && (crate::transport::http::auth::role_tier(role, acl)
+                    >= crate::transport::http::auth::RoleTier::Writer
+                    || !crate::transport::http::auth::principal::guild_tool_is_write(
+                        tool_name,
+                    ))
+        }
+        None => false,
+    }
+}
 
 impl super::TylluanServer {
     /// Check if a tool requires human approval based on its registered RiskLevel.
@@ -19,7 +99,7 @@ impl super::TylluanServer {
             if let Some(guild_name) = reg.find_guild_for_tool(tool_name)
                 && let Some(guild) = reg.guilds.get(guild_name)
                     && let Some(tool) = guild.tools.iter().find(|t| t.name == tool_name) {
-                        let desc = &tool.description;
+                        let desc = tool.description.as_deref().unwrap_or_default();
                         if desc.contains("[RISK: HIGH]") || desc.contains("approval=\"always\"") {
                             return RiskLevel::High;
                         } else if desc.contains("[RISK: MEDIUM]") {
@@ -61,7 +141,7 @@ impl super::TylluanServer {
     /// Handle tool call directly (used by HTTP transport)
     pub async fn handle_call_internal(
         &self, 
-        request: CallToolRequestParam, 
+        request: CallToolRequestParams, 
         channel: tylluan_common::types::Channel,
         _session_id: &str
     ) -> Result<CallToolResult, McpError> {
@@ -81,7 +161,7 @@ impl super::TylluanServer {
 
     async fn handle_call_internal_scoped(
         &self,
-        request: CallToolRequestParam,
+        mut request: CallToolRequestParams,
         channel: tylluan_common::types::Channel,
         _session_id: &str,
     ) -> Result<CallToolResult, McpError> {
@@ -98,6 +178,70 @@ impl super::TylluanServer {
         // removed — they were vestigial (never triggered by any guard rule).
 
         let is_kernel_tool = Self::kernel_tools().iter().any(|t| t.name == tool_name);
+        // H-35: misma autorizacion para llamada directa que para tylluan_do/REST.
+        {
+            use crate::transport::http::auth::{AclAuthKind, AclContext};
+            let ctx = crate::transport::http::auth::current_acl_context();
+            let operator = matches!(
+                ctx,
+                Some(AclContext::StdioLocalTrusted | AclContext::InternalTrusted | AclContext::DevBypass)
+            ) || crate::transport::http::auth::current_auth_kind() == Some(AclAuthKind::MasterToken);
+            let role = crate::transport::http::auth::current_acl_role()
+                .unwrap_or_else(|| "guest".to_string());
+            let guild_name = if is_kernel_tool {
+                None
+            } else {
+                self.registry.read().await.find_guild_for_tool(&tool_name).map(|s| s.to_string())
+            };
+            let acl = match crate::config::TylluanConfig::load_cached() {
+                Ok(cfg) => cfg.read().await.security.acl.clone(),
+                Err(_) => crate::config::AclConfig::default(),
+            };
+            if !direct_tool_allowed(&tool_name, is_kernel_tool, guild_name.as_deref(), &role, operator, &acl) {
+                return Ok(error_result(&format!(
+                    "ACCESS_DENIED: role '{role}' cannot call tool '{tool_name}' directly. Use the sovereign tools or ask the operator for a role with access."
+                )));
+            }
+        }
+        // Pentest A-06: llamada directa a guild con permisos por agente
+        // e identidad forzada, igual que tylluan_do. Sin esto, reader
+        // publicaba en coloquio como cualquier autor y un agente con
+        // denied_tools se saltaba su restricción por la puerta directa.
+        if !is_kernel_tool {
+            use crate::transport::http::auth::principal::{
+                declared_identity_is_bound, force_identity_fields, load_acl, Principal,
+            };
+            let principal = Principal::capture();
+            let acl = load_acl().await;
+            let declared = request
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("agent_id").or_else(|| a.get("author_id")))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if !principal.is_operator()
+                && principal.bound_agent_id.is_none()
+                && let Some(d) = declared.as_deref()
+                && declared_identity_is_bound(d, &acl)
+            {
+                return Ok(error_result(&format!(
+                    "ACCESS_DENIED: agent '{d}' has its own bound credential; an unbound credential cannot declare that identity."
+                )));
+            }
+            let effective = principal.effective_agent_id(declared.as_deref());
+            if let Some(msg) = crate::transport::http::auth::check_agent_id_tool_allowed(
+                &effective,
+                &tool_name,
+                &acl,
+            ) {
+                return Ok(error_result(&msg));
+            }
+            if !principal.is_operator()
+                && let Some(args) = request.arguments.as_mut()
+            {
+                force_identity_fields(args, &effective);
+            }
+        }
         if is_kernel_tool {
             // T-DSH-165 (F1): registro fiel write-ahead de las 4 herramientas
             // soberanas. La peticion se escribe ANTES de ejecutar y la respuesta
@@ -159,7 +303,7 @@ impl super::TylluanServer {
         match guild_name {
             Some(gname) => {
                 let breaker_res = self.breaker.check(&gname);
-                if breaker_res.open { return Ok(CallToolResult { content: vec![Content::text("[Circuit Breaker OPEN]")], is_error: Some(true) }); }
+                if breaker_res.open { return Ok(CallToolResult::error(vec![ContentBlock::text("[Circuit Breaker OPEN]")])); }
 
                 let _tool_timeout = self.registry.read().await.guilds.get(&gname).and_then(|g| g.tool_timeout);
                 let mut result = error_result("Execution failed");
@@ -192,5 +336,57 @@ impl super::TylluanServer {
             }
             None => Ok(error_result("Tool not found")),
         }
+    }
+}
+
+#[cfg(test)]
+mod h35_direct_tool_tests {
+    use super::direct_tool_allowed;
+    use crate::config::AclConfig;
+
+    fn acl() -> AclConfig {
+        let mut acl = AclConfig::default();
+        acl.roles.insert("guest".into(), vec![]);
+        acl.roles.insert("reader".into(), vec!["knowledge".into()]);
+        acl.roles.insert("writer".into(), vec!["knowledge".into(), "filesystem".into()]);
+        acl.roles.insert("admin".into(), vec!["*".into()]);
+        acl
+    }
+
+    #[test]
+    fn guest_no_llama_tools_ocultas_ni_de_guild() {
+        let acl = acl();
+        for tool in ["unload_guild", "request_guild", "approve_action", "doctor_repair", "undo_last_action", "list_pending_actions", "memory_write"] {
+            assert!(!direct_tool_allowed(tool, true, None, "guest", false, &acl), "{tool}");
+        }
+        assert!(!direct_tool_allowed("bash_execute", false, Some("bash"), "guest", false, &acl));
+        assert!(!direct_tool_allowed("bash_execute", false, Some("bash"), "writer", false, &acl));
+        // A-06: filesystem directo solo operador (paridad REST C3).
+        assert!(!direct_tool_allowed("file_read", false, Some("filesystem"), "writer", false, &acl));
+        assert!(direct_tool_allowed("file_read", false, Some("filesystem"), "writer", true, &acl));
+        // A-06: reader solo tools de lectura de sus guilds.
+        assert!(direct_tool_allowed("search_knowledge", false, Some("knowledge"), "reader", false, &acl));
+        assert!(!direct_tool_allowed("post_to_channel", false, Some("knowledge"), "reader", false, &acl));
+        assert!(!direct_tool_allowed("desconocida", false, None, "admin", false, &acl));
+    }
+
+    #[test]
+    fn soberanas_y_operador_siguen_pasando() {
+        let acl = acl();
+        // A-05: guest solo tylluan_do (prefijos+ACL deciden dentro);
+        // memoria soberana exige rol de agente.
+        assert!(direct_tool_allowed("tylluan_do", true, None, "guest", false, &acl));
+        for tool in ["tylluan_remember", "tylluan_recall", "tylluan_think", "tylluan_graph", "tylluan_decide", "tylluan_ingest"] {
+            assert!(!direct_tool_allowed(tool, true, None, "guest", false, &acl), "{tool}");
+        }
+        assert!(direct_tool_allowed("tylluan_recall", true, None, "reader", false, &acl));
+        assert!(!direct_tool_allowed("tylluan_remember", true, None, "reader", false, &acl));
+        assert!(direct_tool_allowed("tylluan_remember", true, None, "writer", false, &acl));
+        assert!(direct_tool_allowed("unload_guild", true, None, "guest", true, &acl));
+        // A-06: ni admin sin credencial operadora llama bash directo.
+        assert!(!direct_tool_allowed("bash_execute", false, Some("bash"), "admin", false, &acl));
+        assert!(direct_tool_allowed("bash_execute", false, Some("bash"), "admin", true, &acl));
+        assert!(direct_tool_allowed("health", true, None, "reader", false, &acl));
+        assert!(!direct_tool_allowed("health", true, None, "guest", false, &acl));
     }
 }

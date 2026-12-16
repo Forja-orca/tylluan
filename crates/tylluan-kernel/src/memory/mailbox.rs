@@ -265,6 +265,41 @@ impl Mailbox {
         })
     }
 
+    /// C-06 (pentest DOS): cuota de mailbox — payload e ids acotados,
+    /// TTL acotado y tope de mensajes vivos por receptor/global. El TTL
+    /// ya existía, pero dentro de la ventana cabía todo lo que un agente
+    /// quisiera escribir en disco.
+    fn check_mail_quota(sender_id: &str, receiver_id: &str, payload: &str) -> Result<()> {
+        const MAX_MAIL_PAYLOAD: usize = 256 * 1024;
+        if sender_id.len() > 128 || receiver_id.len() > 128 {
+            anyhow::bail!("sender/receiver id too long");
+        }
+        if payload.len() > MAX_MAIL_PAYLOAD {
+            anyhow::bail!("mail payload exceeds {MAX_MAIL_PAYLOAD} bytes");
+        }
+        Ok(())
+    }
+
+    fn check_mail_capacity(conn: &rusqlite::Connection, receiver_id: &str) -> Result<()> {
+        const MAX_PER_RECEIVER: i64 = 1_000;
+        const MAX_GLOBAL: i64 = 50_000;
+        let per_receiver: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_mail WHERE receiver_id = ?1 AND created_at >= (unixepoch() - ttl_secs)",
+            rusqlite::params![receiver_id], |r| r.get(0),
+        )?;
+        if per_receiver >= MAX_PER_RECEIVER {
+            anyhow::bail!("mailbox full for receiver ({MAX_PER_RECEIVER} live messages)");
+        }
+        let global: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_mail WHERE created_at >= (unixepoch() - ttl_secs)",
+            [], |r| r.get(0),
+        )?;
+        if global >= MAX_GLOBAL {
+            anyhow::bail!("mailbox globally full ({MAX_GLOBAL} live messages)");
+        }
+        Ok(())
+    }
+
     /// Send a message from one agent to another.
     /// Returns the generated message ID.
     pub async fn send_mail(
@@ -283,6 +318,8 @@ impl Mailbox {
         payload: &str,
         ttl_secs: i64,
     ) -> Result<String> {
+        Self::check_mail_quota(sender_id, receiver_id, payload)?;
+        let ttl_secs = ttl_secs.clamp(60, 7 * 24 * 3600);
         let message_id = format!(
             "msg_{}_{}",
             std::time::SystemTime::now()
@@ -298,6 +335,7 @@ impl Mailbox {
             let msg_id = message_id.clone();
             let sender = sender_id.to_string();
             let receiver = receiver_id.to_string();
+            Self::check_mail_capacity(&conn, &receiver)?;
             let payload = payload.to_string();
             let params: Vec<&dyn rusqlite::ToSql> = vec![&msg_id, &sender, &receiver, &payload, &ttl];
             execute_with_retry(
@@ -324,6 +362,8 @@ impl Mailbox {
         payload: &str,
         ttl_secs: i64,
     ) -> Result<String> {
+        Self::check_mail_quota(sender_id, receiver_id, payload)?;
+        let ttl_secs = ttl_secs.clamp(60, 7 * 24 * 3600);
         let message_id = format!(
             "task_{}_{}",
             std::time::SystemTime::now()
@@ -339,6 +379,7 @@ impl Mailbox {
             let msg_id = message_id.clone();
             let sender = sender_id.to_string();
             let receiver = receiver_id.to_string();
+            Self::check_mail_capacity(&conn, &receiver)?;
             let payload = payload.to_string();
             let params: Vec<&dyn rusqlite::ToSql> = vec![&msg_id, &sender, &receiver, &payload, &ttl];
             execute_with_retry(
@@ -645,6 +686,36 @@ impl Mailbox {
                 })
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(anyhow::Error::from)
+        })
+    }
+
+    /// Pentest A-08: un mensaje por ID, para comprobar destinatario
+    /// antes de marcarlo hecho.
+    pub async fn get_message(&self, msg_id: &str) -> Result<Option<MailMessage>> {
+        let msg_id = msg_id.to_string();
+        tokio::task::block_in_place(|| {
+            let conn = self.conn.blocking_lock();
+            let row = conn.query_row(
+                "SELECT message_id, sender_id, receiver_id, status, payload, ttl_secs, created_at
+                 FROM agent_mail WHERE message_id = ?1",
+                params![msg_id],
+                |row| {
+                    Ok(MailMessage {
+                        message_id: row.get(0)?,
+                        sender_id: row.get(1)?,
+                        receiver_id: row.get(2)?,
+                        status: row.get(3)?,
+                        payload: row.get(4)?,
+                        ttl_secs: row.get(5)?,
+                        created_at: row.get(6)?,
+                    })
+                },
+            );
+            match row {
+                Ok(m) => Ok(Some(m)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(anyhow::Error::from(e)),
+            }
         })
     }
 

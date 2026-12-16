@@ -146,7 +146,11 @@ async def send_cdp_command(port: int, method: str, params: dict = None) -> dict:
 
         def _fetch_tabs() -> list:
             with urllib.request.urlopen(url, timeout=5) as response:
-                return json.loads(response.read().decode())
+                # C-05: respuesta acotada (CDP local, pero sin cota era OOM).
+                raw = response.read(1024 * 1024 + 1)
+                if len(raw) > 1024 * 1024:
+                    raise ValueError("CDP /json response exceeds 1 MiB")
+                return json.loads(raw.decode())
 
         tabs = await asyncio.to_thread(_fetch_tabs)
         

@@ -295,6 +295,11 @@ pub async fn journal_checkin(
     Path(agent_id): Path<String>,
     Json(payload): Json<CheckinPayload>,
 ) -> impl axum::response::IntoResponse {
+    // A-09: journal propio u operador.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.owns_agent_resource(&agent_id) {
+        return (axum::http::StatusCode::FORBIDDEN, Json(serde_json::json!({"ok": false, "error": "access_denied"})));
+    }
     match state.journal.checkin(&agent_id, &payload.task) {
         Ok(_) => (axum::http::StatusCode::OK, Json(serde_json::json!({
             "ok": true, "agent_id": agent_id, "task": payload.task
@@ -309,6 +314,10 @@ pub async fn journal_recover(
     State(state): State<Arc<HttpState>>,
     Path(agent_id): Path<String>,
 ) -> impl axum::response::IntoResponse {
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.owns_agent_resource(&agent_id) {
+        return (axum::http::StatusCode::FORBIDDEN, Json(serde_json::json!({"ok": false, "error": "access_denied"})));
+    }
     match state.journal.recover(&agent_id) {
         Ok(Some(mut entry)) => {
             let (stale, stale_secs) = is_stale(entry.updated_at);
@@ -330,8 +339,13 @@ pub async fn journal_recover(
 pub async fn journal_list(
     State(state): State<Arc<HttpState>>,
 ) -> impl axum::response::IntoResponse {
+    // A-09: lista completa solo operador; el resto ve solo lo suyo.
+    let principal = crate::transport::http::auth::Principal::capture();
     match state.journal.all() {
         Ok(mut entries) => {
+            if !principal.is_operator() {
+                entries.retain(|e| principal.owns_agent_resource(&e.agent_id));
+            }
             for entry in &mut entries {
                 let (stale, stale_secs) = is_stale(entry.updated_at);
                 entry.stale = Some(stale);

@@ -1,6 +1,6 @@
 #!/usr/bin/env pwsh
 # Tylluan Windows Installer
-# Usage: irm https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.ps1 | iex
+# Usage (fijado a la release, no a la rama main): irm https://raw.githubusercontent.com/Forja-orca/tylluan/v0.17.4/install.ps1 | iex
 
 param(
     [string]$Version = "latest",
@@ -96,7 +96,19 @@ function Install-VCRuntime {
         Write-Host "    https://aka.ms/vs/17/release/vc_redist.x64.exe" -ForegroundColor Cyan
         return $false
     }
-    Write-Host "  Falta el runtime de Visual C++ (vcruntime140.dll): instalando con winget..." -ForegroundColor Yellow
+    # H-10: el redistribuible se instala para TODO el sistema (sin --scope
+    # user) y puede pedir administrador: mismo consentimiento informado que
+    # Python (Request-WingetPermission; -Yes / TYLLUAN_INSTALL_YES=1 para
+    # desatendido, sin consola no se instala nada).
+    $MotivoVC = "Falta el runtime de Visual C++ (vcruntime140.dll) y sin el los binarios de Tylluan no arrancan."
+    if (-not (Request-WingetPermission "Microsoft.VCRedist.2015+.x64" $MotivoVC "machine" "(instalacion para todo el sistema, no solo tu perfil; Windows puede pedir permisos de administrador)")) {
+        Write-Host "  Vale: NO se instala nada con winget." -ForegroundColor Yellow
+        Write-Host "  Instalalo a mano (pide permisos de administrador):" -ForegroundColor Yellow
+        Write-Host "    winget install --id Microsoft.VCRedist.2015+.x64 --exact" -ForegroundColor Cyan
+        Write-Host "    o https://aka.ms/vs/17/release/vc_redist.x64.exe" -ForegroundColor Cyan
+        return $false
+    }
+    Write-Host "  Falta el runtime de Visual C++ (vcruntime140.dll): instalando con winget (para todo el sistema)..." -ForegroundColor Yellow
     & $Winget install --id Microsoft.VCRedist.2015+.x64 --exact --silent `
         --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 | Out-Null
     $Codigo = $LASTEXITCODE
@@ -166,7 +178,7 @@ function Convert-ToPermit([string]$Respuesta) {
 #     nunca llega). Guarda el motivo en $script:PermisoWingetPython para que
 #     quien llama distinga "el usuario dijo no" de "no habia quien preguntara".
 $script:PermisoWingetPython = 'no-preguntado'
-function Request-WingetPermission([string]$PaqueteId, [string]$Motivo) {
+function Request-WingetPermission([string]$PaqueteId, [string]$Motivo, [string]$Alcance = "user", [string]$NotaAlcance = "(en tu perfil de usuario; no toca ningun Python ya instalado en el sistema)") {
     $script:PermisoWingetPython = 'denegado'
     if ($Yes) { $script:PermisoWingetPython = 'parametro -Yes'; return $true }
     if ($env:TYLLUAN_INSTALL_YES -eq '1') { $script:PermisoWingetPython = 'TYLLUAN_INSTALL_YES=1'; return $true }
@@ -174,8 +186,12 @@ function Request-WingetPermission([string]$PaqueteId, [string]$Motivo) {
     Write-Host ""
     Write-Host "  $Motivo" -ForegroundColor Yellow
     Write-Host "  Se puede instalar con winget, con este comando exacto:" -ForegroundColor Yellow
-    Write-Host "    winget install --id $PaqueteId --exact --scope user" -ForegroundColor Cyan
-    Write-Host "  (en tu perfil de usuario; no toca ningun Python ya instalado en el sistema)" -ForegroundColor Yellow
+    if ($Alcance -eq "user") {
+        Write-Host "    winget install --id $PaqueteId --exact --scope user" -ForegroundColor Cyan
+    } else {
+        Write-Host "    winget install --id $PaqueteId --exact" -ForegroundColor Cyan
+    }
+    Write-Host "  $NotaAlcance" -ForegroundColor Yellow
     $Resp = Read-Host "  Instalarlo? (S/N)"
     if (Convert-ToPermit $Resp) {
         $script:PermisoWingetPython = 'confirmado en consola'
@@ -291,6 +307,67 @@ function Test-TylluanReleaseChecksums {
     return $true
 }
 
+# -- Verificacion de la release ANTES de extraer (H-06) ----------------------
+# El checksums.txt de DENTRO del tarball solo detecta corrupcion. La
+# autenticidad viene del manifiesto EXTERNO que la release publica como asset
+# aparte (SHA-256 de cada tarball) y de su atestacion de procedencia: se
+# descarga, se verifica el tarball y solo entonces se valida y se extrae.
+# Salidas explicitas: TYLLUAN_EXPECTED_SHA256=<hex> o
+# TYLLUAN_ALLOW_UNVERIFIED_ARCHIVE=1 (avisa; nunca silencioso).
+function Get-ExpectedArchiveSha256([string]$DownloadUrl, [string]$ArchiveName) {
+    if ($env:TYLLUAN_EXPECTED_SHA256) { return $env:TYLLUAN_EXPECTED_SHA256 }
+    if ($env:TYLLUAN_ALLOW_UNVERIFIED_ARCHIVE -eq '1') {
+        Write-Host "  AVISO: instalando SIN verificacion externa del tarball (TYLLUAN_ALLOW_UNVERIFIED_ARCHIVE=1)." -ForegroundColor Yellow
+        return $null
+    }
+    $EsReleaseGitHub = $DownloadUrl -match ('^https://github\.com/' + [regex]::Escape($Repo) + '/releases/(download/[^/]+|latest/download)/' + [regex]::Escape($ArchiveName) + '$')
+    if (-not $EsReleaseGitHub) {
+        throw "URL de descarga no estandar sin huella esperada: fija TYLLUAN_EXPECTED_SHA256=<sha256 del tarball> o, solo si sabes lo que haces, TYLLUAN_ALLOW_UNVERIFIED_ARCHIVE=1."
+    }
+    $ChecksumsUrl = $DownloadUrl.Substring(0, $DownloadUrl.Length - $ArchiveName.Length) + "checksums.txt"
+    $TmpManifest = Join-Path ([System.IO.Path]::GetTempPath()) ("tylluan-checksums-" + [guid]::NewGuid().ToString("N") + ".txt")
+    try {
+        $Params = @{ Uri = $ChecksumsUrl; OutFile = $TmpManifest; UseBasicParsing = $true; ErrorAction = "Stop" }
+        if ($GitHubHeaders.Count -gt 0) { $Params["Headers"] = $GitHubHeaders }
+        Invoke-WebRequest @Params
+        foreach ($Line in [System.IO.File]::ReadAllLines($TmpManifest)) {
+            if ($Line -match '^([0-9A-Fa-f]{64})\s+\*?(.+)$' -and $Matches[2].Trim() -eq $ArchiveName) {
+                return $Matches[1]
+            }
+        }
+        throw "El manifiesto externo de la release no trae la huella de $ArchiveName; no instalo sin verificar."
+    } catch {
+        throw "No pude verificar contra el manifiesto externo de la release ($ChecksumsUrl): $_. Si tu release es antigua y no lo publica, fija TYLLUAN_EXPECTED_SHA256 con la huella de la pagina de la release."
+    } finally {
+        Remove-Item $TmpManifest -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Valida los miembros del tarball SIN extraer: sin rutas absolutas, sin "..",
+# sin barras invertidas, sin enlaces/dispositivos y solo lista blanca.
+function Test-TylluanTarMembers([string]$ArchivePath) {
+    $Listing = @(& tar -tzf $ArchivePath 2>$null)
+    if ($LASTEXITCODE -ne 0) { throw "El archivo descargado no es un tar.gz legible." }
+    $Verbose = @(& tar -tvzf $ArchivePath 2>$null)
+    if ($LASTEXITCODE -ne 0) { throw "No se pudo listar el tarball." }
+    foreach ($Line in $Verbose) {
+        if ("$Line" -match '^[lhcbp]') { throw "El tarball contiene enlaces o dispositivos; rechazado sin extraer." }
+    }
+    $Permitidos = @('tylluan-nexus', 'tylluan-nexus.exe', 'tylluan-cli', 'tylluan-cli.exe', 'checksums.txt', 'README.md', 'LICENSE', 'guilds', 'dashboard')
+    foreach ($Entry in $Listing) {
+        $Name = "$Entry".Trim()
+        if ($Name.StartsWith('./')) { $Name = $Name.Substring(2) }
+        if ([string]::IsNullOrWhiteSpace($Name)) { continue }
+        if ($Name.StartsWith('/') -or $Name -match '^[A-Za-z]:' -or $Name.Contains('\')) {
+            throw "Miembro del tarball con ruta absoluta o barra invertida: $Entry"
+        }
+        $Parts = $Name -split '/'
+        if ($Parts -contains '..') { throw "Miembro del tarball con componente .. : $Entry" }
+        if ($Permitidos -notcontains $Parts[0]) { throw "Miembro del tarball fuera de la lista blanca: $Entry" }
+    }
+    return $true
+}
+
 # PROCESSOR_ARCHITEW6432 tells the real OS arch even under 32-bit PowerShell on 64-bit Windows
 $Arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 switch ($Arch) {
@@ -402,11 +479,27 @@ try {
     Write-Err "Download failed: $_"
 }
 
-Write-Step "Extracting and verifying..."
+Write-Step "Verifying and extracting..."
+# H-06: huella externa y miembros validados ANTES de extraer nada.
+try {
+    $ExpectedSha = Get-ExpectedArchiveSha256 $Url $Archive
+    if ($ExpectedSha) {
+        $ActualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $OutFile).Hash
+        if ($ActualSha.ToLowerInvariant() -ne $ExpectedSha.ToLowerInvariant()) {
+            throw "SHA-256 del tarball no coincide con el manifiesto externo de la release. Esperado: $ExpectedSha Obtenido: $ActualSha"
+        }
+        Write-OK "SHA-256 del tarball verificado contra el manifiesto externo de la release"
+    }
+    Test-TylluanTarMembers $OutFile | Out-Null
+} catch {
+    Remove-Item $OutFile -Force -ErrorAction SilentlyContinue
+    Write-Err "Verificacion previa de la release fallida (no se extrajo nada): $_"
+}
 $Stage = Join-Path ([System.IO.Path]::GetTempPath()) ("tylluan-stage-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $Stage -Force | Out-Null
 try {
     tar -xzf $OutFile -C $Stage --strip-components=1
+    if ($LASTEXITCODE -ne 0) { throw "tar salio con codigo $LASTEXITCODE" }
 } catch {
     Remove-Item $Stage -Recurse -Force -ErrorAction SilentlyContinue
     Write-Err "Extraction failed. Ensure tar is available (Windows 10 1803+ or install 7zip)."
@@ -418,7 +511,17 @@ try {
     Remove-Item $Stage -Recurse -Force -ErrorAction SilentlyContinue
     Write-Err "Release checksum verification failed: $_"
 }
-Copy-Item -Path (Join-Path $Stage "*") -Destination $BinDir -Recurse -Force
+# H-06: copiar solo la lista blanca verificada, nunca todo el staging.
+foreach ($Item in @("tylluan-nexus.exe", "tylluan-cli.exe", "checksums.txt", "README.md", "LICENSE", "guilds", "dashboard")) {
+    $Origen = Join-Path $Stage $Item
+    if (Test-Path -LiteralPath $Origen) {
+        Copy-Item -LiteralPath $Origen -Destination $BinDir -Recurse -Force
+    }
+}
+if (-not (Test-Path -LiteralPath (Join-Path $BinDir "tylluan-nexus.exe")) -or -not (Test-Path -LiteralPath (Join-Path $BinDir "tylluan-cli.exe"))) {
+    Remove-Item $Stage -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Err "La release no trae los binarios tylluan-nexus.exe/tylluan-cli.exe; instalacion abortada."
+}
 Remove-Item $Stage -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item $OutFile -Force
 

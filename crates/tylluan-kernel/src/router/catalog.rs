@@ -180,7 +180,7 @@ fn name_override(stem: &str) -> Option<&'static str> {
 
 fn description_override(name: &str) -> Option<&'static str> {
     Some(match name {
-        "bash" => "Shell command execution: build, test, compile, run scripts",
+        "bash" => "Command execution with the user's privileges: read-only inspection commands by default; interpreters, build tools and git only with explicit operator opt-in (TYLLUAN_BASH_ALLOW_INTERPRETERS=1), which makes it a full shell",
         "filesystem" => "List files, find files, listar archivos, read and write files, find and list directories, search files, show directory contents",
         "memory" => "Store and retrieve knowledge from long-term memory",
         // U64: «repo» entra en la desc porque el ejemplo del README

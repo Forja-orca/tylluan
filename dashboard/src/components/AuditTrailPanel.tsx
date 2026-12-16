@@ -325,7 +325,7 @@ export default function AuditTrailPanel({ bridge }: AuditTrailPanelProps) {
     ? verifyReport.valid_count === 0
       ? 'CLEAN — EMPTY (0)'
       : 'CLEAN — VERIFIED'
-    : 'UNKNOWN — NO DATA';
+    : 'SIN DATOS';
 
   const securityStatusRaw = (securityReport?.status || '').toLowerCase();
   const securityPillLabel = loading && !securityReport && !securityError
@@ -337,9 +337,9 @@ export default function AuditTrailPanel({ bridge }: AuditTrailPanelProps) {
     : securityStatusRaw === 'critical'
     ? 'CRITICAL — ALERT'
     : securityStatusRaw === 'degraded'
-    ? 'DEGRADED — WARNING'
+    ? 'CON AVISOS'
     : securityStatusRaw === 'healthy'
-    ? 'HEALTHY — NOMINAL'
+    ? 'FUNCIONANDO'
     : 'NOMINAL — IDLE';
 
   const latencySampled = latencyReport?.latency_ms?.sampled ?? 0;

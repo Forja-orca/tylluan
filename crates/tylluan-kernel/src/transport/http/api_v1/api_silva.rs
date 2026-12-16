@@ -471,6 +471,38 @@ pub async fn silva_node_detail_handler(
     State(state): State<Arc<HttpState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    // A-11: detalle solo si owner_scope visible; tipos sensibles
+    // solo propietario u operador.
+    {
+        let principal = crate::transport::http::auth::Principal::capture();
+        if !principal.is_operator() {
+            let scope = state.silva.node_owner_scope(&id).await;
+            let own_id = principal
+                .bound_agent_id
+                .clone()
+                .unwrap_or_else(|| principal.canonical_agent_id());
+            let node = state.silva.get_node(&id).await.ok().flatten();
+            let sensitive = node.as_ref().is_some_and(|n| {
+                matches!(
+                    n.node_type.as_str(),
+                    "identity" | "agent_identity" | "canvas" | "whiteboard"
+                        | "contract" | "work_contract" | "credential"
+                )
+            });
+            let visible = crate::transport::http::auth::principal::owner_scope_visible(
+                scope.as_deref(),
+                &principal,
+                &own_id,
+            );
+            if !visible || (sensitive && scope.is_none()) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "access_denied" })),
+                )
+                    .into_response();
+            }
+        }
+    }
     match state.silva.runtime_node_detail(&id).await {
         Ok(Some(d)) => (
             StatusCode::OK,

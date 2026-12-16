@@ -1,6 +1,6 @@
 use crate::registry::proxy::error_result;
 use crate::transport::server::TylluanServer;
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 
 /// Disambiguate `<node_id>:<content>` when both sides may contain colons.
 /// The node_id is the longest colon-delimited prefix that names an existing
@@ -83,6 +83,19 @@ pub(crate) async fn handle_correct_prefix(
         Err(e) => return Some(Ok(error_result(&format!("Error reading node '{node_id}': {e}")))),
     };
 
+    // A-04: corregir es del operador o del propietario del nodo.
+    {
+        use crate::transport::http::auth::principal::{load_acl, node_mutation_allowed};
+        let principal = crate::transport::http::auth::Principal::capture();
+        let scope = silva.node_owner_scope(&node_id).await;
+        let acl = load_acl().await;
+        if !node_mutation_allowed(&principal, &node.metadata, scope.as_deref(), &acl) {
+            return Some(Ok(error_result(
+                "ACCESS_DENIED: @correct requires the operator or the node's owner (writer+)",
+            )));
+        }
+    }
+
     if node.protected {
         return Some(Ok(error_result(
             &format!("Cannot correct protected node '{node_id}': protected nodes are intentionally immutable.")
@@ -142,10 +155,7 @@ pub(crate) async fn handle_correct_prefix(
         tracing::warn!("@correct: failed to add edge {} -> {}: {}", new_id, node_id, e);
     }
 
-    Some(Ok(CallToolResult {
-        content: vec![Content::text(format!(
+    Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Corrected node '{node_id}'. New version created as '{new_id}'. Old version superseded (valid_until set)."
-        ))],
-        is_error: Some(false),
-    }))
+        ))])))
 }

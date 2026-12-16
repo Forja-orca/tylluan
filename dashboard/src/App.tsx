@@ -355,7 +355,7 @@ function App() {
           </button>
 
           {/* Desktop Theme Selector Toggle (>= sm) */}
-          <div role="group" aria-label="Selector de Tema" className="hidden sm:flex items-center gap-1 bg-muted/60 border border-border rounded p-0.5">
+          <div role="group" aria-label="Selector de Tema" className="flex items-center gap-1 bg-muted/60 border border-border rounded p-0.5">
             <button
               type="button"
               aria-label="Tema Claro"

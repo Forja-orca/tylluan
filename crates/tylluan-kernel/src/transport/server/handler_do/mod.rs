@@ -1,4 +1,4 @@
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 use chrono;
 
 /// MD-3 (MEASUREMENT_DEBT_REGISTER): prefijos estables y parseables por máquina
@@ -130,20 +130,14 @@ async fn handle_nodo_prefix(
         NodeIntent::Send { to, payload } => {
             let from = aid;
             match router.send(from, &to, &payload, "direct").await {
-                Ok(res) => Ok(CallToolResult {
-                    content: vec![Content::text(format!("Mensaje enviado a {} (msg_id: {})", to, res["msg_id"]))],
-                    is_error: Some(false),
-                }),
+                Ok(res) => Ok(CallToolResult::success(vec![ContentBlock::text(format!("Mensaje enviado a {} (msg_id: {})", to, res["msg_id"]))])),
                 Err(e) => Ok(error_result(&e)),
             }
         }
         NodeIntent::Broadcast { payload } => {
             let res = router.broadcast(aid, &payload).await;
             let count = res["recipients"].as_u64().unwrap_or(0);
-            Ok(CallToolResult {
-                content: vec![Content::text(format!("Broadcast enviado a {count} nodos."))],
-                is_error: Some(false),
-            })
+            Ok(CallToolResult::success(vec![ContentBlock::text(format!("Broadcast enviado a {count} nodos."))]))
         }
         NodeIntent::DrainInbox | NodeIntent::PeekInbox => {
             let msgs = match nodo_intent {
@@ -151,52 +145,58 @@ async fn handle_nodo_prefix(
                 _ => router.peek_inbox(aid).await,
             };
             if msgs.is_empty() {
-                return Some(Ok(CallToolResult {
-                    content: vec![Content::text("Buzón vacío.")],
-                    is_error: Some(false),
-                }));
+                return Some(Ok(CallToolResult::success(vec![ContentBlock::text("Buzón vacío.")])));
             }
             let mut report = format!("Buzón de {} ({} mensajes):\n", aid, msgs.len());
             for (i, m) in msgs.iter().enumerate() {
                 let preview = if m.payload.len() > 120 {
-                    format!("{}...", &m.payload[..120])
+                    format!("{}...", crate::security::limits::truncate_bytes(&m.payload, 120))
                 } else { m.payload.clone() };
                 report.push_str(&format!("{}. [{}] {}: {}\n", i + 1, m.msg_type, m.from, preview));
             }
-            Ok(CallToolResult { content: vec![Content::text(report)], is_error: Some(false) })
+            Ok(CallToolResult::success(vec![ContentBlock::text(report)]))
         }
         NodeIntent::List => {
             let nodes = router.list().await;
             if nodes.is_empty() {
-                return Some(Ok(CallToolResult {
-                    content: vec![Content::text("No hay nodos conectados.")],
-                    is_error: Some(false),
-                }));
+                return Some(Ok(CallToolResult::success(vec![ContentBlock::text("No hay nodos conectados.")])));
             }
             let report = nodes.iter().map(|n| {
                 let agent_id = n["agent_id"].as_str().unwrap_or("?");
                 let pending = n["inbox_pending"].as_u64().unwrap_or(0);
                 format!("- {agent_id}: {pending} pendientes")
             }).collect::<Vec<_>>().join("\n");
-            Ok(CallToolResult {
-                content: vec![Content::text(format!("Nodos conectados:\n{report}"))],
-                is_error: Some(false),
-            })
+            Ok(CallToolResult::success(vec![ContentBlock::text(format!("Nodos conectados:\n{report}"))]))
         }
         NodeIntent::Register => {
-            Ok(CallToolResult {
-                content: vec![Content::text(format!("Nodo '{aid}' registrado."))],
-                is_error: Some(false),
-            })
+            Ok(CallToolResult::success(vec![ContentBlock::text(format!("Nodo '{aid}' registrado."))]))
         }
         NodeIntent::Unregister => {
             router.unregister(aid).await;
-            Ok(CallToolResult {
-                content: vec![Content::text(format!("Nodo '{aid}' desregistrado."))],
-                is_error: Some(false),
-            })
+            Ok(CallToolResult::success(vec![ContentBlock::text(format!("Nodo '{aid}' desregistrado."))]))
         }
     })
+}
+
+/// Pentest A-04: clase mínima de cada prefijo determinista de
+/// `tylluan_do`, equivalente a su superficie REST. Antes las soberanas
+/// pasaban para cualquier autenticado y los prefijos daban a guest
+/// superficies de operador o de otros agentes.
+async fn require_class(
+    principal: &crate::transport::http::auth::Principal,
+    min: crate::transport::http::auth::MinClass,
+    what: &str,
+) -> Result<(), CallToolResult> {
+    let acl = crate::transport::http::auth::principal::load_acl().await;
+    if min.allows(principal, &acl) {
+        Ok(())
+    } else {
+        Err(error_result(&format!(
+            "ACCESS_DENIED: {what} requires {} class; role '{}' does not reach it.",
+            min.label(),
+            principal.role.as_deref().unwrap_or("guest")
+        )))
+    }
 }
 
 pub async fn handle_tylluan_do(
@@ -209,9 +209,20 @@ pub async fn handle_tylluan_do(
     let remember = arguments.as_ref()
         .and_then(|a| a.get("remember")).and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let agent_id: Option<String> = arguments.as_ref()
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.is_present() {
+        return Ok(error_result(
+            "ACCESS_DENIED: no authorization context for this invocation",
+        ));
+    }
+    let declared_agent_id: Option<String> = arguments.as_ref()
         .and_then(|a| a.get("agent_id")).and_then(|v| v.as_str())
         .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    // Identidad vinculada manda: el payload no renombra (A-04/A-06).
+    let agent_id: Option<String> = match &principal.bound_agent_id {
+        Some(bound) => Some(bound.clone()),
+        None => declared_agent_id.clone(),
+    };
     let mut guild_hint = arguments.as_ref()
         .and_then(|a| a.get("guild")).and_then(|v| v.as_str())
         .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -246,7 +257,26 @@ pub async fn handle_tylluan_do(
     // Deterministic node/nodo prefix — Agent Node Router, bypasses semantic matcher
     if let Some(node_intent) = crate::memory::agent_nodes::parse_node_intent(intent.trim()) {
         use crate::memory::agent_nodes::NodeIntent;
-        let aid = agent_id.as_deref().unwrap_or("unknown");
+        use crate::transport::http::auth::MinClass;
+        // A-04: nodos con clase mínima e identidad propia forzada. El
+        // inbox que se drena es el de la credencial, no el declarado.
+        let min = match &node_intent {
+            NodeIntent::List | NodeIntent::PeekInbox | NodeIntent::DrainInbox => {
+                MinClass::AgentRead
+            }
+            _ => MinClass::AgentWrite,
+        };
+        if let Err(e) = require_class(&principal, min, "nodo").await {
+            return Ok(e);
+        }
+        let own_id = if principal.is_operator() {
+            agent_id.clone().unwrap_or_else(|| "unknown".to_string())
+        } else if let Some(bound) = &principal.bound_agent_id {
+            bound.clone()
+        } else {
+            principal.canonical_agent_id()
+        };
+        let aid = own_id.as_str();
         let router = &server.node_router;
         let result = match node_intent {
             NodeIntent::Register => router.register(aid).await,
@@ -272,42 +302,79 @@ pub async fn handle_tylluan_do(
             }
         };
         let is_err = result.get("error").is_some();
-        return Ok(CallToolResult {
-            content: vec![Content::text(serde_json::to_string_pretty(&result).unwrap_or_default())],
-            is_error: Some(is_err),
-        });
+        return Ok({ let mut __r = CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result).unwrap_or_default())]); __r.is_error = Some(is_err); __r });
     }
 
     // T-DSH-114: interruptor del centinela por MCP (deterministico, sin guild,
     // sin herramienta nueva: CONTRACT-01 sigue con 6 sovereign tools).
+    if sentinel_cmd::handle_sentinel_intent(&intent).is_some()
+        && let Err(e) = require_class(
+            &principal,
+            crate::transport::http::auth::MinClass::AgentRead,
+            "sentinel",
+        )
+        .await
+    {
+        return Ok(e);
+    }
     if let Some(result) = sentinel_cmd::handle_sentinel_intent(&intent) {
         let is_err = result.get("ok") == Some(&serde_json::json!(false));
-        return Ok(CallToolResult {
-            content: vec![Content::text(serde_json::to_string_pretty(&result).unwrap_or_default())],
-            is_error: Some(is_err),
-        });
+        return Ok({ let mut __r = CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result).unwrap_or_default())]); __r.is_error = Some(is_err); __r });
     }
 
     // T-DSH-116: lectura del registro de puntos de inferencia (sin claves).
+    if llama_cmd::handle_points_intent(&intent).await.is_some()
+        && let Err(e) = require_class(
+            &principal,
+            crate::transport::http::auth::MinClass::AgentRead,
+            "inference points",
+        )
+        .await
+    {
+        return Ok(e);
+    }
     if let Some(result) = llama_cmd::handle_points_intent(&intent).await {
-        return Ok(CallToolResult {
-            content: vec![Content::text(serde_json::to_string_pretty(&result).unwrap_or_default())],
-            is_error: Some(false),
-        });
+        return Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result).unwrap_or_default())]));
     }
 
     // T-DSH-115: intents de LECTURA del llama-server del usuario (sin arrancar).
+    if llama_cmd::handle_llama_intent(server, &intent).await.is_some()
+        && let Err(e) = require_class(
+            &principal,
+            crate::transport::http::auth::MinClass::AgentRead,
+            "llama status",
+        )
+        .await
+    {
+        return Ok(e);
+    }
     if let Some(result) = llama_cmd::handle_llama_intent(server, &intent).await {
         let is_err = result.get("ok") == Some(&serde_json::json!(false));
-        return Ok(CallToolResult {
-            content: vec![Content::text(serde_json::to_string_pretty(&result).unwrap_or_default())],
-            is_error: Some(is_err),
-        });
+        return Ok({ let mut __r = CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result).unwrap_or_default())]); __r.is_error = Some(is_err); __r });
     }
 
     // Coloquio long-poll wait (turn 498/500 design): blocks this MCP call
     // until a new message arrives in the channel or the timeout expires.
     // Must run BEFORE handle_coloquio_prefix so @coloquio:wait is not treated as a channel named 'wait'.
+    if intent.trim().starts_with("@coloquio") {
+        use crate::transport::http::auth::MinClass;
+        // A-04: @coloquio con la clase de su equivalente REST y autor
+        // forzado a la identidad efectiva (bound o declarada libre,
+        // nunca una identidad vinculada ajena: eso lo corta H-35).
+        let rest = intent.trim().strip_prefix("@coloquio").unwrap_or("").trim();
+        let is_write = rest.starts_with(":create:")
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|part| part.contains(':') && !part.starts_with("wait"));
+        let min = if is_write {
+            MinClass::AgentWrite
+        } else {
+            MinClass::AgentRead
+        };
+        if let Err(e) = require_class(&principal, min, "@coloquio").await {
+            return Ok(e);
+        }
+    }
     if let Some(result) = coloquio_wait::handle_coloquio_wait_prefix(server, &intent, &agent_id).await {
         return Ok(result);
     }
@@ -464,6 +531,12 @@ pub async fn handle_tylluan_do(
             let tool_name = if let Some(plan_id) = &approve_plan_id {
                 kernel_args.insert("requestId".to_string(), serde_json::Value::String(plan_id.clone()));
                 kernel_args.insert("approved".to_string(), serde_json::Value::Bool(true));
+                // K-01: por intent solo se aprueban PLANES. El
+                // grant_level del llamador no viaja (un grant por
+                // intent queda denegado en approve_action).
+                kernel_args.remove("grant_level");
+                kernel_args.remove("decision");
+                kernel_args.insert("_via_intent".to_string(), serde_json::Value::Bool(true));
                 "approve_action"
             } else if is_bootstrap {
                 "agent_bootstrap"
@@ -494,6 +567,15 @@ pub async fn handle_tylluan_do(
         );
 
         if explicit_explore.is_some() || is_explore_intent {
+            if let Err(e) = require_class(
+                &principal,
+                crate::transport::http::auth::MinClass::AgentRead,
+                "explore",
+            )
+            .await
+            {
+                return Ok(e);
+            }
             let target_domain = explicit_explore.unwrap_or_else(|| {
                 let cleaned = lower
                     .replace("explore", "")
@@ -519,10 +601,7 @@ pub async fn handle_tylluan_do(
                 };
                 obj.insert("external".to_string(), snapshot);
             }
-            return Ok(CallToolResult {
-                content: vec![Content::text(serde_json::to_string_pretty(&result_json).unwrap_or_default())],
-                is_error: Some(false),
-            });
+            return Ok(CallToolResult::success(vec![ContentBlock::text(serde_json::to_string_pretty(&result_json).unwrap_or_default())]));
         }
     }
 
@@ -537,6 +616,15 @@ pub async fn handle_tylluan_do(
             || lower.contains("registrar experiencia") || lower.contains("aprendí de esto")
             || lower.contains("log outcome");
         if is_record_exp {
+            if let Err(e) = require_class(
+                &principal,
+                crate::transport::http::auth::MinClass::AgentWrite,
+                "record_experience",
+            )
+            .await
+            {
+                return Ok(e);
+            }
             let aid = agent_id.as_deref().unwrap_or("anonymous");
             if aid == "anonymous" {
                 return Ok(error_result("record_experience requires an agent_id (experiences are stored per-agent)."));
@@ -554,10 +642,7 @@ pub async fn handle_tylluan_do(
             }
             if let Some(ref amm) = server.agent_memory {
                 let id = amm.record_experience(aid, &action, &outcome, &verdict, &lesson).await;
-                return Ok(CallToolResult {
-                    content: vec![Content::text(format!("✅ Experience recorded ({verdict}) as {id} — will surface in your future tylluan_think on related topics."))],
-                    is_error: Some(false),
-                });
+                return Ok(CallToolResult::success(vec![ContentBlock::text(format!("✅ Experience recorded ({verdict}) as {id} — will surface in your future tylluan_think on related topics."))]));
             }
             return Ok(error_result("Agent memory subsystem not available."));
         }
@@ -659,15 +744,15 @@ pub async fn handle_tylluan_do(
                 intent, resolved.guild_name, resolved.tool_name, risk_level
             ),
         });
-        crate::security::grants::store_plan(
+        // K-02: el autor del plan es la credencial (principal), no
+        // solo el nombre declarado.
+        crate::security::grants::store_plan_with_principal(
             &plan_id, &resolved.guild_name, &resolved.tool_name, &resolved.tool_args,
             agent_id.as_deref().unwrap_or("anonymous"), &intent,
+            principal.principal_key.as_deref(),
         ).await;
         let result_text = serde_json::to_string_pretty(&plan_info).unwrap_or_default();
-        return Ok(CallToolResult {
-            content: vec![Content::text(result_text)],
-            is_error: Some(false),
-        });
+        return Ok(CallToolResult::success(vec![ContentBlock::text(result_text)]));
     }
 
     // Stage 2: Execute guild call with progress ticker and safety timeout
@@ -730,6 +815,7 @@ pub async fn handle_tylluan_do(
                         log.insert(
                             agent_id.clone().unwrap_or_else(|| "anonymous".to_string()),
                             super::types::ReversibleAction {
+                                owner_principal: principal.principal_key.clone(),
                                 guild: resolved.guild_name.clone(),
                                 tool: resolved.tool_name.clone(),
                                 rollback_spec: rollback_spec.clone(),
@@ -745,7 +831,7 @@ pub async fn handle_tylluan_do(
                         });
                     }
             }
-            result.content.push(Content::text(format!(
+            result.content.push(ContentBlock::text(format!(
                 "\n\n---\nACTION_REPORT: {}",
                 serde_json::to_string_pretty(&report).unwrap_or_default()
             )));
@@ -753,7 +839,7 @@ pub async fn handle_tylluan_do(
     }
 
     let footer = format!("\n\n---\nRouting: guild={} tool={}\nRouting Trace:\n - {}", resolved.guild_name, resolved.tool_name, resolved.routing_trace.join("\n - "));
-    result.content.push(rmcp::model::Content::text(footer));
+    result.content.push(rmcp::model::ContentBlock::text(footer));
     Ok(result)
 }
 

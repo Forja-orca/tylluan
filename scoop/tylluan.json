@@ -1,11 +1,11 @@
 {
     "version": "0.13.0",
-    "description": "Sovereign MCP kernel with SilvaDB memory, P2P mesh, and guild-based tool orchestration",
+    "description": "OBSOLETE (stuck at 0.13.0, hash SKIP): use the official installer from the README instead. Sovereign MCP kernel with SilvaDB memory, P2P mesh, and guild-based tool orchestration",
     "homepage": "https://github.com/Forja-orca/tylluan",
     "license": "MIT",
     "notes": [
-        "Run 'tylluan-nexus' to start the kernel server",
-        "Requires Python 3.10+ for guild tools"
+        "OBSOLETE: this Scoop manifest is not maintained (0.13.0, unverified hash).",
+        "Install Tylluan with the pinned release installer in the README (install.ps1) instead."
     ],
     "architecture": {
         "64bit": {
@@ -15,7 +15,10 @@
     },
     "bin": [
         "tylluan-nexus.exe",
-        ["tylluan-nexus.exe", "tylluan-nexus"]
+        [
+            "tylluan-nexus.exe",
+            "tylluan-nexus"
+        ]
     ],
     "checkver": {
         "github": "https://github.com/Forja-orca/tylluan"

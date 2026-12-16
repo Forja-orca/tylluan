@@ -15,7 +15,18 @@ from guilds.builders.plugins.utils import validate_path
 # ─── bash.py allowlist ──────────────────────────────────────────────────────
 
 def test_allowed_command_passes():
-    assert _check_allowlist("git status") is None
+    assert _check_allowlist("ls .") is None
+
+
+def test_git_ya_no_pasa_por_defecto():
+    # H-03 (auditoria 2026-12-15): este test codificaba el comportamiento
+    # inseguro -- `git` estaba en la allowlist "segura" pese a hooks,
+    # `-c core.pager=...` y escritura de config. Ahora git (como python,
+    # node, cargo, make, pip, npx...) exige el opt-in explicito
+    # TYLLUAN_BASH_ALLOW_INTERPRETERS=1. Ver test_bash_endurecimiento.py.
+    result = _check_allowlist("git status")
+    assert result is not None
+    assert "BLOCKED" in result
 
 
 def test_disallowed_command_blocked():

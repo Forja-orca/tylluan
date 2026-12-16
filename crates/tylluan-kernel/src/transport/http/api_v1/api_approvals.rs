@@ -23,31 +23,59 @@ pub(crate) fn unify_approvals(
     plans: Vec<serde_json::Value>,
     requester: &str,
     operator: bool,
+    requester_principal: Option<&str>,
+    peer_writer: bool,
 ) -> Vec<serde_json::Value> {
-    let mut out: Vec<serde_json::Value> = Vec::with_capacity(grants.len() + plans.len());
+    // A-10: sin clase operador solo se ven los juicios propios (por
+    // credencial o binding). Antes reader veía grants y planes ajenos
+    // con su intent. `author_principal` se usa para filtrar y no sale.
+    let is_mine = |item: &serde_json::Value| -> bool {
+        if operator {
+            return true;
+        }
+        if let Some(owner) = item.get("author_principal").and_then(|v| v.as_str())
+            && !owner.is_empty()
+        {
+            return Some(owner) == requester_principal;
+        }
+        let autor = item.get("agent_id").and_then(|v| v.as_str()).unwrap_or("");
+        !requester.is_empty() && autor == requester
+    };
+    let mut out: Vec<serde_json::Value> = Vec::new();
     for mut item in grants {
-        let autor = item.get("agent_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if !is_mine(&item) {
+            continue;
+        }
         if let Some(obj) = item.as_object_mut() {
+            obj.remove("author_principal");
             obj.insert("kind".into(), serde_json::json!("grant"));
             obj.insert("state".into(), serde_json::json!("pending"));
-            obj.insert("can_approve".into(), serde_json::json!(puede_aprobar(&autor, requester, operator)));
-            // hold_plan solo conoce planes: poner en duda un grant devolveria
-            // not_found, asi que no se anuncia como posible.
+            // K-01: un grant solo lo aprueba el operador.
+            obj.insert("can_approve".into(), serde_json::json!(operator));
             obj.insert("can_hold".into(), serde_json::json!(false));
             obj.insert("can_withdraw".into(), serde_json::json!(false));
         }
         out.push(item);
     }
     for mut item in plans {
+        if !is_mine(&item) {
+            continue;
+        }
         let autor = item.get("agent_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let tool = item.get("tool_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let retirado_por_su_autor = !requester.is_empty() && autor == requester;
+        // K-02: par solo writer+ y riesgo bajo conocido.
+        let low_risk = crate::registry::tools::TOOL_METADATA
+            .get(tool.as_str())
+            .is_some_and(|m| m.risk_level == crate::registry::tools::RiskLevel::Low);
+        let can_approve = operator
+            || (peer_writer && low_risk && puede_aprobar(&autor, requester, false));
         if let Some(obj) = item.as_object_mut() {
-            // El contrato exige `kind` y `state` también en planes: la función
-            // no debe depender de que el origen los traiga ya puestos.
+            obj.remove("author_principal");
             obj.insert("kind".into(), serde_json::json!("plan"));
             obj.entry("state".to_string()).or_insert(serde_json::json!("pending"));
-            obj.insert("can_approve".into(), serde_json::json!(puede_aprobar(&autor, requester, operator)));
-            obj.insert("can_hold".into(), serde_json::json!(true));
+            obj.insert("can_approve".into(), serde_json::json!(can_approve));
+            obj.insert("can_hold".into(), serde_json::json!(operator || peer_writer));
             obj.insert("can_withdraw".into(), serde_json::json!(retirado_por_su_autor));
         }
         out.push(item);
@@ -185,9 +213,10 @@ pub async fn reject_handler(
     // P1 (H-20261116): el rechazo por REST tampoco comprobaba autoría: cualquiera
     // con credencial descartaba el plan o el grant de otro. Misma compuerta que el
     // camino MCP: autor o clase operador.
-    let quien = current_bound_agent_id().unwrap_or_default();
-    let operator = operator_gate_allows(current_auth_kind());
-    if quien.is_empty() && !operator {
+    let principal = crate::transport::http::auth::Principal::capture();
+    let quien = principal.bound_agent_id.clone().unwrap_or_default();
+    let operator = principal.is_operator();
+    if quien.is_empty() && principal.principal_key.is_none() && !operator {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({
@@ -198,7 +227,7 @@ pub async fn reject_handler(
         )
             .into_response();
     }
-    let outcome = crate::security::grants::reject_checked(&id, &quien, operator).await;
+    let outcome = crate::security::grants::reject_checked_principal(&id, &quien, principal.principal_key.as_deref(), operator).await;
     let (guild, tool, kind) = match &outcome {
         crate::security::grants::JudgementOutcome::Removed { guild, tool, .. } => (
             guild.clone(),
@@ -262,6 +291,17 @@ pub async fn hold_handler(
         )
             .into_response();
     }
+    {
+        let principal = crate::transport::http::auth::Principal::capture();
+        let acl = crate::transport::http::auth::principal::load_acl().await;
+        if !crate::transport::http::auth::MinClass::AgentWrite.allows(&principal, &acl) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "access_denied", "id": id })),
+            )
+                .into_response();
+        }
+    }
     if crate::security::grants::hold_plan(&id, &reason).await {
         let quien = current_bound_agent_id().unwrap_or_default();
         let (guild, tool, autoria) = match crate::security::grants::get_plan(&id).await {
@@ -305,7 +345,16 @@ pub async fn withdraw_handler(
     };
     // T4361: sin identidad NO se retira nada. Antes `!quien.is_empty() && …` hacía
     // que una petición sin identidad se saltara la comprobación de autor.
-    let Some(quien) = current_bound_agent_id().filter(|w| !w.trim().is_empty()) else {
+    let principal = crate::transport::http::auth::Principal::capture();
+    let quien_opt = principal
+        .bound_agent_id
+        .clone()
+        .filter(|w| !w.trim().is_empty());
+    let is_author = plan.agent_id == quien_opt.as_deref().unwrap_or("")
+        || (plan.author_principal.is_some()
+            && plan.author_principal == principal.principal_key);
+    let quien = quien_opt.unwrap_or_else(|| principal.canonical_agent_id());
+    if principal.principal_key.is_none() && !principal.is_operator() {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({
@@ -316,7 +365,7 @@ pub async fn withdraw_handler(
         )
             .into_response();
     };
-    if plan.agent_id != quien {
+    if !is_author {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -354,11 +403,21 @@ pub async fn withdraw_handler(
 
 /// `GET /api/v1/approvals`
 pub async fn list_approvals_handler(State(_state): State<Arc<HttpState>>) -> impl IntoResponse {
-    let requester = current_bound_agent_id().unwrap_or_default();
-    let operator = operator_gate_allows(current_auth_kind());
+    let principal = crate::transport::http::auth::Principal::capture();
+    let requester = principal.bound_agent_id.clone().unwrap_or_default();
+    let operator = principal.is_operator();
+    let acl = crate::transport::http::auth::principal::load_acl().await;
+    let peer_writer = crate::transport::http::auth::MinClass::AgentWrite.allows(&principal, &acl);
     let grants = crate::security::grants::list_pending().await;
     let plans = crate::security::grants::list_plans().await;
-    let approvals = unify_approvals(grants, plans, &requester, operator);
+    let approvals = unify_approvals(
+        grants,
+        plans,
+        &requester,
+        operator,
+        principal.principal_key.as_deref(),
+        peer_writer,
+    );
     Json(serde_json::json!({
         "approvals": approvals,
         "count": approvals.len(),
@@ -381,7 +440,7 @@ mod tests {
     /// Los dos almacenes salen en la misma lista, cada uno con su `kind`.
     #[test]
     fn une_grants_y_planes_con_su_kind() {
-        let out = unify_approvals(vec![grant("a")], vec![plan("a")], "b", false);
+        let out = unify_approvals(vec![grant("a")], vec![plan("a")], "b", true, None, false);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0]["kind"], "grant");
         assert_eq!(out[1]["kind"], "plan");
@@ -393,7 +452,7 @@ mod tests {
     /// D-13 en la respuesta: el autor de un plan no puede aprobarlo…
     #[test]
     fn el_autor_no_puede_aprobar_su_plan() {
-        let out = unify_approvals(vec![], vec![plan("deep")], "deep", false);
+        let out = unify_approvals(vec![], vec![plan("deep")], "deep", false, None, true);
         assert_eq!(out[0]["can_approve"], false);
         // …pero sí puede ponerlo en duda y retirarlo.
         assert_eq!(out[0]["can_hold"], true);
@@ -403,21 +462,21 @@ mod tests {
     /// …ni un agente anónimo sobre otro anónimo (misma regla que aprobar).
     #[test]
     fn anonimo_sobre_anonimo_tampoco() {
-        let out = unify_approvals(vec![], vec![plan("anonymous")], "anonymous", false);
+        let out = unify_approvals(vec![], vec![plan("anonymous")], "anonymous", false, None, true);
         assert_eq!(out[0]["can_approve"], false);
     }
 
     /// El operador sí puede aprobar lo suyo.
     #[test]
     fn el_operador_puede_aprobar_lo_suyo() {
-        let out = unify_approvals(vec![], vec![plan("deep")], "deep", true);
+        let out = unify_approvals(vec![], vec![plan("deep")], "deep", true, None, false);
         assert_eq!(out[0]["can_approve"], true);
     }
 
     /// `withdraw` es solo para el autor (un tercero ve false).
     #[test]
     fn withdraw_solo_para_el_autor() {
-        let out = unify_approvals(vec![], vec![plan("deep")], "buffy", false);
+        let out = unify_approvals(vec![], vec![plan("deep")], "buffy", true, None, false);
         assert_eq!(out[0]["can_withdraw"], false);
         assert_eq!(out[0]["can_approve"], true, "un plan ajeno sí se puede aprobar");
     }

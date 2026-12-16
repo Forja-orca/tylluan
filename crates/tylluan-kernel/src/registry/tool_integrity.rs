@@ -61,7 +61,7 @@ pub struct ToolIntegrityResult {
 /// boundaries cannot be confused by text containing separators).
 pub fn fingerprint(tool: &Tool) -> String {
     let schema = serde_json::to_string(tool.input_schema.as_ref()).unwrap_or_default();
-    let input = format!("{}\0{}\0{}", tool.name, tool.description, schema);
+    let input = format!("{}\0{}\0{}", tool.name, tool.description.as_deref().unwrap_or_default(), schema);
     format!("{:x}", Sha256::digest(input.as_bytes()))
 }
 
@@ -170,7 +170,7 @@ impl ToolIntegrity {
         for tool in tools {
             let name = tool.name.to_string();
             let fp = fingerprint(tool);
-            let poison = crate::security::poison_patterns::matches_injection_pattern(&tool.description);
+            let poison = crate::security::poison_patterns::matches_injection_pattern(tool.description.as_deref().unwrap_or_default());
 
             if poison {
                 self.quarantined

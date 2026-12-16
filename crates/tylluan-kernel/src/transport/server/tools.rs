@@ -414,7 +414,7 @@ impl super::TylluanServer {
                     "required": ["content"]
                 }),
                 ToolCategory::Memory,
-                RiskLevel::Low,
+                RiskLevel::Medium,
             ),
             TylluanTool::new(
                 "memory_search",
@@ -444,7 +444,7 @@ impl super::TylluanServer {
                     "required": ["source", "relation", "target"]
                 }),
                 ToolCategory::Memory,
-                RiskLevel::Low,
+                RiskLevel::Medium,
             ),
             TylluanTool::new(
                 "silva_get_context",
@@ -697,6 +697,23 @@ impl super::TylluanServer {
 #[cfg(test)]
 mod tests {
     use crate::transport::server::TylluanServer;
+
+    /// K-02: `check_tool_risk` lee primero esta tabla y después
+    /// `TOOL_METADATA`; si discrepan, el riesgo bajo gana en silencio y
+    /// un plan de escritura se vuelve aprobable por un par. Las dos
+    /// tablas deben decir lo mismo para cada tool compartida.
+    #[test]
+    fn kernel_y_metadata_coinciden_en_riesgo() {
+        for tool in TylluanServer::kernel_tools() {
+            if let Some(meta) = crate::registry::tools::TOOL_METADATA.get(&tool.name) {
+                assert_eq!(
+                    tool.risk, meta.risk_level,
+                    "riesgo divergente para '{}': kernel_tools vs TOOL_METADATA",
+                    tool.name
+                );
+            }
+        }
+    }
 
     #[test]
     fn fractal_sovereign_tools_have_subtools() {
