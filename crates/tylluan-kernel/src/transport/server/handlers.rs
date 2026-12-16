@@ -75,6 +75,18 @@ impl TylluanServer {
                 Decision::Deny(DenyReason::AgentToolDenied(msg)) => {
                     return Ok(error_result(&msg));
                 }
+                // Integracion oleada1: en el despacho de tools del kernel,
+                // Unclassified equivale a tool desconocida (el inventario
+                // 0.3 garantiza que toda tool real tiene clase). Se deniega
+                // igual -- nunca se ejecuta -- pero con el error de
+                // protocolo MCP que el cliente espera para una tool que no
+                // existe, no con un resultado de tool denegada.
+                Decision::Deny(DenyReason::Unclassified) => {
+                    return Err(McpError::invalid_params(
+                        format!("Unknown kernel tool: {name}"),
+                        None,
+                    ));
+                }
                 Decision::Deny(_) => {
                     return Ok(error_result(&format!(
                         "ACCESS_DENIED: tool '{name}' has no authorization classification and is denied by default."
