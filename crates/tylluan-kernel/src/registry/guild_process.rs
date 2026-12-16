@@ -154,6 +154,11 @@ fn guild_inherited_env(key: &str) -> bool {
         // builders/database.py la raiz alternativa TYLLUAN_DB_ROOT. Ninguna
         // es secreto; sin pasarlas la guild nunca veia el opt-in.
         "TYLLUAN_BASH_ALLOW_INTERPRETERS", "TYLLUAN_DB_ROOT",
+        // U-FS-OPTIN (T7659): builders/filesystem.py lee el opt-in del
+        // operador TYLLUAN_FS_ALLOW_CODE_WRITE (defecto: guilds/, crates/ y
+        // ocultos denegados). Mismo patron que el de bash: sin pasarla la
+        // guild nunca veia el opt-in y el interruptor era inoperante.
+        "TYLLUAN_FS_ALLOW_CODE_WRITE",
     ];
     const PREFIXES: &[&str] = &["PYTHON", "LC_", "SSL_", "REQUESTS_", "CURL_", "OPENSSL_"];
     if EXACT.iter().any(|k| k.eq_ignore_ascii_case(key)) {

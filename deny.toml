@@ -125,15 +125,12 @@ deny = [
 skip = [
     # base64: spm_precompiled→fastembed pulls 0.13, rmcp pulls 0.21; axum/reqwest own 0.22
     { name = "base64", version = "=0.13.1" },
-    { name = "base64", version = "=0.21.7" },
-    # foldhash: rusqlite→hashlink pulls 0.1.5; safetensors→fastembed owns 0.2
-    { name = "foldhash", version = "=0.1.5" },
+
     # getrandom: rand 0.8 → 0.2; ring/webpki ecosystem → 0.3; latest is 0.4
     { name = "getrandom", version = "=0.2.17" },
     { name = "getrandom", version = "=0.3.4" },
     # hashbrown: four versions from rusqlite / fastembed / axum / tokio ecosystems
     { name = "hashbrown", version = "=0.14.5" },
-    { name = "hashbrown", version = "=0.15.5" },
     { name = "hashbrown", version = "=0.16.1" },
     # nom: various parsers still on 7.x
     { name = "nom", version = "=7.1.3" },
@@ -156,6 +153,19 @@ skip = [
     { name = "windows-sys", version = "=0.60.2" },
     { name = "windows-targets", version = "=0.52.6" },
     { name = "windows_x86_64_msvc", version = "=0.52.6" },
+    # Duplicados del bump de dependencias del lote 59 (rama externa): cadenas
+    # upstream sin unificacion posible; se salta la copia mas antigua de cada
+    # par (cargo tree -i verificado 2026-12-16).
+    # darling: derive_builder 0.20 usa 0.20.11; rmcp 2.2 trae 0.23.0.
+    { name = "darling", version = "=0.20.11" },
+    { name = "darling_core", version = "=0.20.11" },
+    { name = "darling_macro", version = "=0.20.11" },
+    # pastey: rav1e 0.8 (av-scenechange) usa 0.1.1; la cadena mas nueva 0.2.3.
+    { name = "pastey", version = "=0.1.1" },
+    # syn: proc-macros clásicos siguen en 2.0.118; ref-cast 1.0 ya usa 3.0.10.
+    { name = "syn", version = "=2.0.118" },
+    # windows: sysinfo 0.32 pide 0.57; el resto del arbol usa 0.62.2.
+    { name = "windows", version = "=0.57.0" },
     # New duplicates from sysinfo/scraper/rav1e/mdns-sd transitive chains
     { name = "bitflags", version = "=1.3.2" },
     { name = "r-efi", version = "=5.3.0" },

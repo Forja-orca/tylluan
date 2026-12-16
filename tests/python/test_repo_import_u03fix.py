@@ -21,7 +21,9 @@ def _fake_urlopen(captured, body: str):
         def __exit__(self, *a):
             return False
 
-        def read(self):
+        def read(self, n=-1):
+            # repo_import.py (A-19) llama read(n) con limite acotado; el
+            # fake refleja la API real de urllib (read(n=-1)).
             return body.encode()
 
     def fake(req, timeout=None):
