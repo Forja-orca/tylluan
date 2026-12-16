@@ -6,7 +6,9 @@
 #   docker run -d --name tylluan -p 3030:3030 -v ~/.tylluan:/data tylluan:latest
 
 # ── Stage 1: Builder ──────────────────────────────────────────────────────────
-FROM rust:1.99.1-bookworm AS builder
+FROM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS node
+
+FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential pkg-config libssl-dev libsqlite3-dev \
@@ -18,11 +20,13 @@ COPY crates/ ./crates/
 COPY assets/ ./assets/
 COPY docs/ ./docs/
 
-# Dashboard build
-RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y nodejs \
-    && corepack enable \
-    && rm -rf /var/lib/apt/lists/*
+# Dashboard build: Node sale de la imagen oficial fijada por digest
+# (C-09: nada de curl|bash de nodesource en el builder).
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack \
+    && corepack enable
 COPY packages/ ./packages/
 RUN cd packages/tylluan-ui-core && npm ci --ignore-scripts && npm run build
 COPY dashboard/ ./dashboard/
@@ -31,7 +35,7 @@ RUN cd dashboard && pnpm install --frozen-lockfile --ignore-scripts && pnpm run 
 RUN cargo build --release --locked -p tylluan-kernel -p tylluan-cli --features encryption,bundled-dashboard
 
 # ── Stage 2: Runtime ──────────────────────────────────────────────────────────
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl unzip libssl3 libsqlite3-0 libgomp1 \

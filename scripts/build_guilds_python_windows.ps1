@@ -18,7 +18,7 @@ $RequirementsFile = Join-Path $RepoRoot "guilds\requirements-hashes.txt"
 Write-Host "=== [1/4] Checking prerequisites ==="
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     Write-Host "ERROR: 'uv' is not installed. Install it with:" -ForegroundColor Red
-    Write-Host "  powershell -ExecutionPolicy ByPass -c 'irm https://astral.sh/uv/install.ps1 | iex'" -ForegroundColor Yellow
+    Write-Host "  pip install 'uv>=0.9,<1'  # fijado con techo, nunca irm|iex (C-09)" -ForegroundColor Yellow
     exit 1
 }
 Write-Host "OK: Using uv version: $(uv --version)"

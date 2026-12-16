@@ -24,9 +24,10 @@ if ! command -v uv >/dev/null 2>&1; then
     elif [ -x "${HOME}/.cargo/bin/uv" ]; then
         export PATH="${HOME}/.cargo/bin:${PATH}"
     else
-        echo "❌ 'uv' is not installed. Installing uv..."
-        curl -LsSf https://astral.sh/uv/install.sh | sh
-        export PATH="${HOME}/.local/bin:${PATH}"
+        echo "❌ 'uv' is not installed."
+        echo "   Install it pinned, never curl|sh (C-09): pip install 'uv>=0.9,<1'"
+        echo "   or download a release asset and verify its checksum first."
+        exit 1
     fi
 fi
 
