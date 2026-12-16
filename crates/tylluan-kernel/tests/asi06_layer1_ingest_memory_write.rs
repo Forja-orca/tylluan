@@ -143,7 +143,9 @@ async fn post_memory_write(app: &axum::Router, content: &str) -> (StatusCode, St
             serde_json::json!({ "content": content, "agent_id": marker }).to_string(),
         ))
         .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
+    let resp = support::agent_principal(&marker)
+        .scope(async { app.clone().oneshot(req).await.unwrap() })
+        .await;
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024).await.unwrap();
     (status, String::from_utf8_lossy(&bytes).to_string(), marker)
@@ -161,7 +163,9 @@ async fn post_ingest_text(app: &axum::Router, text: &str) -> (StatusCode, String
             serde_json::json!({ "text": text, "tags": [tag.clone()] }).to_string(),
         ))
         .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
+    let resp = support::operator_principal()
+        .scope(async { app.clone().oneshot(req).await.unwrap() })
+        .await;
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024).await.unwrap();
     (status, String::from_utf8_lossy(&bytes).to_string(), tag)

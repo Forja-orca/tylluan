@@ -191,7 +191,7 @@ async fn d56_failed_pubkey_persist_never_leaves_an_approved_peer() {
         Some(json!({
             "name": "mb8-peer-victim",
             "url": format!("http://{victim_addr}"),
-            "auth_token": "mb8-add-token-victim",
+            "auth_token": "mb8-add-token-victim-0123456789abcdef",
         })),
     )
     .await;
@@ -205,7 +205,7 @@ async fn d56_failed_pubkey_persist_never_leaves_an_approved_peer() {
         MASTER,
         "POST",
         "/api/v1/federation/peers/mb8-peer-victim/approve",
-        Some(json!({ "auth_token": "mb8-approve-token-victim" })),
+        Some(json!({ "auth_token": "mb8-approve-token-victim-0123456789" })),
     )
     .await;
     if st != StatusCode::INTERNAL_SERVER_ERROR {
@@ -254,7 +254,7 @@ async fn d56_failed_pubkey_persist_never_leaves_an_approved_peer() {
         Some(json!({
             "name": "mb8-peer-happy",
             "url": format!("http://{happy_addr}"),
-            "auth_token": "mb8-add-token-happy",
+            "auth_token": "mb8-add-token-happy-0123456789abcdef",
         })),
     )
     .await;
@@ -268,7 +268,7 @@ async fn d56_failed_pubkey_persist_never_leaves_an_approved_peer() {
         MASTER,
         "POST",
         "/api/v1/federation/peers/mb8-peer-happy/approve",
-        Some(json!({ "auth_token": "mb8-approve-token-happy" })),
+        Some(json!({ "auth_token": "mb8-approve-token-happy-0123456789" })),
     )
     .await;
     if st != StatusCode::OK {
@@ -302,7 +302,7 @@ async fn d56_failed_pubkey_persist_never_leaves_an_approved_peer() {
         MASTER,
         "POST",
         "/api/v1/federation/peers/mb8-peer-noexiste/approve",
-        Some(json!({ "auth_token": "mb8-approve-token-x" })),
+        Some(json!({ "auth_token": "mb8-approve-token-x-0123456789abcdef" })),
     )
     .await;
     if st != StatusCode::NOT_FOUND {

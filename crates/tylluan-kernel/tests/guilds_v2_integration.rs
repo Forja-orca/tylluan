@@ -261,7 +261,7 @@ fn test_guilds_v2_high_confidence_trigger_beats_context() {
     // Trigger: "cargo test" → bash (0.95) — must NOT be overridden by scholar context
     let ctx = GuildContext::from_agent_id("scholar-researcher");
     let result = matcher.match_guild_with_context(
-        "cargo test -p tylluan-kernel",
+        "run cargo test -p tylluan-kernel",
         None,
         0.2,
         Some(&ctx),

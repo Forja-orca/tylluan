@@ -41,6 +41,9 @@ async fn state_enabled() -> (Arc<HttpState>, tokio::sync::MutexGuard<'static, ()
     test_data_dir();
     let guard = CFG_LOCK.lock().await;
     let st = support::test_state_custom("u03", Some(MASTER.to_string()), false).await;
+    // JWT OAuth con clase agente concedida por el operador (D-71/H-02):
+    // GET repo-import es AgentRead; POST sigue operador.
+    support::configure_acl(&st, "reader", &["knowledge", "coloquio"]).await;
     {
         let mut cfg = st.config.write().await;
         cfg.repo_import.enabled = true;

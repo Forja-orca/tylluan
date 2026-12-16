@@ -23,6 +23,8 @@ use tylluan_kernel::memory::mailbox::Mailbox;
 use tylluan_kernel::memory::coloquio::ColoquioDb;
 use tylluan_kernel::doctor::Doctor;
 use tylluan_kernel::registry::actor::RegistryActor;
+mod support;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use std::sync::Arc;
@@ -136,13 +138,18 @@ fn build_test_app(state: Arc<HttpState>) -> axum::Router {
 }
 
 async fn post_json(app: &axum::Router, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    // Identidad autenticada por agente (sin middleware en el harness, el
+    // principal se instala como lo haria bearer_auth_middleware).
+    let who = body.get("agent_id").and_then(|v| v.as_str()).unwrap_or("load-test").to_string();
     let req = Request::builder()
         .method("POST")
         .uri(uri)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
+    let resp = support::agent_principal(&who)
+        .scope(async { app.clone().oneshot(req).await.unwrap() })
+        .await;
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
@@ -155,7 +162,9 @@ async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Val
         .uri(uri)
         .body(Body::empty())
         .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
+    let resp = support::operator_principal()
+        .scope(async { app.clone().oneshot(req).await.unwrap() })
+        .await;
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));

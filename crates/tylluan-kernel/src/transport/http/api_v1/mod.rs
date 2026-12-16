@@ -177,7 +177,15 @@ async fn mailbox_send_handler(
     // agente local ya no hereda su confianza (D-18).
     let principal = crate::transport::http::auth::Principal::capture();
     let (sender, sender_trusted) = if principal.is_operator() {
-        (req.from.clone(), true)
+        // El operador puede relayar correo de un agente externo: la marca
+        // D-18 sigue al remitente declarado (registrado local = confiable),
+        // no a la credencial que lo entrega.
+        let local = req.from == "operator"
+            || crate::memory::identity::IdentityManager::new(state.silva.clone())
+                .get_identity(&req.from)
+                .await
+                .is_some();
+        (req.from.clone(), local)
     } else if let Some(bound) = &principal.bound_agent_id {
         (bound.clone(), true)
     } else {

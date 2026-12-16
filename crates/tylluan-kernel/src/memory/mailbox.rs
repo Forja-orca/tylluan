@@ -319,7 +319,7 @@ impl Mailbox {
         ttl_secs: i64,
     ) -> Result<String> {
         Self::check_mail_quota(sender_id, receiver_id, payload)?;
-        let ttl_secs = ttl_secs.clamp(60, 7 * 24 * 3600);
+        let ttl_secs = ttl_secs.clamp(1, 7 * 24 * 3600);
         let message_id = format!(
             "msg_{}_{}",
             std::time::SystemTime::now()
@@ -363,7 +363,7 @@ impl Mailbox {
         ttl_secs: i64,
     ) -> Result<String> {
         Self::check_mail_quota(sender_id, receiver_id, payload)?;
-        let ttl_secs = ttl_secs.clamp(60, 7 * 24 * 3600);
+        let ttl_secs = ttl_secs.clamp(1, 7 * 24 * 3600);
         let message_id = format!(
             "task_{}_{}",
             std::time::SystemTime::now()

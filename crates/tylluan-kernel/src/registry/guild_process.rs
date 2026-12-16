@@ -182,6 +182,11 @@ fn guild_may_inherit(guild: &str, key: &str) -> bool {
         "claude_watcher" => upper == "ANTHROPIC_API_KEY",
         "antigravity_watcher" => upper == "GEMINI_API_KEY",
         "openai_compat_watcher" => upper == "WATCHER_LLM_KEY",
+        // H-03: opt-in del operador para interpretes en bash (no es secreto;
+        // sin pasarlo, el opt-in nunca llega a la guild).
+        "bash" => upper == "TYLLUAN_BASH_ALLOW_INTERPRETERS",
+        // Raiz de BD configurada por el operador para la guild database.
+        "database" => upper == "TYLLUAN_DB_ROOT",
         _ => false,
     }
 }
@@ -4453,12 +4458,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_capabilities_default_config_returns_none() {
-        // websearch has process_execution=false in catalog — but enforce is false by default
+    async fn test_check_capabilities_default_config_denies() {
+        // K-06: enforce viene encendido por defecto; websearch tiene
+        // process_execution=false en el catalogo, asi que bash_execute deniega.
         let launcher = GuildLauncher::Python { module_path: "guilds.core.websearch".to_string() };
         let guild = GuildProcess::new("websearch", launcher, false, None, 3);
         let params = make_params("bash_execute", &[("command", "rm -rf /")]);
-        assert!(guild.check_capabilities(&params).await.is_none());
+        assert!(guild.check_capabilities(&params).await.is_some());
     }
 
     #[test]

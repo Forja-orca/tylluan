@@ -13,7 +13,6 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use tower::ServiceExt;
 use tylluan_kernel::security::grants;
-use tylluan_kernel::transport::http::auth::ACL_AGENT_ID;
 
 /// Inicializa los stores (OnceLock: llamarlo en cada test es seguro) para que
 /// ningún test dependa del orden de ejecución de los demás.
@@ -42,8 +41,10 @@ async fn post(app: &axum::Router, path: &str, body: serde_json::Value, who: &str
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let resp = ACL_AGENT_ID
-        .scope(who.to_string(), async { app.clone().oneshot(req).await.unwrap() })
+    // Identidad como en producción: principal de agente vinculado a `who`
+    // (antes bastaba ACL_AGENT_ID; desde A-07 la ausencia de principal deniega).
+    let resp = support::agent_principal(who)
+        .scope(async { app.clone().oneshot(req).await.unwrap() })
         .await;
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap_or_default();

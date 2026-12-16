@@ -66,10 +66,12 @@ async fn test_decide_mcp_rest_parity() {
     mcp_args.insert("contract".into(), serde_json::Value::String("scheduler_routing".into()));
     mcp_args.insert("max_latency_ms".into(), serde_json::json!(2000));
 
-    let mcp_res = {
-        let srv = server_arc.read().await;
-        srv.handle_kernel_tool("tylluan_decide", Some(mcp_args)).await.expect("mcp call ok")
-    };
+    let mcp_res = support::agent_principal("decide-parity")
+        .scope(async {
+            let srv = server_arc.read().await;
+            srv.handle_kernel_tool("tylluan_decide", Some(mcp_args)).await.expect("mcp call ok")
+        })
+        .await;
     assert_eq!(mcp_res.is_error, Some(false));
     let mcp_text = &mcp_res.content[0].as_text().expect("text content").text;
     let mcp_parsed: DecideResponse = serde_json::from_str(mcp_text).expect("mcp json response");
@@ -81,7 +83,7 @@ async fn test_decide_mcp_rest_parity() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(&req_body).unwrap()))
         .unwrap();
-    let rest_resp = app.oneshot(rest_req).await.unwrap();
+    let rest_resp = support::agent_principal("decide-parity").scope(async { app.oneshot(rest_req).await.unwrap() }).await;
     assert_eq!(rest_resp.status(), StatusCode::OK);
 
     let bytes = axum::body::to_bytes(rest_resp.into_body(), usize::MAX).await.unwrap();
@@ -143,7 +145,7 @@ async fn test_decide_disabled_mode_zero_external_calls() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(&req_body).unwrap()))
         .unwrap();
-    let rest_resp = app.oneshot(rest_req).await.unwrap();
+    let rest_resp = support::agent_principal("decide-parity").scope(async { app.oneshot(rest_req).await.unwrap() }).await;
     assert_eq!(rest_resp.status(), StatusCode::OK);
 
     let bytes = axum::body::to_bytes(rest_resp.into_body(), usize::MAX).await.unwrap();

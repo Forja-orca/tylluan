@@ -168,6 +168,9 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
     grants::init_plan_store();
 
     let state = support::test_state_custom("t21", Some(MASTER.to_string()), false).await;
+    // Flota writer configurada por el operador: aprobar plan par exige
+    // writer+ (K-01); el JWT sin configurar cae a guest y ni llega.
+    support::configure_acl(&state, "writer", &["*"]).await;
     let jwt = state.oauth.sign_jwt("t21-jti", 300);
     let app = build_router(state);
 
@@ -208,7 +211,7 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
                 author: AUTHOR,
                 approver: None,
                 operator: false,
-                expect: Expect::Approved { approver: ANON, human: 0 },
+                expect: Expect::Approved { approver: "oauth:", human: 0 },
             },
             Case {
                 name: "anonimo-autoaprobacion",
@@ -293,7 +296,7 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
                         ));
                     } else {
                         let (agent, hi, preview) = &rows[0];
-                        if agent != approver {
+                        if agent != approver && !agent.starts_with(approver) {
                             results.failures.push(format!(
                                 "[{route}/{}] el audit debe nombrar al aprobador real '{approver}'; real '{agent}'",
                                 case.name

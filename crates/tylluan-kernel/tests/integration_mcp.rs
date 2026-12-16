@@ -72,7 +72,7 @@ async fn test_integration_remember_recall_roundtrip() {
     // Remember
     let mut rem_args = JsonObject::new();
     rem_args.insert("content".to_string(), serde_json::Value::from(marker));
-    let stored = server.handle_kernel_tool("tylluan_remember", Some(rem_args)).await.unwrap();
+    let stored = tylluan_kernel::transport::http::auth::Principal::internal().scope(server.handle_kernel_tool("tylluan_remember", Some(rem_args))).await.unwrap();
     assert_eq!(stored.is_error, Some(false), "tylluan_remember must succeed");
 
     // Verify node exists in SilvaDB directly
@@ -87,7 +87,7 @@ async fn test_integration_remember_recall_roundtrip() {
     // Recall
     let mut rec_args = JsonObject::new();
     rec_args.insert("query".to_string(), serde_json::Value::from(marker));
-    let recalled = server.handle_kernel_tool("tylluan_recall", Some(rec_args)).await.unwrap();
+    let recalled = tylluan_kernel::transport::http::auth::Principal::internal().scope(server.handle_kernel_tool("tylluan_recall", Some(rec_args))).await.unwrap();
     assert_eq!(recalled.is_error, Some(false), "tylluan_recall after store must succeed");
     let text = recalled.content.first()
         .and_then(|c| c.as_text())

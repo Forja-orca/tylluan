@@ -37,7 +37,11 @@ const DECIDE_PATH: &str = "/api/v1/decide";
 
 /// Estado con auth de producción (dev_mode=false) y el master token fijo.
 async fn authed_state() -> std::sync::Arc<tylluan_kernel::transport::http::HttpState> {
-    support::test_state_custom("decide_adv", Some(MASTER_TOKEN.to_string()), false).await
+    let state = support::test_state_custom("decide_adv", Some(MASTER_TOKEN.to_string()), false).await;
+    // Operador que concede clase agente al JWT OAuth (D-71): sin esto cae a
+    // guest y la clase AgentRead de /api/v1/decide lo deniega (H-02).
+    support::configure_acl(&state, "reader", &["knowledge", "coloquio"]).await;
+    state
 }
 
 /// POST JSON a /api/v1/decide con bearer dado; devuelve (status, cuerpo).

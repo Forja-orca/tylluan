@@ -159,7 +159,18 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
 
     let state = support::test_state_custom("mb7", Some(MASTER.into()), false)
         .await;
+    // Flota writer configurada (K-01/H-02): sin rol, el JWT cae a guest y
+    // ponder/external quedan denegados antes de auditar.
+    support::configure_acl(&state, "writer", &["*"]).await;
     let jwt = state.oauth.sign_jwt("mb7-jti", 300);
+    // Credenciales distintas para permitido/denegado en external_acl: la
+    // identidad es la de la credencial (canonica), no el nombre declarado.
+    let jwt_allowed = state.oauth.sign_jwt("mb7-jti-allowed", 300);
+    let jwt_outside = state.oauth.sign_jwt("mb7-jti-outside", 300);
+    let canonical_allowed = format!(
+        "oauth:{}",
+        &tylluan_kernel::transport::http::auth::acl_token_sha256(&jwt_allowed)[7..23]
+    );
 
     // Servidor MCP falso en loopback.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -395,7 +406,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
         let mut cfg = state.config.write().await;
         cfg.security.external_acl.enabled = true;
         cfg.security.external_acl.agents.insert(
-            "mb7-allowed".to_string(),
+            canonical_allowed.clone(),
             vec![SERVER.to_string()],
         );
     }
@@ -406,7 +417,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     );
     let (_std, body_denied) = mcp_call(
         &app,
-        &jwt,
+        &jwt_outside,
         "tylluan_do",
         json!({ "intent": intent_denied, "agent_id": "mb7-outside" }),
     )
@@ -451,7 +462,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     );
     let (_sth, body_hint) = mcp_call(
         &app,
-        &jwt,
+        &jwt_outside,
         "tylluan_do",
         json!({ "intent": intent_hint, "guild_hint": SERVER, "agent_id": "mb7-outside" }),
     )
@@ -471,7 +482,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     let rest_req = Request::builder()
         .method("POST")
         .uri(format!("/api/v1/guilds/{SERVER}/call/{FAKE_TOOL}"))
-        .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+        .header(header::AUTHORIZATION, format!("Bearer {jwt_outside}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(json!({ "agent_id": "mb7-outside" }).to_string()))
         .unwrap();
@@ -504,7 +515,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     );
     let (_sta, body_allowed) = mcp_call(
         &app,
-        &jwt,
+        &jwt_allowed,
         "tylluan_do",
         json!({ "intent": intent_allowed, "agent_id": "mb7-allowed" }),
     )
