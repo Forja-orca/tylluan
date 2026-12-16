@@ -424,6 +424,34 @@ fn extract_intent(params: &serde_json::Value) -> String {
     String::new()
 }
 
+/// A-10: una tarea A2A es de la credencial que la creó. El propietario
+/// se estampa en params al crear (sobrescribiendo lo que mande el
+/// cliente); tarea legada sin propietario: solo operador.
+fn stamp_task_owner(
+    params: &mut serde_json::Value,
+    principal: &crate::transport::http::auth::Principal,
+    effective_agent: &str,
+) {
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert("_owner_principal".into(), serde_json::json!(principal.principal_key));
+        obj.insert("_owner_agent".into(), serde_json::Value::String(effective_agent.to_string()));
+    }
+}
+
+fn task_owner_allowed(task: &A2aTask, principal: &crate::transport::http::auth::Principal) -> bool {
+    if principal.is_operator() {
+        return true;
+    }
+    let params: serde_json::Value = serde_json::from_str(&task.params_json).unwrap_or_default();
+    if let Some(owner) = params.get("_owner_principal").and_then(|v| v.as_str()) {
+        return Some(owner) == principal.principal_key.as_deref();
+    }
+    if let Some(owner) = params.get("_owner_agent").and_then(|v| v.as_str()) {
+        return principal.owns_agent_resource(owner);
+    }
+    false
+}
+
 async fn handle_message_send(
     task_mgr: &A2aTaskManager,
     state: &Arc<HttpState>,
@@ -435,7 +463,13 @@ async fn handle_message_send(
         None => return Json(jsonrpc_error(-32602, "Invalid params: missing body", id)),
     };
 
-    let agent_id = params.get("agent_id").and_then(|v| v.as_str()).unwrap_or("a2a-client");
+    let declared_agent_id = params.get("agent_id").and_then(|v| v.as_str()).unwrap_or("a2a-client");
+    // A-01: capturar el principal ANTES del spawn; el task-local de la
+    // petición no sobrevive a tokio::spawn.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.is_present() {
+        return Json(jsonrpc_error(-32000, "ACCESS_DENIED: no authorization context", id));
+    }
 
     // Auth cross-check: if the request is authenticated with a bound agent identity,
     // verify the declared client_agent_id matches. Otherwise an authenticated client
@@ -443,16 +477,19 @@ async fn handle_message_send(
     // NOTE: In dev_mode or without ACL tokens, current_bound_agent_id() returns None
     // and the check is skipped. This is a known limitation — there is no mechanism
     // today to bind an agent identity to a dev_mode session.
-    if let Some(bound_id) = crate::transport::http::auth::current_bound_agent_id()
-        && bound_id != agent_id
+    if let Some(bound_id) = &principal.bound_agent_id
+        && bound_id != declared_agent_id
+        && params.get("agent_id").is_some()
     {
         return Json(jsonrpc_error(
             -32000,
-            &format!("client_agent_id '{agent_id}' does not match authenticated identity '{bound_id}'. The declared agent_id must match the authenticated bearer token."),
+            &format!("client_agent_id '{declared_agent_id}' does not match authenticated identity '{bound_id}'. The declared agent_id must match the authenticated bearer token."),
             id,
         ));
     }
 
+    let agent_id_owned = principal.effective_agent_id(Some(declared_agent_id));
+    let agent_id = agent_id_owned.as_str();
     let intent_string = extract_intent(&params);
     let intent_str = intent_string.as_str();
 
@@ -460,6 +497,8 @@ async fn handle_message_send(
         return Json(jsonrpc_error(-32602, "Invalid params: 'intent', or 'message' as a string or a spec-shaped {parts:[{kind:\"text\",text}]} object, is required", id));
     }
 
+    let mut params = params;
+    stamp_task_owner(&mut params, &principal, agent_id);
     let task_id = task_mgr.create_task(agent_id, "message/send", &params).await;
 
     // Execute through the real tylluan_do pathway: rate limiter, guild ACL, AND the
@@ -472,13 +511,15 @@ async fn handle_message_send(
     task_mgr.update_state(&task_id, A2aTaskState::Working, None, None).await;
 
     let intent_owned = intent_str.to_string();
-    let agent_id_owned = agent_id.to_string();
     let task_mgr_clone = Arc::clone(&state.a2a_task_manager);
     let state_clone = Arc::clone(state);
     let task_id_clone = task_id.clone();
 
     tokio::spawn(async move {
-        match execute_intent_and_store(&state_clone, &task_id_clone, &agent_id_owned, &intent_owned).await {
+        let outcome = principal
+            .scope(execute_intent_and_store(&state_clone, &task_id_clone, &agent_id_owned, &intent_owned))
+            .await;
+        match outcome {
             Ok(text) => {
                 task_mgr_clone.update_state(&task_id_clone, A2aTaskState::Completed,
                     Some(serde_json::json!({"result": text})), None).await;
@@ -516,7 +557,8 @@ async fn execute_intent_and_store(
     args.insert("intent".into(), serde_json::Value::String(intent.to_string()));
     args.insert("agent_id".into(), serde_json::Value::String(agent_id.to_string()));
     args.insert("remember".into(), serde_json::Value::Bool(false));
-    let result = crate::transport::server::handler_do::handle_tylluan_do(&server_guard, Some(args)).await;
+    // A-01: por la puerta kernel (clases, identidad, ACL).
+    let result = server_guard.handle_kernel_tool("tylluan_do", Some(args)).await;
     drop(server_guard);
 
     match result {
@@ -584,8 +626,26 @@ async fn handle_message_stream(
     id: serde_json::Value,
 ) -> Response {
     let task_mgr = Arc::clone(&state.a2a_task_manager);
-    let agent_id = params.get("agent_id").and_then(|v| v.as_str()).unwrap_or("a2a-client").to_string();
+    // A-01: message/stream tampoco hacía cross-check de binding ni
+    // capturaba el principal antes del spawn.
+    let principal = crate::transport::http::auth::Principal::capture();
+    let declared = params.get("agent_id").and_then(|v| v.as_str());
+    if !principal.is_present()
+        || (principal.bound_agent_id.is_some()
+            && declared.is_some()
+            && principal.bound_agent_id.as_deref() != declared)
+    {
+        let msg = if principal.is_present() {
+            "client_agent_id does not match authenticated identity"
+        } else {
+            "ACCESS_DENIED: no authorization context"
+        };
+        return Json(jsonrpc_error(-32000, msg, id)).into_response();
+    }
+    let agent_id = principal.effective_agent_id(declared.or(Some("a2a-client")));
     let intent = extract_intent(params);
+    let mut task_params = serde_json::json!({ "intent": intent });
+    stamp_task_owner(&mut task_params, &principal, &agent_id);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(8);
 
     tokio::spawn(async move {
@@ -603,13 +663,16 @@ async fn handle_message_stream(
             return;
         }
 
-        let task_id = task_mgr.create_task(&agent_id, "message/stream", &serde_json::json!({ "intent": intent })).await;
+        let task_id = task_mgr.create_task(&agent_id, "message/stream", &task_params).await;
         let context_id = task_id.clone();
         task_mgr.update_state(&task_id, A2aTaskState::Working, None, None).await;
 
         send(&tx, stream_working_event(&task_id, &context_id, &id)).await;
 
-        match execute_intent_and_store(&state, &task_id, &agent_id, &intent).await {
+        let outcome = principal
+            .scope(execute_intent_and_store(&state, &task_id, &agent_id, &intent))
+            .await;
+        match outcome {
             Ok(reply) => {
                 task_mgr.update_state(&task_id, A2aTaskState::Completed,
                     Some(serde_json::json!({"result": reply})), None).await;
@@ -730,7 +793,11 @@ async fn handle_tasks_get(
         None => return Json(jsonrpc_error(-32602, "Invalid params: 'id' required", id)),
     };
 
+    let principal = crate::transport::http::auth::Principal::capture();
     match task_mgr.get_task(&task_id).await {
+        Some(task) if !task_owner_allowed(&task, &principal) => {
+            Json(jsonrpc_error(-32000, "ACCESS_DENIED: task belongs to another agent", id))
+        }
         Some(task) => {
             let response = serde_json::json!({
                 "id": task.id,
@@ -762,6 +829,17 @@ async fn handle_tasks_cancel(
         None => return Json(jsonrpc_error(-32602, "Invalid params: 'id' required", id)),
     };
 
+    let principal = crate::transport::http::auth::Principal::capture();
+    match task_mgr.get_task(&task_id).await {
+        Some(task) if !task_owner_allowed(&task, &principal) => {
+            return Json(jsonrpc_error(
+                -32000,
+                "ACCESS_DENIED: task belongs to another agent",
+                id,
+            ));
+        }
+        _ => {}
+    }
     match task_mgr.cancel_task(&task_id).await {
         Ok(()) => Json(jsonrpc_result(serde_json::json!({
             "id": task_id,
