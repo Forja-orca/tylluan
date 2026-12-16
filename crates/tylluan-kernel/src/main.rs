@@ -2119,15 +2119,79 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // ─── M22-3: Re-embed legacy episode/lesson nodes with distilled embeddings ──
+    // ─── M22-3 + D3: re-embed al arrancar ─────────────────────────────────
+    // M22 destila episode/lesson antiguos; D3 vectoriza por lotes con
+    // checkpoint TODA la memoria sin vector (antes: si el motor aún se
+    // estaba descargando a los 5 s, «M22 re-embed failed: no embedding
+    // engine available» y los antiguos quedaban solo por BM25).
     {
         let silva_re = Arc::clone(&silva);
         let matcher_re = Arc::clone(&matcher);
+        let embeddings_configurados = !config.memory.embedding_model.is_empty()
+            && config.memory.embedding_model != "none"
+            && config.memory.vector_dimensions != 0;
+        let reembed_skip_types = config.memory.reindex_skip_types.clone();
         bg_spawn!(background_tasks,  "retro-link-5s", "Memoria", tylluan_kernel::runtime::shutdown::WaitPolicy::Skip, async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            if !embeddings_configurados {
+                info!("📀 Re-embed: embeddings apagados por configuración (solo palabras exactas); nada que vectorizar");
+                return;
+            }
+            // Esperar al motor (descarga en segundo plano incluida), como
+            // el warmup de anchors: hasta 3 min antes de declarar degradado.
+            let mut engine = None;
+            for _ in 0..90u32 {
+                if let Some(arc) = matcher_re.engine_arc() {
+                    engine = Some(arc);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            let Some(engine) = engine else {
+                warn!("⚠️ Re-embed: sin motor de embeddings tras 3 min; la memoria antigua sigue solo por palabras exactas (health: embeddings=degradado)");
+                return;
+            };
             match crate::transport::server::handler_do::re_embed_legacy_nodes(&silva_re, &matcher_re).await {
                 Ok(n) => info!("📀 M22 re-embed: {} episode/lesson nodes distilled", n),
                 Err(e) => warn!("⚠️ M22 re-embed failed: {}", e),
+            }
+            let modelo = engine.engine_id();
+            let modelo_hash = engine.engine_hash();
+            let engine_lotes = engine.clone();
+            match tylluan_kernel::memory::silva::reembed::reembed_sin_vector_por_lotes(
+                &silva_re,
+                &modelo,
+                modelo_hash.as_deref(),
+                &reembed_skip_types,
+                32,
+                None,
+                Duration::from_millis(100),
+                move |textos| {
+                    let engine = engine_lotes.clone();
+                    async move { engine.embed_batch_coalesced_async(textos).await }
+                },
+            )
+            .await
+            {
+                Ok(r) => {
+                    info!(
+                        "📀 D3 re-embed sin vector: {} guardados, {} fallidos, {} lotes{}; cobertura {:.1}% -> {:.1}% ({}/{} con vector)",
+                        r.guardados,
+                        r.fallidos,
+                        r.lotes,
+                        if r.reanudado_desde.is_some() { " (reanudado de checkpoint)" } else { "" },
+                        r.cobertura_antes.porcentaje(),
+                        r.cobertura_despues.porcentaje(),
+                        r.cobertura_despues.con_vector,
+                        r.cobertura_despues.total,
+                    );
+                    if r.cobertura_despues.sin_vector > 0 {
+                        warn!(
+                            "⚠️ D3 re-embed: quedan {} recuerdos sin vector (solo palabras exactas); se reintentan en el próximo arranque",
+                            r.cobertura_despues.sin_vector
+                        );
+                    }
+                }
+                Err(e) => warn!("⚠️ D3 re-embed sin vector falló: {e}; el checkpoint conserva el progreso para el próximo arranque"),
             }
         });
     }
