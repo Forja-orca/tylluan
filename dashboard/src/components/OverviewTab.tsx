@@ -105,37 +105,37 @@ export function OverviewTab({
     if (healthDetailed) {
       const s = typeof healthDetailed.status === 'string' ? healthDetailed.status.toLowerCase() : null;
       if (s === 'healthy') {
-        return { label: 'HEALTHY', colorClass: 'text-emerald-700 dark:text-emerald-400', dotClass: 'bg-emerald-500' };
+        return { label: 'FUNCIONANDO', colorClass: 'text-emerald-700 dark:text-emerald-400', dotClass: 'bg-emerald-500' };
       }
       if (s === 'degraded') {
-        return { label: 'DEGRADED', colorClass: 'text-amber-800 dark:text-amber-400', dotClass: 'bg-amber-500' };
+        return { label: 'CON AVISOS', colorClass: 'text-amber-800 dark:text-amber-400', dotClass: 'bg-amber-500' };
       }
       if (s === 'critical') {
         return { label: 'CRITICAL', colorClass: 'text-rose-700 dark:text-rose-400', dotClass: 'bg-rose-500' };
       }
       if (s === 'warming_up') {
-        return { label: 'WARMING UP', colorClass: 'text-amber-800 dark:text-amber-400', dotClass: 'bg-amber-500' };
+        return { label: 'ARRANCANDO', colorClass: 'text-amber-800 dark:text-amber-400', dotClass: 'bg-amber-500' };
       }
       if (typeof healthDetailed.score === 'number') {
         // Fallback to kernel's canonical score thresholds from api_admin.rs:992-994
         if (healthDetailed.score >= 80) {
-          return { label: 'HEALTHY', colorClass: 'text-emerald-700 dark:text-emerald-400', dotClass: 'bg-emerald-500' };
+          return { label: 'FUNCIONANDO', colorClass: 'text-emerald-700 dark:text-emerald-400', dotClass: 'bg-emerald-500' };
         } else if (healthDetailed.score >= 50) {
-          return { label: 'DEGRADED', colorClass: 'text-amber-800 dark:text-amber-400', dotClass: 'bg-amber-500' };
+          return { label: 'CON AVISOS', colorClass: 'text-amber-800 dark:text-amber-400', dotClass: 'bg-amber-500' };
         } else {
           return { label: 'CRITICAL', colorClass: 'text-rose-700 dark:text-rose-400', dotClass: 'bg-rose-500' };
         }
       }
     }
     // Connected but no detailed telemetry received yet: honest UNKNOWN state.
-    return { label: 'UNKNOWN', colorClass: 'text-slate-600 dark:text-slate-400', dotClass: 'bg-slate-500' };
+    return { label: 'SIN DATOS', colorClass: 'text-slate-600 dark:text-slate-400', dotClass: 'bg-slate-500' };
   }, [online, healthDetailed]);
   const embeddingsKnown = online && typeof sysStatus?.embeddings_loaded === 'boolean';
   const embeddingsState = !embeddingsKnown
-    ? { label: 'UNKNOWN', colorClass: 'text-slate-600 dark:text-slate-400', dotClass: 'bg-slate-500' }
+    ? { label: 'SIN DATOS', colorClass: 'text-slate-600 dark:text-slate-400', dotClass: 'bg-slate-500' }
     : sysStatus?.embeddings_loaded
-      ? { label: 'LOADED', colorClass: 'text-emerald-700 dark:text-emerald-400', dotClass: 'bg-emerald-500' }
-      : { label: 'FALLBACK', colorClass: 'text-amber-800 dark:text-amber-400', dotClass: 'bg-amber-500' };
+      ? { label: 'CARGADO', colorClass: 'text-emerald-700 dark:text-emerald-400', dotClass: 'bg-emerald-500' }
+      : { label: 'RESPALDO', colorClass: 'text-amber-800 dark:text-amber-400', dotClass: 'bg-amber-500' };
 
   // D5: Sovereign tools invariant ({ok, count}) from /health?verbose=true
   const [sovereignToolsData, setSovereignToolsData] = useState<{ ok: boolean; count: number } | null>(null);
@@ -168,7 +168,7 @@ export function OverviewTab({
       return { label: 'OFFLINE', colorClass: 'text-rose-700 dark:text-rose-400', dotClass: 'bg-rose-500' };
     }
     if (!sovereignToolsData) {
-      return { label: 'UNKNOWN', colorClass: 'text-slate-600 dark:text-slate-400', dotClass: 'bg-slate-500' };
+      return { label: 'SIN DATOS', colorClass: 'text-slate-600 dark:text-slate-400', dotClass: 'bg-slate-500' };
     }
     const isDrift = !sovereignToolsData.ok || sovereignToolsData.count !== 6;
     if (isDrift) {
@@ -535,7 +535,7 @@ export function OverviewTab({
 
       {/* T-DSH-114: centinela de write_gate L2 (opt-in, default off) */}
       <fieldset className="border border-border p-3 bg-card rounded-lg shadow-sm font-sans">
-        <legend className="text-[11px] font-bold text-primary px-1.5">Centinela de Escritura (write_gate L2)</legend>
+        <legend className="text-[11px] font-bold text-primary px-1.5">Protección de escritura</legend>
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div>
             <p className="text-[11px] text-muted-foreground">
@@ -583,7 +583,7 @@ export function OverviewTab({
               { label: 'Latencia Media', value: `${liveMetrics.avgLatency}ms` },
               { label: 'Agentes Activos', value: liveMetrics.activeAgents },
               { label: 'Difusiones/h', value: liveMetrics.broadcastsLastHour },
-              { label: 'Nodos SilvaDB', value: liveMetrics.graphNodes },
+              { label: 'Recuerdos conectados', value: liveMetrics.graphNodes },
             ].map(({ label, value }) => (
               <div key={label} className="bg-muted/40 border border-border rounded-md p-2 text-center">
                 <div className="text-sm font-bold font-mono text-foreground">{value}</div>

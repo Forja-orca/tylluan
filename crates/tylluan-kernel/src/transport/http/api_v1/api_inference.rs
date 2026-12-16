@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::transport::http::HttpState;
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 
 const GUILD: &str = "llama_backend";
 
@@ -86,10 +86,7 @@ async fn call_guild_tool(state: &Arc<HttpState>, tool: &str) -> Result<serde_jso
         .ensure_running(GUILD)
         .await
         .map_err(|e| e.to_string())?;
-    let req = CallToolRequestParam {
-        name: tool.to_string().into(),
-        arguments: None,
-    };
+    let req = CallToolRequestParams::new(tool.to_string());
     let res = state
         .registry
         .call_tool_as(GUILD, req, Some("kernel".to_string()))
@@ -108,10 +105,7 @@ async fn guild_server_status(state: &Arc<HttpState>) -> Option<serde_json::Value
     if !guild_running(state).await {
         return None;
     }
-    let req = CallToolRequestParam {
-        name: "server_status".to_string().into(),
-        arguments: None,
-    };
+    let req = CallToolRequestParams::new("server_status");
     let res = state
         .registry
         .call_tool_as(GUILD, req, Some("kernel".to_string()))

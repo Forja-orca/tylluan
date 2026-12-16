@@ -487,7 +487,7 @@ export function QuarantinePanel({ bridge, className }: QuarantinePanelProps) {
                       type="button"
                       onClick={() => setConfirmNode(node)}
                       disabled={releasingId === node.id}
-                      aria-label={`Liberar nodo ${node.id}`}
+                      aria-label={`Dejar que recuerde el nodo ${node.id}`}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700/60 transition-colors disabled:opacity-50 cursor-pointer focus-visible:ring-1 focus-visible:ring-emerald-500 focus-visible:outline-none"
                     >
                       {releasingId === node.id ? (
@@ -498,7 +498,7 @@ export function QuarantinePanel({ bridge, className }: QuarantinePanelProps) {
                       ) : (
                         <>
                           <Unlock className="w-3 h-3" aria-hidden="true" />
-                          <span>Liberar</span>
+                          <span>Dejar que lo recuerde</span>
                         </>
                       )}
                     </button>

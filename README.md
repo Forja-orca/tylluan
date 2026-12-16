@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.es.md">Español</a> · <a href="README.zh.md">中文</a> <sub>(pending native review)</sub>
+  <strong>English</strong> · <a href="README.es.md">Español</a>
 </p>
 
 ---
@@ -50,22 +50,33 @@ You bring the model and the client (Claude Code, Cursor, VS Code, …). Tylluan 
 These are the only two platforms Tylluan tests and supports: **Windows x86_64 and Linux x86_64 (WSL included)**. Releases published up to 0.17.x also shipped macOS (Apple Silicon) and Linux ARM64 binaries: they remain available on the [releases page](https://github.com/forja-orca/tylluan/releases), but they are no longer tested or supported.
 
 ```bash
-# Linux (WSL included)
-curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.sh | bash
+# Linux (WSL included) — pinned to the v0.17.4 release, not the moving main branch
+curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/v0.17.4/install.sh | bash
 
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/Forja-orca/tylluan/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Forja-orca/tylluan/v0.17.4/install.ps1 | iex
 ```
+
+The installer downloads that release's tarball, verifies its SHA-256 against the
+release's external `checksums.txt` manifest **before** extracting anything, and
+refuses archive members outside a whitelist. If you would rather check by hand
+first: download the tarball and `checksums.txt` from the
+[releases page](https://github.com/forja-orca/tylluan/releases), run
+`sha256sum -c checksums.txt`, or verify the build provenance with
+`gh attestation verify <tarball> -R Forja-orca/tylluan`.
 
 ### Windows, in plain words
 
 If you have never used a terminal, this is the whole of it. Open **PowerShell** (Start menu, type
 `PowerShell`), paste the line above and press Enter. It downloads Tylluan into your user folder
-(`~/.tylluan/bin`) and installs nothing system-wide.
+(`~/.tylluan/bin`).
 
-- If your computer is missing the **Visual C++ runtime** or **Python 3.11**, it installs both for
-  you: Python goes inside your user folder and your own Python is never touched. Windows may ask
-  for permission; say yes.
+- If your computer is missing **Python 3.11**, the installer asks first, then installs it
+  inside your user folder; your own Python is never touched. The one exception to
+  "nothing system-wide" is the **Visual C++ runtime**: if it is missing, the installer
+  asks for your consent and installs it for the whole system (Windows may ask for
+  administrator permission), because the Tylluan binaries cannot start without it.
+  Saying no is fine: the installer prints the exact command to do it yourself.
 - It takes about **6 minutes**, and the **first start** needs **up to 5 minutes** more while it
   prepares local models. The window can look stuck; that is normal.
 - When it works you will see `Tylluan is running at http://127.0.0.1:47004`. Later,
@@ -82,32 +93,58 @@ To build from source, see [docs/getting-started/QUICKSTART.md](docs/getting-star
 
 ## Start and connect
 
+The installer already did both steps: it wrote the configuration
+(`tylluan-cli install --profile portable`) and left the kernel running. Check:
+
 ```bash
-tylluan-cli start
 curl -s http://127.0.0.1:47004/health
 ```
 
-Run `tylluan-cli install` first: it writes the configuration. Starting without one makes the first start load the default embedding model, and that cold preload took about 52 s in our test (a Xeon E5-2680 v4 with no configuration file). The CLI now waits 180 s for the kernel to answer (`STARTUP_WAIT_SECS` in `crates/tylluan-cli/src/main.rs`), so it does come up — installing first just skips that wait. The kernel listens on `127.0.0.1:47004`. Authentication is on by default: on first start it creates a bearer token in a file named `.tylluan-token` **in the directory the kernel was started from**. Keep that file private; whoever holds the token can run tools on your machine.
-
-Connect a client by sending the token in an `Authorization` header. For Claude Code:
+Expect `"status":"ok"`. The dashboard is served by the same kernel: open
+<http://127.0.0.1:47004/> in your browser (the published binaries embed it since
+v0.17.4; see below). To start it yourself later — always in this order, install
+first, then start:
 
 ```bash
-claude mcp add --transport http tylluan http://127.0.0.1:47004/messages \
-  --header "Authorization: Bearer $(cat .tylluan-token)"
+tylluan-cli install --profile portable   # first time only: writes the configuration
+tylluan-cli start
+```
+
+Starting without a configuration makes the first start load the default embedding
+model, and that cold preload took about 52 s in our test (a Xeon E5-2680 v4 with
+no configuration file); the CLI waits 180 s for the kernel to answer, so it does
+come up — installing first just skips that wait. The kernel listens on
+`127.0.0.1:47004`. Authentication is on by default: on first start it creates a
+bearer token at `~/.tylluan/.tylluan-token` (the directory the installer starts
+the kernel from; if you start it yourself elsewhere, the token is
+`.tylluan-token` in that directory). Keep that file private; whoever holds the
+token can run tools on your machine.
+
+Connect a client over Streamable HTTP at `/mcp`, sending the token in an
+`Authorization` header. For Claude Code:
+
+```bash
+claude mcp add --transport http tylluan http://127.0.0.1:47004/mcp \
+  --header "Authorization: Bearer $(cat ~/.tylluan/.tylluan-token)"
 ```
 
 On Windows PowerShell:
 
 ```powershell
-claude mcp add --transport http tylluan http://127.0.0.1:47004/messages --header "Authorization: Bearer $(Get-Content .tylluan-token)"
+claude mcp add --transport http tylluan http://127.0.0.1:47004/mcp --header "Authorization: Bearer $(Get-Content $env:USERPROFILE\.tylluan\.tylluan-token)"
 ```
 
-Other clients take the same URL and header. For Cursor, VS Code and Claude Desktop see [integrations/](integrations/) for sample configs and [docs/guides/DEV_MODE_OFF_GUIDE.md](docs/guides/DEV_MODE_OFF_GUIDE.md) for where each client takes the token. Use `127.0.0.1`, not `localhost`: on Windows `localhost` can resolve to IPv6 first and miss the kernel.
+Other clients take the same URL and header. For Cursor, VS Code, Claude Desktop
+and others see [integrations/](integrations/) for sample configs (they read the
+token from the `TYLLUAN_TOKEN` environment variable) and
+[docs/guides/DEV_MODE_OFF_GUIDE.md](docs/guides/DEV_MODE_OFF_GUIDE.md) for where
+each client takes the token. Use `127.0.0.1`, not `localhost`: on Windows
+`localhost` can resolve to IPv6 first and miss the kernel.
 
 ## Try it
 
 ```bash
-TOKEN=$(cat .tylluan-token)
+TOKEN=$(cat ~/.tylluan/.tylluan-token)
 
 # Store a memory
 curl -X POST http://127.0.0.1:47004/api/v1/memory/write \
@@ -163,7 +200,7 @@ To change profile, stop the kernel first, then run `tylluan-cli install --profil
 **Why not**
 
 - Mem0, Letta, Zep, Cognee and others have years of production use and larger communities. Tylluan is young; v0.17.4 is its latest release.
-- It is not a hosted service. There is no team dashboard, no managed backup and no support. The published binaries embed a React dashboard (the release build enables `--features bundled-dashboard`): open http://127.0.0.1:47004/ after starting the kernel.
+- It is not a hosted service. There is no team dashboard, no managed backup and no support. The local React dashboard **is** embedded in the published binaries since v0.17.4: after installing, open <http://127.0.0.1:47004/>. If you build from source instead, add `--features bundled-dashboard` or the kernel serves no panel.
 - It is not hardened for hostile networks. Keep it on `127.0.0.1`.
 - Several guilds need Python 3.11 or newer, and some (web search, for example) reach the internet when you ask them to.
 
@@ -192,7 +229,7 @@ Two or more Tylluan instances can sync memories with peers you approve one by on
 
 ## Status
 
-2194 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
+2261 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
 
 - **Latest release:** v0.17.4 (2026-11-23). Work since then lives on `main`; see [CHANGELOG.md](CHANGELOG.md).
 - **What is planned and what is not:** [ROADMAP.md](ROADMAP.md). Current state of every claim: [STATUS.md](STATUS.md).
@@ -207,6 +244,7 @@ Two or more Tylluan instances can sync memories with peers you approve one by on
 | [Guilds](guilds/README.md) | The 46 tool programs behind `tylluan_do` |
 | [Architecture decisions](docs/reference/adr/) | Why things are the way they are |
 | [Contributing](CONTRIBUTING.md) | How to help |
+| [Discussions](https://github.com/forja-orca/tylluan/discussions) | Support and community questions |
 
 ## License
 

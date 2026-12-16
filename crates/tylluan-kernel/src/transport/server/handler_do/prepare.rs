@@ -24,7 +24,7 @@ pub(super) struct ResolvedToolCall {
     pub(super) tool_name: String,
     pub(super) tool_args: serde_json::Value,
     pub(super) routing_trace: Vec<String>,
-    pub(super) call_params: CallToolRequestParam,
+    pub(super) call_params: CallToolRequestParams,
 }
 
 /// ADR-033 R1 (D198): qué parte del mapa de `tylluan_do` se valida contra el
@@ -128,8 +128,18 @@ pub(super) async fn resolve_and_prepare_tool_call(
         // D-96: an external MCP server is also a guild, so naming it in
         // `guild_hint` (or resolving it directly) would otherwise skip the
         // external ACL, which only ran on the dispatch fallback path.
+        // A-06: la ACL externa mira la identidad AUTENTICADA (bound o
+        // canónica), no el nombre declarado que el llamador elija.
+        let principal_ext = crate::transport::http::auth::Principal::capture();
+        let ext_identity = if principal_ext.is_operator() {
+            agent_id.clone()
+        } else if let Some(bound) = &principal_ext.bound_agent_id {
+            Some(bound.clone())
+        } else {
+            Some(principal_ext.canonical_agent_id())
+        };
         if cfg.external_mcp.iter().any(|e| e.name == guild_name)
-            && !cfg.security.external_acl.allows(agent_id.as_deref(), &guild_name)
+            && !cfg.security.external_acl.allows(ext_identity.as_deref(), &guild_name)
         {
             let aid = agent_id.as_deref().unwrap_or("anonymous");
             let msg = format!(
@@ -421,10 +431,33 @@ pub(super) async fn resolve_and_prepare_tool_call(
         }
     }
 
-    let call_params = CallToolRequestParam {
-        name: tool_name.clone().into(),
-        arguments: Some(tool_args.as_object().cloned().unwrap_or_default()),
-    };
+    // A-06: compuerta completa sobre la tool RESUELTA (rol, ACL de
+    // guild, reader solo lectura, permisos por agente sobre la tool
+    // real) e identidad forzada en los args. Sin principal no hay
+    // paso: «None = interno» era la costura del pentest.
+    {
+        use crate::transport::http::auth::principal::{
+            force_identity_fields, guild_intent_allowed, load_acl,
+        };
+        let principal = crate::transport::http::auth::Principal::capture();
+        let acl = load_acl().await;
+        let effective = principal.effective_agent_id(agent_id.as_deref());
+        if !principal.is_present()
+            || guild_intent_allowed(&principal, &guild_name, &tool_name, &effective, &acl).is_err()
+        {
+            return Err(error_result(&format!(
+                "ACCESS_DENIED: role '{}' may not call '{tool_name}' on guild '{guild_name}'",
+                principal.role.as_deref().unwrap_or("guest")
+            )));
+        }
+        if !principal.is_operator()
+            && let Some(obj) = tool_args.as_object_mut()
+        {
+            force_identity_fields(obj, &effective);
+        }
+    }
+
+    let call_params = CallToolRequestParams::new(tool_name.clone()).with_arguments(tool_args.as_object().cloned().unwrap_or_default());
     info!("🔀 tylluan_do: intent={} → guild='{}' → tool='{}'", crate::logging::redacted("do_prepare", intent), guild_name, tool_name);
 
     Ok(ResolvedToolCall { guild_name, tool_name, tool_args, routing_trace, call_params })
@@ -445,8 +478,8 @@ pub(crate) fn pick_tool_by_keywords(tools: &[rmcp::model::Tool], intent: &str) -
     let tokens = tokenize(intent);
     tools.iter()
         .max_by(|a, b| {
-            let sa = keyword_score(&tokens, a.description.as_ref(), a.name.as_ref());
-            let sb = keyword_score(&tokens, b.description.as_ref(), b.name.as_ref());
+            let sa = keyword_score(&tokens, a.description.as_deref().unwrap_or_default(), a.name.as_ref());
+            let sb = keyword_score(&tokens, b.description.as_deref().unwrap_or_default(), b.name.as_ref());
             sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
         })
         .map(|t| t.name.to_string())
@@ -493,7 +526,7 @@ pub(super) async fn execute_guild_call_with_progress(
     server: &TylluanServer,
     guild_name: &str,
     tool_name: &str,
-    call_params: CallToolRequestParam,
+    call_params: CallToolRequestParams,
     intent: &str,
     agent_id: &Option<String>,
 ) -> (CallToolResult, u64) {

@@ -190,6 +190,7 @@ describe('Dashboard Screens — Keyboard & Focus Accessibility (AG-27)', () => {
       const generalTab = screen.getByRole('tab', { name: /^general$/i });
       const inferenceTab = screen.getByRole('tab', { name: /^inferencia$/i });
       const securityTab = screen.getByRole('tab', { name: /^seguridad$/i });
+      const permissionsTab = screen.getByRole('tab', { name: /^permisos$/i });
       const connectorsTab = screen.getByRole('tab', { name: /^conectores$/i });
       const maintenanceTab = screen.getByRole('tab', { name: /^mantenimiento$/i });
 
@@ -206,8 +207,13 @@ describe('Dashboard Screens — Keyboard & Focus Accessibility (AG-27)', () => {
       expect(securityTab).toHaveAttribute('aria-selected', 'true');
       expect(document.activeElement).toBe(securityTab);
 
-      // ArrowRight switches to connectors
+      // ArrowRight switches to permissions (operator switches, lote 59)
       fireEvent.keyDown(securityTab, { key: 'ArrowRight' });
+      expect(permissionsTab).toHaveAttribute('aria-selected', 'true');
+      expect(document.activeElement).toBe(permissionsTab);
+
+      // ArrowRight switches to connectors
+      fireEvent.keyDown(permissionsTab, { key: 'ArrowRight' });
       expect(connectorsTab).toHaveAttribute('aria-selected', 'true');
       expect(document.activeElement).toBe(connectorsTab);
 

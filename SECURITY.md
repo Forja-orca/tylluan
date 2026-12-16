@@ -76,12 +76,14 @@ keep `audit_layer` off.
 
 ### OAuth clients after the fail-closed ACL default (D-71)
 
-New installations default to `[security.acl] default_role = "guest"`, so an OAuth JWT without a mapping has no guild access. To grant a **read-only** OAuth client:
+New installations default to `[security.acl] default_role = "guest"`, so an OAuth JWT without a mapping has no guild access. Identity and role come from the credential, never from the client-controlled `X-Agent-Id` header (H-01). To grant a **read-only** OAuth client:
 
 1. Define the role in `tylluan.toml`:
    `[security.acl.roles]` → `reader = ["knowledge", "coloquio", "monitor", "websearch"]`.
-2. Have the client send `X-Agent-Id: oauth-reader`.
-3. Declare that identity in `.tylluan/agents.toml`:
+2. Explicitly opt in to header-selected identity for unbound credentials:
+   `[security.acl]` → `trust_agent_id_header = true` (default `false`).
+3. Have the client send `X-Agent-Id: oauth-reader`.
+4. Declare that identity in `.tylluan/agents.toml`:
    `[agents.oauth-reader]` → `role = "reader"`.
 
-The JWT still cannot satisfy operator-class routes. Without both the role and the agent-id contract entry, the effective role is `guest` and guild calls return 403. Static bearer clients can alternatively be mapped with `[security.acl.tokens]`.
+Even with the opt-in, the header path can never grant `admin` or a role whose guild list contains `*`, and a credential explicitly mapped in `[security.acl.tokens]` (hashed or plain) always keeps its mapped role. The JWT still cannot satisfy operator-class routes. Without the opt-in, the effective role is `guest` and guild calls return 403. Prefer per-agent credentials with `token_agent_bindings` over the header opt-in.

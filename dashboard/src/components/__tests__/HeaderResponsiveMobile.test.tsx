@@ -63,7 +63,7 @@ vi.mock('../../hooks/useThemeManager', () => {
 });
 
 describe('Header Responsive Mobile (390px)', () => {
-  it('renderiza el toggle móvil de tema (sm:hidden) y el grupo de escritorio (hidden sm:flex)', () => {
+  it('renderiza el toggle móvil de tema (sm:hidden) y el grupo de tema, visible también en móvil (flex)', () => {
     render(<App />);
 
     const mobileThemeBtn = screen.getByTestId('mobile-theme-toggle-btn');
@@ -72,7 +72,8 @@ describe('Header Responsive Mobile (390px)', () => {
 
     const desktopGroup = screen.getByRole('group', { name: /selector de tema/i });
     expect(desktopGroup).toBeInTheDocument();
-    expect(desktopGroup.className).toContain('hidden sm:flex');
+    expect(desktopGroup.className).toContain('flex');
+    expect(desktopGroup.className).not.toContain('hidden');
   });
 
   it('el chip de salud critical es visible (flex) en móvil y no usa hidden sm:flex', () => {

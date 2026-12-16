@@ -58,12 +58,16 @@ KERNEL_BASE = _kernel_base()
 def _get(path: str) -> dict:
     req = urllib.request.Request(f"{KERNEL_BASE}{path}", headers=kernel_auth.kernel_headers())
     with urllib.request.urlopen(req, timeout=10) as r:
-        return json.loads(r.read())
+        # C-05: respuesta acotada por chunks (kernel local, sin cota era OOM).
+        raw = r.read(16 * 1024 * 1024 + 1)
+        if len(raw) > 16 * 1024 * 1024:
+            raise ValueError("kernel response exceeds 16 MiB")
+        return json.loads(raw)
 
 
 def _kernel_error(e: urllib.error.HTTPError) -> str:
     try:
-        detail = json.loads(e.read()) if e.fp else {}
+        detail = json.loads(e.read(64 * 1024)) if e.fp else {}
         return detail.get("error") or detail.get("message") or str(detail)
     except Exception:
         return f"HTTP {e.code}"
@@ -90,7 +94,10 @@ def _mcp_call_tool(tool: str, arguments: dict) -> dict:
     })
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=30) as r:
-        raw = r.read().decode("utf-8", errors="replace")
+        data = r.read(16 * 1024 * 1024 + 1)
+        if len(data) > 16 * 1024 * 1024:
+            raise ValueError("kernel response exceeds 16 MiB")
+        raw = data.decode("utf-8", errors="replace")
     # El dialect stateless puede responder JSON o SSE; nos quedamos con el último evento JSON.
     for line in reversed(raw.splitlines()):
         line = line.strip()

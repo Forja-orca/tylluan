@@ -309,6 +309,8 @@ impl A2aClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(5))
+            // C-05/A-14: sin redirecciones con bearer a otro host.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("tylluan/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self { http })
@@ -330,7 +332,10 @@ impl A2aClient {
         if status.is_client_error() || status.is_server_error() {
             anyhow::bail!("agent card fetch for '{}' failed: HTTP {}", agent.name, status);
         }
-        resp.json().await.map_err(|e| {
+        // C-05: tarjeta acotada por chunks.
+        let bytes = crate::security::limits::read_body_capped(resp, 1024 * 1024).await
+            .map_err(|e| anyhow::anyhow!("agent card from '{url}' rejected: {e}"))?;
+        serde_json::from_slice(&bytes).map_err(|e| {
             anyhow::anyhow!("agent card from '{url}' is not valid JSON ({e})")
         })
     }
@@ -396,7 +401,9 @@ impl A2aClient {
         if status.is_server_error() {
             anyhow::bail!("A2A {method} to '{}' failed: HTTP {status}", agent.name);
         }
-        let envelope: JsonRpcEnvelope = resp.json().await.map_err(|e| {
+        let bytes = crate::security::limits::read_body_capped(resp, 16 * 1024 * 1024).await
+            .map_err(|e| anyhow::anyhow!("A2A {method} to '{}': response rejected: {e}", agent.name))?;
+        let envelope: JsonRpcEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
             anyhow::anyhow!("A2A {method} to '{}': non-JSON-RPC response ({e})", agent.name)
         })?;
         if let Some(err) = envelope.error {

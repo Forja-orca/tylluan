@@ -10,7 +10,7 @@ use tylluan_link::dispatch::{GuildDispatchRequest, GuildDispatchResponse};
 use crate::transport::http::{
     HttpState, GuildRequest, GuildRegisterRequest,
 };
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 
 pub async fn guilds_list_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
     // D4999: el dashboard sondea este endpoint al arrancar; con el registro retenido se quedaba
@@ -75,10 +75,17 @@ fn guild_call_is_operator_denied(guild: &str, auth: Option<crate::transport::htt
     is_operator_only_guild(guild) && !crate::transport::http::auth::operator_gate_allows(auth)
 }
 
-pub async fn guild_tool_call_handler(State(state): State<Arc<HttpState>>, Path((guild, tool)): Path<(String, String)>, Json(args): Json<serde_json::Value>) -> impl IntoResponse {
+pub async fn guild_tool_call_handler(State(state): State<Arc<HttpState>>, Path((guild, tool)): Path<(String, String)>, Json(mut args): Json<serde_json::Value>) -> impl IntoResponse {
+    let principal = crate::transport::http::auth::Principal::capture();
+    let declared_agent = args
+        .get("agent_id")
+        .or_else(|| args.get("author_id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let effective_agent = principal.effective_agent_id(declared_agent.as_deref());
     let auth_kind = crate::transport::http::auth::current_auth_kind();
     if guild_call_is_operator_denied(&guild, auth_kind) {
-        let agent_id = args.get("agent_id").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let agent_id = effective_agent.as_str();
         crate::transport::server::handler_do::audit_or_warn(
             "c3_operator_required",
             &guild,
@@ -99,10 +106,15 @@ pub async fn guild_tool_call_handler(State(state): State<Arc<HttpState>>, Path((
     // D-96: the direct REST guild path can also reach an external MCP server, so
     // the external ACL must not be skippable by going around `tylluan_do`.
     {
-        let agent = args
-            .get("agent_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("anonymous");
+        // A-06: external ACL con identidad autenticada, no declarada.
+        let agent_owned = if principal.is_operator() {
+            declared_agent.clone().unwrap_or_else(|| "anonymous".to_string())
+        } else if let Some(bound) = &principal.bound_agent_id {
+            bound.clone()
+        } else {
+            principal.canonical_agent_id()
+        };
+        let agent = agent_owned.as_str();
         let cfg = state.config.read().await;
         if cfg.external_mcp.iter().any(|e| e.name == guild)
             && !cfg.security.external_acl.allows(Some(agent), &guild)
@@ -125,21 +137,39 @@ pub async fn guild_tool_call_handler(State(state): State<Arc<HttpState>>, Path((
         }
     }
 
-    // ACL check: verify the caller's role has access to this guild
-    if let Ok(cfg_lock) = crate::config::TylluanConfig::load_cached() {
-        {   let cfg = cfg_lock.read().await;
-            let acl = &cfg.security.acl;
-            // D-68: evaluate the guild gate for every authenticated HTTP
-            // request, even when [security.acl.roles] is absent. A missing
-            // task-local means an internal/direct call (no HTTP boundary),
-            // not an unknown HTTP role.
-            if let Some(role) = crate::transport::http::auth::current_acl_role()
-                && !crate::transport::http::auth::acl_can_access(&role, &guild, acl)
-            {
-                return (StatusCode::FORBIDDEN, Json(serde_json::json!({
-                    "error": format!("Role '{}' does not have access to guild '{}'", role, guild)
-                }))).into_response();
-            }
+    // A-06: misma compuerta que MCP directo — ACL de guild, reader
+    // solo lectura, permisos por agente sobre la tool, identidad
+    // vinculada no reclamable. Sin principal deniega.
+    {
+        use crate::transport::http::auth::principal::{
+            declared_identity_is_bound, guild_tool_call_allowed, load_acl,
+        };
+        let acl = load_acl().await;
+        if !principal.is_operator()
+            && principal.bound_agent_id.is_none()
+            && let Some(d) = declared_agent.as_deref()
+            && declared_identity_is_bound(d, &acl)
+        {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                "error": "access_denied",
+                "reason": format!("agent '{d}' has its own bound credential"),
+            }))).into_response();
+        }
+        if let Err(msg) =
+            guild_tool_call_allowed(&principal, &guild, &tool, &effective_agent, &acl)
+        {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                "error": "access_denied",
+                "reason": msg,
+            }))).into_response();
+        }
+        if !principal.is_operator()
+            && let Some(obj) = args.as_object_mut()
+        {
+            crate::transport::http::auth::principal::force_identity_fields(
+                obj,
+                &effective_agent,
+            );
         }
     }
 
@@ -154,7 +184,7 @@ pub async fn guild_tool_call_handler(State(state): State<Arc<HttpState>>, Path((
         }
     }
 
-    let req = CallToolRequestParam { name: tool.into(), arguments: args.as_object().cloned() };
+    let req = { let mut __p = CallToolRequestParams::new(tool); __p.arguments = args.as_object().cloned(); __p };
     let agent_id = args.get("agent_id").and_then(|v| v.as_str()).unwrap_or("unknown");
     let _ = state.silva.touch_node(&format!("agent:{agent_id}"), agent_id, &format!("tool_call:{guild}")).await;
     // Fire-and-forget, matching record_activity_trace/coloquio_post_message's pattern
@@ -239,10 +269,7 @@ pub async fn guild_dispatch_execute_handler(
     let start = std::time::Instant::now();
     let executor_id = state.node_identity.node_id().to_string();
 
-    let tool_req = rmcp::model::CallToolRequestParam {
-        name: req.tool.into(),
-        arguments: Some(req.args.as_object().cloned().unwrap_or_default()),
-    };
+    let tool_req = CallToolRequestParams::new(req.tool).with_arguments(req.args.as_object().cloned().unwrap_or_default());
 
     match state.registry.call_tool(&req.guild, tool_req).await {
         Ok(result) => {

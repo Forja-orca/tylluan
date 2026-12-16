@@ -57,6 +57,38 @@ async fn test_server() -> TylluanServer {
     )
 }
 
+/// Los tests directos instalan contexto interno explícito, como
+/// stdio/CLI en producción (pentest A-01).
+async fn do_trusted(
+    server: &TylluanServer,
+    args: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    crate::transport::http::auth::Principal::internal()
+        .scope(handle_tylluan_do(server, args))
+        .await
+}
+
+/// @skill save/delete es clase operador y list/get reader+ (A-04);
+/// los tests directos instalan el contexto interno explícito.
+async fn skill_trusted(
+    server: &TylluanServer,
+    intent: &str,
+) -> Option<Result<rmcp::model::CallToolResult, rmcp::ErrorData>> {
+    crate::transport::http::auth::Principal::internal()
+        .scope(handle_skill_prefix(server, intent, &None))
+        .await
+}
+
+/// @correct es del operador o del propietario writer+ (A-04).
+async fn correct_trusted(
+    server: &TylluanServer,
+    intent: &str,
+) -> Option<Result<rmcp::model::CallToolResult, rmcp::ErrorData>> {
+    crate::transport::http::auth::Principal::internal()
+        .scope(handle_correct_prefix(server, intent))
+        .await
+}
+
 #[test]
 fn test_lesson_key_format() {
     let intent = "analyze the system health";
@@ -106,7 +138,7 @@ fn test_lesson_key_long_intent_truncated() {
 async fn natural_language_reaches_list_available_guilds() {
     let server = test_server().await;
     for phrase in ["list available guilds", "qué guilds hay disponibles", "guild capabilities"] {
-        let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
+        let result = do_trusted(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
         assert!(result.is_ok(), "'{phrase}' should route successfully");
         let r = result.unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -130,7 +162,7 @@ async fn long_intent_containing_bootstrap_phrase_is_not_hijacked() {
         "relleno ".repeat(5)
     );
     assert!(long_intent.len() > 60, "test intent must exceed the short-intent threshold");
-    let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": long_intent}).as_object().unwrap().clone())).await;
+    let result = do_trusted(&server, Some(serde_json::json!({"intent": long_intent}).as_object().unwrap().clone())).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -145,7 +177,7 @@ async fn natural_language_reaches_agent_bootstrap() {
     crate::security::grants::init();
     let server = test_server().await;
     for phrase in ["agent bootstrap", "orientame", "qué estaba haciendo"] {
-        let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": phrase, "agent_id": "test-agent"}).as_object().unwrap().clone())).await;
+        let result = do_trusted(&server, Some(serde_json::json!({"intent": phrase, "agent_id": "test-agent"}).as_object().unwrap().clone())).await;
         assert!(result.is_ok(), "'{phrase}' should route successfully");
         let r = result.unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -163,7 +195,7 @@ async fn natural_language_reaches_health_not_bash() {
     // making a routing miss look like a legitimate result.
     let server = test_server().await;
     for phrase in ["health", "kernel health", "estado del kernel"] {
-        let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
+        let result = do_trusted(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
         assert!(result.is_ok(), "'{phrase}' should route successfully");
         let r = result.unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -179,7 +211,7 @@ async fn natural_language_reaches_list_pending_actions() {
     crate::security::grants::init();
     let server = test_server().await;
     for phrase in ["list pending actions", "acciones pendientes", "pending approvals"] {
-        let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
+        let result = do_trusted(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
         assert!(result.is_ok(), "'{phrase}' should route successfully");
         let r = result.unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -199,7 +231,7 @@ async fn natural_language_reaches_doctor_diagnose_not_sequential_thinking() {
     // disguised as a tool-usage error.
     let server = test_server().await;
     for phrase in ["doctor_diagnose", "doctor diagnose", "diagnóstico del kernel"] {
-        let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
+        let result = do_trusted(&server, Some(serde_json::json!({"intent": phrase}).as_object().unwrap().clone())).await;
         assert!(result.is_ok(), "'{phrase}' should route successfully");
         let r = result.unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -217,7 +249,7 @@ async fn natural_language_reaches_doctor_repair_with_clear_error_when_target_mis
     // target surfaces handlers.rs's real guidance message instead of drifting
     // to an unrelated guild.
     let server = test_server().await;
-    let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": "doctor repair"}).as_object().unwrap().clone())).await;
+    let result = do_trusted(&server, Some(serde_json::json!({"intent": "doctor repair"}).as_object().unwrap().clone())).await;
     assert!(result.is_ok(), "'doctor repair' should route successfully");
     let r = result.unwrap();
     let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -236,7 +268,7 @@ async fn natural_language_reaches_undo_last_action() {
     // semantic router sending it somewhere unrelated.
     let server = test_server().await;
     for phrase in ["undo last action", "undo my last action", "deshacer última acción", "deshacer la ultima"] {
-        let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": phrase, "agent_id": "test-agent"}).as_object().unwrap().clone())).await;
+        let result = do_trusted(&server, Some(serde_json::json!({"intent": phrase, "agent_id": "test-agent"}).as_object().unwrap().clone())).await;
         assert!(result.is_ok(), "'{phrase}' should route successfully");
         let r = result.unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -260,7 +292,7 @@ async fn long_intent_containing_undo_phrase_is_not_hijacked() {
         "relleno ".repeat(5)
     );
     assert!(long_intent.len() > 60, "test intent must exceed the short-intent threshold");
-    let result = handle_tylluan_do(&server, Some(serde_json::json!({"intent": long_intent, "agent_id": "test-agent"}).as_object().unwrap().clone())).await;
+    let result = do_trusted(&server, Some(serde_json::json!({"intent": long_intent, "agent_id": "test-agent"}).as_object().unwrap().clone())).await;
     assert!(result.is_ok());
     let r = result.unwrap();
     let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -328,7 +360,7 @@ async fn test_lesson_penalty_on_failure() {
     let mut args = serde_json::Map::new();
     args.insert("intent".to_string(), serde_json::json!(intent));
 
-    let _result = handle_tylluan_do(&server, Some(args)).await.unwrap();
+    let _result = do_trusted(&server, Some(args)).await.unwrap();
 
     // Poll for the spawned background task to record its trace, instead of
     // a fixed sleep -- under full-suite parallel load (500+ concurrent
@@ -500,7 +532,7 @@ async fn test_forget_shortcut_deletes_node() {
     let args: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
         r#"{"intent": "forget: forget:test:node"}"#
     ).unwrap();
-    let result = handle_tylluan_do(&server, Some(args)).await.unwrap();
+    let result = do_trusted(&server, Some(args)).await.unwrap();
     assert!(result.is_error != Some(true));
     let text = result.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<Vec<_>>().join("");
     assert!(text.contains("Forgotten"), "Expected 'Forgotten' in: {text}");
@@ -850,7 +882,7 @@ async fn test_external_mcp_server_name_in_intent_no_config() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_skill_save_get_roundtrip() {
     let server = test_server().await;
-    let result = handle_skill_prefix(&server, "@skill:save:test-skill: This is a test skill content", &None).await;
+    let result = skill_trusted(&server, "@skill:save:test-skill: This is a test skill content").await;
     assert!(result.is_some(), "save should return Some");
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(false), "save should succeed");
@@ -859,7 +891,7 @@ async fn test_skill_save_get_roundtrip() {
     assert!(text.contains("test-skill"), "save response should include skill name");
 
     // Now get it back
-    let result2 = handle_skill_prefix(&server, "@skill:get:test-skill", &None).await;
+    let result2 = skill_trusted(&server, "@skill:get:test-skill").await;
     assert!(result2.is_some(), "get should return Some");
     let r2 = result2.unwrap().unwrap();
     assert_eq!(r2.is_error, Some(false), "get should succeed");
@@ -871,7 +903,7 @@ async fn test_skill_save_get_roundtrip() {
 async fn test_skill_list_only_project_scoped() {
     let server = test_server().await;
     // Save a skill for the current project
-    let _ = handle_skill_prefix(&server, "@skill:save:my-skill: content for current project", &None).await;
+    let _ = skill_trusted(&server, "@skill:save:my-skill: content for current project").await;
 
     // Manually insert a skill node with a DIFFERENT project_root (simulating another project)
     let other_root = "E:/some-other-project";
@@ -885,7 +917,7 @@ async fn test_skill_list_only_project_scoped() {
     server.silva.upsert_node(&other_id, "project_skill", "content from other project", &other_meta).await.unwrap();
 
     // List: should only show current project's skills
-    let result = handle_skill_prefix(&server, "@skill:list", &None).await;
+    let result = skill_trusted(&server, "@skill:list").await;
     assert!(result.is_some(), "list should return Some");
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(false), "list should succeed");
@@ -898,16 +930,16 @@ async fn test_skill_list_only_project_scoped() {
 async fn test_skill_delete_removes_node() {
     let server = test_server().await;
     // Save a skill
-    let _ = handle_skill_prefix(&server, "@skill:save:delete-me: content to be deleted", &None).await;
+    let _ = skill_trusted(&server, "@skill:save:delete-me: content to be deleted").await;
     // Verify it exists
-    let get_before = handle_skill_prefix(&server, "@skill:get:delete-me", &None).await;
+    let get_before = skill_trusted(&server, "@skill:get:delete-me").await;
     assert!(get_before.is_some());
     let text_before = get_before.unwrap().unwrap().content.iter()
         .filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
     assert!(text_before.contains("content to be deleted"), "skill should exist before delete");
 
     // Delete it
-    let del = handle_skill_prefix(&server, "@skill:delete:delete-me", &None).await;
+    let del = skill_trusted(&server, "@skill:delete:delete-me").await;
     assert!(del.is_some(), "delete should return Some");
     let d = del.unwrap().unwrap();
     assert_eq!(d.is_error, Some(false), "delete should succeed");
@@ -915,7 +947,7 @@ async fn test_skill_delete_removes_node() {
     assert!(del_text.contains("deleted"), "delete response should mention deleted");
 
     // Verify it's gone
-    let get_after = handle_skill_prefix(&server, "@skill:get:delete-me", &None).await;
+    let get_after = skill_trusted(&server, "@skill:get:delete-me").await;
     assert!(get_after.is_some(), "get after delete should return Some");
     let g = get_after.unwrap().unwrap();
     assert_eq!(g.is_error, Some(true), "get after delete should report error/is_error");
@@ -926,7 +958,7 @@ async fn test_skill_delete_removes_node() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_skill_get_nonexistent_returns_clear_message() {
     let server = test_server().await;
-    let result = handle_skill_prefix(&server, "@skill:get:nonexistent-skill", &None).await;
+    let result = skill_trusted(&server, "@skill:get:nonexistent-skill").await;
     assert!(result.is_some(), "get nonexistent should return Some");
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(true), "get nonexistent should be error");
@@ -938,7 +970,7 @@ async fn test_skill_get_nonexistent_returns_clear_message() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_skill_prefix_not_matched_returns_none() {
     let server = test_server().await;
-    let result = handle_skill_prefix(&server, "list files in current directory", &None).await;
+    let result = skill_trusted(&server, "list files in current directory").await;
     assert!(result.is_none(), "non-skill intents should return None");
 }
 
@@ -949,7 +981,7 @@ async fn test_correct_supersedes_and_creates_new() {
     let server = test_server().await;
     server.silva.upsert_node("m36:test:original", "concept", "original content", "{}").await.unwrap();
 
-    let result = handle_correct_prefix(&server, "@correct:m36:test:original:corrected content").await;
+    let result = correct_trusted(&server, "@correct:m36:test:original:corrected content").await;
     assert!(result.is_some(), "correct should return Some");
     let r = result.unwrap().unwrap();
     if r.is_error == Some(true) {
@@ -987,7 +1019,7 @@ async fn test_correct_rejects_protected() {
     server.silva.upsert_node("m36:protected:node", "concept", "protected content", "{}").await.unwrap();
     server.silva.protect_node("m36:protected:node").await.unwrap();
 
-    let result = handle_correct_prefix(&server, "@correct:m36:protected:node:new content").await;
+    let result = correct_trusted(&server, "@correct:m36:protected:node:new content").await;
     assert!(result.is_some());
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(true), "protected correction should be error");
@@ -1004,7 +1036,7 @@ async fn test_correct_rejects_identity() {
     let server = test_server().await;
     server.silva.upsert_node("agent:test-agent", "identity", "agent identity", "{}").await.unwrap();
 
-    let result = handle_correct_prefix(&server, "@correct:agent:test-agent:new identity").await;
+    let result = correct_trusted(&server, "@correct:agent:test-agent:new identity").await;
     assert!(result.is_some());
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(true), "identity correction should be error");
@@ -1021,7 +1053,7 @@ async fn test_correct_rejects_already_superseded() {
     server.silva.upsert_node("m36:old:node", "concept", "old content", "{}").await.unwrap();
 
     // First correction
-    let r1 = handle_correct_prefix(&server, "@correct:m36:old:node:newer content").await;
+    let r1 = correct_trusted(&server, "@correct:m36:old:node:newer content").await;
     assert!(r1.is_some(), "first correct should return Some");
     let r1 = r1.unwrap().unwrap();
     if r1.is_error == Some(true) {
@@ -1030,7 +1062,7 @@ async fn test_correct_rejects_already_superseded() {
     }
 
     // Second correction on same original should fail (already has valid_until)
-    let r2 = handle_correct_prefix(&server, "@correct:m36:old:node:even newer content").await;
+    let r2 = correct_trusted(&server, "@correct:m36:old:node:even newer content").await;
     assert!(r2.is_some());
     let r2 = r2.unwrap().unwrap();
     assert_eq!(r2.is_error, Some(true), "second correct on same node should be error");
@@ -1051,7 +1083,7 @@ async fn test_correct_content_with_colon_keeps_node_id_intact() {
     let server = test_server().await;
     server.silva.upsert_node("m36:colon:node", "concept", "original content", "{}").await.unwrap();
 
-    let result = handle_correct_prefix(&server, "@correct:m36:colon:node:see arXiv:2606.24322 for the fix").await;
+    let result = correct_trusted(&server, "@correct:m36:colon:node:see arXiv:2606.24322 for the fix").await;
     assert!(result.is_some(), "correct should return Some");
     let r = result.unwrap().unwrap();
     if r.is_error == Some(true) {
@@ -1073,7 +1105,7 @@ async fn test_correct_content_with_colon_keeps_node_id_intact() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_correct_rejects_nonexistent_node() {
     let server = test_server().await;
-    let result = handle_correct_prefix(&server, "@correct:nonexistent:node:some content").await;
+    let result = correct_trusted(&server, "@correct:nonexistent:node:some content").await;
     assert!(result.is_some());
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(true), "nonexistent node should be error");
@@ -1084,7 +1116,7 @@ async fn test_correct_rejects_nonexistent_node() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_correct_parse_error_returns_usage() {
     let server = test_server().await;
-    let result = handle_correct_prefix(&server, "@correct:").await;
+    let result = correct_trusted(&server, "@correct:").await;
     assert!(result.is_some());
     let r = result.unwrap().unwrap();
     assert_eq!(r.is_error, Some(true), "empty correct should be error");
@@ -1095,7 +1127,7 @@ async fn test_correct_parse_error_returns_usage() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_correct_prefix_not_matched_returns_none() {
     let server = test_server().await;
-    let result = handle_correct_prefix(&server, "list files in current directory").await;
+    let result = correct_trusted(&server, "list files in current directory").await;
     assert!(result.is_none(), "non-correct intents should return None");
 }
 
@@ -1291,10 +1323,7 @@ async fn d28_tylluan_do_without_agent_id_audits_anonymous_not_empty() {
                 .unwrap()
                 .as_nanos()
         );
-        let result = CallToolResult {
-            content: vec![Content::text("d28 ok")],
-            is_error: Some(false),
-        };
+        let result = CallToolResult::success(vec![ContentBlock::text("d28 ok")]);
         let _ = post_process_outcome(
             &server, &unique, "d28_guild", "d28_tool", &None, false, None, result, 1,
         )
@@ -1325,4 +1354,42 @@ async fn d28_tylluan_do_without_agent_id_audits_anonymous_not_empty() {
         agent, "anonymous",
         "sin agent_id el audit debe registrar 'anonymous', nunca cadena vacia (got {agent:?})"
     );
+}
+
+/// A-04: guest no alcanza prefijos de operador ni de escritura.
+#[tokio::test(flavor = "multi_thread")]
+async fn a04_guest_prefijos_denegados() {
+    use crate::transport::http::auth::{AclAuthKind, AclContext, Principal};
+    let server = test_server().await;
+    let guest = Principal {
+        role: Some("guest".to_string()),
+        auth_kind: Some(AclAuthKind::AgentToken),
+        bound_agent_id: None,
+        principal_key: Some("token:guest-a04".to_string()),
+        context: Some(AclContext::HttpAuthenticated { role: "guest".to_string() }),
+    };
+    for intent in [
+        "doctor repair",
+        "list pending actions",
+        "forget: algun-nodo",
+        "@skill:save:x: contenido",
+        "@skill:delete:x",
+        "importa el repo https://github.com/org/repo.git",
+        "@coloquio:general:hola",
+        "whoami",
+        "register_identity",
+        "@bg:analyze the system",
+    ] {
+        let args = serde_json::json!({ "intent": intent, "agent_id": "guest-a04" })
+            .as_object().unwrap().clone();
+        let result = guest
+            .scope(handle_tylluan_do(&server, Some(args)))
+            .await
+            .unwrap();
+        let text = result.content.iter()
+            .filter_map(|c| c.as_text()).map(|t| t.text.clone())
+            .collect::<Vec<_>>().join("\n");
+        assert_eq!(result.is_error, Some(true), "{intent}: {text}");
+        assert!(text.contains("ACCESS_DENIED"), "{intent}: {text}");
+    }
 }

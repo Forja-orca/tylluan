@@ -202,6 +202,27 @@ impl DispatchQueue {
         Self::open(":memory:")
     }
 
+    /// C-06 (pentest DOS): cuota de la cola de dispatch — snapshot y
+    /// argv acotados, pendientes acotados. El snapshot se trunca (el
+    /// hash se calcula sobre lo truncado, que es lo que el revisor ve).
+    fn bounded_snapshot(content_snapshot: &str) -> String {
+        crate::security::limits::truncate_bytes(content_snapshot, 64 * 1024).to_string()
+    }
+
+    fn check_dispatch_quota(conn: &rusqlite::Connection, command: &[String]) -> Result<()> {
+        if command.len() > 64 || command.iter().map(|a| a.len()).sum::<usize>() > 16 * 1024 {
+            anyhow::bail!("dispatch command too large");
+        }
+        let pending: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pending_dispatches WHERE state IN ('Pending','Approved')",
+            [], |r| r.get(0),
+        )?;
+        if pending >= 10_000 {
+            anyhow::bail!("dispatch queue full (10000 pending/approved)");
+        }
+        Ok(())
+    }
+
     /// SHA-256 hex of a snapshot — the binding between reviewer and approval.
     pub fn hash_of(content: &str) -> String {
         use sha2::{Digest, Sha256};
@@ -222,6 +243,7 @@ impl DispatchQueue {
         command: Vec<String>,
     ) -> Result<PendingDispatch> {
         let id = uuid::Uuid::new_v4().simple().to_string();
+        let content_snapshot = &Self::bounded_snapshot(content_snapshot);
         let content_hash = Self::hash_of(content_snapshot);
         let command_json = serde_json::to_string(&command)?;
         let queued_at = chrono::Utc::now().timestamp();
@@ -233,11 +255,12 @@ impl DispatchQueue {
             turn,
             content_snapshot: content_snapshot.to_string(),
             content_hash,
-            command,
+            command: command.clone(),
             state: DispatchState::Pending,
             queued_at,
         };
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::check_dispatch_quota(&conn, &command)?;
         conn.execute(
             "INSERT INTO pending_dispatches
              (id, agent_id, author_id, channel, turn, content_snapshot, content_hash, command_json, state, queued_at)
@@ -274,10 +297,12 @@ impl DispatchQueue {
         command: Vec<String>,
     ) -> Result<bool> {
         let id = uuid::Uuid::new_v4().simple().to_string();
+        let content_snapshot = &Self::bounded_snapshot(content_snapshot);
         let content_hash = Self::hash_of(content_snapshot);
         let command_json = serde_json::to_string(&command)?;
         let queued_at = chrono::Utc::now().timestamp();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::check_dispatch_quota(&conn, &command)?;
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO pending_dispatches
              (id, agent_id, author_id, channel, turn, content_snapshot, content_hash, command_json, state, queued_at)
@@ -317,10 +342,12 @@ impl DispatchQueue {
         command: Vec<String>,
     ) -> Result<bool> {
         let id = uuid::Uuid::new_v4().simple().to_string();
+        let content_snapshot = &Self::bounded_snapshot(content_snapshot);
         let content_hash = Self::hash_of(content_snapshot);
         let command_json = serde_json::to_string(&command)?;
         let queued_at = chrono::Utc::now().timestamp();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::check_dispatch_quota(&conn, &command)?;
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO pending_dispatches
              (id, agent_id, author_id, channel, turn, content_snapshot, content_hash, command_json, state, queued_at)

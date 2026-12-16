@@ -3,7 +3,7 @@
     "tylluan": {
       "type": "http",
       "url": "http://127.0.0.1:47004/mcp",
-      "description": "TylluanNexus o3 — Sovereign cognitive kernel",
+      "description": "TylluanNexus o3 \u2014 Sovereign cognitive kernel",
       "headers": {
         "Authorization": "Bearer ${TYLLUAN_TOKEN}"
       }

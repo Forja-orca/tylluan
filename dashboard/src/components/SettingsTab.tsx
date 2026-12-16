@@ -5,6 +5,7 @@ import { cn } from '../lib/utils';
 import { GeneralSettingsPanel } from './settings/GeneralSettingsPanel';
 import { InferenceSettingsPanel } from './settings/InferenceSettingsPanel';
 import { SecuritySettingsPanel } from './settings/SecuritySettingsPanel';
+import { OperatorPermissionsPanel } from './settings/OperatorPermissionsPanel';
 import { ConnectorsTab } from './ConnectorsTab';
 import { MaintenanceTab } from './MaintenanceTab';
 
@@ -14,7 +15,7 @@ export interface SettingsTabProps {
   onOpenAuthModal: () => void;
 }
 
-export type SubSection = 'general' | 'inference' | 'security' | 'connectors' | 'maintenance';
+export type SubSection = 'general' | 'inference' | 'security' | 'permissions' | 'connectors' | 'maintenance';
 
 interface TabItem {
   id: SubSection;
@@ -25,6 +26,7 @@ const TABS: TabItem[] = [
   { id: 'general', label: 'General' },
   { id: 'inference', label: 'Inferencia' },
   { id: 'security', label: 'Seguridad' },
+  { id: 'permissions', label: 'Permisos' },
   { id: 'connectors', label: 'Conectores' },
   { id: 'maintenance', label: 'Mantenimiento' },
 ];
@@ -33,7 +35,7 @@ export function SettingsTab({ bridge, notify, onOpenAuthModal }: SettingsTabProp
   const [section, setSection] = useState<SubSection>(() => {
     if (typeof window !== 'undefined') {
       const p = new URLSearchParams(window.location.search).get('section');
-      if (p === 'general' || p === 'inference' || p === 'security' || p === 'connectors' || p === 'maintenance') {
+      if (p === 'general' || p === 'inference' || p === 'security' || p === 'permissions' || p === 'connectors' || p === 'maintenance') {
         return p;
       }
     }
@@ -43,6 +45,7 @@ export function SettingsTab({ bridge, notify, onOpenAuthModal }: SettingsTabProp
     general: null,
     inference: null,
     security: null,
+    permissions: null,
     connectors: null,
     maintenance: null,
   });
@@ -133,6 +136,9 @@ export function SettingsTab({ bridge, notify, onOpenAuthModal }: SettingsTabProp
           )}
           {section === 'security' && (
             <SecuritySettingsPanel bridge={bridge} notify={notify} />
+          )}
+          {section === 'permissions' && (
+            <OperatorPermissionsPanel bridge={bridge} notify={notify} />
           )}
           {section === 'connectors' && (
             <ConnectorsTab notify={notify} />

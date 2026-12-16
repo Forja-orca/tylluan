@@ -13,7 +13,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use tower::ServiceExt;
 use tylluan_kernel::security::grants;
-use tylluan_kernel::transport::http::auth::ACL_AGENT_ID;
+use tylluan_kernel::transport::http::auth::{AclAuthKind, AclContext, Principal};
 
 /// Inicializa los stores (OnceLock: llamarlo en cada test es seguro) para que
 /// ningún test dependa del orden de ejecución de los demás.
@@ -35,6 +35,18 @@ async fn seed(id: &str, autor: &str) {
     .await;
 }
 
+fn principal(who: &str) -> Principal {
+    Principal {
+        role: Some("writer".to_string()),
+        auth_kind: Some(AclAuthKind::AgentToken),
+        bound_agent_id: Some(who.to_string()),
+        principal_key: Some(format!("token:{who}")),
+        context: Some(AclContext::HttpAuthenticated {
+            role: "writer".to_string(),
+        }),
+    }
+}
+
 async fn post(app: &axum::Router, path: &str, body: serde_json::Value, who: &str) -> (StatusCode, serde_json::Value) {
     let req = Request::builder()
         .method("POST")
@@ -42,9 +54,7 @@ async fn post(app: &axum::Router, path: &str, body: serde_json::Value, who: &str
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let resp = ACL_AGENT_ID
-        .scope(who.to_string(), async { app.clone().oneshot(req).await.unwrap() })
-        .await;
+    let resp = principal(who).scope(app.clone().oneshot(req)).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap_or_default();
     let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
@@ -228,7 +238,7 @@ async fn withdraw_sin_identidad_es_401() {
     let app = support::build_test_app(state);
     seed("apr-withdraw-anon", "deep").await;
 
-    // Sin `ACL_AGENT_ID.scope`: identidad vacía, como una petición sin binding.
+    // Sin `Principal::scope`: identidad vacía, como una petición sin binding.
     let req = Request::builder()
         .method("POST")
         .uri("/api/v1/approvals/apr-withdraw-anon/withdraw")

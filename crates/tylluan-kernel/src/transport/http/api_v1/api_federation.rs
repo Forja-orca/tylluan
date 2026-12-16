@@ -8,6 +8,46 @@ use std::sync::Arc;
 use serde::Deserialize;
 use crate::transport::http::HttpState;
 use crate::federation::permissions;
+use crate::security::limits;
+
+/// C-04/C-05 (pentest DOS/federación): cotas del sync entre peers.
+/// El cuerpo entrante se autentica ANTES de bufferizarlo y nunca supera
+/// 16 MiB; las respuestas de un peer se leen por chunks con cota.
+pub const FED_SYNC_MAX_BODY: usize = 16 * 1024 * 1024;
+pub const FED_RESPONSE_MAX: usize = 32 * 1024 * 1024;
+const FED_IDENTITY_MAX: usize = 64 * 1024;
+/// C-04: un peer aprobado pero comprometido no puede llenar el disco:
+/// tope de envelopes por sync y de contenido/metadatos por nodo.
+pub const FED_MAX_ENVELOPES: usize = 5_000;
+const FED_MAX_NODE_CONTENT: usize = 1024 * 1024;
+const FED_MAX_NODE_METADATA: usize = 64 * 1024;
+
+/// A-15: busca el peer por bearer comparando TODOS los tokens aprobados
+/// en tiempo constante, sin cortocircuito por posición en la lista.
+fn find_peer_by_token(
+    peers: &[crate::federation::FederationPeer],
+    bearer: &str,
+) -> Option<crate::federation::FederationPeer> {
+    let mut found = None;
+    for p in peers.iter().filter(|p| p.approved) {
+        if crate::security::guard::ExecutionGuard::secure_compare(bearer, &p.auth_token) {
+            found = Some(p.clone());
+        }
+    }
+    found
+}
+
+/// A-14/A-15: validación común al dar de alta o aprobar un peer.
+fn validate_peer_credentials(url: Option<&str>, auth_token: &str, shared_secret: Option<&str>) -> Result<(), String> {
+    if let Some(url) = url {
+        limits::validate_peer_url(url)?;
+    }
+    limits::validate_peer_token(auth_token)?;
+    if let Some(secret) = shared_secret.filter(|s| !s.is_empty()) {
+        limits::validate_peer_token(secret).map_err(|e| e.replace("auth_token", "shared_secret"))?;
+    }
+    Ok(())
+}
 
 #[derive(Deserialize)]
 pub struct AddFederationPeerRequest {
@@ -126,9 +166,18 @@ pub async fn ingest_from_peer(
     let node_id = envelope.node.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let node_type = envelope.node.get("node_type").and_then(|v| v.as_str()).unwrap_or("entity");
     let content = envelope.node.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    // C-04/C-06: cotas por nodo antes de persistir nada.
+    if node_id.is_empty() || node_id.len() > 256 || node_type.len() > 64
+        || content.len() > FED_MAX_NODE_CONTENT
+    {
+        return IngestOutcome::Skipped("oversized node fields");
+    }
 
     // Space gate BEFORE any mutation work — deny-by-default.
     let raw_meta = envelope.node.get("metadata").and_then(|m| m.as_str()).unwrap_or("{}");
+    if raw_meta.len() > FED_MAX_NODE_METADATA {
+        return IngestOutcome::Skipped("oversized node metadata");
+    }
     let topic_key = envelope.node.get("topic_key").and_then(|v| v.as_str());
     let space = permissions::resolve_space(topic_key, raw_meta);
     if !peer.permissions.may_receive_space(&space) {
@@ -231,11 +280,12 @@ pub async fn federation_add_peer(
     State(state): State<Arc<HttpState>>,
     Json(req): Json<AddFederationPeerRequest>,
 ) -> impl IntoResponse {
-    if req.name.is_empty() || req.url.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "name and url are required"}))).into_response();
+    if req.name.is_empty() || req.name.len() > 128 || req.url.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "name (<=128 bytes) and url are required"}))).into_response();
     }
-    if req.auth_token.is_empty() || req.auth_token == "mdns-auto" {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "A non-empty auth_token is required"}))).into_response();
+    // A-14/A-15: URL sin userinfo/fragmento y token con entropía mínima.
+    if let Err(e) = validate_peer_credentials(Some(&req.url), &req.auth_token, req.shared_secret.as_deref()) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response();
     }
 
     {
@@ -325,8 +375,9 @@ pub async fn federation_approve_peer(
     Path(name): Path<String>,
     Json(req): Json<ApprovePeerRequest>,
 ) -> impl IntoResponse {
-    if req.auth_token.is_empty() || req.auth_token == "mdns-auto" {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "A real auth_token is required to approve a peer"}))).into_response();
+    // A-15: token con entropía mínima también al aprobar.
+    if let Err(e) = validate_peer_credentials(None, &req.auth_token, req.shared_secret.as_deref()) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response();
     }
 
     let secret = req.shared_secret.as_deref();
@@ -345,11 +396,17 @@ pub async fn federation_approve_peer(
                     .cloned()
             };
             if let Some(peer) = peer {
+                // A-14: una URL guardada antes de esta validación (o
+                // envenenada) no recibe nuestro bearer si no pasa el filtro.
+                if let Err(e) = limits::validate_peer_url(&peer.url) {
+                    tracing::warn!("⛔ Identity fetch for '{}' skipped: {e}", name);
+                    return (StatusCode::OK, Json(serde_json::json!({"status": "approved", "name": name, "identity_fetch": "skipped_invalid_url"}))).into_response();
+                }
                 let identity_url = format!("{}/api/v1/federation/identity", peer.url.trim_end_matches('/'));
-                let client = reqwest::Client::new();
+                let client = limits::outbound_client(std::time::Duration::from_secs(10));
                 match client.get(&identity_url).bearer_auth(&peer.auth_token).send().await {
                     Ok(resp) if resp.status().is_success() => {
-                        if let Ok(body) = resp.json::<serde_json::Value>().await {
+                        if let Ok(body) = limits::read_json_capped(resp, FED_IDENTITY_MAX).await {
                             // M12-B: fetch Ed25519 public key
                             if let Some(pubkey) = body.get("public_key").and_then(|v| v.as_str())
                                 && !pubkey.is_empty() {
@@ -379,8 +436,17 @@ pub async fn federation_approve_peer(
                             // M12-C: fetch external address for hole-punching
                             if let Some(addr) = body.get("external_address").and_then(|v| v.as_str())
                                 && !addr.is_empty() {
-                                    let _ = state.peer_db.update_external_address(&name, addr);
-                                    tracing::info!("🌐 Auto-fetched external address for peer '{}': {}", name, addr);
+                                    // A-14: lo anunciado por el peer se valida
+                                    // antes de guardarlo (anti-SSRF a loopback).
+                                    match limits::validate_external_address(addr, &peer.url) {
+                                        Ok(normalized) => {
+                                            let _ = state.peer_db.update_external_address(&name, &normalized);
+                                            tracing::info!("🌐 Auto-fetched external address for peer '{}': {}", name, normalized);
+                                        }
+                                        Err(e) => tracing::warn!(
+                                            "⛔ External address anunciada por '{}' rechazada: {e}", name
+                                        ),
+                                    }
                                 }
                             reload_peers_cache(&state).await;
                         }
@@ -458,7 +524,8 @@ pub async fn perform_sync_push_internal(state: &Arc<HttpState>) -> anyhow::Resul
 
     let mut synced_count = 0;
     let mut nodes_sent = 0usize;
-    let client = reqwest::Client::new();
+    // C-05: timeout + sin redirecciones (antes Client::new() colgaba).
+    let client = limits::outbound_client(std::time::Duration::from_secs(30));
 
     for peer in &peers {
         if !peer.approved {
@@ -525,10 +592,12 @@ pub async fn federation_sync_push(State(state): State<Arc<HttpState>>) -> impl I
 
 pub async fn federation_sync_receive(
     State(state): State<Arc<HttpState>>,
-    headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
+    request: axum::extract::Request,
 ) -> impl IntoResponse {
-    let bearer = headers
+    // C-04: autenticar el peer ANTES de bufferizar el cuerpo. Antes el
+    // extractor `Bytes` cargaba hasta 16 MiB de un remoto sin credenciales
+    // y solo después se comprobaba el token.
+    let bearer = request.headers()
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
@@ -541,9 +610,7 @@ pub async fn federation_sync_receive(
 
     let peer = {
         let config = state.config.read().await;
-        config.federation_peers.iter()
-            .find(|p| p.approved && p.auth_token == bearer)
-            .cloned()
+        find_peer_by_token(&config.federation_peers, &bearer)
     };
 
     let peer = match peer {
@@ -551,6 +618,13 @@ pub async fn federation_sync_receive(
         None => {
             tracing::warn!("⛔ Federation sync/receive: rejected — no approved peer matched token");
             return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Unauthorized"}))).into_response();
+        }
+    };
+
+    let body = match axum::body::to_bytes(request.into_body(), FED_SYNC_MAX_BODY).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error": "sync body too large"}))).into_response();
         }
     };
 
@@ -566,6 +640,9 @@ pub async fn federation_sync_receive(
         Ok(e) => e,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("Invalid JSON: {e}")}))).into_response(),
     };
+    if envelopes.len() > FED_MAX_ENVELOPES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error": "too many envelopes in one sync"}))).into_response();
+    }
 
     let mut received = 0;
     let mut skipped = 0;
@@ -619,9 +696,7 @@ pub async fn federation_sync_export(
 
     let peer = {
         let config = state.config.read().await;
-        config.federation_peers.iter()
-            .find(|p| p.approved && p.auth_token == bearer)
-            .cloned()
+        find_peer_by_token(&config.federation_peers, &bearer)
     };
 
     let peer = match peer {
@@ -708,21 +783,23 @@ pub async fn federation_sync_pull(
         None => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": format!("Approved peer '{}' not found", peer_name)}))).into_response(),
     };
 
-    let client = reqwest::Client::new();
+    let client = limits::outbound_client(std::time::Duration::from_secs(30));
     let export_url = peer_url_for_sync(&peer, &client, "/api/v1/federation/sync/export").await;
 
     let resp = match client.get(&export_url).bearer_auth(&peer.auth_token).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             let status = r.status();
-            let body = r.text().await.unwrap_or_default();
+            let body = limits::read_body_capped(r, 8192).await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
             return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": format!("Peer responded with {status}: {body}")}))).into_response();
         }
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": format!("Failed to connect to '{}': {e}", peer.name)}))).into_response(),
     };
 
-    let encrypted = match resp.bytes().await {
-        Ok(b) => b.to_vec(),
+    let encrypted = match limits::read_body_capped(resp, FED_RESPONSE_MAX).await {
+        Ok(b) => b,
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": format!("Failed to read response: {e}")}))).into_response(),
     };
 
@@ -735,6 +812,9 @@ pub async fn federation_sync_pull(
         Ok(e) => e,
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": format!("Invalid JSON from peer: {e}")}))).into_response(),
     };
+    if envelopes.len() > FED_MAX_ENVELOPES {
+        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": "peer sent too many envelopes in one sync"}))).into_response();
+    }
 
     let (mut received, mut skipped) = (0u64, 0u64);
 
@@ -784,7 +864,7 @@ pub async fn federation_sync_both(
         None => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": format!("Approved peer '{}' not found", peer_name)}))).into_response(),
     };
 
-    let client = reqwest::Client::new();
+    let client = limits::outbound_client(std::time::Duration::from_secs(30));
 
     // Push: per-peer body filtered by space+direction (ADR-019 step 2)
     let push_ok = {
@@ -809,9 +889,10 @@ pub async fn federation_sync_both(
     let export_url = peer_url_for_sync(&peer, &client, "/api/v1/federation/sync/export").await;
     if let Ok(r) = client.get(&export_url).bearer_auth(&peer.auth_token).send().await
         && r.status().is_success()
-            && let Ok(enc_bytes) = r.bytes().await
+            && let Ok(enc_bytes) = limits::read_body_capped(r, FED_RESPONSE_MAX).await
                 && let Ok(plain) = crate::federation::decrypt_from_peer(&enc_bytes, &state.node_identity, &peer)
-                    && let Ok(envelopes) = serde_json::from_slice::<Vec<tylluan_link::identity::SignedEnvelope>>(&plain) {
+                    && let Ok(envelopes) = serde_json::from_slice::<Vec<tylluan_link::identity::SignedEnvelope>>(&plain)
+                        && envelopes.len() <= FED_MAX_ENVELOPES {
                         for envelope in &envelopes {
                             // ADR-019 step 2: THE single ingestion path (covers
                             // both sync_both upserts that used to sit here).
@@ -1037,13 +1118,26 @@ async fn peer_url_for_sync(
     client: &reqwest::Client,
     path: &str,
 ) -> String {
+    // A-14: ni la URL configurada ni la dirección anunciada se usan con
+    // bearer si no pasan validación (una DB antigua/envenenada no manda).
+    if let Err(e) = limits::validate_peer_url(&peer.url) {
+        tracing::warn!("⛔ Sync con '{}' bloqueado: URL de peer inválida: {e}", peer.name);
+        return String::new();
+    }
     let configured_url = format!("{}{}", peer.url.trim_end_matches('/'), path);
 
     if peer.external_address.is_empty() {
         return configured_url;
     }
+    let external = match limits::validate_external_address(&peer.external_address, &peer.url) {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!("⛔ external_address de '{}' rechazada al usarla: {e}", peer.name);
+            return configured_url;
+        }
+    };
 
-    let ping_url = format!("http://{}/api/v1/federation/ping", peer.external_address);
+    let ping_url = format!("http://{external}/api/v1/federation/ping");
     match client
         .get(&ping_url)
         .timeout(std::time::Duration::from_secs(3))
@@ -1055,7 +1149,7 @@ async fn peer_url_for_sync(
                 "🌐 Hole-punch success for '{}': {} → {} via external address",
                 peer.name, configured_url, ping_url
             );
-            format!("http://{}{}", peer.external_address, path)
+            format!("http://{external}{path}")
         }
         _ => {
             tracing::debug!(
@@ -1109,9 +1203,13 @@ async fn pull_from_peer_internal(
         anyhow::bail!("Peer responded with status {}", resp.status());
     }
 
-    let encrypted = resp.bytes().await?.to_vec();
+    let encrypted = limits::read_body_capped(resp, FED_RESPONSE_MAX).await
+        .map_err(|e| anyhow::anyhow!("peer response rejected: {e}"))?;
     let plain = crate::federation::decrypt_from_peer(&encrypted, &state.node_identity, peer)?;
     let envelopes: Vec<tylluan_link::identity::SignedEnvelope> = serde_json::from_slice(&plain)?;
+    if envelopes.len() > FED_MAX_ENVELOPES {
+        anyhow::bail!("peer sent too many envelopes in one sync");
+    }
 
     let mut received = 0;
     for envelope in &envelopes {
@@ -1196,10 +1294,8 @@ pub fn spawn_auto_sync(state: Arc<HttpState>) {
             // cycle_in_flight (above) stays stuck at true forever, silently
             // killing auto-sync for every peer from then on. 15s matches the
             // conservative 30s default cycle interval with headroom to spare.
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new());
+            // C-05/A-14: timeout 15 s y sin redirecciones con bearer.
+            let client = limits::outbound_client(std::time::Duration::from_secs(15));
 
             // Per-peer, concurrent: one hung peer can no longer stall the
             // whole cycle (this was a sequential for-loop — every other peer
@@ -1389,6 +1485,58 @@ mod step2_unit_tests {
     fn t17_freshness_error_rejects() {
         let r: Result<Option<(String, bool, String)>, String> = Err("db exploded".to_string());
         assert_eq!(decide_freshness(r, "rh", "rt", "peer"), Err("freshness read error"));
+    }
+
+    fn peer(name: &str, url: &str, token: &str, external: &str) -> crate::federation::FederationPeer {
+        crate::federation::FederationPeer {
+            name: name.to_string(),
+            url: url.to_string(),
+            auth_token: token.to_string(),
+            shared_secret: token.to_string(),
+            last_sync: None,
+            approved: true,
+            added_at: 1,
+            ed25519_pubkey: String::new(),
+            external_address: external.to_string(),
+            permissions: Default::default(),
+        }
+    }
+
+    /// A-15: solo el token exacto de un peer aprobado autentica.
+    #[test]
+    fn a15_find_peer_by_token_exact_only() {
+        let peers = vec![
+            peer("a", "http://127.0.0.1:1", "token-a-0123456789abcdef01234567", ""),
+            peer("b", "http://127.0.0.1:2", "token-b-0123456789abcdef01234567", ""),
+        ];
+        assert_eq!(find_peer_by_token(&peers, "token-b-0123456789abcdef01234567").unwrap().name, "b");
+        assert!(find_peer_by_token(&peers, "token-b-0123456789abcdef0123456").is_none());
+        assert!(find_peer_by_token(&peers, "").is_none());
+        let mut unapproved = peers.clone();
+        unapproved[0].approved = false;
+        assert!(find_peer_by_token(&unapproved, "token-a-0123456789abcdef01234567").is_none());
+    }
+
+    /// A-14/A-15: alta de peer con URL tramposa o token débil, rechazada.
+    #[test]
+    fn a14_a15_peer_credentials_validated() {
+        let good = "0123456789abcdef0123456789abcdef";
+        assert!(validate_peer_credentials(Some("http://127.0.0.1:3040"), good, None).is_ok());
+        assert!(validate_peer_credentials(Some("http://user@evil.example"), good, None).is_err());
+        assert!(validate_peer_credentials(Some("https://peer.example"), "tok", None).is_err());
+        assert!(validate_peer_credentials(Some("https://peer.example"), good, Some("corto")).is_err());
+    }
+
+    /// A-14: un external_address envenenado en DB no se usa al sincronizar:
+    /// se cae a la URL configurada; una URL configurada inválida bloquea.
+    #[tokio::test]
+    async fn a14_peer_url_for_sync_rejects_poisoned_external() {
+        let client = limits::outbound_client(std::time::Duration::from_secs(1));
+        let poisoned = peer("p", "https://peer.example:47004", "x", "127.0.0.1:47004");
+        let url = peer_url_for_sync(&poisoned, &client, "/api/v1/federation/sync/receive").await;
+        assert_eq!(url, "https://peer.example:47004/api/v1/federation/sync/receive");
+        let bad_url = peer("p", "http://esperado@evil.example", "x", "");
+        assert_eq!(peer_url_for_sync(&bad_url, &client, "/x").await, "");
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub enum RegistryMessage {
     },
     CallTool {
         guild_name: String,
-        params: rmcp::model::CallToolRequestParam,
+        params: rmcp::model::CallToolRequestParams,
         requested_by: Option<String>,
         resp: oneshot::Sender<Result<rmcp::model::CallToolResult>>,
     },
@@ -607,7 +607,7 @@ impl RegistryHandle {
         resp_rx.await?
     }
 
-    pub async fn call_tool(&self, guild_name: &str, params: rmcp::model::CallToolRequestParam) -> Result<rmcp::model::CallToolResult> {
+    pub async fn call_tool(&self, guild_name: &str, params: rmcp::model::CallToolRequestParams) -> Result<rmcp::model::CallToolResult> {
         self.call_tool_as(guild_name, params, None).await
     }
 
@@ -616,7 +616,7 @@ impl RegistryHandle {
     pub async fn call_tool_as(
         &self,
         guild_name: &str,
-        params: rmcp::model::CallToolRequestParam,
+        params: rmcp::model::CallToolRequestParams,
         requested_by: Option<String>,
     ) -> Result<rmcp::model::CallToolResult> {
         tracing::info!(
@@ -778,7 +778,7 @@ mod tests {
         // Ventana ya vencida: nada que esperar.
         assert_eq!(super::u110_retry_backoff_wait(Some(&bail), None), None);
     }
-    use rmcp::model::{CallToolResult, Content};
+    use rmcp::model::{CallToolResult, ContentBlock};
 
     #[test]
     fn transport_failure_detection() {
@@ -825,20 +825,14 @@ mod tests {
         // result for "GUILD_TIMEOUT"/"disconnected" — a successful tool output
         // containing those literals was classified as a timeout, killing and
         // re-running a call that had actually succeeded (double side effects).
-        let echo = CallToolResult {
-            content: vec![Content::text("GUILD_TIMEOUT|bash|30s — peer disconnected")],
-            is_error: Some(false),
-        };
+        let echo = CallToolResult::success(vec![ContentBlock::text("GUILD_TIMEOUT|bash|30s — peer disconnected")]);
         assert_eq!(classify_ok(&echo), AttemptOutcome::Success);
 
         // A genuine tool error stays terminal even if its text mentions the
         // transport — only proxy-level errors describe the transport.
-        let business = CallToolResult {
-            content: vec![Content::text(
+        let business = CallToolResult::error(vec![ContentBlock::text(
                 "GUILD_ERROR|bash|Transport probe ok, but requires argument(s): task",
-            )],
-            is_error: Some(true),
-        };
+            )]);
         assert_eq!(classify_ok(&business), AttemptOutcome::TerminalError);
     }
 

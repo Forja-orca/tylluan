@@ -12,7 +12,7 @@ use crate::require_server;
 use crate::transport::http::{
     HttpState, BashExecuteRequest,
 };
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 
 #[derive(Serialize)]
 pub struct DockerStatusResponse {
@@ -49,10 +49,7 @@ pub async fn bash_execute_handler(State(state): State<Arc<HttpState>>, Json(req)
     let server_arc = require_server!(state);
     let server = server_arc.read().await;
 
-    let call = CallToolRequestParam {
-        name: "bash_execute".into(),
-        arguments: serde_json::json!({ "command": req.command }).as_object().cloned(),
-    };
+    let call = { let mut __p = CallToolRequestParams::new("bash_execute"); __p.arguments = serde_json::json!({ "command": req.command }).as_object().cloned(); __p };
     
     match server.handle_call_internal(call, tylluan_common::types::Channel::Http { authenticated: true }, "http-bash-session").await {
         Ok(res) => {

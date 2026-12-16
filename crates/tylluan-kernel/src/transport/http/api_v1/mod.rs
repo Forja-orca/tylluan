@@ -6,7 +6,7 @@ use axum::{
 };
 use std::sync::Arc;
 use uuid;
-use rmcp::{Error as McpError, model::ErrorCode};
+use rmcp::{ErrorData as McpError, model::ErrorCode};
 
 use crate::transport::http::{
     HttpState, EdgePayload, EdgeSearchQuery, EdgeSearchResult, CreateNodePayload, SilvaQueryParams, SilvaRecentQuery,
@@ -126,6 +126,11 @@ fn validate_task_status_transition(new_status: &str, current_status: Option<&str
 
 
 async fn mailbox_list_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
+    // A-08: el buzón hub es del operador (o de la credencial hub).
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.owns_agent_resource("hub") {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "access_denied"}))).into_response();
+    }
     match state.mailbox.check_mail("hub", false, 50).await {
         Ok(msgs) => Json(serde_json::json!({ "messages": msgs })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
@@ -166,33 +171,47 @@ async fn mailbox_send_handler(
     State(state): State<Arc<HttpState>>,
     Json(req): Json<MailboxSendRequest>,
 ) -> impl IntoResponse {
-    // D-18: un remitente sin identidad registrada en ESTE kernel es un agente
-    // externo; su mensaje entra en el buzón marcado para que `@inbox` no lo
-    // presente como palabra propia del colectivo. Los agentes locales (incluidos
-    // los que aún tienen la biografía de plantilla) quedan sin marca.
-    let sender_is_local = crate::memory::identity::IdentityManager::new(state.silva.clone())
-        .get_identity(&req.from)
-        .await
-        .is_some();
+    // A-08: el remitente es la credencial, no el string declarado.
+    // Sin binding ni operador, firma la identidad canónica y el
+    // mensaje entra como no confiable: declarar el nombre de un
+    // agente local ya no hereda su confianza (D-18).
+    let principal = crate::transport::http::auth::Principal::capture();
+    let (sender, sender_trusted) = if principal.is_operator() {
+        // D-18 + regla de identidad canónica: el operador puede DECLARAR el
+        // remitente (effective_agent_id prefiere el declarado), pero la
+        // confianza la da el REGISTRO LOCAL del nombre declarado, no la clase
+        // de la credencial: declarar el nombre de un agente local ya no hereda
+        // su confianza, y un nombre externo entra marcado aunque lo firme el
+        // maestro. Mismo criterio de localidad que el fallback de lectura de
+        // @inbox (handler_recall.rs).
+        let trusted = crate::memory::identity::IdentityManager::new(state.silva.clone())
+            .has_identity(&req.from)
+            .await;
+        (req.from.clone(), trusted)
+    } else if let Some(bound) = &principal.bound_agent_id {
+        (bound.clone(), true)
+    } else {
+        (principal.canonical_agent_id(), false)
+    };
     let payload_str = if let Some(mut bm) = BlackboardMessage::from_payload(&req.body) {
-        if !sender_is_local {
-            bm.untrusted = true;
-        }
+        bm.from = sender.clone();
+        bm.to = req.to.clone();
+        bm.untrusted = !sender_trusted;
         bm.to_payload()
     } else {
         let bm = BlackboardMessage {
             msg_type: "task".into(),
             body: req.body.clone(),
             to: req.to.clone(),
-            from: req.from.clone(),
+            from: sender.clone(),
             thread_id: req.thread_id.clone(),
             priority: req.priority.unwrap_or(5) as u8,
-            untrusted: !sender_is_local,
+            untrusted: !sender_trusted,
         };
         bm.to_payload()
     };
 
-    match state.mailbox.send_mail_with_ttl(&req.from, &req.to, &payload_str, req.ttl_secs.unwrap_or(3600)).await {
+    match state.mailbox.send_mail_with_ttl(&sender, &req.to, &payload_str, req.ttl_secs.unwrap_or(3600)).await {
         Ok(id) => Json(serde_json::json!({ "status": "ok", "message_id": id })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
     }
@@ -288,9 +307,19 @@ async fn blackboard_plan_handler(
     State(state): State<Arc<HttpState>>,
     Json(req): Json<BlackboardPlanRequest>,
 ) -> impl IntoResponse {
+    // A-08: el plan no firma como "scheduler" salvo operador o la
+    // guild scheduler; el resto firma con su identidad efectiva.
+    let principal = crate::transport::http::auth::Principal::capture();
+    let sender = if principal.is_operator()
+        || principal.guild_name() == Some("scheduler")
+    {
+        "scheduler".to_string()
+    } else {
+        principal.effective_agent_id(None)
+    };
     let mut message_ids = Vec::new();
     for task in &req.tasks {
-        match state.mailbox.send_task("scheduler", &task.agent, &task.task, 86400).await {
+        match state.mailbox.send_task(&sender, &task.agent, &task.task, 86400).await {
             Ok(id) => message_ids.push(id),
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
         }
@@ -309,6 +338,11 @@ async fn blackboard_agent_tasks_handler(
     State(state): State<Arc<HttpState>>,
     Path(agent): Path<String>,
 ) -> impl IntoResponse {
+    // A-08: las tareas de un agente solo las lee él o el operador.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.owns_agent_resource(&agent) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "access_denied"}))).into_response();
+    }
     match state.mailbox.get_tasks_for_agent(&agent).await {
         Ok(tasks) => Json(serde_json::json!({ "agent": agent, "tasks": tasks })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
@@ -320,6 +354,18 @@ async fn blackboard_task_done_handler(
     Path(msg_id): Path<String>,
     Json(req): Json<BlackboardTaskDoneRequest>,
 ) -> impl IntoResponse {
+    // A-08: solo el destinatario de la tarea (o el operador) la
+    // marca hecha.
+    let principal = crate::transport::http::auth::Principal::capture();
+    match state.mailbox.get_message(&msg_id).await {
+        Ok(Some(msg)) if principal.owns_agent_resource(&msg.receiver_id) => {}
+        Ok(Some(_)) => {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "access_denied"}))).into_response();
+        }
+        _ => {
+            return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "task not found"}))).into_response();
+        }
+    }
     match state.mailbox.mark_task_done(&msg_id, &req.result).await {
         Ok(_) => {
             // Drain completed task to SilvaDB as episode (R12-1)
@@ -362,7 +408,39 @@ async fn do_intent_handler(
     let intent = q.intent.or_else(|| body_json.get("intent").and_then(|v| v.as_str()).map(String::from)).unwrap_or_default();
     let query = q.query.or_else(|| body_json.get("query").and_then(|v| v.as_str()).map(String::from)).unwrap_or_default();
     let tool = q.tool.or_else(|| body_json.get("tool").and_then(|v| v.as_str()).map(String::from)).unwrap_or_else(|| "tylluan_do".to_string());
-    let agent_id = q.agent_id.clone().or_else(|| body_json.get("agent_id").and_then(|v| v.as_str()).map(String::from)).unwrap_or_else(|| "tylluan-cli".to_string());
+    let declared_agent_id = q.agent_id.clone().or_else(|| body_json.get("agent_id").and_then(|v| v.as_str()).map(String::from)).unwrap_or_else(|| "tylluan-cli".to_string());
+    // A-02: /api/v1/do no es una puerta trasera a tools kernel. Misma
+    // clasificación que la llamada directa MCP (direct_tool_allowed):
+    // reader no aprueba ni lista pendientes por aquí.
+    let principal = crate::transport::http::auth::Principal::capture();
+    let agent_id = principal.effective_agent_id(Some(&declared_agent_id));
+    {
+        let acl = crate::transport::http::auth::principal::load_acl().await;
+        let role = principal.role.as_deref().unwrap_or("guest");
+        let is_kernel = crate::transport::server::TylluanServer::kernel_tools()
+            .iter()
+            .any(|t| t.name == tool);
+        // Tool de guild por nombre directo: se resuelve en el kernel;
+        // aquí solo se clasifica lo kernel/soverano. Una tool no
+        // kernel sin guild conocida deniega a no operador.
+        if !crate::transport::server::logic::direct_tool_allowed(
+            &tool,
+            is_kernel,
+            None,
+            role,
+            principal.is_operator(),
+            &acl,
+        ) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "access_denied",
+                    "detail": format!("role '{role}' cannot call tool '{tool}' via /api/v1/do"),
+                })),
+            )
+                .into_response();
+        }
+    }
     // session_id from query string or body (for dashboard tool_count tracking)
     let session_id: Option<String> = body_json.get("session_id").and_then(|v| v.as_str()).map(String::from)
         .or_else(|| q.agent_id.clone());
@@ -433,7 +511,7 @@ async fn do_intent_handler(
                     sess.tool_count += 1;
                     sess.last_active = std::time::Instant::now();
                     sess.last_active_unix = now_unix;
-                    if !intent.is_empty() { sess.last_intent = Some(intent.clone()); }
+                    if !intent.is_empty() { sess.last_intent = Some(crate::security::limits::truncate_bytes(&intent, 512).to_string()); }
                     sess.last_guild = Some(tool.clone());
                     let new_count = sess.tool_count;
                     let _ = state.broadcast_tx.send(serde_json::json!({
@@ -653,7 +731,25 @@ async fn doctor_repair_handler(
 
 async fn silva_recent_handler(State(state): State<Arc<HttpState>>, Query(q): Query<SilvaRecentQuery>) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(20);
-    Json(state.silva.get_recent_nodes(limit).await.unwrap_or_default())
+    let mut nodes = state.silva.get_recent_nodes(limit).await.unwrap_or_default();
+    // A-11: owner_scope visible para esta credencial.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.is_operator() {
+        let own_id = principal
+            .bound_agent_id
+            .clone()
+            .unwrap_or_else(|| principal.canonical_agent_id());
+        let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let scopes = state.silva.node_owner_scopes(&ids).await;
+        nodes.retain(|n| {
+            crate::transport::http::auth::principal::owner_scope_visible(
+                scopes.get(&n.id).and_then(|s| s.as_deref()),
+                &principal,
+                &own_id,
+            )
+        });
+    }
+    Json(nodes)
 }
 
 #[derive(serde::Deserialize)]
@@ -667,6 +763,22 @@ async fn graph_scope_handler(State(state): State<Arc<HttpState>>, Query(q): Quer
     let prefix = q.prefix.unwrap_or_default();
     let limit = q.limit.unwrap_or(100);
     let rows = state.silva.get_nodes_by_scope_prefix(&prefix, limit).await.unwrap_or_default();
+    // A-11: pedir el prefijo ajeno no lo hace visible.
+    let principal = crate::transport::http::auth::Principal::capture();
+    let own_id = principal
+        .bound_agent_id
+        .clone()
+        .unwrap_or_else(|| principal.canonical_agent_id());
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|(_, _, _, owner_scope)| {
+            crate::transport::http::auth::principal::owner_scope_visible(
+                owner_scope.as_deref(),
+                &principal,
+                &own_id,
+            )
+        })
+        .collect();
     let nodes: Vec<serde_json::Value> = rows.into_iter().map(|(id, node_type, content, owner_scope)| {
         serde_json::json!({ "id": id, "node_type": node_type, "type": node_type, "content": content, "owner_scope": owner_scope })
     }).collect();
@@ -909,6 +1021,19 @@ async fn silva_edge_search_handler(State(state): State<Arc<HttpState>>, Json(q):
 }
 
 async fn silva_create_node_handler(State(state): State<Arc<HttpState>>, Json(p): Json<CreateNodePayload>) -> impl IntoResponse {
+    // A-11: tipos reservados solo operador (también para guilds).
+    let principal = crate::transport::http::auth::Principal::capture();
+    const RESERVED_TYPES: &[&str] = &[
+        "identity", "agent_identity", "project_skill", "skill", "contract",
+        "work_contract", "canvas", "whiteboard", "job_result", "a2a_result",
+        "system", "config", "credential", "grant", "plan",
+    ];
+    if !principal.is_operator() && RESERVED_TYPES.contains(&p.node_type.as_str()) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+            "ok": false,
+            "error": format!("node_type '{}' is operator-only", p.node_type),
+        }))).into_response();
+    }
     let node_id = format!("{}__{}", p.node_type, uuid::Uuid::new_v4().simple());
 
     // D-32: esta era la vía de escritura más ancha del kernel sin defensa alguna —
@@ -929,6 +1054,20 @@ async fn silva_create_node_handler(State(state): State<Arc<HttpState>>, Json(p):
             .to_string();
         if meta_value.get("source").is_none() {
             meta_value["source"] = serde_json::json!("http_api");
+        }
+        // A-11: identidad en metadata forzada a la credencial.
+        if !principal.is_operator() {
+            let own_id = principal
+                .bound_agent_id
+                .clone()
+                .unwrap_or_else(|| principal.canonical_agent_id());
+            if let Some(obj) = meta_value.as_object_mut() {
+                for key in ["agent_id", "author", "author_id", "owner", "owner_id", "created_by"] {
+                    if obj.contains_key(key) {
+                        obj.insert(key.to_string(), serde_json::Value::String(own_id.clone()));
+                    }
+                }
+            }
         }
         untrusted = crate::security::trust::mark_if_layer1_flagged(&mut meta_value, &p.content, &origin);
         if mark_all_uploads && !untrusted {
@@ -979,7 +1118,26 @@ async fn silva_graph_handler(State(state): State<Arc<HttpState>>, Query(p): Quer
         let _ = state.silva.detect_communities().await;
     }
     
-    let nodes = state.silva.get_nodes_limited(p.limit.unwrap_or(300), p.min_weight.unwrap_or(0.0)).await.unwrap_or_default();
+    let mut nodes = state.silva.get_nodes_limited(p.limit.unwrap_or(300), p.min_weight.unwrap_or(0.0)).await.unwrap_or_default();
+    // A-11: el grafo no expone nodos con owner_scope ajeno.
+    {
+        let principal = crate::transport::http::auth::Principal::capture();
+        if !principal.is_operator() {
+            let own_id = principal
+                .bound_agent_id
+                .clone()
+                .unwrap_or_else(|| principal.canonical_agent_id());
+            let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+            let scopes = state.silva.node_owner_scopes(&ids).await;
+            nodes.retain(|n| {
+                crate::transport::http::auth::principal::owner_scope_visible(
+                    scopes.get(&n.id).and_then(|s| s.as_deref()),
+                    &principal,
+                    &own_id,
+                )
+            });
+        }
+    }
     
     // Batch fetch stigmergy heat for all returned nodes (24-hour window)
     let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
@@ -1126,6 +1284,23 @@ async fn silva_delete_node_handler(
     State(state): State<Arc<HttpState>>,
     Path(node_id): Path<String>,
 ) -> impl IntoResponse {
+    // A-11/A-04: borrar nodo es del operador o de su propietario.
+    {
+        use crate::transport::http::auth::principal::{load_acl, node_mutation_allowed};
+        let principal = crate::transport::http::auth::Principal::capture();
+        let node = state.silva.get_node(&node_id).await.ok().flatten();
+        let scope = state.silva.node_owner_scope(&node_id).await;
+        let acl = load_acl().await;
+        let allowed = node.as_ref().is_some_and(|n| {
+            node_mutation_allowed(&principal, &n.metadata, scope.as_deref(), &acl)
+        });
+        if !allowed {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                "error": "access_denied",
+                "node_id": node_id,
+            }))).into_response();
+        }
+    }
     match state.silva.delete_node(&node_id).await {
         Ok(true) => (
             StatusCode::OK,
@@ -1728,8 +1903,13 @@ async fn nodes_register_handler(
     State(state): State<Arc<HttpState>>,
     Path(agent_id): Path<String>,
 ) -> impl IntoResponse {
+    // A-08: nodo propio u operador; declarar el nombre no basta.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.owns_agent_resource(&agent_id) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "access_denied" }))).into_response();
+    }
     let result = state.node_router.register(&agent_id).await;
-    (StatusCode::OK, Json(result))
+    (StatusCode::OK, Json(result)).into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -1748,8 +1928,17 @@ async fn nodes_send_handler(
     Path(agent_id): Path<String>,
     Json(body): Json<NodeSendBody>,
 ) -> impl IntoResponse {
-    // agent_id is the DESTINATION. Sender is body.from (self-declared; future: override with session).
-    let from = body.from.as_deref().unwrap_or("api-rest");
+    // agent_id is the DESTINATION. A-08: el remitente es la
+    // credencial (bound/canónica), no body.from declarado.
+    let principal = crate::transport::http::auth::Principal::capture();
+    let from_owned = if principal.is_operator() {
+        body.from.clone().unwrap_or_else(|| "api-rest".to_string())
+    } else if let Some(bound) = &principal.bound_agent_id {
+        bound.clone()
+    } else {
+        principal.canonical_agent_id()
+    };
+    let from = from_owned.as_str();
     match state.node_router.send(from, &agent_id, &body.payload, &body.msg_type).await {
         Ok(r) => (StatusCode::OK, Json(r)),
         Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": e }))),
@@ -1766,8 +1955,15 @@ async fn nodes_broadcast_handler(
     State(state): State<Arc<HttpState>>,
     Json(body): Json<NodeBroadcastBody>,
 ) -> impl IntoResponse {
-    let from = body.from.as_deref().unwrap_or("api-rest");
-    let result = state.node_router.broadcast(from, &body.payload).await;
+    let principal = crate::transport::http::auth::Principal::capture();
+    let from_owned = if principal.is_operator() {
+        body.from.clone().unwrap_or_else(|| "api-rest".to_string())
+    } else if let Some(bound) = &principal.bound_agent_id {
+        bound.clone()
+    } else {
+        principal.canonical_agent_id()
+    };
+    let result = state.node_router.broadcast(&from_owned, &body.payload).await;
     (StatusCode::OK, Json(result))
 }
 
@@ -1776,13 +1972,18 @@ async fn nodes_inbox_handler(
     Path(agent_id): Path<String>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
+    // A-08: nodo propio u operador; declarar el nombre no basta.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.owns_agent_resource(&agent_id) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "access_denied" }))).into_response();
+    }
     let peek = q.get("peek").map(|v| v == "true" || v == "1").unwrap_or(false);
     let messages = if peek {
         state.node_router.peek_inbox(&agent_id).await
     } else {
         state.node_router.drain_inbox(&agent_id).await
     };
-    (StatusCode::OK, Json(serde_json::json!({ "agent_id": agent_id, "messages": messages, "count": messages.len(), "drained": !peek })))
+    (StatusCode::OK, Json(serde_json::json!({ "agent_id": agent_id, "messages": messages, "count": messages.len(), "drained": !peek }))).into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -1795,24 +1996,39 @@ async fn nodes_set_program_handler(
     Path(agent_id): Path<String>,
     Json(body): Json<NodeProgramBody>,
 ) -> impl IntoResponse {
+    // A-08: nodo propio u operador; declarar el nombre no basta.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.owns_agent_resource(&agent_id) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "access_denied" }))).into_response();
+    }
     let result = state.node_router.set_program(&agent_id, body.rules).await;
-    (StatusCode::OK, Json(result))
+    (StatusCode::OK, Json(result)).into_response()
 }
 
 async fn nodes_get_program_handler(
     State(state): State<Arc<HttpState>>,
     Path(agent_id): Path<String>,
 ) -> impl IntoResponse {
+    // A-08: nodo propio u operador; declarar el nombre no basta.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.owns_agent_resource(&agent_id) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "access_denied" }))).into_response();
+    }
     let rules = state.node_router.get_program(&agent_id).await;
-    (StatusCode::OK, Json(serde_json::json!({ "agent_id": agent_id, "rules": rules })))
+    (StatusCode::OK, Json(serde_json::json!({ "agent_id": agent_id, "rules": rules }))).into_response()
 }
 
 async fn nodes_unregister_handler(
     State(state): State<Arc<HttpState>>,
     Path(agent_id): Path<String>,
 ) -> impl IntoResponse {
+    // A-08: nodo propio u operador; declarar el nombre no basta.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.owns_agent_resource(&agent_id) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "access_denied" }))).into_response();
+    }
     state.node_router.unregister(&agent_id).await;
-    (StatusCode::OK, Json(serde_json::json!({ "status": "unregistered", "agent_id": agent_id })))
+    (StatusCode::OK, Json(serde_json::json!({ "status": "unregistered", "agent_id": agent_id }))).into_response()
 }
 
 // ─── M31-P1: Audit Log Query ──────────────────────────────────────────────
@@ -1916,7 +2132,30 @@ async fn gossip_handler(
     State(state): State<Arc<HttpState>>,
     body: axum::body::Bytes,
 ) -> Response {
-    let secret = state.config.read().await.mesh.gossip.shared_secret.clone();
+    let (secret, allow_plaintext, seed_nodes) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.mesh.gossip.shared_secret.clone(),
+            cfg.mesh.gossip.allow_plaintext,
+            cfg.mesh.seed_nodes.clone(),
+        )
+    };
+    // H-11: confianza para direcciones no públicas anunciadas en entradas.
+    let (approved_pubkeys, configured_addrs) = crate::transport::http::gossip_trust_sets(
+        &state.peer_db.load_all().unwrap_or_default(),
+        &seed_nodes,
+    );
+    let filter_entries = |mut parsed: Vec<tylluan_link::gossip::GossipEntry>| {
+        parsed.retain(|e| {
+            crate::transport::http::gossip_addr_allowed(
+                &e.addr,
+                e.ed25519_pubkey.as_deref(),
+                &approved_pubkeys,
+                &configured_addrs,
+            )
+        });
+        parsed
+    };
 
     // Extract sender node_id from wire prefix before decryption
     let request_sender_id = if body.len() > 1 + crate::transport::http::NODE_ID_BYTES
@@ -1929,7 +2168,7 @@ async fn gossip_handler(
     };
 
     let plain_body = match crate::transport::http::gossip_decrypt_plaintext(
-        &body, &secret, &state.node_identity, &state.dht_routing_table,
+        &body, &secret, allow_plaintext, &state.node_identity, &state.dht_routing_table,
     ).await {
         Some(p) => match std::str::from_utf8(&p) {
             Ok(s) => s.to_string().into_bytes(),
@@ -1957,10 +2196,12 @@ async fn gossip_handler(
             }
 
             if let Some(entries) = payload.get("entries").and_then(|v| v.as_array()) {
-                let parsed: Vec<tylluan_link::gossip::GossipEntry> = entries
-                    .iter()
-                    .filter_map(|e| serde_json::from_value(e.clone()).ok())
-                    .collect();
+                let parsed: Vec<tylluan_link::gossip::GossipEntry> = filter_entries(
+                    entries
+                        .iter()
+                        .filter_map(|e| serde_json::from_value(e.clone()).ok())
+                        .collect(),
+                );
                 if !parsed.is_empty() {
                     state.gossip_engine.write().await.store_entries(&parsed);
                     for e in &parsed {
@@ -1987,10 +2228,12 @@ async fn gossip_handler(
         }
         "PullResponse" => {
             if let Some(entries) = payload.get("entries").and_then(|v| v.as_array()) {
-                let parsed: Vec<tylluan_link::gossip::GossipEntry> = entries
-                    .iter()
-                    .filter_map(|e| serde_json::from_value(e.clone()).ok())
-                    .collect();
+                let parsed: Vec<tylluan_link::gossip::GossipEntry> = filter_entries(
+                    entries
+                        .iter()
+                        .filter_map(|e| serde_json::from_value(e.clone()).ok())
+                        .collect(),
+                );
                 if !parsed.is_empty() {
                     state.gossip_engine.write().await.store_entries(&parsed);
                     for e in &parsed {
@@ -2008,10 +2251,12 @@ async fn gossip_handler(
                     state.gossip_engine.write().await.record_peer_clock(sender_id, clock);
                 }
             if let Some(entries) = payload.get("entries").and_then(|v| v.as_array()) {
-                let parsed: Vec<tylluan_link::gossip::GossipEntry> = entries
-                    .iter()
-                    .filter_map(|e| serde_json::from_value(e.clone()).ok())
-                    .collect();
+                let parsed: Vec<tylluan_link::gossip::GossipEntry> = filter_entries(
+                    entries
+                        .iter()
+                        .filter_map(|e| serde_json::from_value(e.clone()).ok())
+                        .collect(),
+                );
                 if !parsed.is_empty() {
                     state.gossip_engine.write().await.store_entries(&parsed);
                     for e in &parsed {
@@ -2065,8 +2310,12 @@ async fn gossip_handler(
                 }
             }
         }
-        _ => {
+        _ if allow_plaintext => {
             (StatusCode::OK, Json(response)).into_response()
+        }
+        _ => {
+            // H-11: sin Noise ni secreto no se responde en claro.
+            (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "gossip encryption required"}))).into_response()
         }
     }
 }

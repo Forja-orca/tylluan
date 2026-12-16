@@ -1,14 +1,13 @@
 {
   "mcp_servers": {
     "tylluan": {
-      "type": "http",
       "url": "http://127.0.0.1:47004/mcp",
-      "headers": {
-        "Authorization": "Bearer ${TYLLUAN_TOKEN}"
-      },
       "timeout": 300,
       "connect_timeout": 60,
-      "enabled": true
+      "enabled": true,
+      "headers": {
+        "Authorization": "Bearer ${TYLLUAN_TOKEN}"
+      }
     }
   }
 }

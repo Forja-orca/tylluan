@@ -142,9 +142,22 @@ def test_code_parse_still_reads_inside_the_root(tmp_path, monkeypatch):
 # ─── bash guild: cwd containment ────────────────────────────────────────────
 
 def test_bash_execute_blocks_cwd_outside_root(tmp_path, monkeypatch):
+    """El bloqueo debe venir DEL CONFINAMIENTO DEL CWD, no del allowlist.
+
+    Arreglo (TAREA A, lote 59, T7659): antes el comando era `git status`,
+    asi que el allowlist por defecto ya deniega sin TYLLUAN_BASH_ALLOW_INTERPRETERS,
+    asi que el assert pasaba incluso si el confinamiento del cwd desapareciera
+    (el test dejaba de proteger lo que dice probar). Ahora el comando (`ls`)
+    esta en ALLOWED_COMMANDS por defecto, el cwd sale de la raiz con `../` y
+    el mensaje exigido es el del confinamiento: si se quita la guarda, el test
+    pasa a ejecutar `ls` y falla.
+    """
     root, _ = _outside_file(tmp_path)
     monkeypatch.setenv("TYLLUAN_ROOT", str(root))
+    monkeypatch.delenv("TYLLUAN_BASH_ALLOW_INTERPRETERS", raising=False)
     from guilds.builders.plugins.bash import bash_execute
 
-    out = asyncio.run(bash_execute(command="git status", cwd=str(tmp_path / "outside")))
+    fuera = str(root / ".." / "outside")
+    out = asyncio.run(bash_execute(command="ls", cwd=fuera))
     assert "BLOCKED" in out, out
+    assert "outside the allowed project root" in out, out

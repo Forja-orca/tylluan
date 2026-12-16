@@ -1,0 +1,34 @@
+# Tylluan — servicio systemd de usuario (plantilla)
+# Instalación:
+#   mkdir -p ~/.config/systemd/user
+#   cp docs/produccion/tylluan.service ~/.config/systemd/user/
+#   # Edita ExecStart y WorkingDirectory con tus rutas reales
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now tylluan.service
+#   loginctl enable-linger "$USER"   # arranque sin sesión gráfica
+# Logs: journalctl --user -u tylluan.service -f
+# Health: curl -fsS http://127.0.0.1:47004/health
+
+[Unit]
+Description=TylluanNexus kernel (instancia endurecida, solo loopback)
+After=network.target
+
+[Service]
+Type=simple
+# Ajusta estas dos rutas a tu instalación:
+WorkingDirectory=%h/.tylluan
+ExecStart=%h/.tylluan/bin/tylluan-cli start --headless
+Restart=on-failure
+RestartSec=5
+# Endurecimiento básico del proceso:
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=%h/.tylluan
+# Sin variables de opt-in peligrosas: nada de
+# TYLLUAN_BASH_ALLOW_INTERPRETERS ni trust_agent_id_header en producción
+# salvo decisión explícita y documentada.
+
+[Install]
+WantedBy=default.target

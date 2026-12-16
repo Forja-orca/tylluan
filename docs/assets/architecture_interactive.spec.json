@@ -123,7 +123,7 @@
       "sources": [
         {
           "path": "crates/tylluan-kernel/src/transport/http/auth.rs",
-          "line": 334,
+          "line": 859,
           "symbol": "operator_class_required",
           "label": "operator vs agent class"
         }
@@ -203,7 +203,7 @@
       "sources": [
         {
           "path": "crates/tylluan-kernel/src/transport/http/api_v1/api_coloquio.rs",
-          "line": 269,
+          "line": 285,
           "symbol": "coloquio_list_channels",
           "label": "coloquio_list_channels"
         }
@@ -293,7 +293,7 @@
       "sources": [
         {
           "path": "crates/tylluan-kernel/src/federation/mod.rs",
-          "line": 57,
+          "line": 62,
           "symbol": "PeerDb",
           "label": "PeerDb"
         }

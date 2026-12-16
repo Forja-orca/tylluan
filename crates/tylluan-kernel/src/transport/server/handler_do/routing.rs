@@ -6,7 +6,7 @@ use crate::registry::proxy::error_result;
 use super::error_prefixes;
 use crate::router::matcher::GuildContext;
 use crate::memory::mailbox::BlackboardMessage;
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 use super::TylluanServer;
 
 pub(crate) async fn resolve_guild_name(
@@ -356,10 +356,7 @@ pub(crate) fn maybe_auto_extract_triples(server: &TylluanServer, agent_id: Optio
     let aid_c = agent_id.map(|s| s.to_string());
     tokio::spawn(async move {
         let extract_args = serde_json::json!({ "text": snippet, "max_triples": 5, "intent": snippet, "query": snippet });
-        let call_params = CallToolRequestParam {
-            name: "extract_triples".into(),
-            arguments: Some(extract_args.as_object().cloned().unwrap_or_default()),
-        };
+        let call_params = CallToolRequestParams::new("extract_triples").with_arguments(extract_args.as_object().cloned().unwrap_or_default());
         let triple_json = {
             let mut reg = reg_c.write().await;
             if let Some(guild) = reg.guilds.get_mut("knowledge") {

@@ -124,7 +124,7 @@ fn spawn_fixed_argv(dispatch: &PendingDispatch) -> ExecutionReport {
                 dispatch.agent_id,
                 child.id(),
                 dispatch.command,
-                &dispatch.content_hash[..8]
+                crate::security::limits::truncate_bytes(&dispatch.content_hash, 8)
             );
             // Reap asynchronously so long-lived kernels don't accumulate
             // zombies; we never block the executor loop on a child.

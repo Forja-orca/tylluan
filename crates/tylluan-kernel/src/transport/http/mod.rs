@@ -39,17 +39,20 @@ use crate::doctor::Doctor;
 /// Body format:
 ///   0x01 + [sender_node_id (32 ascii bytes)] + [Noise NK ciphertext]
 ///   0x02 + [sender_node_id (32 ascii bytes)] + [ChaCha20-Poly1305 ciphertext]
-///   no prefix (legacy) = plaintext JSON
+///   no prefix (legacy) = plaintext JSON, solo con opt-in
+///   `[mesh.gossip] allow_plaintext = true` (H-11, apagado por defecto)
 const GOSSIP_DISCR_NOISE: u8 = 0x01;
 const GOSSIP_DISCR_CHACHA: u8 = 0x02;
 const NODE_ID_BYTES: usize = 32;
 
 /// Decrypt an inbound gossip wire payload.
 /// Tries Noise NK (sender_id from prefix → pubkey lookup), then ChaCha20
-/// shared_secret, then plaintext backward compat.
+/// shared_secret. Plaintext (no discriminator) solo se acepta con el
+/// opt-in explícito `allow_plaintext` (H-11); por defecto se rechaza.
 pub(crate) async fn gossip_decrypt_plaintext(
     data: &[u8],
     shared_secret: &str,
+    allow_plaintext: bool,
     identity: &tylluan_link::identity::NodeIdentity,
     routing_table: &tokio::sync::RwLock<tylluan_link::dht::RoutingTable>,
 ) -> Option<Vec<u8>> {
@@ -74,10 +77,119 @@ pub(crate) async fn gossip_decrypt_plaintext(
             crate::federation::decrypt_payload(&data[1 + NODE_ID_BYTES..], shared_secret).ok()
         }
         _ => {
-            // No discriminator → treat as plaintext JSON (backward compat)
-            Some(data.to_vec())
+            // H-11: sin discriminador = JSON en claro. Solo con opt-in.
+            if allow_plaintext {
+                Some(data.to_vec())
+            } else {
+                None
+            }
         }
     }
+}
+
+
+/// H-11: ¿es una IP no pública (loopback, privada, link-local, CGNAT,
+/// multicast, no especificada, broadcast o reservada/documentación)?
+/// Esas direcciones solo se contactan si el par está aprobado/configurado:
+/// un par cualquiera no puede anunciar `127.0.0.1:47004` o la LAN interna
+/// y convertir el gossip saliente en un SSRF interno.
+pub(crate) fn gossip_ip_is_non_public(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                // CGNAT 100.64.0.0/10 y 192.0.0.0/24 (IETF special registry)
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || o[0] == 0
+                || o[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.segments()[..2] == [0x2001, 0x0db8] // 2001:db8::/32 documentación
+                // IPv4-mapped: juzgar por la IPv4 embebida.
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    gossip_ip_is_non_public(std::net::IpAddr::V4(v4))
+                })
+        }
+    }
+}
+
+/// H-11: valida una dirección anunciada por un par antes de usarla para
+/// POST salientes o de insertarla en la tabla de rutas. Dirección pública:
+/// permitida (es el diseño del gossip). No pública: solo si la pubkey del
+/// par está entre las aprobadas o la dirección exacta está configurada
+/// por el operador (seed nodes / URL de un par aprobado).
+pub(crate) fn gossip_addr_allowed(
+    addr: &str,
+    entry_pubkey: Option<&str>,
+    approved_pubkeys: &std::collections::HashSet<String>,
+    configured_addrs: &std::collections::HashSet<String>,
+) -> bool {
+    let Ok(sock) = addr.trim().parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    if sock.port() == 0 {
+        return false;
+    }
+    if !gossip_ip_is_non_public(sock.ip()) {
+        return true;
+    }
+    if entry_pubkey.is_some_and(|pk| !pk.is_empty() && approved_pubkeys.contains(pk)) {
+        return true;
+    }
+    configured_addrs.contains(&sock.to_string())
+}
+
+/// Conjuntos de confianza para [`gossip_addr_allowed`]: pubkeys de pares
+/// aprobados y direcciones configuradas por el operador (seed nodes y
+/// host:puerto de la URL / dirección externa de pares aprobados).
+pub(crate) fn gossip_trust_sets(
+    peers: &[crate::federation::FederationPeer],
+    seed_nodes: &[String],
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    let mut pubkeys = std::collections::HashSet::new();
+    let mut addrs = std::collections::HashSet::new();
+    for seed in seed_nodes {
+        if let Ok(sock) = seed.trim().parse::<std::net::SocketAddr>() {
+            addrs.insert(sock.to_string());
+        }
+    }
+    for peer in peers.iter().filter(|p| p.approved) {
+        if !peer.ed25519_pubkey.is_empty() {
+            pubkeys.insert(peer.ed25519_pubkey.clone());
+        }
+        if let Ok(sock) = peer.external_address.trim().parse::<std::net::SocketAddr>() {
+            addrs.insert(sock.to_string());
+        }
+        // host:puerto de la URL del par aprobado (sin esquema ni ruta).
+        let authority = peer
+            .url
+            .split("://")
+            .nth(1)
+            .unwrap_or(&peer.url)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        if let Ok(sock) = authority.parse::<std::net::SocketAddr>() {
+            addrs.insert(sock.to_string());
+        }
+    }
+    (pubkeys, addrs)
 }
 
 #[cfg(feature = "bundled-dashboard")]
@@ -86,7 +198,7 @@ pub(crate) async fn gossip_decrypt_plaintext(
 struct DashboardAssets;
 use crate::memory::silva::SilvaDB;
 use crate::transport::server::TylluanServer;
-use rmcp::model::{CallToolRequestParam, Content};
+use rmcp::model::CallToolRequestParams;
 pub use tylluan_link::dispatch::DispatchQueue;
 use tylluan_link::p2p::{P2pSessionPool, P2pHandlerFn, start_p2p_listener_noise};
 
@@ -173,16 +285,38 @@ pub struct McpSession {
     pub last_active_unix: u64,
 }
 
+/// C-03 (pentest DOS): tope de sesiones MCP/SSE en memoria. La clave la
+/// elige el cliente; sin tope cabían miles por IP dentro de la ventana de
+/// caducidad y cada heartbeat las persistía todas en SQLite.
+pub const MAX_SESSIONS: usize = 1024;
+/// C-03: longitud máxima de session_id/client_name/agent_id guardados.
+pub const MAX_SESSION_KEY_BYTES: usize = 128;
+
 /// Upsert a session: insert if new, update client_name/agent_id/last_active if existing.
 /// Consolidates 3 formerly-duplicated upsert sites (api_v1.rs ×2, sse.rs).
+/// C-03: claves acotadas a 128 bytes y mapa acotado a `MAX_SESSIONS`
+/// (poda de inactivas >600 s y, si aún está lleno, desalojo de la menos
+/// recientemente activa).
 pub async fn create_or_update_session(
     sessions: &Arc<tokio::sync::RwLock<std::collections::HashMap<String, McpSession>>>,
     key: &str,
     client_name: &str,
     agent_id: Option<&str>,
 ) {
+    let key_owned = crate::security::limits::bounded_key(key, MAX_SESSION_KEY_BYTES);
+    let key = key_owned.as_str();
+    let client_name = crate::security::limits::truncate_bytes(client_name, MAX_SESSION_KEY_BYTES);
+    let agent_id = agent_id.map(|s| crate::security::limits::truncate_bytes(s, MAX_SESSION_KEY_BYTES));
     let mut guard = sessions.write().await;
     let now = Instant::now();
+    if !guard.contains_key(key) && guard.len() >= MAX_SESSIONS {
+        guard.retain(|_, s| now.duration_since(s.last_active) <= std::time::Duration::from_secs(600));
+        if guard.len() >= MAX_SESSIONS
+            && let Some(oldest) = guard.iter().min_by_key(|(_, s)| s.last_active).map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+    }
     let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let entry = guard.entry(key.to_string()).or_insert_with(|| McpSession {
         id: key.to_string(),
@@ -436,6 +570,135 @@ fn write_autolink_last_run(path: &std::path::Path) {
     }
 }
 
+/// H-17: peticion de shutdown al kernel anterior. La ruta
+/// `/api/v1/admin/shutdown` es clase Operador, asi que sin el token maestro
+/// por cabecera el mecanismo era funcionalidad muerta (401 siempre). Solo se
+/// envia a `127.0.0.1` y solo cuando el PID del DATA_DIR confirma que el
+/// kernel anterior sigue vivo (`shutdown_target`).
+fn previous_kernel_shutdown_request(
+    client: &reqwest::Client,
+    old_port: u16,
+    master_token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let mut req = client
+        .post(format!("http://127.0.0.1:{old_port}/api/v1/admin/shutdown"))
+        .header("host", "127.0.0.1");
+    if let Some(token) = master_token.filter(|t| !t.is_empty()) {
+        req = req.bearer_auth(token);
+    }
+    req
+}
+
+/// H-13: puede esta peticion ver `/health?verbose=true`? Solo un peer
+/// loopback (el socket TCP, no una cabecera) o quien presenta el token
+/// maestro por cabecera. Sin ConnectInfo el peer es desconocido y se trata
+/// como no-loopback (fail-closed, igual que `auth::peer_is_loopback`).
+pub fn health_verbose_allowed(
+    peer_loopback: bool,
+    host_allowed: bool,
+    bearer: Option<&str>,
+    master_token: Option<&str>,
+) -> bool {
+    // A-18: peer loopback NO basta — en DNS rebinding el peer TCP es la
+    // propia máquina y el Host es el dominio atacante. Hace falta además
+    // un Host permitido (loopback/configurado/allowed_hosts), o el token
+    // maestro por cabecera.
+    (peer_loopback && host_allowed)
+        || match (bearer, master_token) {
+            (Some(b), Some(m)) if !m.is_empty() => {
+                crate::security::guard::ExecutionGuard::secure_compare(b, m)
+            }
+            _ => false,
+        }
+}
+
+/// C-04 (pentest DOS): tope de conexiones HTTP simultáneas. Sin él, un
+/// slowloris (conexiones mudas o goteando cabeceras) acumulaba sockets y
+/// tareas sin límite: `axum::serve` no configura ni timeout de cabeceras
+/// ni concurrencia. El listener P2P Noise ya tenía este patrón (64).
+pub const MAX_HTTP_CONNECTIONS: usize = 256;
+
+/// Accept loop propio sobre hyper (C-04): `header_read_timeout` contra
+/// slowloris, buffer de cabeceras acotado, streams HTTP/2 acotados y
+/// semáforo de conexiones (la que sobra se cierra al aceptar, no se
+/// encola). Inserta `ConnectInfo` igual que
+/// `into_make_service_with_connect_info`. Al cancelar `shutdown` deja de
+/// aceptar y da 5 s a las conexiones vivas antes de abortarlas (un SSE
+/// eterno no puede colgar el apagado).
+async fn serve_hardened(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: tokio_util::sync::CancellationToken,
+    header_read_timeout: std::time::Duration,
+    max_connections: usize,
+) -> std::io::Result<()> {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder;
+    use hyper_util::service::TowerToHyperService;
+    use tower::ServiceExt as _;
+
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections.max(1)));
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            accepted = listener.accept() => {
+                let (stream, addr) = match accepted {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!("HTTP accept error: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                    warn!("HTTP connection from {addr} rejected: {max_connections} connections already open");
+                    drop(stream);
+                    continue;
+                };
+                let app = app.clone();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    let svc = tower::service_fn(move |req: axum::http::Request<hyper::body::Incoming>| {
+                        let app = app.clone();
+                        async move {
+                            let (mut parts, body) = req.into_parts();
+                            parts.extensions.insert(axum::extract::ConnectInfo(addr));
+                            let req = axum::http::Request::from_parts(parts, axum::body::Body::new(body));
+                            app.oneshot(req).await
+                        }
+                    });
+                    let mut builder = Builder::new(TokioExecutor::new());
+                    builder.http1()
+                        // hyper exige un timer instalado para poder
+                        // aplicar header_read_timeout; sin él panica en
+                        // cada conexión (C-04).
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(header_read_timeout)
+                        .max_buf_size(128 * 1024);
+                    builder.http2()
+                        .enable_connect_protocol()
+                        .max_concurrent_streams(64u32);
+                    if let Err(e) = builder
+                        .serve_connection_with_upgrades(TokioIo::new(stream), TowerToHyperService::new(svc))
+                        .await
+                    {
+                        tracing::debug!("HTTP connection from {addr} ended: {e}");
+                    }
+                });
+            }
+        }
+        // Recoger tareas terminadas para que el JoinSet no crezca.
+        while connections.try_join_next().is_some() {}
+    }
+    // Parada ordenada con gracia acotada.
+    let drain = async { while connections.join_next().await.is_some() {} };
+    if tokio::time::timeout(std::time::Duration::from_secs(5), drain).await.is_err() {
+        connections.abort_all();
+    }
+    Ok(())
+}
+
 pub async fn start_http_server(
     host: &str,
     port: u16,
@@ -446,6 +709,8 @@ pub async fn start_http_server(
     // T-DSH-125: token para la parada ordenada del HTTP (se clona antes de mover
     // `state` a build_router).
     let shutdown_token = state.cancel_token.clone();
+    // H-17: credencial para el shutdown del kernel anterior (clase Operador).
+    let master_token = state.auth_token.clone();
     let app = build_router(state);
     
     // D-94: `active_port.json` belongs to the instance DATA_DIR (same root as
@@ -464,11 +729,11 @@ pub async fn start_http_server(
     // shutdown a nosotros mismos en cuanto el listener existia (B-31).
     if let Some(op) = instance::shutdown_target(old_port, port, previous_kernel_alive) {
         info!("🔌 Pidiendo shutdown al kernel anterior en :{} (active_port.json)...", op);
-        let client = reqwest::Client::new();
-        let shutdown_url = format!("http://127.0.0.1:{op}/api/v1/admin/shutdown");
+        // C-05: sin redirecciones con el token maestro (loopback).
+        let client = crate::security::limits::outbound_client(std::time::Duration::from_secs(3));
         match tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            client.post(&shutdown_url).header("host", "127.0.0.1").send(),
+            previous_kernel_shutdown_request(&client, op, master_token.as_deref()).send(),
         ).await {
             Ok(Ok(resp)) => info!("🔌 Shutdown :{} -> HTTP {}", op, resp.status()),
             Ok(Err(e)) => warn!("🔌 No pude contactar el kernel anterior en :{}: {e}", op),
@@ -507,11 +772,13 @@ pub async fn start_http_server(
     // en cuanto se cancela el token de apagado, en vez de seguir aceptando hasta
     // que el proceso muere. El token lo cancela POST /api/v1/admin/shutdown y el
     // camino de apagado de main.rs.
-    axum::serve(
+    serve_hardened(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        app,
+        shutdown_token,
+        std::time::Duration::from_secs(10),
+        MAX_HTTP_CONNECTIONS,
     )
-    .with_graceful_shutdown(async move { shutdown_token.cancelled().await })
     .await?;
     Ok(())
 }
@@ -640,7 +907,10 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
             // cancelable y la tarea quedaría huérfana compitiendo por la conexión. La variante
             // `load_sessions_if_free` no espera NUNCA (un intento de candado), y las sesiones
             // MCP son una caché de 24 h: mejor arrancar sin ellas que no abrir el puerto.
-            let mut s = match silva.load_sessions_if_free_with_retry(2, std::time::Duration::from_secs(30)).await {
+            // Reintentos cortos (3 x 250 ms): con 30 s el gateway tardaba 30 s en
+            // escuchar tras un cierre brusco (medido en la instancia de produccion
+            // 2026-12-15), justo lo contrario de lo que este comentario promete.
+            let mut s = match silva.load_sessions_if_free_with_retry(3, std::time::Duration::from_millis(250)).await {
                 Ok(s) => s,
                 Err(e) => {
                     warn!("🌲 SilvaDB: {e}; arranco sin las sesiones persistidas");
@@ -857,9 +1127,35 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
             // Store our own entry so it's available for Pull responses
             gossip_state.gossip_engine.write().await.store_entries(std::slice::from_ref(&local_entry));
 
-            let secret = gossip_state.config.read().await.mesh.gossip.shared_secret.clone();
+            let (secret, allow_plaintext, seed_nodes) = {
+                let cfg = gossip_state.config.read().await;
+                (
+                    cfg.mesh.gossip.shared_secret.clone(),
+                    cfg.mesh.gossip.allow_plaintext,
+                    cfg.mesh.seed_nodes.clone(),
+                )
+            };
+            // H-11: confianza para direcciones no públicas anunciadas.
+            let (approved_pubkeys, configured_addrs) = gossip_trust_sets(
+                &gossip_state.peer_db.load_all().unwrap_or_default(),
+                &seed_nodes,
+            );
 
             for peer_entry in &peers {
+                // H-11: no contactar direcciones no públicas anunciadas
+                // por pares no aprobados/no configurados (SSRF interno).
+                if !gossip_addr_allowed(
+                    &peer_entry.addr.to_string(),
+                    peer_entry.ed25519_pubkey.as_deref(),
+                    &approved_pubkeys,
+                    &configured_addrs,
+                ) {
+                    tracing::debug!(
+                        "gossip: dirección anunciada rechazada (no pública sin aprobación): {}",
+                        peer_entry.addr
+                    );
+                    continue;
+                }
                 let peer_pubkey = {
                     let rt = gossip_state.dht_routing_table.read().await;
                     rt.all_peers().iter()
@@ -889,8 +1185,13 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                             wire.extend_from_slice(&enc);
                             return Some((wire, "application/octet-stream"));
                         }
-                    // Last resort: plaintext JSON
-                    Some((body.to_vec(), "application/json"))
+                    // H-11: en claro solo con opt-in explícito; si no,
+                    // no se envía nada a este par.
+                    if allow_plaintext {
+                        Some((body.to_vec(), "application/json"))
+                    } else {
+                        None
+                    }
                 };
 
                 // Process gossip entries from a response and update routing table
@@ -919,7 +1220,9 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                     None => continue,
                 };
                 let url = format!("http://{}/api/v1/gossip", peer_entry.addr);
-                let client = reqwest::Client::new();
+                // C-05: timeout y sin redirecciones; respuesta acotada abajo.
+                let client = crate::security::limits::outbound_client(
+                    std::time::Duration::from_secs(gossip_timeout));
                 match client.post(&url)
                     .header("Content-Type", content_type)
                     .body(wire_body)
@@ -929,18 +1232,31 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                 {
                     Ok(resp) => {
                         gossip_state.gossip_engine.write().await.record_peer_clock(&peer_entry.node_id, clock);
-                        let resp_bytes = match resp.bytes().await {
+                        let resp_bytes = match crate::security::limits::read_body_capped(resp, 8 * 1024 * 1024).await {
                             Ok(b) => b,
                             Err(_) => continue,
                         };
                         let response_entries = if let Some(plain) = gossip_decrypt_plaintext(
-                            &resp_bytes, &secret, &gossip_state.node_identity,
+                            &resp_bytes, &secret, allow_plaintext, &gossip_state.node_identity,
                             &gossip_state.dht_routing_table,
                         ).await {
                             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain) {
                                 process_entries(&val)
                             } else { Vec::new() }
                         } else { Vec::new() };
+                        // H-11: las entradas recibidas no siembran rutas
+                        // hacia direcciones internas no aprobadas.
+                        let response_entries: Vec<_> = response_entries
+                            .into_iter()
+                            .filter(|e| {
+                                gossip_addr_allowed(
+                                    &e.addr,
+                                    e.ed25519_pubkey.as_deref(),
+                                    &approved_pubkeys,
+                                    &configured_addrs,
+                                )
+                            })
+                            .collect();
                         gossip_state.gossip_engine.write().await.store_entries(&response_entries);
                         for e in &response_entries {
                             if let Ok(addr) = e.addr.parse::<std::net::SocketAddr>() {
@@ -975,18 +1291,31 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                     .await
                 {
                     Ok(resp) => {
-                        let resp_bytes = match resp.bytes().await {
+                        let resp_bytes = match crate::security::limits::read_body_capped(resp, 8 * 1024 * 1024).await {
                             Ok(b) => b,
                             Err(_) => continue,
                         };
                         let response_entries = if let Some(plain) = gossip_decrypt_plaintext(
-                            &resp_bytes, &secret, &gossip_state.node_identity,
+                            &resp_bytes, &secret, allow_plaintext, &gossip_state.node_identity,
                             &gossip_state.dht_routing_table,
                         ).await {
                             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain) {
                                 process_entries(&val)
                             } else { Vec::new() }
                         } else { Vec::new() };
+                        // H-11: las entradas recibidas no siembran rutas
+                        // hacia direcciones internas no aprobadas.
+                        let response_entries: Vec<_> = response_entries
+                            .into_iter()
+                            .filter(|e| {
+                                gossip_addr_allowed(
+                                    &e.addr,
+                                    e.ed25519_pubkey.as_deref(),
+                                    &approved_pubkeys,
+                                    &configured_addrs,
+                                )
+                            })
+                            .collect();
                         gossip_state.gossip_engine.write().await.store_entries(&response_entries);
                         for e in &response_entries {
                             if let Ok(addr) = e.addr.parse::<std::net::SocketAddr>() {
@@ -1144,16 +1473,13 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
         let result = silva_clone.retrograde_extract_triples(50, |snippet: String| {
             let reg = registry_clone.clone();
             async move {
-                let params = CallToolRequestParam {
-                    name: "extract_triples".into(),
-                    arguments: Some(serde_json::json!({"text": snippet, "max_triples": 5}).as_object().cloned().unwrap_or_default()),
-                };
+                let params = CallToolRequestParams::new("extract_triples").with_arguments(serde_json::json!({"text": snippet, "max_triples": 5}).as_object().cloned().unwrap_or_default());
                 let res = reg.call_tool("knowledge", params).await?;
                 // If the call returned a guild error (disconnected), propagate as Err
                 // so retrograde_extract_triples stops the loop early
                 let is_err = res.is_error == Some(true);
                 let text = res.content.into_iter()
-                    .filter_map(|c: Content| c.as_text().map(|t| t.text.clone()))
+                    .filter_map(|c: rmcp::model::ContentBlock| c.as_text().map(|t| t.text.clone()))
                     .next();
                 match text {
                     Some(t) if !is_err => Ok(t),
@@ -1311,10 +1637,7 @@ pub fn build_p2p_dispatch_gate_handler(
                     duration_ms: 0,
                 };
             }
-            let tool_req = CallToolRequestParam {
-                name: req.tool.clone().into(),
-                arguments: Some(req.args.as_object().cloned().unwrap_or_default()),
-            };
+            let tool_req = CallToolRequestParams::new(req.tool.clone()).with_arguments(req.args.as_object().cloned().unwrap_or_default());
             let start = std::time::Instant::now();
             match reg.call_tool(&req.guild, tool_req).await {
                 Ok(res) => {
@@ -1571,8 +1894,14 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
                 }
             })
         )
+        // H-29: sanea cuerpos 500 antes de comprimir (capa interior).
+        .layer(middleware::from_fn(sanitize_500_middleware))
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(cors)
+        // C-04/A-15: rate limit por IP de la superficie pública/bypass
+        // (federación, enroll, OAuth, health...). Interior al guard de
+        // Host: un rebinding rechazado no consume cuota.
+        .layer(middleware::from_fn(auth::public_surface_rate_limit_middleware))
         // T-DSH-86: MCP/SSE Origin/Host guard. Added AFTER `cors` so it is the
         // outermost layer (runs before CORS and before the auth layers inside
         // `protected_routes`); the middleware itself filters by path so the rest
@@ -1582,7 +1911,11 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
             auth::validate_mcp_origin_host_middleware,
         ))
         .layer(middleware::from_fn(force_utf8_middleware))
-        .layer(axum::extract::DefaultBodyLimit::max(50 * 1024 * 1024))
+        // H-14: limite global de cuerpo 16 MiB (antes 50). La unica ruta que
+        // necesita mas es la subida multipart de ingest (100 MiB, capa propia
+        // en api_v1/routes.rs). Sin timeout global: mataria SSE, canvas WS y
+        // llamadas largas a guilds; los timeouts viven en cada handler/guild.
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -1879,8 +2212,40 @@ pub fn guilds_down_summary(
 async fn health_handler(
     State(state): State<Arc<HttpState>>,
     Query(query): Query<HealthQuery>,
+    headers: axum::http::HeaderMap,
+    request: axum::extract::Request,
 ) -> impl IntoResponse {
     let ready = state.health_ready.load(std::sync::atomic::Ordering::Acquire);
+
+    // H-13: el detalle verbose (componentes, guilds caidos, telemetria) no
+    // es publico: solo loopback o token maestro. El /health pelado sigue
+    // publico para instaladores y probes.
+    if query.verbose.unwrap_or(false) {
+        let bearer = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        let peer_loopback = auth::peer_is_loopback(&request);
+        let host_allowed = match headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()) {
+            None => true, // sin Host (HTTP/1.0 local): manda el peer
+            Some(host) => {
+                let (configured, allowed) = state.config.try_read()
+                    .map(|c| (c.nexus.host.clone(), c.nexus.allowed_hosts.clone()))
+                    .unwrap_or_else(|_| ("127.0.0.1".to_string(), Vec::new()));
+                auth::host_is_allowed(host, &configured, &allowed)
+            }
+        };
+        if !health_verbose_allowed(peer_loopback, host_allowed, bearer, state.auth_token.as_deref()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": "verbose_health_requires_auth",
+                    "message": "/health?verbose=true requires a loopback peer or the master token."
+                })),
+            )
+                .into_response();
+        }
+    }
 
     if query.verbose.unwrap_or(false) {
         let node_count = state.silva.node_count().await.unwrap_or(0);
@@ -2058,6 +2423,81 @@ pub(crate) fn find_workspace_root() -> std::path::PathBuf {
     std::env::current_dir().unwrap_or_default()
 }
 
+
+/// H-29: mensaje genérico único para errores internos al cliente.
+pub(crate) const GENERIC_500: &str = "internal error";
+
+/// H-29: sanea el cuerpo de una respuesta 500. Si es JSON objeto, conserva
+/// la forma (claves como `ok`/`success`/`status`) pero sustituye el texto
+/// de `error`/`message`/`detail`/`errors` por el genérico: el detalle
+/// (rutas, BD, errores de librería) solo va al log del servidor. Si no es
+/// JSON objeto, devuelve el genérico en JSON.
+pub(crate) fn sanitize_500_body(body: &[u8]) -> Vec<u8> {
+    if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(obj) = value.as_object_mut()
+    {
+        let mut touched = false;
+        for key in ["error", "message", "detail"] {
+            if obj.contains_key(key) {
+                obj.insert(
+                    key.to_string(),
+                    serde_json::Value::String(GENERIC_500.to_string()),
+                );
+                touched = true;
+            }
+        }
+        if obj.contains_key("errors") {
+            obj.insert(
+                "errors".to_string(),
+                serde_json::json!([GENERIC_500]),
+            );
+            touched = true;
+        }
+        if touched {
+            return serde_json::to_vec(&value)
+                .unwrap_or_else(|_| br#"{"error":"internal error"}"#.to_vec());
+        }
+    }
+    br#"{"error":"internal error"}"#.to_vec()
+}
+
+/// H-29: middleware que aplica [`sanitize_500_body`] a toda respuesta 500
+/// (los handlers devuelven `e.to_string()` en decenas de sitios; sanear en
+/// el borde cubre también los futuros). El cuerpo original se loguea
+/// truncado a nivel error. 4xx y 502/503 no se tocan: sus mensajes son
+/// parte del contrato con el cliente.
+async fn sanitize_500_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let response = next.run(req).await;
+    if response.status() != StatusCode::INTERNAL_SERVER_ERROR {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": GENERIC_500})),
+            )
+                .into_response();
+        }
+    };
+    let detail: String = String::from_utf8_lossy(&bytes).chars().take(2048).collect();
+    tracing::error!("HTTP 500 {method} {path}: {detail}");
+    let sanitized = sanitize_500_body(&bytes);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    axum::response::Response::from_parts(parts, axum::body::Body::from(sanitized))
+}
+
 async fn force_utf8_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -2093,6 +2533,39 @@ impl<T: Serialize> IntoResponse for Utf8Json<T> {
 
 #[cfg(test)]
 mod tests {
+    use super::{health_verbose_allowed, previous_kernel_shutdown_request};
+
+    #[test]
+    fn h13_health_verbose_solo_loopback_o_maestro() {
+        assert!(health_verbose_allowed(true, true, None, Some("maestro")));
+        assert!(health_verbose_allowed(false, false, Some("maestro"), Some("maestro")));
+        assert!(!health_verbose_allowed(false, true, None, Some("maestro")));
+        assert!(!health_verbose_allowed(false, true, Some("guest"), Some("maestro")));
+        assert!(!health_verbose_allowed(false, true, Some("maestro"), None));
+        assert!(!health_verbose_allowed(false, true, Some(""), Some("")));
+        // A-18: rebinding — peer loopback pero Host atacante: denegado.
+        assert!(!health_verbose_allowed(true, false, None, Some("maestro")));
+        // Con token maestro el Host no importa (cliente autenticado).
+        assert!(health_verbose_allowed(true, false, Some("maestro"), Some("maestro")));
+    }
+
+    #[test]
+    fn h17_shutdown_al_kernel_anterior_lleva_el_token_maestro() {
+        let client = reqwest::Client::new();
+        let req = previous_kernel_shutdown_request(&client, 47005, Some("tok-maestro"))
+            .build()
+            .expect("request valida");
+        assert_eq!(req.url().as_str(), "http://127.0.0.1:47005/api/v1/admin/shutdown");
+        assert_eq!(
+            req.headers().get(reqwest::header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
+            Some("Bearer tok-maestro")
+        );
+        let sin_token = previous_kernel_shutdown_request(&client, 47005, None)
+            .build()
+            .expect("request valida");
+        assert!(sin_token.headers().get(reqwest::header::AUTHORIZATION).is_none());
+    }
+
     /// D212 (DEC-20261118-18): la tabla de decisión, sin servidor.
     #[test]
     fn d212_readiness_tabla() {
@@ -2430,15 +2903,45 @@ mod tests {
 
     #[tokio::test]
     async fn test_gossip_decrypt_plaintext_passthrough_no_prefix() {
-        // Regression guard: a legacy/no-discriminator payload (plain JSON) must be
-        // returned unchanged -- this is the backward-compat path for peers that
-        // don't have this fix yet.
+        // H-11: con el opt-in explícito, el payload legacy sin
+        // discriminador pasa tal cual; sin opt-in se rechaza (test siguiente).
         let identity = test_identity();
         let rt = tokio::sync::RwLock::new(tylluan_link::dht::RoutingTable::new("local".into()));
         let plain = br#"{"type":"Push","sender_id":"x"}"#.to_vec();
 
-        let result = gossip_decrypt_plaintext(&plain, "", &identity, &rt).await;
+        let result = gossip_decrypt_plaintext(&plain, "", true, &identity, &rt).await;
         assert_eq!(result, Some(plain));
+    }
+
+    #[tokio::test]
+    async fn test_gossip_plaintext_rejected_without_opt_in() {
+        // H-11 regresión: por defecto (allow_plaintext=false) un JSON en
+        // claro sin discriminador NO se acepta como gossip.
+        let identity = test_identity();
+        let rt = tokio::sync::RwLock::new(tylluan_link::dht::RoutingTable::new("local".into()));
+        let plain = br#"{"type":"Push","sender_id":"x"}"#.to_vec();
+        let result = gossip_decrypt_plaintext(&plain, "", false, &identity, &rt).await;
+        assert_eq!(result, None);
+        // Y el default de configuración es apagado.
+        assert!(!crate::config::GossipConfig::default().allow_plaintext);
+    }
+
+    #[test]
+    fn test_gossip_addr_allowed_public_vs_private() {
+        // H-11: públicas sí; no públicas solo aprobadas/configuradas.
+        let approved: std::collections::HashSet<String> =
+            ["pk-aprobada".to_string()].into_iter().collect();
+        let configured: std::collections::HashSet<String> =
+            ["192.168.1.50:47004".to_string()].into_iter().collect();
+        assert!(!gossip_addr_allowed("203.0.113.9:47004", None, &approved, &configured), "TEST-NET es documentación, no pública");
+        assert!(gossip_addr_allowed("8.8.8.8:47004", None, &approved, &configured));
+        for addr in ["127.0.0.1:47004", "10.0.0.5:47004", "172.16.0.9:47004", "192.168.1.9:47004", "169.254.1.1:47004", "100.64.1.1:47004", "[::1]:47004", "[fe80::1]:47004", "[fd00::1]:47004", "0.0.0.0:47004", "no-es-direccion", "8.8.8.8:0"] {
+            assert!(!gossip_addr_allowed(addr, None, &approved, &configured), "{addr} debe rechazarse sin aprobación");
+            assert!(!gossip_addr_allowed(addr, Some("pk-ajena"), &approved, &configured), "{addr} con pubkey ajena debe rechazarse");
+        }
+        // Aprobado por pubkey o configurado por el operador: LAN válida.
+        assert!(gossip_addr_allowed("192.168.1.9:47004", Some("pk-aprobada"), &approved, &configured));
+        assert!(gossip_addr_allowed("192.168.1.50:47004", None, &approved, &configured));
     }
 
     #[tokio::test]
@@ -2453,7 +2956,7 @@ mod tests {
         wire.extend_from_slice(&[b'0'; NODE_ID_BYTES]);
         wire.extend_from_slice(&enc);
 
-        let result = gossip_decrypt_plaintext(&wire, secret, &identity, &rt).await;
+        let result = gossip_decrypt_plaintext(&wire, secret, false, &identity, &rt).await;
         assert_eq!(result, Some(plain.to_vec()));
     }
 
@@ -2467,7 +2970,7 @@ mod tests {
         wire.extend_from_slice(&[b'0'; NODE_ID_BYTES]);
         wire.extend_from_slice(&enc);
 
-        let result = gossip_decrypt_plaintext(&wire, "wrong-secret", &identity, &rt).await;
+        let result = gossip_decrypt_plaintext(&wire, "wrong-secret", false, &identity, &rt).await;
         assert_eq!(result, None);
     }
 
@@ -2493,7 +2996,7 @@ mod tests {
         wire.extend_from_slice(sender_id.as_bytes());
         wire.extend_from_slice(&enc);
 
-        let result = gossip_decrypt_plaintext(&wire, "", &identity_b, &rt).await;
+        let result = gossip_decrypt_plaintext(&wire, "", false, &identity_b, &rt).await;
         assert_eq!(result, Some(plain.to_vec()));
     }
 
@@ -2508,8 +3011,30 @@ mod tests {
         wire.extend_from_slice(&[b'z'; NODE_ID_BYTES]);
         wire.extend_from_slice(&[0u8; 60]); // dummy ciphertext, never reached
 
-        let result = gossip_decrypt_plaintext(&wire, "", &identity_b, &rt).await;
+        let result = gossip_decrypt_plaintext(&wire, "", false, &identity_b, &rt).await;
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_sanitize_500_body_hides_detail_keeps_shape() {
+        // H-29: el detalle interno no llega al cliente; la forma sí.
+        let out = sanitize_500_body(
+            br#"{"ok":false,"error":"sqlite: no such table en /home/x/data/silva.db","errors":["ruta /secreta"]}"#,
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "internal error");
+        assert_eq!(v["errors"][0], "internal error");
+        assert!(!String::from_utf8_lossy(&out).contains("silva.db"));
+        // Texto plano y JSON sin claves de error también se genericizan.
+        assert_eq!(
+            sanitize_500_body(b"panic en /ruta/interna"),
+            br#"{"error":"internal error"}"#.to_vec()
+        );
+        assert_eq!(
+            sanitize_500_body(br#"{"success":false,"message":"detalle"}"#),
+            br#"{"message":"internal error","success":false}"#.to_vec()
+        );
     }
 
     #[test]
@@ -2519,6 +3044,51 @@ mod tests {
         let json = r#"{"node_id":"x","addr":"127.0.0.1:1","capabilities":[],"clock":1}"#;
         let entry: tylluan_link::gossip::GossipEntry = serde_json::from_str(json).unwrap();
         assert_eq!(entry.ed25519_pubkey, None);
+    }
+
+    /// C-04: slowloris — una conexión que gotea cabeceras se cierra por
+    /// header_read_timeout, y el semáforo rechaza conexiones por encima
+    /// del tope en vez de encolarlas.
+    #[tokio::test]
+    async fn c04_slowloris_y_tope_de_conexiones() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/health", get(|| async { "ok" }));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = tokio::spawn(serve_hardened(
+            listener,
+            app,
+            shutdown.clone(),
+            std::time::Duration::from_millis(300),
+            1,
+        ));
+
+        // Conexión 1: cabeceras incompletas (slowloris), ocupa el único hueco.
+        let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n").await.unwrap();
+        // Conexión 2: por encima del tope -> cerrada al aceptar.
+        let mut extra = tokio::net::TcpStream::connect(addr).await.unwrap();
+        extra.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut buf = Vec::new();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(3), extra.read_to_end(&mut buf))
+            .await.expect("la conexion extra no debe colgar").unwrap_or(0);
+        assert_eq!(n, 0, "conexion sobre el tope debe cerrarse sin respuesta: {:?}", String::from_utf8_lossy(&buf));
+
+        // La slowloris muere por header_read_timeout (300 ms), no cuelga.
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), slow.read_to_end(&mut buf))
+            .await.expect("slowloris debe cerrarse por timeout de cabeceras");
+
+        // Y una petición normal sigue funcionando tras liberar el hueco.
+        let mut ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ok.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut buf = Vec::new();
+        ok.read_to_end(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf).contains("200"), "{}", String::from_utf8_lossy(&buf));
+
+        shutdown.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server).await;
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ use crate::transport::server::handler_recall;
 use crate::transport::server::handler_remember;
 use crate::transport::server::TylluanServer;
 use super::coloquio_utils::_clean_coloquio_channel_id;
-use rmcp::{Error as McpError, model::*};
+use rmcp::{ErrorData as McpError, model::*};
 
 /// Deterministic `@coloquio` prefix dispatch — bypasses the semantic router entirely.
 /// Returns `None` if `intent` doesn't start with `@coloquio` (caller should fall through).
@@ -34,10 +34,7 @@ pub(crate) async fn handle_coloquio_prefix(
         }
         return Some(if let Some(ref coloquio) = server.coloquio {
             match coloquio.create_channel(&channel_name, &channel_name).await {
-                Ok(ch) => Ok(CallToolResult {
-                    content: vec![Content::text(format!("Channel #{} created.", ch.channel_id))],
-                    is_error: Some(false),
-                }),
+                Ok(ch) => Ok(CallToolResult::success(vec![ContentBlock::text(format!("Channel #{} created.", ch.channel_id))])),
                 Err(e) => Ok(error_result(&format!("Failed to create channel: {e}"))),
             }
         } else {

@@ -9,8 +9,35 @@ use std::fs;
 use std::net::IpAddr;
 //
 use crate::transport::http::HttpState;
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 use uuid;
+
+/// H-14: tope de la descarga de ingest por URL (25 MiB).
+pub const INGEST_URL_MAX_BYTES: usize = 25 * 1024 * 1024;
+
+/// Acumula un chunk respetando el tope; `Err` en cuanto se supera.
+fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> Result<(), String> {
+    if buf.len().saturating_add(chunk.len()) > cap {
+        return Err(format!("response body exceeds {cap} bytes"));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn read_url_body_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length()
+        && len > cap as u64 {
+            return Err(format!("response body exceeds {cap} bytes"));
+        }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        push_capped(&mut buf, &chunk, cap)?;
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
 
 /// Validate a URL for SSRF safety: must be http/https, must not resolve to
 /// a private/loopback/link-local IP. Returns Ok(()) if safe.
@@ -19,43 +46,10 @@ use uuid;
 /// unique-local (fc00::/7) and link-local (fe80::/10). IPv4-mapped IPv6 is
 /// judged by the embedded IPv4 address.
 fn ip_is_blocked(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64) // 100.64/10 CGNAT (+ Alibaba metadata)
-                || (v4.octets()[0] == 192 && v4.octets()[1] == 0 && v4.octets()[2] == 0) // 192.0.0.0/24
-                || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18) // 198.18/15 benchmarking
-                || v4.octets()[0] >= 240 // 240/4 reserved
-        }
-        IpAddr::V6(v6) => {
-            // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d)
-            if v6.is_loopback() || v6.is_unspecified() {
-                return true;
-            }
-            if let Some(v4) = v6.to_ipv4() {
-                return ip_is_blocked(IpAddr::V4(v4));
-            }
-            let seg = v6.segments();
-            let first = seg[0];
-            // NAT64 64:ff9b::/96 and 6to4 2002::/16 embed an IPv4 address.
-            if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                let o = v6.octets();
-                return ip_is_blocked(IpAddr::V4(std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15])));
-            }
-            if first == 0x2002 {
-                let o = v6.octets();
-                return ip_is_blocked(IpAddr::V4(std::net::Ipv4Addr::new(o[2], o[3], o[4], o[5])));
-            }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (first & 0xfe00) == 0xfc00 // fc00::/7 unique-local
-                || (first & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        }
-    }
+    // A-19 (pentest): la lista compartida cubre además 0.0.0.0/8 (en
+    // Linux 0.x.y.z enruta a local: http://0.0.0.1 alcanzaba loopback),
+    // multicast IPv4/IPv6 y site-local fec0::/10, que aquí faltaban.
+    crate::security::limits::ip_is_non_public(ip)
 }
 
 /// Validate a URL for SSRF safety: must be http/https and must not resolve to
@@ -101,6 +95,69 @@ pub fn ingest_dir() -> std::path::PathBuf {
     crate::config::data_file("ingest")
 }
 
+/// C-06 (pentest DOS): cuota del directorio de ingest. Antes cada subida
+/// (hasta 100 MiB) se escribía y NUNCA se borraba: un agente autenticado
+/// llenaba el disco de la familia en minutos.
+pub const INGEST_DIR_QUOTA_BYTES: u64 = 512 * 1024 * 1024;
+pub const INGEST_DIR_MAX_FILES: usize = 2_000;
+pub const INGEST_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+pub const INGEST_UPLOAD_MAX_BYTES: u64 = 100 * 1024 * 1024;
+
+/// C-06: subidas/procesados simultáneos (antes un `tokio::spawn` por
+/// subida sin semáforo, con 100 MiB en RAM cada una).
+fn ingest_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
+/// C-06: poda el directorio de ingest: fuera ficheros con más de
+/// `retention`, y luego los más antiguos hasta que quepa `incoming`
+/// dentro de `quota` y del tope de ficheros. Err si `incoming` solo ya
+/// supera la cuota. Solo toca ficheros regulares del directorio.
+fn prune_ingest_dir(
+    dir: &std::path::Path,
+    quota: u64,
+    max_files: usize,
+    retention: std::time::Duration,
+    incoming: u64,
+) -> Result<(), String> {
+    if incoming > quota {
+        return Err(format!("file exceeds ingest quota of {quota} bytes"));
+    }
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(now);
+            if now.duration_since(modified).map(|age| age > retention).unwrap_or(false) {
+                let _ = fs::remove_file(entry.path());
+                continue;
+            }
+            files.push((entry.path(), meta.len(), modified));
+        }
+    }
+    files.sort_by_key(|(_, _, modified)| *modified);
+    let mut total: u64 = files.iter().map(|(_, size, _)| *size).sum();
+    let mut count = files.len();
+    for (path, size, _) in &files {
+        if total.saturating_add(incoming) <= quota && count < max_files {
+            break;
+        }
+        if fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(*size);
+            count -= 1;
+        }
+    }
+    if total.saturating_add(incoming) > quota {
+        return Err("ingest directory quota exceeded".to_string());
+    }
+    Ok(())
+}
+
 #[derive(serde::Deserialize)]
 pub struct IngestQuery {
     pub tags: Option<String>,
@@ -112,46 +169,52 @@ pub async fn ingest_upload_handler(
     State(state): State<Arc<HttpState>>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
-    let mut file_bytes: Option<axum::body::Bytes> = None;
-    let mut original_name = "upload".to_string();
-    while let Ok(Some(field)) = multipart.next_field().await {
-        if field.name() == Some("file") {
-            original_name = field.file_name().unwrap_or("upload").to_string();
-            match field.bytes().await {
-                Ok(b) => file_bytes = Some(b),
-                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("read bytes: {}", e)}))).into_response(),
-            }
-            break;
+    // C-06: concurrencia acotada de subidas+procesado; el permiso vive
+    // hasta que la guild termina (se mueve al spawn).
+    let permit = match ingest_semaphore().try_acquire() {
+        Ok(p) => p,
+        Err(_) => {
+            return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({
+                "error": "too many concurrent ingest uploads, retry shortly"
+            }))).into_response();
         }
-    }
-    let file_bytes = match file_bytes {
-        Some(b) => b,
-        None => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "missing file field"}))).into_response(),
     };
+    // El campo toma prestado `multipart`: se procesa dentro del bucle.
+    let mut field = loop {
+        match multipart.next_field().await {
+            Ok(Some(f)) if f.name() == Some("file") => break f,
+            Ok(Some(_)) => continue,
+            _ => {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "missing file field"}))).into_response();
+            }
+        }
+    };
+    let original_name = field.file_name().unwrap_or("upload").to_string();
     let extension = std::path::Path::new(&original_name)
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| format!(".{e}"))
         .unwrap_or_default();
-    if file_bytes.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "empty body"}))).into_response();
-    }
-    let ingest_dir = ingest_dir();
-    if let Err(e) = fs::create_dir_all(&ingest_dir) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("create_dir_all: {}", e)}))).into_response();
-    }
-    let base_name = original_name.rsplit_once('.').map(|(n, _)| n).unwrap_or(&original_name);
-    let safe_name = base_name.chars().map(|c: char| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect::<String>();
-    let filename = format!("upload_{}_{}{}", chrono::Utc::now().timestamp_millis(), safe_name, extension);
-    let filepath = ingest_dir.join(&filename);
-    if let Err(e) = fs::write(&filepath, &file_bytes) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("write: {}", e)}))).into_response();
-    }
-    let path_str = filepath.to_string_lossy().to_string();
     let ext_lower = extension.to_lowercase();
     let is_image = matches!(ext_lower.as_str(), ".png" | ".jpg" | ".jpeg" | ".webp" | ".bmp" | ".gif");
     let reg = state.registry.clone();
-    // Fail fast: check guild availability before spawning
+    // A-11: subir exige ACL de la guild destino antes de escribir ni
+    // arrancar nada. Antes cualquier autenticado arrancaba vision/ingest.
+    let principal = crate::transport::http::auth::Principal::capture();
+    {
+        use crate::transport::http::auth::principal::{guild_intent_allowed, load_acl};
+        let acl = load_acl().await;
+        let (guild, tool) = if is_image { ("vision", "vision_analyze") } else { ("ingest", "ingest_file") };
+        let effective = principal.effective_agent_id(None);
+        if guild_intent_allowed(&principal, guild, tool, &effective, &acl).is_err() {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                "error": "access_denied",
+                "reason": format!("role '{}' may not ingest via guild '{guild}'", principal.role.as_deref().unwrap_or("guest")),
+            }))).into_response();
+        }
+    }
+    // Fail fast ANTES de escribir nada a disco (antes el fichero quedaba
+    // huérfano si la guild no estaba disponible).
     if is_image {
         if let Err(e) = reg.ensure_running("vision").await {
             return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": format!("vision guild unavailable: {}", e)}))).into_response();
@@ -159,28 +222,85 @@ pub async fn ingest_upload_handler(
     } else if let Err(e) = reg.ensure_running("ingest").await {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": format!("ingest guild unavailable: {}", e)}))).into_response();
     }
+    let ingest_dir = ingest_dir();
+    if let Err(e) = fs::create_dir_all(&ingest_dir) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("create_dir_all: {}", e)}))).into_response();
+    }
+    // C-06: retención + cuota antes de aceptar la subida.
+    if let Err(e) = prune_ingest_dir(&ingest_dir, INGEST_DIR_QUOTA_BYTES, INGEST_DIR_MAX_FILES, INGEST_RETENTION, 0) {
+        return (StatusCode::INSUFFICIENT_STORAGE, Json(serde_json::json!({"error": e}))).into_response();
+    }
+    let base_name = original_name.rsplit_once('.').map(|(n, _)| n).unwrap_or(&original_name);
+    let safe_name = base_name.chars().take(80).map(|c: char| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect::<String>();
+    let filename = format!("upload_{}_{}_{}{}", chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4().simple(), safe_name, extension);
+    let filepath = ingest_dir.join(&filename);
+    // C-06: streaming a disco por chunks con cota (antes `field.bytes()`
+    // cargaba hasta 100 MiB en RAM por subida concurrente).
+    let written = async {
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::File::create(&filepath).await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("create: {e}")))?;
+        let mut total: u64 = 0;
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    total = total.saturating_add(chunk.len() as u64);
+                    if total > INGEST_UPLOAD_MAX_BYTES {
+                        return Err((StatusCode::PAYLOAD_TOO_LARGE, "upload exceeds 100 MiB".to_string()));
+                    }
+                    file.write_all(&chunk).await
+                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("write: {e}")))?;
+                }
+                Ok(None) => break,
+                Err(e) => return Err((StatusCode::BAD_REQUEST, format!("read chunk: {e}"))),
+            }
+        }
+        file.flush().await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("flush: {e}")))?;
+        Ok::<u64, (StatusCode, String)>(total)
+    }.await;
+    let written = match written {
+        Ok(0) => {
+            let _ = fs::remove_file(&filepath);
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "empty body"}))).into_response();
+        }
+        Ok(n) => n,
+        Err((status, e)) => {
+            let _ = fs::remove_file(&filepath);
+            return (status, Json(serde_json::json!({"error": e}))).into_response();
+        }
+    };
+    // C-06: tras escribir, la cuota manda: fuera lo más antiguo si sobra.
+    let _ = prune_ingest_dir(&ingest_dir, INGEST_DIR_QUOTA_BYTES, INGEST_DIR_MAX_FILES, INGEST_RETENTION, 0);
+    let _ = written;
+    // A-11: sidecar de propietario para servir solo a su credencial.
+    let sidecar = ingest_dir.join(format!("{filename}.owner.json"));
+    let owner_doc = serde_json::json!({
+        "_owner_principal": principal.principal_key,
+        "_owner_agent": principal.bound_agent_id.clone().unwrap_or_else(|| principal.canonical_agent_id()),
+    });
+    let _ = fs::write(&sidecar, owner_doc.to_string());
+    let path_str = filepath.to_string_lossy().to_string();
     tokio::spawn(async move {
+        // El trabajo de ingest corre bajo la credencial que subió y con
+        // el permiso de concurrencia retenido hasta terminar.
+        let _permit = permit;
+        principal.scope(async move {
         if is_image {
-            let params = CallToolRequestParam {
-                name: "vision_analyze".into(),
-                arguments: Some(serde_json::json!({
+            let params = CallToolRequestParams::new("vision_analyze").with_arguments(serde_json::json!({
                     "image_path": path_str,
                     "prompt": "Describe this image in detail. Extract any text visible (OCR). Identify objects, people, diagrams, or data.",
                     "query": path_str
-                }).as_object().cloned().unwrap_or_default()),
-            };
+                }).as_object().cloned().unwrap_or_default());
             if let Err(e) = reg.call_tool("vision", params).await {
-                tracing::error!("❌ vision ingest failed: {}", e);
+                tracing::error!("vision ingest failed: {}", e);
             }
         } else {
-            let params = CallToolRequestParam {
-                name: "ingest_file".into(),
-                arguments: Some(serde_json::json!({"path": path_str, "query": path_str}).as_object().cloned().unwrap_or_default()),
-            };
+            let params = CallToolRequestParams::new("ingest_file").with_arguments(serde_json::json!({"path": path_str, "query": path_str}).as_object().cloned().unwrap_or_default());
             if let Err(e) = reg.call_tool("ingest", params).await {
-                tracing::error!("❌ text ingest failed: {}", e);
+                tracing::error!("text ingest failed: {}", e);
             }
         }
+        }).await;
     });
     (StatusCode::OK, Json(serde_json::json!({"status": "ingested", "file": filename, "original_name": original_name, "pipeline": if is_image { "vision" } else { "ingest" }}))).into_response()
 }
@@ -188,16 +308,19 @@ pub async fn ingest_upload_handler(
 /// D-55: resuelve un fichero de `data/ingest` sin permitir que el nombre
 /// sustituya la base. En Windows `C:foo` es una ruta relativa a la unidad C:,
 /// no un nombre de fichero; se rechaza `:` además de `..`, `/` y `\`.
+fn filename_is_lexically_safe(filename: &str) -> bool {
+    !filename.is_empty()
+        && !filename.contains("..")
+        && !filename.contains('/')
+        && !filename.contains('\\')
+        && !filename.contains(':')
+}
+
 fn resolve_ingest_file_path_in(
     base: &std::path::Path,
     filename: &str,
 ) -> Result<std::path::PathBuf, StatusCode> {
-    if filename.is_empty()
-        || filename.contains("..")
-        || filename.contains('/')
-        || filename.contains('\\')
-        || filename.contains(':')
-    {
+    if !filename_is_lexically_safe(filename) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let base = base.canonicalize().map_err(|_| StatusCode::NOT_FOUND)?;
@@ -308,16 +431,56 @@ fn file_serving_headers(
 pub async fn serve_ingested_file_handler(
     Path(filename): Path<String>,
 ) -> impl IntoResponse {
+    // A-11: solo propietario u operador; el sidecar no se sirve y un
+    // fichero legado sin sidecar es solo del operador.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if filename.ends_with(".owner.json") {
+        return (StatusCode::FORBIDDEN, "access_denied").into_response();
+    }
+    // CodeQL (py/path-injection): el nombre crudo se usaba para construir
+    // la ruta del sidecar (join + read) ANTES de que
+    // resolve_ingest_file_path_in lo validara; una traversal leia un
+    // `.owner.json` fuera de data/ingest. La validacion lexica va primero.
+    if !filename_is_lexically_safe(&filename) {
+        return (StatusCode::BAD_REQUEST, "Invalid filename").into_response();
+    }
+    if !principal.is_operator() {
+        let sidecar = ingest_dir().join(format!("{filename}.owner.json"));
+        let owner = std::fs::read_to_string(&sidecar)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        let allowed = match owner {
+            Some(doc) => {
+                if let Some(owner_principal) =
+                    doc.get("_owner_principal").and_then(|v| v.as_str())
+                {
+                    Some(owner_principal) == principal.principal_key.as_deref()
+                } else if let Some(owner_agent) =
+                    doc.get("_owner_agent").and_then(|v| v.as_str())
+                {
+                    principal.owns_agent_resource(owner_agent)
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if !allowed {
+            return (StatusCode::FORBIDDEN, "access_denied").into_response();
+        }
+    }
     let filepath = match resolve_ingest_file_path_in(&ingest_dir(), &filename) {
         Ok(path) => path,
         Err(status) => return (status, "Invalid filename").into_response(),
     };
-    match tokio::fs::read(&filepath).await {
-        Ok(bytes) => {
+    // C-06: streaming, no cargar hasta 100 MiB en RAM por petición.
+    match tokio::fs::File::open(&filepath).await {
+        Ok(file) => {
             let extension = extension_of(&filename);
             let headers: axum::http::HeaderMap =
                 file_serving_headers(&filename, &extension).into_iter().collect();
-            (StatusCode::OK, headers, bytes).into_response()
+            let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
+            (StatusCode::OK, headers, body).into_response()
         }
         Err(_) => (StatusCode::NOT_FOUND, "File not found").into_response(),
     }
@@ -373,7 +536,9 @@ pub async fn ingest_handler(
             match client.get(url_str).send().await {
                 Ok(resp) => {
                     if resp.status().is_success() {
-                        match resp.text().await {
+                        // H-14: lectura en streaming con tope (antes
+                        // `resp.text().await` sin limite de memoria).
+                        match read_url_body_capped(resp, INGEST_URL_MAX_BYTES).await {
                             Ok(body_text) => {
                                 text_content = Some(body_text);
                                 file_name = url_str.to_string();
@@ -437,6 +602,7 @@ pub async fn ingest_handler(
                 content_type = "pdf";
                 let ingest_dir = ingest_dir();
                 let _ = fs::create_dir_all(&ingest_dir);
+                let _ = prune_ingest_dir(&ingest_dir, INGEST_DIR_QUOTA_BYTES, INGEST_DIR_MAX_FILES, INGEST_RETENTION, bytes.len() as u64);
                 let filename = format!("ingest_{}_{}.pdf", chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4().simple());
                 let filepath = ingest_dir.join(&filename);
                 if fs::write(&filepath, &bytes).is_ok() {
@@ -450,6 +616,7 @@ pub async fn ingest_handler(
                 content_type = "image";
                 let ingest_dir = ingest_dir();
                 let _ = fs::create_dir_all(&ingest_dir);
+                let _ = prune_ingest_dir(&ingest_dir, INGEST_DIR_QUOTA_BYTES, INGEST_DIR_MAX_FILES, INGEST_RETENTION, bytes.len() as u64);
                 let ext2 = std::path::Path::new(&file_name)
                     .extension().and_then(|e| e.to_str()).unwrap_or("png");
                 let filename = format!("ingest_{}_{}.{}", chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4().simple(), ext2);
@@ -540,14 +707,11 @@ pub async fn ingest_handler(
 
     let _ = state.registry.ensure_running("knowledge").await;
     {
-        let params = CallToolRequestParam {
-            name: "extract_triples".into(),
-            arguments: Some(serde_json::json!({
+        let params = CallToolRequestParams::new("extract_triples").with_arguments(serde_json::json!({
                 "text": content.clone(),
                 "context": q.context.clone().unwrap_or_default(),
                 "max_triples": 5
-            }).as_object().cloned().unwrap_or_default()),
-        };
+            }).as_object().cloned().unwrap_or_default());
         if let Ok(res) = state.registry.call_tool("knowledge", params).await {
             for c in res.content {
                 if let Some(text) = c.as_text()
@@ -571,13 +735,10 @@ pub async fn ingest_handler(
     {
         let _ = state.registry.ensure_running("vision").await;
         let img_path = content.trim_start_matches("[IMAGE uploaded: ").trim_end_matches(']');
-        let params = CallToolRequestParam {
-            name: "vision_analyze".into(),
-            arguments: Some(serde_json::json!({
+        let params = CallToolRequestParams::new("vision_analyze").with_arguments(serde_json::json!({
                 "image_path": img_path,
                 "prompt": "Describe this image concisely. Focus on what it contains, who or what is in it, and any notable visual elements."
-            }).as_object().cloned().unwrap_or_default()),
-        };
+            }).as_object().cloned().unwrap_or_default());
         if let Ok(res) = state.registry.call_tool("vision", params).await {
             for c in res.content {
                 if let Some(text) = c.as_text() {
@@ -617,7 +778,51 @@ pub async fn ingest_handler(
 
 #[cfg(test)]
 mod tests {
+    use super::push_capped;
+
+    #[test]
+    fn h14_descarga_por_url_tiene_tope() {
+        let mut buf = Vec::new();
+        assert!(push_capped(&mut buf, b"12345", 10).is_ok());
+        assert!(push_capped(&mut buf, b"12345", 10).is_ok());
+        assert!(push_capped(&mut buf, b"x", 10).is_err(), "superar el tope corta");
+        assert_eq!(buf.len(), 10, "el chunk rechazado no se acumula");
+    }
     use super::*;
+
+    /// A-19: 0.0.0.0/8, multicast y site-local bloqueados.
+    #[test]
+    fn a19_ssrf_blocks_zero_slash8_multicast_sitelocal() {
+        for u in [
+            "http://0.0.0.1:47099/health",
+            "http://0.1.2.3/",
+            "http://224.0.0.1/",
+            "http://[ff02::1]/",
+            "http://[fec0::1]/",
+        ] {
+            assert!(validate_url_for_ssrf(u).is_err(), "must block {u}");
+        }
+    }
+
+    /// C-06: la cuota poda lo más antiguo y la retención lo caducado.
+    #[test]
+    fn c06_prune_ingest_dir_enforces_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..4 {
+            std::fs::write(dir.path().join(format!("f{i}.bin")), vec![0u8; 100]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Cuota 250 con incoming 100: deben quedar <=150 en disco.
+        prune_ingest_dir(dir.path(), 250, 100, std::time::Duration::from_secs(3600), 100).unwrap();
+        let remaining: u64 = std::fs::read_dir(dir.path()).unwrap().flatten()
+            .map(|e| e.metadata().unwrap().len()).sum();
+        assert!(remaining <= 150, "quedan {remaining} bytes");
+        // Incoming mayor que la cuota: rechazado sin borrar nada más.
+        assert!(prune_ingest_dir(dir.path(), 250, 100, std::time::Duration::from_secs(3600), 251).is_err());
+        // Retención cero: todo caduca.
+        prune_ingest_dir(dir.path(), 1_000_000, 100, std::time::Duration::ZERO, 0).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn test_ssrf_blocks_loopback() {

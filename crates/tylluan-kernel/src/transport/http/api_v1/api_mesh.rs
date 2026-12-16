@@ -11,6 +11,7 @@ use crate::transport::http::HttpState;
 use tylluan_link::dispatch::DispatchDecision;
 use tylluan_link::dispatch::GuildDispatchRequest;
 use tylluan_link::p2p::execute_remote_tcp;
+use rmcp::model::CallToolRequestParams;
 
 #[derive(Serialize)]
 pub struct MeshStatusResponse {
@@ -154,10 +155,7 @@ pub async fn guild_dispatch_remote_handler(
 
     match decision {
         DispatchDecision::Local => {
-            let tool_req = rmcp::model::CallToolRequestParam {
-                name: tool.clone().into(),
-                arguments: Some(args.as_object().cloned().unwrap_or_default()),
-            };
+            let tool_req = CallToolRequestParams::new(tool.clone()).with_arguments(args.as_object().cloned().unwrap_or_default());
             match state.registry.call_tool(&guild, tool_req).await {
                 Ok(res) => (StatusCode::OK, Json(serde_json::json!({
                     "success": !res.is_error.unwrap_or(false),
