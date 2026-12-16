@@ -210,11 +210,12 @@ repeat_penalty = 1.1
 # native). Leave commented out to inherit that default; only set this key
 # explicitly if you need to override it, since setting `false` here
 # disables encryption even on a binary that supports it.
-# Requires TYLLUAN_DB_KEY environment variable (containing a 64-character hex key) or configured directly.
+# Requires the TYLLUAN_DB_KEY environment variable (a 64-character hex key
+# you generate yourself, e.g. `openssl rand -hex 32`) or the OS keychain.
+# There is deliberately NO key option in this file: a key pasted here would
+# be copied, committed and shared (C-11).
 # WARNING: If you enable this on an existing database, you must migrate it first.
 # encrypt_at_rest = true
-# 64-character hex key (32 bytes) for SQLCipher hexkey. Only hex chars allowed for safety.
-# encryption_key_hex = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 # U67f: accept auth tokens in the query string (?token= / ?Authorization=).
 # Off by default: a token in a URL leaks into reverse-proxy access logs and
 # browser history. /sse and /sse/download always keep accepting it because
