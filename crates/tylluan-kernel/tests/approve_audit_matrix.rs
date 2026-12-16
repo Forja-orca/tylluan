@@ -169,6 +169,25 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
 
     let state = support::test_state_custom("t21", Some(MASTER.to_string()), false).await;
     let jwt = state.oauth.sign_jwt("t21-jti", 300);
+    // K-02 + H-35: la aprobación por PAR exige credencial writer+ y plan de
+    // riesgo bajo conocido. Sin mapeo ACL el bearer JWT resuelve a
+    // default_role = "guest": la puerta directa H-35 (logic::direct_tool_allowed)
+    // rechaza approve_action directo sin la cadena "self_approval" que exige
+    // refused_with (hasta los dos casos de rechazo fallan), y la compuerta K-02
+    // deniega con operator_required sin consumir el plan ni escribir audit
+    // (el síntoma "no consume el plan"). La credencial del par se emite por el
+    // mecanismo real del operador (D225, [security.acl.tokens]): pasa a
+    // AgentToken con rol "writer"; sigue sin ser operador (human_intervention=0
+    // se mantiene) y D-13 queda intacto (los dos casos self siguen rechazando).
+    // Mismo patrón que tests/agent_cards.rs: state.config ES la caché global
+    // TylluanConfig::load_cached() que leen middleware y compuertas.
+    {
+        let mut cfg = state.config.write().await;
+        cfg.security
+            .acl
+            .tokens
+            .insert(jwt.clone(), "writer".to_string());
+    }
     let app = build_router(state);
 
     let mut results = Results { failures: Vec::new() };
@@ -225,7 +244,14 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
             grants::store_plan(
                 &case.plan_id,
                 "t21_probe",
-                "t21_tool",
+                // K-02: la aprobación por par exige riesgo Low CONOCIDO:
+                // check_tool_risk clasifica una tool desconocida como Medium
+                // (logic.rs fallback) y la compuerta deniega con
+                // operator_required. "list_available_guilds" es kernel_tool
+                // con RiskLevel::Low declarado (tools.rs). La ejecución sigue
+                // hermética (la guild "t21_probe" no existe) y el plan se
+                // consume igual con su fila de audit.
+                "list_available_guilds",
                 &serde_json::json!({}),
                 case.author,
                 &intent,

@@ -135,27 +135,43 @@ fn build_test_app(state: Arc<HttpState>) -> axum::Router {
         .with_state(state)
 }
 
-async fn post_json(app: &axum::Router, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+/// A-07: instala el principal que el middleware pondría para una credencial
+/// de agente: rol writer, binding a `who` y clave de principal (sin clave,
+/// `withdraw` no distingue «sin identidad» de «autor»).
+fn agent_principal(key: &str, bound: Option<&str>) -> tylluan_kernel::transport::http::auth::Principal {
+    use tylluan_kernel::transport::http::auth::{AclAuthKind, AclContext, Principal};
+    Principal {
+        role: Some("writer".to_string()),
+        auth_kind: Some(AclAuthKind::AgentToken),
+        bound_agent_id: bound.map(str::to_string),
+        principal_key: Some(format!("token:{key}")),
+        context: Some(AclContext::HttpAuthenticated {
+            role: "writer".to_string(),
+        }),
+    }
+}
+
+async fn post_json(app: &axum::Router, uri: &str, body: serde_json::Value, who: &str) -> (StatusCode, serde_json::Value) {
     let req = Request::builder()
         .method("POST")
         .uri(uri)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
+    let resp = agent_principal(who, Some(who)).scope(app.clone().oneshot(req)).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
     (status, json)
 }
 
-async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
+async fn get_json(app: &axum::Router, uri: &str, who: &str) -> (StatusCode, serde_json::Value) {
     let req = Request::builder()
         .method("GET")
         .uri(uri)
         .body(Body::empty())
         .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
+    let resp = agent_principal(who, Some(who)).scope(app.clone().oneshot(req)).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
@@ -188,7 +204,7 @@ async fn test_n_parallel_agents_full_stack_no_races() {
                     "intent": "whoami",
                     "agent_id": agent_id,
                     "session_id": agent_id,
-                })).await;
+                }), &agent_id).await;
                 last_statuses.push((format!("do-whoami-{iter}"), status, body.clone()));
                 assert_eq!(status, StatusCode::OK, "agent {agent_id} whoami: {body}");
                 assert_ne!(body.get("status").and_then(|v| v.as_str()), Some("ambiguous"),
@@ -200,7 +216,7 @@ async fn test_n_parallel_agents_full_stack_no_races() {
                     "content": format!("[load-agent-{i}] iteration {iter} finding: concurrent memory write is safe"),
                     "agent_id": agent_id,
                     "session_id": agent_id,
-                })).await;
+                }), &agent_id).await;
                 last_statuses.push((format!("do-remember-{iter}"), status, body.clone()));
                 assert_eq!(status, StatusCode::OK, "agent {agent_id} remember: {body}");
                 let content_arr = body.get("content").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -215,7 +231,7 @@ async fn test_n_parallel_agents_full_stack_no_races() {
                     "limit": 5,
                     "agent_id": agent_id,
                     "session_id": agent_id,
-                })).await;
+                }), &agent_id).await;
                 last_statuses.push((format!("do-recall-{iter}"), status, body.clone()));
                 assert_eq!(status, StatusCode::OK, "agent {agent_id} recall: {body}");
 
@@ -223,12 +239,12 @@ async fn test_n_parallel_agents_full_stack_no_races() {
                 //    last writer wins, so the resume below must see THIS task
                 let (status, body) = post_json(&app, &format!("/api/v1/journal/{agent_id}/checkin"), serde_json::json!({
                     "task": format!("[load-agent-{i}] completed iteration {iter}"),
-                })).await;
+                }), &agent_id).await;
                 last_statuses.push((format!("checkin-{iter}"), status, body.clone()));
                 assert_eq!(status, StatusCode::OK, "agent {agent_id} checkin: {body}");
 
                 // 5) cross-client resume â€” each agent must see ITS OWN last task
-                let (status, body) = get_json(&app, &format!("/api/v1/sessions/resume?agent_id={agent_id}")).await;
+                let (status, body) = get_json(&app, &format!("/api/v1/sessions/resume?agent_id={agent_id}"), &agent_id).await;
                 last_statuses.push((format!("resume-{iter}"), status, body.clone()));
                 assert_eq!(status, StatusCode::OK, "agent {agent_id} resume: {body}");
                 if let Some(intent) = body.get("last_task").and_then(|t| t.get("task")).and_then(|v| v.as_str()) {
@@ -240,7 +256,7 @@ async fn test_n_parallel_agents_full_stack_no_races() {
                     "session_id": agent_id,
                     "agent_id": agent_id,
                     "client_name": format!("load-client-{i}"),
-                })).await;
+                }), &agent_id).await;
                 last_statuses.push((format!("post-resume-{iter}"), status, body.clone()));
                 assert_eq!(status, StatusCode::OK, "agent {agent_id} post-resume: {body}");
                 assert_eq!(body.get("success").and_then(|v| v.as_bool()), Some(true),
@@ -287,18 +303,18 @@ async fn test_parallel_resume_isolation_per_agent() {
                     "intent": "whoami",
                     "agent_id": agent_id,
                     "session_id": agent_id,
-                })).await;
+                }), &agent_id).await;
                 let _ = post_json(&app, "/api/v1/do", serde_json::json!({
                     "tool": "tylluan_remember",
                     "content": format!("[iso-agent-{i}] unique finding number {iter}"),
                     "agent_id": agent_id,
                     "session_id": agent_id,
-                })).await;
+                }), &agent_id).await;
                 let _ = post_json(&app, &format!("/api/v1/journal/{agent_id}/checkin"), serde_json::json!({
                     "task": format!("[iso-agent-{i}] wrapped up iteration {iter}"),
-                })).await;
+                }), &agent_id).await;
             }
-            let (status, body) = get_json(&app, &format!("/api/v1/sessions/resume?agent_id={agent_id}")).await;
+            let (status, body) = get_json(&app, &format!("/api/v1/sessions/resume?agent_id={agent_id}"), &agent_id).await;
             (agent_id, status, body)
         }));
     }

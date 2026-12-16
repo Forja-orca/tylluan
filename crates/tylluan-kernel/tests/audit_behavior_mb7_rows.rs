@@ -159,7 +159,14 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
 
     let state = support::test_state_custom("mb7", Some(MASTER.into()), false)
         .await;
-    let jwt = state.oauth.sign_jwt("mb7-jti", 300);
+    // Credencial: el TOKEN MAESTRO (clase operador), no un JWT OAuth. Desde
+    // e1bff54a (A-06/A-07/H-01) la identidad de [security.external_acl] es la
+    // AUTENTICADA (bound o canónica "oauth:<hash>"), nunca el agent_id
+    // declarado: un JWT scope=mcp es guest, no operador, y su hash canónico
+    // cambia en cada ejecución (iat/exp), así que ninguna entrada estática de
+    // la ACL puede coincidir. Solo la clase operador declara agent_id, que es
+    // lo que la matriz D-96 necesita para ejercitar "mb7-outside" Y
+    // "mb7-allowed" con un solo portador.
 
     // Servidor MCP falso en loopback.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -209,7 +216,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     let mut failures: Vec<String> = Vec::new();
 
     // ── Fila 2: tool soberana no-tylluan_do → guild='kernel', tool='ponder' ──
-    let (st2, body2) = mcp_call(&app, &jwt, "ponder", json!({ "thought": "mb7 fila2" })).await;
+    let (st2, body2) = mcp_call(&app, MASTER, "ponder", json!({ "thought": "mb7 fila2" })).await;
     if st2 != StatusCode::OK || mcp_error(&body2) {
         failures.push(format!(
             "FILA 2: ponder no devolvio exito (status={st2}): {}",
@@ -247,7 +254,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     );
     let (st4, body4) = mcp_call(
         &app,
-        &jwt,
+        MASTER,
         "tylluan_do",
         json!({ "intent": unique, "agent_id": AGENT }),
     )
@@ -345,7 +352,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     );
     let (_st5, body5) = mcp_call(
         &app,
-        &jwt,
+        MASTER,
         "tylluan_do",
         json!({ "intent": unique_rejected, "agent_id": AGENT }),
     )
@@ -406,7 +413,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     );
     let (_std, body_denied) = mcp_call(
         &app,
-        &jwt,
+        MASTER,
         "tylluan_do",
         json!({ "intent": intent_denied, "agent_id": "mb7-outside" }),
     )
@@ -451,7 +458,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     );
     let (_sth, body_hint) = mcp_call(
         &app,
-        &jwt,
+        MASTER,
         "tylluan_do",
         json!({ "intent": intent_hint, "guild_hint": SERVER, "agent_id": "mb7-outside" }),
     )
@@ -471,7 +478,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     let rest_req = Request::builder()
         .method("POST")
         .uri(format!("/api/v1/guilds/{SERVER}/call/{FAKE_TOOL}"))
-        .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+        .header(header::AUTHORIZATION, format!("Bearer {MASTER}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(json!({ "agent_id": "mb7-outside" }).to_string()))
         .unwrap();
@@ -504,7 +511,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     );
     let (_sta, body_allowed) = mcp_call(
         &app,
-        &jwt,
+        MASTER,
         "tylluan_do",
         json!({ "intent": intent_allowed, "agent_id": "mb7-allowed" }),
     )

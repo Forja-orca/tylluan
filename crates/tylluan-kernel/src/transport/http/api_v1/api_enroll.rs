@@ -269,7 +269,8 @@ pub async fn enroll_claim_handler(
     let hash = acl_token_sha256(&body.claim_secret);
     // A-16: reclamación atómica (ver try_claim): exactamente un claim
     // concurrente obtiene Granted; el resto ve InProgress/Unknown.
-    let (agent_id, role, client_name, card_name) = match try_claim(&mut pending(), &body.request_id, &hash) {
+    let attempt = try_claim(&mut pending(), &body.request_id, &hash);
+    let (agent_id, role, client_name, card_name) = match attempt {
         ClaimAttempt::Unknown => {
             return error(StatusCode::NOT_FOUND, "unknown_request", "unknown or expired request")
                 .into_response();

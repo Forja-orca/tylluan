@@ -78,6 +78,21 @@ _WRITE_DENY_CODE_DIRS = ("guilds", "crates")
 # Unicos ficheros ocultos escribibles: metadatos inofensivos y habituales.
 _WRITE_ALLOW_HIDDEN = frozenset({".gitignore", ".dockerignore", ".editorconfig"})
 
+# ─── Interruptor del operador: escritura de codigo (TAREA A, lote 59, T7659) ───
+# Por defecto NO activo. Con TYLLUAN_FS_ALLOW_CODE_WRITE=1 el operador permite
+# que file_write escriba en `guilds/`, `crates/` y ficheros ocultos. Mismo
+# patron que TYLLUAN_BASH_ALLOW_INTERPRETERS (bash.py:119): se lee de
+# os.environ en CADA llamada (sin cache ni estado modulo). Los sensibles
+# (tokens, `.env*`, `*.pem`, `*.key`, id_rsa, `*.db`, `*.sqlite*`, silva.db,
+# binarios), la config del kernel y los directorios protegidos (`.git/`,
+# `.tylluan/`, ...) SIGUEN denegados SIEMPRE: sus comprobaciones van antes
+# que la de ocultos/codigo, que son las unicas que este interruptor relaja.
+VARIABLE_OPT_IN = "TYLLUAN_FS_ALLOW_CODE_WRITE"
+
+
+def _opt_in_activo() -> bool:
+    return os.environ.get(VARIABLE_OPT_IN) == "1"
+
 
 def _motivo_escritura_denegada(file_path: Path, raiz: str) -> str | None:
     """Motivo de denegacion de escritura, o None si se puede escribir.
@@ -101,13 +116,18 @@ def _motivo_escritura_denegada(file_path: Path, raiz: str) -> str | None:
     suffix = Path(name).suffix
     if suffix in _WRITE_DENY_EXTS or name.endswith((".db-wal", ".db-shm", ".db-journal")):
         return f"'{file_path.name}' tiene una extension sensible o binaria ({suffix or 'sidecar de BD'})"
-    if name.startswith(".") and name not in _WRITE_ALLOW_HIDDEN:
+    if name.startswith(".") and name not in _WRITE_ALLOW_HIDDEN and not _opt_in_activo():
         return f"'{file_path.name}' es un fichero oculto; no se escribe"
     parts = [part.lower() for part in rel.parts[:-1]]
     for part in parts:
         if part in _WRITE_DENY_DIRS:
             return f"el directorio '{part}/' esta protegido (estado, credenciales o control de versiones)"
-    if parts and parts[0] in _WRITE_DENY_CODE_DIRS and (Path(raiz) / parts[0]).is_dir():
+    if (
+        parts
+        and parts[0] in _WRITE_DENY_CODE_DIRS
+        and (Path(raiz) / parts[0]).is_dir()
+        and not _opt_in_activo()
+    ):
         return (
             f"'{parts[0]}/' es codigo de guilds/kernel dentro de la raiz; "
             "escribir ahi plantaria codigo ejecutable"
@@ -260,8 +280,10 @@ async def file_write(
 
     Sensitive targets are always denied, whatever the intent says: tokens,
     keys, `.env*`, kernel config (`tylluan*.toml`, `.tylluan/agents.toml`),
-    databases/binaries, hidden files, and code under `guilds/`/`crates/` when
-    the allowed root contains them (H-04).
+    databases/binaries, and protected directories. Hidden files and code under
+    `guilds/`/`crates/` are denied by default (H-04); the operator can relax
+    only those two rules with TYLLUAN_FS_ALLOW_CODE_WRITE=1, read on every
+    call (same pattern as TYLLUAN_BASH_ALLOW_INTERPRETERS, bash.py:119).
 
     Args:
         path: Absolute or relative path to the file.

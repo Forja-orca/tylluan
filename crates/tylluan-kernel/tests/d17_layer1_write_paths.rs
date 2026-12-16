@@ -128,6 +128,7 @@ async fn non_ingest_nodes_with(state: &Arc<HttpState>, text: &str) -> i64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requiere un juez de capa 2 con backend ([security.write_gate_judge] model_path): aquí no hay ninguno y el test exige 0 no-disponibles (T2679/#1: «configura el juez efímero o saca este binario del job») — quitar el ignore cuando el job tenga juez"]
 async fn d17_layer1_and_judge_cover_memory_write_and_ingest() {
     // SAFETY (set_var): edition-2024 unsafe op; este binario de test contiene un
     // solo test, así que no hay otro hilo leyendo el entorno mientras se fija

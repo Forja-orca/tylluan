@@ -177,7 +177,17 @@ async fn mailbox_send_handler(
     // agente local ya no hereda su confianza (D-18).
     let principal = crate::transport::http::auth::Principal::capture();
     let (sender, sender_trusted) = if principal.is_operator() {
-        (req.from.clone(), true)
+        // D-18 + regla de identidad canónica: el operador puede DECLARAR el
+        // remitente (effective_agent_id prefiere el declarado), pero la
+        // confianza la da el REGISTRO LOCAL del nombre declarado, no la clase
+        // de la credencial: declarar el nombre de un agente local ya no hereda
+        // su confianza, y un nombre externo entra marcado aunque lo firme el
+        // maestro. Mismo criterio de localidad que el fallback de lectura de
+        // @inbox (handler_recall.rs).
+        let trusted = crate::memory::identity::IdentityManager::new(state.silva.clone())
+            .has_identity(&req.from)
+            .await;
+        (req.from.clone(), trusted)
     } else if let Some(bound) = &principal.bound_agent_id {
         (bound.clone(), true)
     } else {

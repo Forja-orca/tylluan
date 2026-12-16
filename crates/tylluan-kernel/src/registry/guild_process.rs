@@ -149,6 +149,11 @@ fn guild_inherited_env(key: &str) -> bool {
         // `TYLLUAN_TOKEN` queda fuera a propósito (ver doc de D-34 arriba).
         "TYLLUAN_MODELS_DIR", "TYLLUAN_VISION_MODEL_DIR", "TYLLUAN_GLINER_MODEL_DIR",
         "TYLLUAN_PDF_ROOTS", "TYLLUAN_DATA_DIR", "TYLLUAN_ROOT_REQUIRED",
+        // U-TESTS-PRINCIPAL (T7645): builders/bash.py lee el opt-in del
+        // operador TYLLUAN_BASH_ALLOW_INTERPRETERS (defecto: solo lectura) y
+        // builders/database.py la raiz alternativa TYLLUAN_DB_ROOT. Ninguna
+        // es secreto; sin pasarlas la guild nunca veia el opt-in.
+        "TYLLUAN_BASH_ALLOW_INTERPRETERS", "TYLLUAN_DB_ROOT",
     ];
     const PREFIXES: &[&str] = &["PYTHON", "LC_", "SSL_", "REQUESTS_", "CURL_", "OPENSSL_"];
     if EXACT.iter().any(|k| k.eq_ignore_ascii_case(key)) {
