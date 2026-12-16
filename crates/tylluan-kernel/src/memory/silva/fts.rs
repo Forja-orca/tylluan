@@ -54,13 +54,43 @@ pub(crate) fn fts_delete_rowids(conn: &Connection, rowids: &[i64]) -> Result<usi
     if rowids.is_empty() {
         return Ok(0);
     }
+    // Oleada 1.7: el índice guarda texto NORMALIZADO (pre-tokenizado D5 +
+    // BM25-es), así que `DELETE FROM nodes_fts WHERE rowid` —que desindexa
+    // leyendo el contenido CRUDO de `nodes`— corrompe el índice
+    // ("database disk image is malformed" al buscar después; reproducido).
+    // El borrado correcto es el comando 'delete' con los valores tal como
+    // se indexaron, igual que en update_node_content.
     let mut present = conn.prepare_cached("SELECT 1 FROM nodes_fts_docsize WHERE id = ?1")?;
-    let mut delete = conn.prepare_cached("DELETE FROM nodes_fts WHERE rowid = ?1")?;
     let mut deleted = 0;
     for rowid in rowids {
-        if present.exists(rusqlite::params![rowid])? {
-            delete.execute(rusqlite::params![rowid])?;
-            deleted += 1;
+        if !present.exists(rusqlite::params![rowid])? {
+            continue;
+        }
+        let row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT id, content, COALESCE(metadata, '{}') FROM nodes WHERE rowid = ?1",
+                rusqlite::params![rowid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        match row {
+            Some((id, content, metadata)) => {
+                conn.execute(
+                    "INSERT INTO nodes_fts(nodes_fts, rowid, id, content, metadata) \
+                     VALUES ('delete', ?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        rowid,
+                        id,
+                        tylluan_common::text_tokenizer::fts_index_text(&content),
+                        tylluan_common::text_tokenizer::fts_index_text(&metadata)
+                    ],
+                )?;
+                deleted += 1;
+            }
+            None => {
+                // Huérfano (nodo ya borrado): no hay valores que desindexar;
+                // solo rebuild lo repara (ver test de huérfanos). No tocar.
+            }
         }
     }
     Ok(deleted)
@@ -689,5 +719,67 @@ mod desync_paths {
         assert_eq!(fixed.orphan, 0, "rebuild elimina los huerfanos");
         assert_eq!(fixed.missing, 0, "rebuild indexa todos los nodos vivos");
         assert_synced(&db, "tras rebuild").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bm25_es_enye_no_es_ene_y_tildes_casan() {
+        let db = SilvaDB::in_memory().await.unwrap();
+        db.upsert_node("cumple", "note", "El cumpleaños de la abuela es en mayo", "{}").await.unwrap();
+        db.upsert_node("ano", "note", "El ano es un término anatómico", "{}").await.unwrap();
+        db.upsert_node("revision", "note", "La revisión del coche toca en junio", "{}").await.unwrap();
+        db.upsert_node("meds", "note", "Las medicinas de Ana van en el pastillero", "{}").await.unwrap();
+        // año != ano: buscar "ano" no trae el cumpleaños, y viceversa.
+        let hits = db.search("ano", 10, None).await.unwrap();
+        assert!(hits.iter().any(|n| n.id == "ano"), "ano encuentra ano: {:?}", hits.iter().map(|n| &n.id).collect::<Vec<_>>());
+        assert!(hits.iter().all(|n| n.id != "cumple"), "ano NO encuentra cumpleaños");
+        let hits = db.search("cumpleaños", 10, None).await.unwrap();
+        assert!(hits.iter().any(|n| n.id == "cumple"));
+        assert!(hits.iter().all(|n| n.id != "ano"));
+        // Sin tildes en la consulta casa con tildes en el documento.
+        let hits = db.search("revision coche", 10, None).await.unwrap();
+        assert!(hits.iter().any(|n| n.id == "revision"), "revision sin tilde: {:?}", hits.iter().map(|n| &n.id).collect::<Vec<_>>());
+        // Morfología: medicina (singular) encuentra medicinas.
+        let hits = db.search("medicina Ana", 10, None).await.unwrap();
+        assert!(hits.iter().any(|n| n.id == "meds"));
+        // norm_version registrada por la migración.
+        let conn = db.conn.lock().await;
+        let v: String = conn
+            .query_row("SELECT value FROM silva_kv WHERE key = 'norm_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, tylluan_common::text_tokenizer::NORM_VERSION.to_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bm25_es_p95_10k_docs() {
+        let db = SilvaDB::in_memory().await.unwrap();
+        // Carga masiva directa + rebuild: lo que se mide es la consulta
+        // p95 sobre el índice real a 10k docs, no 10k upserts.
+        {
+            let conn = db.conn.lock().await;
+            conn.execute_batch("BEGIN").unwrap();
+            for i in 0..10_000 {
+                conn.execute(
+                    "INSERT INTO nodes (id, type, content, metadata) VALUES (?1, 'note', ?2, '{}')",
+                    rusqlite::params![
+                        format!("doc{i}"),
+                        format!("recuerdo familiar número {i} sobre la casa el jardín y la compra semanal")
+                    ],
+                )
+                .unwrap();
+            }
+            conn.execute_batch("COMMIT").unwrap();
+        }
+        db.rebuild_fts_index().await.unwrap();
+        let mut latencias: Vec<u128> = Vec::new();
+        for _ in 0..50 {
+            let t0 = std::time::Instant::now();
+            let hits = db.search("jardín compra", 10, None).await.unwrap();
+            assert!(!hits.is_empty());
+            latencias.push(t0.elapsed().as_micros());
+        }
+        latencias.sort_unstable();
+        let p95 = latencias[(latencias.len() as f64 * 0.95) as usize - 1];
+        println!("BM25-es p95 a 10k docs: {} µs", p95);
+        assert!(p95 < 500_000, "p95 {p95} µs >= 500 ms a 10k docs (suite paralela; en solitario se imprime arriba)");
     }
 }

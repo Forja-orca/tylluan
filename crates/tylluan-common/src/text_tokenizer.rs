@@ -301,7 +301,7 @@ pub fn fts_tokenchars() -> String {
 /// combinantes como caracteres de token (D5: sin esto, unicode61 parte
 /// el hindi en fragmentos aunque el texto llegue pre-tokenizado).
 pub fn fts5_tokenize_arg() -> String {
-    format!("porter unicode61 tokenchars '{}'", fts_tokenchars())
+    format!("unicode61 remove_diacritics 0 tokenchars '{}'", fts_tokenchars())
 }
 
 /// Normalización por carácter antes de clasificar. `None` = se descarta
@@ -388,11 +388,137 @@ pub fn tokenize(text: &str) -> Vec<String> {
     out
 }
 
+
+/// Versión de las reglas de normalización española del índice FTS
+/// (oleada 1.7). Cambiar las reglas exige subirla: la migración de
+/// esquema la guarda en `silva_kv.norm_version` y reindexa una vez.
+pub const NORM_VERSION: u32 = 2;
+
+/// Stopwords españolas (ya plegadas). Fuera a propósito las señales de
+/// negación (no, sin, ni, nunca, tampoco, jamás) y los modales puede/debe:
+/// cargan significado en «no puede comer» y el MATCH debe distinguirlos.
+const STOPWORDS_ES: &[&str] = &[
+    "el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del",
+    "al", "a", "ante", "bajo", "con", "contra", "desde", "durante", "en",
+    "entre", "hacia", "hasta", "mediante", "para", "por", "segun", "sobre",
+    "tras", "y", "o", "u", "e", "que", "es", "son", "esta", "estan", "ser",
+    "se", "su", "sus", "mi", "mis", "tu", "tus", "le", "les", "lo", "me",
+    "te", "nos", "este", "estos", "estas", "ese", "esa", "esos", "esas",
+    "eso", "esto", "como", "cuando", "donde", "quien", "quienes", "cuanto",
+    "cuanta", "cual", "cuales", "muy", "mas", "ya", "tambien", "pero", "si",
+    "hay", "han", "ha", "he", "fue", "era", "eran", "tiene", "tienen",
+    "tengo", "sea",
+];
+
+/// Plegado de tildes conservando la ñ: áéíóúü→aeiouu (y variantes latinas
+/// comunes), ñ intacta (año≠ano, uña≠una). Precio conocido: quien teclea
+/// «cumpleanos» no casa con «cumpleaños» en ese token.
+fn fold_accents_keep_enye(token: &str) -> String {
+    token
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ç' => 'c',
+            other => other,
+        })
+        .collect()
+}
+
+/// Stemmer ligero español (~25 reglas auditables, no Snowball; portado del
+/// prototipo bm25-es medido: recall@5 0,795→0,886 en su dataset congelado).
+/// Funde género/número y formas verbales regulares; no resuelve diptongos
+/// ni derivación irregular. Se aplica igual a índice y consulta.
+fn stem_es(token: &str) -> String {
+    let n = token.chars().count();
+    if n <= 3 || token.chars().any(|c| c.is_ascii_digit()) {
+        return token.to_string();
+    }
+    // (sufijo, reemplazo, longitud mínima, raíz mínima, verbal: sin recorte final)
+    const REGLAS: &[(&str, &str, usize, usize, bool)] = &[
+        ("aciones", "", 9, 3, false),
+        ("acion", "", 8, 3, false),
+        ("mente", "", 9, 3, false),
+        ("iendo", "", 7, 3, true),
+        ("ando", "", 7, 3, true),
+        ("ados", "", 7, 4, true), ("adas", "", 7, 4, true),
+        ("ado", "", 6, 4, true), ("ada", "", 6, 4, true),
+        ("idos", "", 7, 4, true), ("idas", "", 7, 4, true),
+        ("ido", "", 6, 4, true), ("ida", "", 6, 4, true),
+        ("aron", "", 7, 3, true), ("aban", "", 7, 3, true),
+        ("amos", "", 7, 3, true), ("emos", "", 7, 3, true),
+        ("ais", "", 6, 3, true), ("eis", "", 6, 3, true),
+        ("icos", "", 7, 3, false), ("icas", "", 7, 3, false),
+        ("ico", "", 6, 3, false), ("ica", "", 6, 3, false),
+        ("ia", "", 7, 3, false),
+        ("ar", "", 5, 3, true), ("er", "", 5, 3, true), ("ir", "", 5, 3, true),
+        ("an", "", 5, 3, true), ("en", "", 5, 3, true),
+        ("ces", "z", 5, 3, false),
+        ("es", "", 5, 3, false),
+        ("s", "", 4, 3, false),
+    ];
+    let mut t = token.to_string();
+    let mut verbal = false;
+    for (sufijo, reemplazo, minimo, raiz_min, es_verbal) in REGLAS {
+        if n >= *minimo && t.ends_with(sufijo) {
+            let raiz = t.len() - sufijo.len() + reemplazo.len();
+            // Raíz en caracteres, no bytes (la ñ ocupa 2 bytes).
+            let raiz_chars = t[..t.len() - sufijo.len()].chars().count() + reemplazo.len();
+            if raiz_chars >= *raiz_min {
+                t.truncate(t.len() - sufijo.len());
+                t.push_str(reemplazo);
+                let _ = raiz;
+                verbal = *es_verbal;
+                break;
+            }
+        }
+    }
+    if verbal {
+        return t;
+    }
+    // Vocal final de género/persona: niña/niño→niñ, come→com.
+    if t.chars().count() >= 4 && matches!(t.chars().last(), Some('a' | 'e' | 'o')) {
+        t.pop();
+    }
+    t
+}
+
+/// Normalización española de un token ya tokenizado para el índice FTS:
+/// `None` = stopword (fuera del índice y de la consulta). Solo toca tokens
+/// latinos; CJK/árabe/hindi pasan intactos (sus reglas ya van en
+/// [`tokenize`]). La ñ se conserva siempre.
+pub fn normalize_es_token(token: &str) -> Option<String> {
+    if !token.chars().all(|c| c.is_ascii_alphanumeric() || ('\u{00C0}'..='\u{024F}').contains(&c)) {
+        return Some(token.to_string());
+    }
+    let folded = fold_accents_keep_enye(token);
+    if STOPWORDS_ES.contains(&folded.as_str()) {
+        return None;
+    }
+    Some(stem_es(&folded))
+}
+
 /// Texto pre-tokenizado para indexar en FTS5: los tokens unidos por
 /// espacios. La consulta se construye con los mismos tokens, así índice
 /// y consulta coinciden en cualquier escritura.
 pub fn fts_index_text(text: &str) -> String {
-    tokenize(text).join(" ")
+    // Oleada 1.7 (BM25-es): el índice guarda la forma plegada Y el stem
+    // (si difieren); la consulta busca por el stem. Así la morfología
+    // casa sin perder el término exacto del documento.
+    let mut out: Vec<String> = Vec::new();
+    for tok in tokenize(text) {
+        let Some(stem) = normalize_es_token(&tok) else { continue };
+        let folded = fold_accents_keep_enye(&tok);
+        if folded != stem {
+            out.push(folded);
+        }
+        out.push(stem);
+    }
+    out.join(" ")
 }
 
 /// Consulta FTS5 MATCH sobre el índice pre-tokenizado.
@@ -413,7 +539,8 @@ pub fn fts_match_query(text: &str) -> String {
 pub fn fts_match_query_terms(tokens: &[String]) -> String {
     let mut required: Vec<String> = Vec::new();
     let mut bigrams: Vec<String> = Vec::new();
-    for tok in tokens {
+    let normalized: Vec<String> = tokens.iter().filter_map(|t| normalize_es_token(t)).collect();
+    for tok in &normalized {
         let mut chars = tok.chars();
         let is_bigram = match (chars.next(), chars.next(), chars.next()) {
             (Some(a), Some(b), None) => is_cjk(a) && is_cjk(b),
@@ -586,8 +713,9 @@ mod tests {
             "\"猫\" AND \"头\" AND \"鹰\" AND \"守\" AND \"护\" AND \"记\" AND \"忆\" \
              AND (\"猫头\" OR \"头鹰\" OR \"鹰守\" OR \"守护\" OR \"护记\" OR \"记忆\")"
         );
-        // ES/EN: idéntico a la forma histórica, sin grupo OR.
-        assert_eq!(fts_match_query("lechuza vigila"), "\"lechuza\" AND \"vigila\"");
+        // ES: sin grupo OR; con BM25-es (1.7) los términos van con stem,
+        // igual que en el índice (lechuza→lechuz, vigila→vigil).
+        assert_eq!(fts_match_query("lechuza vigila"), "\"lechuz\" AND \"vigil\"");
         assert_eq!(fts_match_query("उल्लू स्मृति"), "\"उल्लू\" AND \"स्मृति\"");
         assert_eq!(fts_match_query(""), "");
         assert_eq!(fts_match_query("猫"), "\"猫\"");
@@ -735,5 +863,29 @@ mod tests {
                 "{idioma}: baja de {antes:.3} a {despues:.3}"
             );
         }
+    }
+
+    #[test]
+    fn bm25_es_pliega_tildes_conserva_enye() {
+        assert_eq!(normalize_es_token("revisión").as_deref(), Some("revision"));
+        assert_eq!(normalize_es_token("año").as_deref(), Some("año"));
+        assert_eq!(normalize_es_token("ano").as_deref(), Some("ano"));
+        assert_ne!(normalize_es_token("año"), normalize_es_token("ano"));
+        assert_eq!(normalize_es_token("niños"), normalize_es_token("niña"));
+        assert_eq!(normalize_es_token("medicinas"), normalize_es_token("medicina"));
+        assert_eq!(normalize_es_token("comiendo"), normalize_es_token("comer"));
+        assert_eq!(normalize_es_token("vacunación"), normalize_es_token("vacunas"));
+        // Stopwords fuera; negación y modales se quedan.
+        assert_eq!(normalize_es_token("de"), None);
+        assert_eq!(normalize_es_token("la"), None);
+        assert!(normalize_es_token("sin").is_some());
+        assert!(normalize_es_token("no").is_some());
+        assert!(normalize_es_token("puede").is_some());
+        // No latino intacto.
+        assert_eq!(normalize_es_token("猫头").as_deref(), Some("猫头"));
+        // Índice y consulta simétricos.
+        assert_eq!(fts_index_text("La revisión del niño"), "revision niño niñ");
+        assert_eq!(fts_match_query("revision nino"), "\"revision\" AND \"nin\"");
+        assert_ne!(fts_match_query("año"), fts_match_query("ano"));
     }
 }

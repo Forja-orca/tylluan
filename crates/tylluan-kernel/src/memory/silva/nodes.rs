@@ -62,6 +62,13 @@ pub struct NodeWriteOptions<'a> {
     /// upsert must NEVER change `protected` nor the weight of the existing
     /// node (a peer-approved node cannot unprotect or boost local rows).
     pub federation_ingest: bool,
+    /// Oleada 1.5: credencial de canal autenticado. Solo la pone código
+    /// del kernel (`with_credential` es pub(crate)); si está, la autoridad
+    /// sale de su techo y no de la etiqueta `provenance`.
+    pub(crate) channel_credential: Option<crate::memory::authority::ChannelCredential>,
+    /// Oleada 1.5: padres de linaje si es una derivación. Derivar nunca
+    /// eleva: autoridad = min(techo, padres).
+    pub(crate) parents: Vec<String>,
     /// T-DSH-166: un re-upsert (p. ej. relectura del flywheel de Coloquio) no
     /// debe cambiar el peso de un nodo ya existente. A diferencia de
     /// `federation_ingest`, es para escrituras locales internas que reescriben
@@ -71,7 +78,7 @@ pub struct NodeWriteOptions<'a> {
 
 impl<'a> NodeWriteOptions<'a> {
     pub fn new(provenance: &'a str) -> Self {
-        Self { valid_from: None, valid_until: None, allow_drift: false, provenance, owner_scope: None, source: None, author: None, evidence_url: None, federation_ingest: false, preserve_weight: false }
+        Self { valid_from: None, valid_until: None, allow_drift: false, provenance, owner_scope: None, source: None, author: None, evidence_url: None, federation_ingest: false, preserve_weight: false, channel_credential: None, parents: Vec::new() }
     }
     pub fn drift_allowed(mut self, yes: bool) -> Self {
         self.allow_drift = yes;
@@ -108,6 +115,14 @@ impl<'a> NodeWriteOptions<'a> {
     /// ADR-019 step 2: mark this write as federation peer ingestion.
     pub fn federation_ingest(mut self) -> Self {
         self.federation_ingest = true;
+        self
+    }
+    pub(crate) fn with_credential(mut self, cred: crate::memory::authority::ChannelCredential) -> Self {
+        self.channel_credential = Some(cred);
+        self
+    }
+    pub(crate) fn with_parents(mut self, parents: Vec<String>) -> Self {
+        self.parents = parents;
         self
     }
     /// T-DSH-166: no tocar el peso de un nodo existente en el ON CONFLICT.
@@ -178,7 +193,7 @@ impl super::SilvaDB {
         metadata: &str,
         opts: NodeWriteOptions<'_>,
     ) -> Result<()> {
-        let NodeWriteOptions { valid_from, valid_until, allow_drift, provenance, owner_scope, source, author, evidence_url, federation_ingest, preserve_weight } = opts;
+        let NodeWriteOptions { valid_from, valid_until, allow_drift, provenance, owner_scope, source, author, evidence_url, federation_ingest, preserve_weight, channel_credential, parents } = opts;
         if !allow_drift && DRIFT_SENSITIVE_TYPES.contains(&node_type) {
             anyhow::bail!(
                 "DRIFT GUARD: node type '{node_type}' is drift-sensitive and cannot be created through the public API. \
@@ -246,6 +261,182 @@ impl super::SilvaDB {
             // execute() calls with no transaction -- a crash between them left
             // the FTS index permanently out of sync with the real node content.
             let tx = conn.transaction()?;
+            // ── Oleada 1.6: tumba ──────────────────────────────────────
+            // Lo olvidado no vuelve: mismo id siempre rechazado; mismo
+            // contenido bajo otro id, rechazado salvo canal operador.
+            {
+                let tomb_id: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM node_tombstones WHERE id = ?1",
+                    params![id], |r| r.get(0),
+                ).unwrap_or(0);
+                if tomb_id > 0 {
+                    anyhow::bail!("tumba: '{id}' fue olvidado; no resucita sin revive explícito del operador");
+                }
+                let es_operador = matches!(
+                    channel_credential.as_ref().map(|c| c.channel()),
+                    Some(crate::memory::authority::Channel::Operator)
+                );
+                if !es_operador {
+                    let tomb_hash: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM node_tombstones WHERE content_hash = ?1 AND content_hash != ''",
+                        params![content_hash], |r| r.get(0),
+                    ).unwrap_or(0);
+                    if tomb_hash > 0 {
+                        anyhow::bail!("tumba: este contenido fue olvidado; no resucita con otro id");
+                    }
+                }
+            }
+            // ── Oleada 1.5: autoridad no maleable ──────────────────────
+            // Techo por credencial de canal si la hay; si no, techo
+            // conservador de la etiqueta provenance (código interno).
+            // metadata untrusted_content fuerza Untrusted siempre.
+            use crate::memory::authority::{Authority, Channel};
+            let (mut ceiling, channel) = match &channel_credential {
+                Some(cred) => (cred.channel().ceiling(), cred.channel()),
+                None => crate::memory::authority::provenance_ceiling(provenance),
+            };
+            if crate::security::trust::is_untrusted_metadata(metadata) {
+                ceiling = Authority::Untrusted;
+            }
+            let origin: String = match &channel_credential {
+                Some(cred) => cred.origin().to_string(),
+                None => author.unwrap_or(provenance).to_string(),
+            };
+            // Padres: deben existir con firma válida; derivar nunca eleva
+            // y derivar de revocado nace revocado.
+            let mut parent_revoked = false;
+            for parent in &parents {
+                let prow: Option<(String, i64, Option<String>, Option<String>, Option<String>, i64, Option<String>)> = tx
+                    .query_row(
+                        "SELECT content_hash, authority, origin, channel, confirmed_by, auth_revoked, auth_signature
+                         FROM nodes WHERE id = ?1",
+                        params![parent],
+                        |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                    )
+                    .optional()?;
+                let Some((phash, pauth, porigin, pchannel, pconfirmed, prevoked, psig)) = prow else {
+                    anyhow::bail!("derive: padre {parent} no existe; sin linaje no hay derivación");
+                };
+                let pparents: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT parent_id FROM node_lineage WHERE child_id = ?1 ORDER BY parent_id",
+                    )?;
+                    let rows = stmt.query_map(params![parent], |r| r.get::<_, String>(0))?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                let expected = crate::memory::authority::sign_record(
+                    &self.authority_key, parent, &phash, Authority::from_i64(pauth),
+                    porigin.as_deref().unwrap_or(""), pchannel.as_deref().unwrap_or(""),
+                    pconfirmed.as_deref(), prevoked != 0, &pparents,
+                );
+                if psig.as_deref() != Some(expected.as_str()) {
+                    anyhow::bail!("derive: padre {parent} con firma inválida o ausente; no se deriva de un registro no verificable");
+                }
+                ceiling = ceiling.min(Authority::from_i64(pauth));
+                parent_revoked |= prevoked != 0;
+            }
+            // Existente: reescribir el mismo id nunca eleva (min con lo
+            // que había) y cambiar el contenido pierde la confirmación.
+            // Mismo contenido sin padres nuevos: idempotente, conserva
+            // autoridad/firma/confirmación tal cual.
+            let existing: Option<(String, i64, Option<String>, Option<String>, Option<String>, i64, Option<String>, Option<i64>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT content_hash, authority, origin, channel, confirmed_by, auth_revoked, auth_signature, valid_from, valid_until
+                     FROM nodes WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+                )
+                .optional()?;
+            // Bitemporal: reescribir sin valid_from explícito no mueve el
+            // inicio de validez (antes saltaba a "ahora" en cada upsert).
+            let vf = if valid_from.is_none() {
+                existing.as_ref().and_then(|e| e.7).unwrap_or(vf)
+            } else {
+                vf
+            };
+            // Bitemporal: declarar un valid_from nuevo sin valid_until abre
+            // el intervalo (la versión nueva no hereda el fin de la vieja);
+            // sin declarar nada, se conserva la vigencia existente.
+            let final_valid_until = match (valid_until, valid_from) {
+                (Some(u), _) => Some(u),
+                (None, Some(_)) => None,
+                (None, None) => existing.as_ref().and_then(|e| e.8),
+            };
+            let source_revoked: bool = tx
+                .query_row("SELECT COUNT(*) FROM revoked_sources WHERE origin = ?1", params![origin], |r| r.get::<_, i64>(0))
+                .map(|n| n > 0)
+                .unwrap_or(false);
+            let (final_authority, final_origin, final_channel, final_confirmed_by, final_revoked) =
+                match &existing {
+                    Some((ehash, eauth, eorigin, echannel, econfirmed, erevoked, esig, _, _))
+                        if *ehash == content_hash && parents.is_empty() && esig.is_some() =>
+                    {
+                        (
+                            Authority::from_i64(*eauth),
+                            eorigin.clone().unwrap_or_else(|| origin.clone()),
+                            echannel.clone().unwrap_or_else(|| channel.as_str().to_string()),
+                            econfirmed.clone(),
+                            *erevoked != 0 || source_revoked,
+                        )
+                    }
+                    Some((_, eauth, eorigin, _, _, erevoked, _, _, _)) => {
+                        // Lavado por reescritura bloqueado: min con lo previo.
+                        // Revocación pegajosa si la fuente vieja o la nueva
+                        // están revocadas o el nodo ya lo estaba.
+                        let old_origin_revoked = match eorigin {
+                            Some(o) => tx
+                                .query_row("SELECT COUNT(*) FROM revoked_sources WHERE origin = ?1", params![o], |r| r.get::<_, i64>(0))
+                                .map(|n| n > 0)
+                                .unwrap_or(false),
+                            None => false,
+                        };
+                        (
+                            ceiling.min(Authority::from_i64(*eauth)),
+                            origin.clone(),
+                            channel.as_str().to_string(),
+                            None,
+                            *erevoked != 0 || source_revoked || old_origin_revoked || parent_revoked,
+                        )
+                    }
+                    None => (
+                        ceiling,
+                        origin.clone(),
+                        channel.as_str().to_string(),
+                        // Escritura directa del operador = confirmado por él.
+                        if channel == Channel::Operator && channel_credential.is_some() {
+                            Some(origin.clone())
+                        } else {
+                            None
+                        },
+                        source_revoked || parent_revoked,
+                    ),
+                };
+            // Linaje final (existente ∪ nuevos) para firmar sobre él.
+            let mut all_parents: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT parent_id FROM node_lineage WHERE child_id = ?1 ORDER BY parent_id",
+                )?;
+                let rows = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for parent in &parents {
+                if !all_parents.contains(parent) {
+                    all_parents.push(parent.clone());
+                }
+            }
+            all_parents.sort();
+            let auth_signature = crate::memory::authority::sign_record(
+                &self.authority_key,
+                id,
+                &content_hash,
+                final_authority,
+                &final_origin,
+                &final_channel,
+                final_confirmed_by.as_deref(),
+                final_revoked,
+                &all_parents,
+            );
+
             // ADR-019 step 2 hardening: a peer-ingested write must never change
             // `protected` nor the weight of an EXISTING node. All other callers
             // keep the standard semantics (weight floor raise / excluded.protected).
@@ -258,8 +449,8 @@ impl super::SilvaDB {
                 )
             };
             let upsert_sql = format!(
-                "INSERT INTO nodes (id, type, content, metadata, weight, protected, conflicted, topic_key, updated_at, valid_from, valid_until, shareable, federation_source, content_hash, provenance, owner_scope, source, author, evidence_url)
-                 VALUES (?1, ?2, ?3, ?4, 1.0, 0, 0, ?5, CURRENT_TIMESTAMP, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                "INSERT INTO nodes (id, type, content, metadata, weight, protected, conflicted, topic_key, updated_at, valid_from, valid_until, shareable, federation_source, content_hash, provenance, owner_scope, source, author, evidence_url, authority, origin, channel, confirmed_by, auth_revoked, auth_signature, auth_key_id)
+                 VALUES (?1, ?2, ?3, ?4, 1.0, 0, 0, ?5, CURRENT_TIMESTAMP, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
                  ON CONFLICT(id) DO UPDATE SET
                     content = excluded.content,
                     metadata = excluded.metadata,
@@ -267,7 +458,7 @@ impl super::SilvaDB {
                     protected = {protected_set},
                     topic_key = COALESCE(excluded.topic_key, nodes.topic_key),
                     valid_from = COALESCE(excluded.valid_from, nodes.valid_from),
-                    valid_until = COALESCE(excluded.valid_until, nodes.valid_until),
+                    valid_until = excluded.valid_until,
                     shareable = excluded.shareable,
                     federation_source = COALESCE(excluded.federation_source, nodes.federation_source),
                     content_hash = COALESCE(excluded.content_hash, nodes.content_hash),
@@ -279,6 +470,13 @@ impl super::SilvaDB {
                     lifecycle_state = COALESCE(excluded.lifecycle_state, nodes.lifecycle_state),
                     last_agent_access = COALESCE(excluded.last_agent_access, nodes.last_agent_access),
                     reactivation_count = COALESCE(excluded.reactivation_count, nodes.reactivation_count),
+                    authority = excluded.authority,
+                    origin = excluded.origin,
+                    channel = excluded.channel,
+                    confirmed_by = excluded.confirmed_by,
+                    auth_revoked = excluded.auth_revoked,
+                    auth_signature = excluded.auth_signature,
+                    auth_key_id = excluded.auth_key_id,
                     updated_at = CURRENT_TIMESTAMP",
             );
             tx.execute(
@@ -288,7 +486,7 @@ impl super::SilvaDB {
                 // Existing nodes → ON CONFLICT: excluded.lifecycle_state is NULL (column omitted) →
                 //   COALESCE(NULL, nodes.lifecycle_state) preserves the current value.
                 // This prevents the T160 bug where hardcoded literals always reset lifecycle_state to 'active'.
-                params![id, node_type, content, metadata, topic_key, vf, valid_until, federation_source, content_hash, provenance, owner_scope, source, author, evidence_url],
+                params![id, node_type, content, metadata, topic_key, vf, final_valid_until, federation_source, content_hash, provenance, owner_scope, source, author, evidence_url, final_authority.as_i64(), final_origin, final_channel, final_confirmed_by, final_revoked as i64, auth_signature, self.authority_key.key_id],
             )?;
             // Sync FTS5 index within the same transaction
             if let Ok(rowid) = tx.query_row("SELECT rowid FROM nodes WHERE id = ?1", params![id], |r| r.get::<_, i64>(0)) {
@@ -302,6 +500,42 @@ impl super::SilvaDB {
                         tylluan_common::text_tokenizer::fts_index_text(metadata)
                     ],
                 );
+            }
+            for parent in &parents {
+                tx.execute(
+                    "INSERT OR IGNORE INTO node_lineage (child_id, parent_id) VALUES (?1, ?2)",
+                    params![id, parent],
+                )?;
+            }
+            // ── Oleada 1.6: versión bitemporal ─────────────────────────
+            // Solo si cambia contenido o vigencia; reescribir lo mismo
+            // no crea versión. La versión anterior se cierra en el eje
+            // de registro, nunca se reescribe.
+            {
+                let changed = match &existing {
+                    None => true,
+                    Some(e) => e.0 != content_hash || e.7 != Some(vf) || e.8 != final_valid_until,
+                };
+                if changed {
+                    let now = Utc::now().timestamp();
+                    tx.execute(
+                        "UPDATE node_history SET recorded_until = ?1
+                         WHERE node_id = ?2 AND recorded_until IS NULL",
+                        params![now, id],
+                    )?;
+                    let next_version: i64 = tx.query_row(
+                        "SELECT COALESCE(MAX(version), 0) + 1 FROM node_history WHERE node_id = ?1",
+                        params![id], |r| r.get(0),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO node_history
+                         (node_id, version, content, content_hash, valid_from, valid_until,
+                          recorded_from, recorded_until, authority, origin)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
+                        params![id, next_version, content, content_hash, vf, final_valid_until,
+                                now, final_authority.as_i64(), final_origin],
+                    )?;
+                }
             }
             tx.commit()?;
             Ok::<(), anyhow::Error>(())
@@ -353,9 +587,31 @@ impl super::SilvaDB {
                 }
                 Err(e) => return Err(e.into()),
             };
+            // Oleada 1.5: contenido nuevo = autoridad nueva. La fusión
+            // interna no hereda confirmación ni autoridad de hogar:
+            // techo Agent, confirmed_by limpio y re-firmado en la misma tx.
+            let (eauth, eorigin, echannel, erevoked): (i64, Option<String>, Option<String>, i64) = tx.query_row(
+                "SELECT authority, origin, channel, auth_revoked FROM nodes WHERE id = ?1",
+                rusqlite::params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            let new_authority = crate::memory::authority::Authority::from_i64(eauth)
+                .min(crate::memory::authority::Authority::Agent);
+            let parents: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT parent_id FROM node_lineage WHERE child_id = ?1 ORDER BY parent_id",
+                )?;
+                let rows = stmt.query_map(rusqlite::params![id], |r| r.get::<_, String>(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            let signature = crate::memory::authority::sign_record(
+                &self.authority_key, id, &content_hash, new_authority,
+                eorigin.as_deref().unwrap_or(""), echannel.as_deref().unwrap_or(""),
+                None, erevoked != 0, &parents,
+            );
             tx.execute(
-                "UPDATE nodes SET content = ?1, content_hash = ?2, updated_at = datetime('now') WHERE id = ?3",
-                rusqlite::params![content, content_hash, id],
+                "UPDATE nodes SET content = ?1, content_hash = ?2, authority = ?3, confirmed_by = NULL,                  auth_signature = ?4, auth_key_id = ?5, updated_at = datetime('now') WHERE id = ?6",
+                rusqlite::params![content, content_hash, new_authority.as_i64(), signature, self.authority_key.key_id, id],
             )?;
             // D5: el 'delete' lleva los valores tal como se indexaron
             // (pre-tokenizados), no el texto crudo.
