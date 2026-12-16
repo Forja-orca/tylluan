@@ -66,6 +66,16 @@
       ],
       "description": "D212 (DEC-20261118-18): lo que leen doctor e instaladores. siempre responde 200 mientras el proceso vive: la salud va en este campo, no en el codigo HTTP"
     },
+    "embeddings": {
+      "type": "string",
+      "enum": ["activo", "degradado", "apagado"],
+      "description": "D1: estado de la busqueda por significado. degradado = configurada pero sin motor (solo palabras exactas); apagado = a proposito (portable)"
+    },
+    "embeddings_aviso": {
+      "type": "string",
+      "minLength": 1,
+      "description": "D1: el estado de embeddings en lenguaje llano para el operador"
+    },
     "guilds_down": {
       "type": "array",
       "items": {

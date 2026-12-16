@@ -279,6 +279,16 @@ impl GuildMatcher {
         self.engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some()
     }
 
+    /// D1 (logs 2026-12-16): ¿puede recargarse el motor denso si el TTL lo
+    /// soltó? Health lo necesita para no declarar «degradado» un motor que
+    /// simplemente duerme y se recarga solo al usarse.
+    pub fn engine_reloadable(&self) -> bool {
+        self.engine_loader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
     /// D-160: suelta el motor si lleva `ttl_secs` sin usarse.
     ///
     /// `ttl_secs == 0` es «nunca liberar» (default histórico). Devuelve `true`

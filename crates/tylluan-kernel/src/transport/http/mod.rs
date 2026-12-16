@@ -2165,6 +2165,84 @@ pub fn readiness_of(
     Readiness::Ok
 }
 
+/// D1 (oportunidades desde logs, 2026-12-16): estado de los embeddings en
+/// lenguaje llano para `/health`. Antes la degradación a BM25-only solo
+/// vivía en el log: el operador creía tener búsqueda por significado sin
+/// tenerla (paráfrasis 0,00 con health en verde).
+///
+/// - `activo`: motor cargado, o soltado por TTL pero recargable al usarse.
+/// - `apagado`: apagado a propósito por configuración (perfil portable,
+///   `embedding_model = "none"` o `vector_dimensions = 0`): no degrada.
+/// - `degradado`: configurado pero sin motor (modelo incompleto, sin ONNX,
+///   descarga fallida…): degrada readiness, nunca en silencio.
+///
+/// `configurado = None` significa «no se pudo leer la configuración»: sin
+/// motor eso se declara degradado, no se inventa un apagado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddingsEstado {
+    pub estado: &'static str,
+    pub aviso: &'static str,
+}
+
+pub fn embeddings_estado(
+    configurado: Option<bool>,
+    motor_cargado: bool,
+    motor_recargable: bool,
+) -> EmbeddingsEstado {
+    if motor_cargado {
+        return EmbeddingsEstado {
+            estado: "activo",
+            aviso: "La búsqueda por significado está activa.",
+        };
+    }
+    if motor_recargable {
+        return EmbeddingsEstado {
+            estado: "activo",
+            aviso: "La búsqueda por significado está activa; el modelo se recargará solo cuando se necesite.",
+        };
+    }
+    match configurado {
+        Some(false) => EmbeddingsEstado {
+            estado: "apagado",
+            aviso: "La búsqueda por significado está apagada por configuración; solo se busca por palabras exactas. Es lo esperado en el perfil portable.",
+        },
+        _ => EmbeddingsEstado {
+            estado: "degradado",
+            aviso: "AVISO: la búsqueda por significado NO está funcionando; solo se busca por palabras exactas. Revisa que el modelo de embeddings esté descargado e instalado.",
+        },
+    }
+}
+
+/// D1: un embeddings degradado degrada readiness (BM25 sigue respondiendo,
+/// así que no es `failed`); activo/apagado no tocan el veredicto de guilds.
+pub fn readiness_con_embeddings(base: Readiness, embeddings: EmbeddingsEstado) -> Readiness {
+    if embeddings.estado == "degradado" && base == Readiness::Ok {
+        Readiness::Degraded
+    } else {
+        base
+    }
+}
+
+/// Lee de la config viva si los embeddings están configurados (misma regla
+/// que el doctor, U21). `None` si el cerrojo está retenido: health no se
+/// cuelga ni inventa.
+fn embeddings_configurados(state: &HttpState) -> Option<bool> {
+    state.config.try_read().ok().map(|c| {
+        !c.memory.embedding_model.is_empty()
+            && c.memory.embedding_model != "none"
+            && c.memory.vector_dimensions != 0
+    })
+}
+
+fn embeddings_estado_actual(state: &HttpState) -> EmbeddingsEstado {
+    // peek_engine: observar no debe tocar la marca de uso del TTL (D-160).
+    embeddings_estado(
+        embeddings_configurados(state),
+        state.matcher.peek_engine().is_some(),
+        state.matcher.engine_reloadable(),
+    )
+}
+
 /// Standard health response payload returned by GET /health.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HealthResponse {
@@ -2190,6 +2268,13 @@ pub struct HealthResponse {
     /// cambiar el JSON de las instalaciones sanas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python: Option<String>,
+    /// D1: `activo` | `degradado` | `apagado`. Siempre presente: la
+    /// degradación a solo-palabras nunca es silenciosa.
+    #[serde(default)]
+    pub embeddings: String,
+    /// D1: el mismo estado en lenguaje llano para el operador.
+    #[serde(default)]
+    pub embeddings_aviso: String,
 }
 
 /// U55 (T6646): lista `down` para /health?verbose — name, restarts_5m,
@@ -2255,18 +2340,31 @@ async fn health_handler(
                 .await
                 .unwrap_or((0, 0));
 
-        let (embeddings_loaded, embedding_model) = state.server.as_ref()
-            .and_then(|s| s.try_read().ok())
-            .map(|s| {
-                let e = s.matcher.engine();
-                let model = e.as_ref().map(|eng| eng.engine_id()).unwrap_or_default();
-                (e.is_some(), model)
-            })
-            .unwrap_or((false, String::new()));
+        // D1: peek (sin tocar TTL) + estado llano activo|degradado|apagado.
+        let emb = embeddings_estado_actual(&state);
+        let embedding_model = state
+            .matcher
+            .peek_engine()
+            .map(|eng| eng.engine_id())
+            .unwrap_or_default();
+        let embeddings_loaded = emb.estado == "activo";
         let reranker_loaded = state.server.as_ref()
             .and_then(|s| s.try_read().ok())
             .map(|s| s.reranker.is_loaded())
             .unwrap_or(false);
+
+        // D3: cobertura vectorial medible (memoria antigua sin vector).
+        let skip_types = state
+            .config
+            .try_read()
+            .map(|c| c.memory.reindex_skip_types.clone())
+            .unwrap_or_default();
+        let cobertura = state
+            .silva
+            .embedding_coverage(&skip_types)
+            .await
+            .map(|c| c.to_json())
+            .unwrap_or(serde_json::Value::Null);
 
         // Mesh status: active P2P sessions + DHT peers
         let p2p_sessions = state.p2p_pool.try_lock().map(|p| p.len()).unwrap_or(0);
@@ -2288,8 +2386,9 @@ async fn health_handler(
         let repo_map = state.repo_map.get();
         let repo_map_status = state.repo_map.status();
 
+        // D1: apagado a propósito (portable) no es degradación; degradado sí.
         let overall = if !ready { "warming_up" }
-            else if embeddings_loaded && active_guilds > 0 { "healthy" }
+            else if emb.estado != "degradado" && active_guilds > 0 { "healthy" }
             else if embeddings_loaded || active_guilds > 0 { "degraded" }
             else { "critical" };
 
@@ -2309,6 +2408,8 @@ async fn health_handler(
             "version": env!("CARGO_PKG_VERSION"),
             "commit": env!("TYLLUAN_GIT_COMMIT"),
             "boot_ready": ready,
+            "embeddings": emb.estado,
+            "embeddings_aviso": emb.aviso,
             "components": {
                 "kernel": { "ok": ready },
                 // D-39: mapa del repo — se construye tras abrir el puerto.
@@ -2321,7 +2422,7 @@ async fn health_handler(
                     "build_duration_ms": repo_map.as_ref().map(|m| m.build_duration_ms).unwrap_or(0),
                     "error": state.repo_map.failure(),
                 },
-                "embeddings": { "ok": embeddings_loaded, "model": embedding_model },
+                "embeddings": { "ok": embeddings_loaded, "estado": emb.estado, "aviso": emb.aviso, "model": embedding_model, "cobertura": cobertura },
                 "reranker":   { "ok": reranker_loaded, "model": "jina-reranker-v1-turbo-en" },
                 "silva":      { "ok": node_count > 0, "nodes": node_count, "edges": edge_count },
                 "guilds":     { "ok": active_guilds > 0, "active": active_guilds, "total": total_guilds, "down": guilds_down },
@@ -2355,13 +2456,18 @@ async fn health_handler(
     }
 
     let repo_map_status = state.repo_map.status();
+    // D1: estado de embeddings siempre visible, también sin verbose.
+    let emb = embeddings_estado_actual(&state);
     // D-39: `starting` = el kernel ya acepta peticiones pero el repo map sigue
     // construyéndose; `ok` solo cuando ambos están listos. El campo `repo_map`
     // expone el subestado aunque `status` ya sea `ok`.
+    // D1: embeddings degradado => `degraded`, nunca `ok` en silencio.
     let status = if !ready {
         "warming_up"
     } else if repo_map_status == "building" {
         "starting"
+    } else if emb.estado == "degradado" {
+        "degraded"
     } else {
         "ok"
     };
@@ -2376,7 +2482,10 @@ async fn health_handler(
     let (registro_ok, guilds) =
         guilds_para_health(state.registry.list_guilds(None), REGISTRO_TIMEOUT).await;
     let (total, up, en_backoff, caidos) = always_on_summary(&guilds);
-    let readiness = readiness_tras_consulta(ready, registro_ok, total, up, en_backoff);
+    let readiness = readiness_con_embeddings(
+        readiness_tras_consulta(ready, registro_ok, total, up, en_backoff),
+        emb,
+    );
 
     let resp = HealthResponse {
         status: status.to_string(),
@@ -2388,6 +2497,8 @@ async fn health_handler(
         guilds_down: caidos,
         python: crate::registry::guild_process::python_no_disponible()
             .then(|| "missing".to_string()),
+        embeddings: emb.estado.to_string(),
+        embeddings_aviso: emb.aviso.to_string(),
     };
     (readiness.http_status(), Json(resp)).into_response()
 }
@@ -2610,6 +2721,44 @@ mod tests {
         assert_eq!(readiness_tras_consulta(true, true, 0, 0, 0), Readiness::Ok);
         assert_eq!(readiness_tras_consulta(true, true, 3, 3, 0), Readiness::Ok);
         assert_eq!(readiness_tras_consulta(true, true, 3, 2, 0), Readiness::Degraded);
+    }
+
+    /// D1: las 3 configs del experimento (sin motor con embeddings
+    /// configurados, portable apagado, motor presente) se distinguen y el
+    /// aviso es lenguaje llano, no jerga.
+    #[test]
+    fn d1_embeddings_tres_estados() {
+        // Modelo incompleto / sin ONNX: configurado pero sin motor.
+        let degradado = embeddings_estado(Some(true), false, false);
+        assert_eq!(degradado.estado, "degradado");
+        assert!(degradado.aviso.contains("NO está funcionando"), "{}", degradado.aviso);
+        assert!(degradado.aviso.contains("palabras exactas"), "{}", degradado.aviso);
+        // Portable: apagado a propósito, no es un fallo.
+        let apagado = embeddings_estado(Some(false), false, false);
+        assert_eq!(apagado.estado, "apagado");
+        assert!(apagado.aviso.contains("apagada por configuración"), "{}", apagado.aviso);
+        // Motor cargado.
+        assert_eq!(embeddings_estado(Some(true), true, false).estado, "activo");
+        // Motor soltado por TTL pero recargable: activo, no degradado.
+        let dormido = embeddings_estado(Some(true), false, true);
+        assert_eq!(dormido.estado, "activo");
+        assert!(dormido.aviso.contains("recargará solo"), "{}", dormido.aviso);
+        // Config ilegible y sin motor: degradado, nunca inventar apagado.
+        assert_eq!(embeddings_estado(None, false, false).estado, "degradado");
+    }
+
+    /// D1: degradado degrada readiness sin tumbarla a failed (BM25 sigue);
+    /// apagado/activo no degradan; failed manda sobre degradado.
+    #[test]
+    fn d1_embeddings_degradado_degrada_readiness() {
+        let degradado = embeddings_estado(Some(true), false, false);
+        let apagado = embeddings_estado(Some(false), false, false);
+        let activo = embeddings_estado(Some(true), true, false);
+        assert_eq!(readiness_con_embeddings(Readiness::Ok, degradado), Readiness::Degraded);
+        assert_eq!(readiness_con_embeddings(Readiness::Ok, apagado), Readiness::Ok);
+        assert_eq!(readiness_con_embeddings(Readiness::Ok, activo), Readiness::Ok);
+        assert_eq!(readiness_con_embeddings(Readiness::Failed, degradado), Readiness::Failed);
+        assert_eq!(readiness_con_embeddings(Readiness::Degraded, activo), Readiness::Degraded);
     }
 
     /// **D4996**: un registro que no contesta **no cuelga** `/health`.
