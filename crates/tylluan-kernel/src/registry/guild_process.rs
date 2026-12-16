@@ -1116,6 +1116,8 @@ GuildLauncher::Python { module_path } => {
                 guild: self.name.clone(),
                 tool_name: tool_name.clone(),
                 agent_id: agent_id.to_string(),
+                author_principal: crate::transport::http::auth::current_principal_key()
+                    .unwrap_or_default(),
                 reason: blocked_msg.to_string(),
                 arguments: params.arguments.clone().unwrap_or_default(),
                 tx,

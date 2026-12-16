@@ -33,6 +33,9 @@ pub struct GrantRequest {
     pub guild: String,
     pub tool_name: String,
     pub agent_id: String,
+    /// K-01/K-02: clave de principal de la credencial que pidió el
+    /// grant (no el nombre declarado). Vacío = origen interno/legado.
+    pub author_principal: String,
     pub reason: String,
     pub arguments: serde_json::Map<String, serde_json::Value>,
     pub tx: oneshot::Sender<GrantLevel>,
@@ -75,6 +78,12 @@ pub struct PendingPlan {
     /// lo que falta. `None` = nadie ha dudado de él.
     #[serde(default)]
     pub held: Option<HeldNote>,
+    /// K-02: clave de principal de la credencial autora. Sin ella
+    /// (planes legados), la aprobación por par exige identidad
+    /// declarada distinta y riesgo bajo; con ella, dos `agent_id`
+    /// Sybil de la misma credencial son el mismo autor.
+    #[serde(default)]
+    pub author_principal: Option<String>,
 }
 
 /// Marca de duda sobre un plan pendiente.
@@ -233,6 +242,19 @@ pub fn init_plan_store() {
 }
 
 pub async fn store_plan(id: &str, guild: &str, tool: &str, args: &serde_json::Value, agent_id: &str, intent: &str) {
+    store_plan_with_principal(id, guild, tool, args, agent_id, intent, None).await
+}
+
+/// Como `store_plan`, ligando el plan a la credencial autora (K-02).
+pub async fn store_plan_with_principal(
+    id: &str,
+    guild: &str,
+    tool: &str,
+    args: &serde_json::Value,
+    agent_id: &str,
+    intent: &str,
+    author_principal: Option<&str>,
+) {
     let store = PLAN_STORE.get_or_init(|| RwLock::new(HashMap::new()));
     let snapshot = {
         let mut locked = store.write().await;
@@ -244,6 +266,7 @@ pub async fn store_plan(id: &str, guild: &str, tool: &str, args: &serde_json::Va
             intent: intent.to_string(),
             created_at_unix: now_unix(),
             held: None,
+            author_principal: author_principal.map(str::to_string),
         });
         locked.clone()
     };
@@ -275,6 +298,7 @@ pub async fn list_plans() -> Vec<serde_json::Value> {
                 "guild": plan.guild,
                 "tool_name": plan.tool,
                 "agent_id": plan.agent_id,
+                "author_principal": plan.author_principal,
                 "intent": plan.intent,
                 "summary": arrow,
                 "held": plan.held,
@@ -387,7 +411,7 @@ pub async fn register(request: GrantRequest) -> GrantId {
         .expect("GrantRegistry not initialized — call grants::init() during startup")
         .write()
         .await;
-    let id = format!("{:08x}", rand::random::<u32>());
+    let id = format!("{:032x}", rand::random::<u128>());
     locked.pending.insert(id.clone(), request);
     drop(locked);
 
@@ -419,6 +443,58 @@ pub async fn resolve(id: &str, level: GrantLevel) -> bool {
     } else {
         false
     }
+}
+
+/// Resultado de resolver un grant con compuerta (K-01).
+#[derive(Debug, PartialEq, Eq)]
+pub enum GrantResolveOutcome {
+    Resolved,
+    NotFound,
+    /// Existe pero quien decide no puede: los grants de capacidades
+    /// son decisión del operador, en cualquier nivel. `always_for_guild`
+    /// persiste en config, así que ni siquiera un par puede concederlo.
+    OperatorRequired { owner: String },
+}
+
+/// K-01: compuerta de autor/operador en la resolución de grants.
+/// Antes `resolve` no comparaba autor ni exigía operador: el agente
+/// bloqueado se autoaprobaba por intent, incluso `always_for_guild`.
+/// Decisión segura: aprobar un grant de capacidades es del operador
+/// (la llamada directa y REST ya lo exigían; el intent era la costura).
+pub async fn resolve_checked(
+    id: &str,
+    level: GrantLevel,
+    is_operator: bool,
+) -> GrantResolveOutcome {
+    let owner = {
+        let locked = GRANT_REGISTRY
+            .get()
+            .expect("GrantRegistry not initialized")
+            .read()
+            .await;
+        locked.pending.get(id).map(|r| r.agent_id.clone())
+    };
+    let Some(owner) = owner else {
+        return GrantResolveOutcome::NotFound;
+    };
+    if !is_operator {
+        return GrantResolveOutcome::OperatorRequired { owner };
+    }
+    if resolve(id, level).await {
+        GrantResolveOutcome::Resolved
+    } else {
+        GrantResolveOutcome::NotFound
+    }
+}
+
+/// ¿Existe un grant pendiente con este id? (sin consumirlo)
+pub async fn grant_exists(id: &str) -> bool {
+    let locked = GRANT_REGISTRY
+        .get()
+        .expect("GrantRegistry not initialized")
+        .read()
+        .await;
+    locked.pending.contains_key(id)
 }
 
 /// Remove a grant without resolving it (receiver gets Canceled).
@@ -461,11 +537,30 @@ pub enum JudgementOutcome {
 /// se cancela; lo único nuevo es la compuerta. Un id vacío o `anonymous` solo puede
 /// decidir sobre lo que también nació anónimo, que es el caso normal con `dev_mode`.
 pub async fn reject_checked(id: &str, requester: &str, is_operator: bool) -> JudgementOutcome {
+    reject_checked_principal(id, requester, None, is_operator).await
+}
+
+/// Como `reject_checked`, pero la autoría también se reconoce por la
+/// clave de principal de la credencial (K-02): el autor puede retirar
+/// lo suyo aunque declare otro nombre, y un Sybil no es «otro autor».
+pub async fn reject_checked_principal(
+    id: &str,
+    requester: &str,
+    requester_principal: Option<&str>,
+    is_operator: bool,
+) -> JudgementOutcome {
     let anon = |s: &str| s.is_empty() || s == "anonymous";
     let is_mine = |owner: &str| owner == requester || (anon(owner) && anon(requester));
+    let principal_is_mine = |author_principal: Option<&str>| {
+        author_principal.is_some()
+            && author_principal == requester_principal
+    };
 
     if let Some(plan) = get_plan(id).await {
-        if !(is_operator || is_mine(&plan.agent_id)) {
+        if !(is_operator
+            || is_mine(&plan.agent_id)
+            || principal_is_mine(plan.author_principal.as_deref()))
+        {
             return JudgementOutcome::NotOwner { owner: plan.agent_id };
         }
         return if remove_plan(id).await {
@@ -488,12 +583,22 @@ pub async fn reject_checked(id: &str, requester: &str, is_operator: bool) -> Jud
         locked
             .pending
             .get(id)
-            .map(|r| (r.agent_id.clone(), r.guild.clone(), r.tool_name.clone()))
+            .map(|r| {
+                (
+                    r.agent_id.clone(),
+                    r.guild.clone(),
+                    r.tool_name.clone(),
+                    r.author_principal.clone(),
+                )
+            })
     };
-    let Some((owner, guild, tool)) = pendiente else {
+    let Some((owner, guild, tool, author_principal)) = pendiente else {
         return JudgementOutcome::NotFound;
     };
-    if !(is_operator || is_mine(&owner)) {
+    if !(is_operator
+        || is_mine(&owner)
+        || principal_is_mine(Some(author_principal.as_str()).filter(|p| !p.is_empty())))
+    {
         return JudgementOutcome::NotOwner { owner };
     }
     if remove(id).await {
@@ -518,6 +623,7 @@ pub async fn list_pending() -> Vec<serde_json::Value> {
                 "guild": req.guild,
                 "tool_name": req.tool_name,
                 "agent_id": req.agent_id,
+                "author_principal": req.author_principal,
                 "reason": req.reason,
             })
         })
@@ -560,6 +666,7 @@ mod tests {
             guild: "bash".into(),
             tool_name: "bash_execute".into(),
             agent_id: "test-agent".into(),
+            author_principal: String::new(),
             reason: "blocked by policy".into(),
             arguments: serde_json::Map::new(),
             tx,
@@ -582,6 +689,7 @@ mod tests {
             guild: "code".into(),
             tool_name: "code_analysis".into(),
             agent_id: "agent-x".into(),
+            author_principal: String::new(),
             reason: "filesystem scope exceeded".into(),
             arguments: serde_json::Map::new(),
             tx,
@@ -600,6 +708,7 @@ mod tests {
             guild: "docker".into(),
             tool_name: "docker_exec".into(),
             agent_id: "devops".into(),
+            author_principal: String::new(),
             reason: "process execution blocked".into(),
             arguments: serde_json::Map::new(),
             tx,
@@ -608,6 +717,37 @@ mod tests {
 
         assert!(resolve(&id, GrantLevel::AlwaysForGuild).await);
         assert_eq!(rx.await.unwrap(), GrantLevel::AlwaysForGuild);
+    }
+
+    /// K-01: ni el autor ni un par resuelven un grant; solo operador,
+    /// en cualquier nivel (incluido always_for_guild).
+    #[tokio::test]
+    async fn k01_resolve_checked_solo_operador() {
+        ensure_init();
+        let (tx, rx) = oneshot::channel();
+        let id = register(GrantRequest {
+            guild: "bash".into(),
+            tool_name: "bash_execute".into(),
+            agent_id: "atacante".into(),
+            author_principal: "token:atacante".into(),
+            reason: "blocked".into(),
+            arguments: serde_json::Map::new(),
+            tx,
+            expires_at: tokio::time::Instant::now() + tokio::time::Duration::from_secs(60),
+        }).await;
+        assert_eq!(id.len(), 32, "ids de grant de 128 bits");
+        for level in [GrantLevel::ThisTime, GrantLevel::AlwaysForGuild] {
+            assert_eq!(
+                resolve_checked(&id, level, false).await,
+                GrantResolveOutcome::OperatorRequired { owner: "atacante".into() }
+            );
+            assert!(grant_exists(&id).await, "el grant sigue pendiente");
+        }
+        assert_eq!(
+            resolve_checked(&id, GrantLevel::ThisTime, true).await,
+            GrantResolveOutcome::Resolved
+        );
+        assert_eq!(rx.await.unwrap(), GrantLevel::ThisTime);
     }
 
     #[tokio::test]
@@ -624,6 +764,7 @@ mod tests {
             guild: "bash".into(),
             tool_name: "bash_execute".into(),
             agent_id: "tester".into(),
+            author_principal: String::new(),
             reason: "test".into(),
             arguments: serde_json::Map::new(),
             tx,
@@ -642,6 +783,7 @@ mod tests {
             guild: "websearch".into(),
             tool_name: "web_search".into(),
             agent_id: "agent-1".into(),
+            author_principal: String::new(),
             reason: "network blocked".into(),
             arguments: serde_json::Map::new(),
             tx,
@@ -671,6 +813,7 @@ mod tests {
             guild: "bash".into(),
             tool_name: "bash_execute".into(),
             agent_id: "anon".into(),
+            author_principal: String::new(),
             reason: "test".into(),
             arguments: serde_json::Map::new(),
             tx,
@@ -713,6 +856,7 @@ mod tests {
             guild: "bash".into(),
             tool_name: "bash_execute".into(),
             agent_id: "a".into(),
+            author_principal: String::new(),
             reason: "expired".into(),
             arguments: serde_json::Map::new(),
             tx: tx1,
@@ -723,6 +867,7 @@ mod tests {
             guild: "code".into(),
             tool_name: "code_analysis".into(),
             agent_id: "b".into(),
+            author_principal: String::new(),
             reason: "future".into(),
             arguments: serde_json::Map::new(),
             tx: tx2,
@@ -819,6 +964,7 @@ mod reject_checked_tests {
             guild: "bash".to_string(),
             tool_name: "bash".to_string(),
             agent_id: id_agent.to_string(),
+            author_principal: String::new(),
             reason: "test".to_string(),
             arguments: serde_json::Map::new(),
             tx,
