@@ -70,6 +70,17 @@ jobs:
             echo "Set --remap-path-prefix in .cargo/config.toml for release builds."
           fi
 
+  powershell-syntax:
+    name: PowerShell — parse all .ps1 (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # D8: los .ps1 (instalador incluido) no se parseaban en ningun job;
+      # un error de sintaxis solo lo veia el usuario en su Windows.
+      - name: Parse every PowerShell script
+        shell: pwsh
+        run: ./scripts/check_powershell_syntax.ps1
+
   rust-security-audit:
     name: Rust — cargo-deny (licenses + advisories + bans)
     runs-on: ubuntu-latest
@@ -86,6 +97,20 @@ jobs:
         run: cargo deny check advisories
       - name: cargo deny advisories for the desktop shell (own workspace, SC-02)
         run: cd desktop/src-tauri && cargo deny check advisories
+
+      # C-07 (D8): OSV sobre TODOS los lockfiles, no solo el principal.
+      # La pasada que solo miro Cargo.lock+dashboard dejo fuera desktop,
+      # docs-site y ui-core, y ahi vivian glib/ws/semver.
+      - name: OSV-Scanner over every lockfile
+        uses: google/osv-scanner-action/osv-scanner-action@c51854704019a247608d928f370c98740469d4b5 # v2.3.5
+        with:
+          scan-args: |-
+            --lockfile=Cargo.lock
+            --lockfile=desktop/src-tauri/Cargo.lock
+            --lockfile=dashboard/pnpm-lock.yaml
+            --lockfile=docs-site/package-lock.json
+            --lockfile=packages/tylluan-ui-core/package-lock.json
+            --lockfile=guilds/requirements-hashes.txt
 
   security-claims-gate:
     name: "Security — claims gate"
@@ -172,6 +197,9 @@ jobs:
       - name: Audit shared package production dependencies (blocking, high+)
         working-directory: packages/tylluan-ui-core
         run: npm audit --omit=dev --audit-level=high
+      - name: Audit docs-site dependencies (blocking, high+)
+        working-directory: docs-site
+        run: npm audit --audit-level=high
       - run: pnpm run lint
       - run: pnpm run build
       - name: Run dashboard hook tests

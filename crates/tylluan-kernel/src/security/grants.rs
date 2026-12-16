@@ -69,8 +69,8 @@ pub struct PendingPlan {
     pub args: serde_json::Map<String, serde_json::Value>,
     pub agent_id: String,
     pub intent: String,
-    /// Segundos Unix de creación; `0` (planes antiguos sin el campo) se trata
-    /// como recién creado al cargar, no se descarta.
+    /// Segundos Unix de creación. K-03: `0` (legado sin campo) caduca,
+    /// no es inmortal.
     #[serde(default)]
     pub created_at_unix: i64,
     /// Jose 2026-11-15: un plan puede quedar **en duda** (`hold`) sin aprobarse
@@ -84,6 +84,91 @@ pub struct PendingPlan {
     /// Sybil de la misma credencial son el mismo autor.
     #[serde(default)]
     pub author_principal: Option<String>,
+    /// K-03 (D8): SHA-256 del contenido exacto aprobado
+    /// (guild+tool+args+autor+intent, JSON canonico). La aprobacion se
+    /// liga a este hash: si el plan cambia entre la lista y la
+    /// aprobacion, el hash no casa y no se ejecuta. Vacio = legado sin
+    /// ligar: no se aprueba, caduca.
+    #[serde(default)]
+    pub content_hash: String,
+}
+
+/// K-03: hash canonico del contenido de un plan.
+pub fn plan_content_hash(
+    guild: &str,
+    tool: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+    agent_id: &str,
+    intent: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    fn canonical(value: &serde_json::Value) -> String {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let parts: Vec<String> = keys
+                    .iter()
+                    .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical(&map[*k])))
+                    .collect();
+                format!("{{{}}}", parts.join(","))
+            }
+            serde_json::Value::Array(items) => {
+                format!("[{}]", items.iter().map(canonical).collect::<Vec<_>>().join(","))
+            }
+            other => serde_json::to_string(other).unwrap_or_default(),
+        }
+    }
+    let args_value = serde_json::Value::Object(args.clone());
+    let input = format!(
+        "{guild}\0{tool}\0{}\0{agent_id}\0{intent}",
+        canonical(&args_value)
+    );
+    format!("{:x}", Sha256::digest(input.as_bytes()))
+}
+
+impl PendingPlan {
+    pub fn computed_hash(&self) -> String {
+        plan_content_hash(&self.guild, &self.tool, &self.args, &self.agent_id, &self.intent)
+    }
+    /// K-03: caducado o no fiable. `created_at=0` (legado) y futuro
+    /// lejano ya no son inmortales; sin hash ligado tampoco vale.
+    pub fn is_expired_at(&self, now: i64) -> bool {
+        self.content_hash.is_empty()
+            || self.content_hash != self.computed_hash()
+            || self.created_at_unix <= 0
+            || self.created_at_unix > now + 300
+            || now - self.created_at_unix > PLAN_TTL_SECS
+    }
+}
+
+/// K-03: valores de args para quien aprueba, con secretos redactados.
+/// El operador ya no aprueba a ciegas viendo solo el intent del autor.
+pub fn args_preview(args: &serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
+    fn redact(key: &str, value: &serde_json::Value, depth: usize) -> serde_json::Value {
+        let lower = key.to_ascii_lowercase();
+        if ["token", "password", "secret", "api_key", "apikey", "authorization", "credential"]
+            .iter()
+            .any(|s| lower.contains(s))
+        {
+            return serde_json::json!("[redactado]");
+        }
+        match value {
+            serde_json::Value::String(s) if s.chars().count() > 200 => {
+                serde_json::json!(format!("{}...", s.chars().take(200).collect::<String>()))
+            }
+            serde_json::Value::Object(map) if depth < 3 => serde_json::Value::Object(
+                map.iter().map(|(k, v)| (k.clone(), redact(k, v, depth + 1))).collect(),
+            ),
+            serde_json::Value::Array(items) if depth < 3 => {
+                serde_json::Value::Array(items.iter().take(20).map(|v| redact(key, v, depth + 1)).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    serde_json::Value::Object(
+        args.iter().map(|(k, v)| (k.clone(), redact(k, v, 0))).collect(),
+    )
 }
 
 /// Marca de duda sobre un plan pendiente.
@@ -196,7 +281,7 @@ fn load_plans() -> HashMap<String, PendingPlan> {
     let plans: HashMap<String, PendingPlan> = parsed
         .plans
         .into_iter()
-        .filter(|(_, plan)| plan.created_at_unix == 0 || now - plan.created_at_unix <= PLAN_TTL_SECS)
+        .filter(|(_, plan)| !plan.is_expired_at(now))
         .collect();
     let expired = before - plans.len();
     if expired > 0 {
@@ -241,7 +326,7 @@ pub fn init_plan_store() {
     PLAN_STORE.set(RwLock::new(load_plans())).ok();
 }
 
-pub async fn store_plan(id: &str, guild: &str, tool: &str, args: &serde_json::Value, agent_id: &str, intent: &str) {
+pub async fn store_plan(id: &str, guild: &str, tool: &str, args: &serde_json::Value, agent_id: &str, intent: &str) -> bool {
     store_plan_with_principal(id, guild, tool, args, agent_id, intent, None).await
 }
 
@@ -254,41 +339,84 @@ pub async fn store_plan_with_principal(
     agent_id: &str,
     intent: &str,
     author_principal: Option<&str>,
-) {
+) -> bool {
     let store = PLAN_STORE.get_or_init(|| RwLock::new(HashMap::new()));
+    let args_map = args.as_object().cloned().unwrap_or_default();
+    let content_hash = plan_content_hash(guild, tool, &args_map, agent_id, intent);
     let snapshot = {
         let mut locked = store.write().await;
+        // K-03: un id existente NO se sobrescribe; el plan que el
+        // operador vio es el que se ejecuta o ninguno.
+        if locked.contains_key(id) {
+            return false;
+        }
         locked.insert(id.to_string(), PendingPlan {
             guild: guild.to_string(),
             tool: tool.to_string(),
-            args: args.as_object().cloned().unwrap_or_default(),
+            args: args_map,
             agent_id: agent_id.to_string(),
             intent: intent.to_string(),
             created_at_unix: now_unix(),
             held: None,
             author_principal: author_principal.map(str::to_string),
+            content_hash,
         });
         locked.clone()
     };
     persist_plans(&snapshot);
+    true
 }
 
 pub async fn get_plan(id: &str) -> Option<PendingPlan> {
     let store = PLAN_STORE.get()?;
-    let locked = store.read().await;
-    locked.get(id).cloned()
+    // K-03: TTL comprobado en cada lectura, no solo al cargar de disco.
+    let expired = {
+        let locked = store.read().await;
+        match locked.get(id) {
+            None => return None,
+            Some(plan) if plan.is_expired_at(now_unix()) => true,
+            Some(plan) => return Some(plan.clone()),
+        }
+    };
+    if expired {
+        remove_plan(id).await;
+    }
+    None
 }
 
-/// Lista los planes pendientes **sin valores de args**.
-///
-/// Jose 2026-11-15 (contrato v2): el operador tiene que poder ver lo que espera
-/// un criterio, pero un plan puede llevar una ruta o un secreto. Se publica el
-/// número de claves y un hash corto de los NOMBRES de args, nunca los valores.
+/// K-03: retira el plan solo si su hash sigue siendo el aprobado.
+/// Atomico frente a un cambio entre la comprobacion y la ejecucion.
+pub async fn take_plan(id: &str, expected_hash: &str) -> Option<PendingPlan> {
+    let store = PLAN_STORE.get()?;
+    let (taken, snapshot) = {
+        let mut locked = store.write().await;
+        match locked.get(id) {
+            Some(plan)
+                if plan.content_hash == expected_hash
+                    && !plan.is_expired_at(now_unix()) =>
+            {
+                let plan = locked.remove(id).expect("plan presente");
+                (Some(plan), locked.clone())
+            }
+            _ => (None, HashMap::new()),
+        }
+    };
+    if taken.is_some() {
+        persist_plans(&snapshot);
+    }
+    taken
+}
+
+/// Lista los planes pendientes con hash de contenido y preview de
+/// valores redactado (K-03). Quien consume la lista debe retirar el
+/// preview a quien no puede aprobar (ver unify_approvals).
 pub async fn list_plans() -> Vec<serde_json::Value> {
     let Some(store) = PLAN_STORE.get() else { return Vec::new() };
     let locked = store.read().await;
+    let now = now_unix();
     let mut out: Vec<serde_json::Value> = locked
         .iter()
+        .filter(|(_, plan)| !plan.is_expired_at(now))
         .map(|(id, plan)| {
             let arrow = crate::security::grants::args_names_summary(&plan.args);
             serde_json::json!({
@@ -301,6 +429,8 @@ pub async fn list_plans() -> Vec<serde_json::Value> {
                 "author_principal": plan.author_principal,
                 "intent": plan.intent,
                 "summary": arrow,
+                "content_hash": plan.content_hash,
+                "args_preview": args_preview(&plan.args),
                 "held": plan.held,
                 "created_at_unix": plan.created_at_unix,
             })
@@ -1056,5 +1186,66 @@ mod reject_checked_tests {
         let outcome = reject_checked("plan-rechazo-ajeno", "autor-plan-1", false).await;
         assert!(matches!(outcome, JudgementOutcome::Removed { .. }), "{outcome:?}");
         assert!(get_plan("plan-rechazo-ajeno").await.is_none());
+    }
+
+    /// K-03: hash ligado, sin sobrescritura, TTL y preview redactado.
+    #[tokio::test]
+    async fn k03_plan_hash_ttl_y_sin_sobrescritura() {
+        init_plan_store();
+        let id = format!("k03-{}", uuid::Uuid::new_v4().simple());
+        let args = serde_json::json!({"command": "rm -rf /tmp/x", "api_token": "secreto"});
+        assert!(store_plan(&id, "bash", "bash_execute", &args, "autor", "limpiar").await);
+        // Segundo store con el mismo id y otro contenido: rechazado.
+        assert!(!store_plan(
+            &id, "bash", "bash_execute",
+            &serde_json::json!({"command": "echo inocente"}),
+            "autor", "limpiar",
+        ).await);
+        let plan = get_plan(&id).await.expect("plan presente");
+        assert_eq!(plan.args["command"], "rm -rf /tmp/x", "no sobrescrito");
+        assert_eq!(plan.content_hash, plan.computed_hash());
+        assert_eq!(plan.content_hash.len(), 64);
+        // Preview: valores visibles, secretos redactados.
+        let preview = args_preview(&plan.args);
+        assert_eq!(preview["command"], "rm -rf /tmp/x");
+        assert_eq!(preview["api_token"], "[redactado]");
+        // take_plan con hash ajeno no consume; con el suyo si.
+        assert!(take_plan(&id, "0".repeat(64).as_str()).await.is_none());
+        assert!(get_plan(&id).await.is_some());
+        let taken = take_plan(&id, &plan.content_hash.clone()).await.expect("take con hash");
+        assert_eq!(taken.content_hash.len(), 64);
+        assert!(get_plan(&id).await.is_none());
+    }
+
+    #[test]
+    fn k03_expiracion_legado_futuro_y_manipulado() {
+        let args: serde_json::Map<String, serde_json::Value> =
+            serde_json::json!({"command": "ls"}).as_object().unwrap().clone();
+        let hash = plan_content_hash("bash", "run", &args, "autor", "listar");
+        let base = PendingPlan {
+            guild: "bash".into(),
+            tool: "run".into(),
+            args: args.clone(),
+            agent_id: "autor".into(),
+            intent: "listar".into(),
+            created_at_unix: 1_000_000,
+            held: None,
+            author_principal: None,
+            content_hash: hash,
+        };
+        assert!(!base.is_expired_at(1_000_100));
+        assert!(base.is_expired_at(1_000_000 + PLAN_TTL_SECS + 1), "TTL");
+        let mut legacy = base.clone();
+        legacy.created_at_unix = 0;
+        assert!(legacy.is_expired_at(1_000_100), "created_at=0 no inmortal");
+        let mut future = base.clone();
+        future.created_at_unix = 2_000_000;
+        assert!(future.is_expired_at(1_000_100), "futuro no inmortal");
+        let mut tampered = base.clone();
+        tampered.args.insert("command".into(), serde_json::json!("rm -rf /"));
+        assert!(tampered.is_expired_at(1_000_100), "hash no casa = no fiable");
+        let mut unhashed = base.clone();
+        unhashed.content_hash = String::new();
+        assert!(unhashed.is_expired_at(1_000_100), "legado sin hash caduca");
     }
 }

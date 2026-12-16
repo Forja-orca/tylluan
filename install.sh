@@ -82,7 +82,13 @@ is_github_url() {
 }
 
 curl_github() {
-  if [ -n "${GITHUB_TOKEN:-}" ]; then
+  # C-09 (D8): el token solo viaja si algun argumento es URL de GitHub;
+  # curl ademas retira Authorization al redirigir a otro host.
+  _send_token=0
+  for _arg in "$@"; do
+    if is_github_url "$_arg"; then _send_token=1; fi
+  done
+  if [ -n "${GITHUB_TOKEN:-}" ] && [ "$_send_token" = "1" ]; then
     curl -H "Authorization: Bearer ${GITHUB_TOKEN}" "$@"
   else
     curl "$@"
@@ -231,6 +237,26 @@ if [ -n "$EXPECTED_SHA256" ]; then
 else
   warn "AVISO: instalando SIN verificacion externa del tarball (TYLLUAN_ALLOW_UNVERIFIED_ARCHIVE=1)."
 fi
+
+# C-09 (D8): atestacion de procedencia. El checksum externo detecta
+# corrupcion/sustitucion parcial; la firma de procedencia (CI) detecta
+# una cuenta comprometida. Con `gh` presente se verifica y un fallo
+# aborta; sin `gh` se avisa en voz alta, nunca en silencio.
+case "$URL" in
+  https://github.com/${REPO}/releases/*)
+    if [ "${TYLLUAN_ALLOW_UNVERIFIED_ARCHIVE:-}" != "1" ]; then
+      if command -v gh >/dev/null 2>&1; then
+        if ! gh attestation verify "$TMP_ARCHIVE" -R "$REPO" >/dev/null 2>&1; then
+          rm -f "$TMP_ARCHIVE"
+          err "La atestacion de procedencia del tarball no verifica (gh attestation verify -R ${REPO}); no instalo."
+        fi
+        say "Atestacion de procedencia verificada con gh."
+      else
+        warn "AVISO: sin 'gh' no se pudo verificar la atestacion de procedencia; solo el SHA-256 externo. Instala GitHub CLI para la verificacion completa."
+      fi
+    fi
+    ;;
+esac
 
 # H-06: validar miembros (rutas, enlaces, lista blanca) antes de extraer.
 if ! validate_tar_members "$TMP_ARCHIVE"; then

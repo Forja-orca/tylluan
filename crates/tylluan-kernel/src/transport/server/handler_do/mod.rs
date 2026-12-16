@@ -727,11 +727,21 @@ pub async fn handle_tylluan_do(
 
     // M31-P2: Plan mode — return resolved guild+tool+args for approval before executing
     if plan_mode {
-        let plan_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        // K-03: id de plan de 128 bits, no 48.
+        let plan_id = uuid::Uuid::new_v4().simple().to_string();
         let risk_level = server.check_tool_risk(&resolved.tool_name).await;
+        let plan_args_map = resolved.tool_args.as_object().cloned().unwrap_or_default();
+        let content_hash = crate::security::grants::plan_content_hash(
+            &resolved.guild_name,
+            &resolved.tool_name,
+            &plan_args_map,
+            agent_id.as_deref().unwrap_or("anonymous"),
+            &intent,
+        );
         let plan_info = serde_json::json!({
             "status": "plan",
             "plan_id": plan_id,
+            "content_hash": content_hash,
             "guild": resolved.guild_name,
             "tool": resolved.tool_name,
             "risk_level": format!("{:?}", risk_level),
@@ -746,11 +756,14 @@ pub async fn handle_tylluan_do(
         });
         // K-02: el autor del plan es la credencial (principal), no
         // solo el nombre declarado.
-        crate::security::grants::store_plan_with_principal(
+        let stored = crate::security::grants::store_plan_with_principal(
             &plan_id, &resolved.guild_name, &resolved.tool_name, &resolved.tool_args,
             agent_id.as_deref().unwrap_or("anonymous"), &intent,
             principal.principal_key.as_deref(),
         ).await;
+        if !stored {
+            return Ok(error_result("plan_id collision: plan not stored, retry"));
+        }
         let result_text = serde_json::to_string_pretty(&plan_info).unwrap_or_default();
         return Ok(CallToolResult::success(vec![ContentBlock::text(result_text)]));
     }

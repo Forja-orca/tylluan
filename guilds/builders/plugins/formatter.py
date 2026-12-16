@@ -67,7 +67,7 @@ else:
     mcp = StubMCP()
     
     async def format_code(path: str, lang: str) -> str:
-        return "❌ Formatter guild unavailable. Install dependencies: pip install mcp fastmcp"
+        return "❌ Formatter guild unavailable. Install dependencies: pip install --require-hashes -r guilds/requirements-hashes.txt"
     
     if __name__ == "__main__":
-        print("Formatter Guild: MCP not available. Install: pip install mcp fastmcp")
+        print("Formatter Guild: MCP not available. Install: pip install --require-hashes -r guilds/requirements-hashes.txt")

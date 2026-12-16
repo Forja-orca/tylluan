@@ -25,6 +25,10 @@ pub trait MeshTransport: Send {
     async fn close(&mut self) -> Result<(), TransportError>;
 }
 
+/// C-10 (D8): tope de frame. Antes 4 bytes de la red reservaban hasta
+/// 4 GiB (`buf.resize(len)` sin cota).
+pub const MAX_TCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 pub struct TcpTransport {
     stream: tokio::net::TcpStream,
     buf: Vec<u8>,
@@ -40,6 +44,12 @@ impl TcpTransport {
 #[async_trait]
 impl MeshTransport for TcpTransport {
     async fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        if data.len() > MAX_TCP_FRAME_BYTES {
+            return Err(TransportError::Protocol(format!(
+                "frame too large: {} > {MAX_TCP_FRAME_BYTES}",
+                data.len()
+            )));
+        }
         let len = data.len() as u32;
         let header = len.to_le_bytes();
         self.stream.write_all(&header).await?;
@@ -52,6 +62,11 @@ impl MeshTransport for TcpTransport {
         let mut header = [0u8; 4];
         self.stream.read_exact(&mut header).await?;
         let len = u32::from_le_bytes(header) as usize;
+        if len > MAX_TCP_FRAME_BYTES {
+            return Err(TransportError::Protocol(format!(
+                "frame too large: {len} > {MAX_TCP_FRAME_BYTES}"
+            )));
+        }
         if len > self.buf.len() {
             self.buf.resize(len, 0);
         }
@@ -79,6 +94,9 @@ pub fn in_memory_pair() -> (InMemoryTransport, InMemoryTransport) {
 #[async_trait]
 impl MeshTransport for InMemoryTransport {
     async fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        if data.len() > MAX_TCP_FRAME_BYTES {
+            return Err(TransportError::Protocol("frame too large".into()));
+        }
         match &self.tx {
             Some(tx) => tx.send(data.to_vec()).await
                 .map_err(|_| TransportError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "channel closed"))),
@@ -240,6 +258,22 @@ mod tests {
         assert!(result.is_err(), "sending after close should fail");
         let result = b.receive().await;
         assert!(result.is_err(), "reading from closed transport should fail");
+    }
+
+    #[tokio::test]
+    async fn c10_oversized_frame_header_is_rejected_without_allocating() {
+        // Listener local desechable: manda solo la cabecera con len=4GiB-1.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(&u32::MAX.to_le_bytes()).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        });
+        let mut client = TcpTransport::connect(&addr.to_string()).await.unwrap();
+        let err = client.receive().await.expect_err("frame gigante denegado");
+        assert!(err.to_string().contains("frame too large"), "{err}");
+        server.await.unwrap();
     }
 
     #[tokio::test]

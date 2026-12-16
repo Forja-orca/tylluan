@@ -441,4 +441,4 @@ if __name__ == "__main__":
     if _MCP_AVAILABLE:
         utils.safe_mcp_run(mcp)
     else:
-        print("Database Guild: MCP not available. Install: pip install mcp fastmcp")
+        print("Database Guild: MCP not available. Install: pip install --require-hashes -r guilds/requirements-hashes.txt")

@@ -2092,7 +2092,11 @@ fn default_encrypt_at_rest() -> bool {
 }
 
 fn default_intent_filter() -> bool { true }
-fn default_capabilities_enforce() -> bool { false }
+// K-06 (D8): enforcement de capacidades ENCENDIDO por defecto. La matriz
+// T-DSH-32 midio que encenderlo no bloquea llamadas legitimas de las
+// guilds con CAPABILITIES declaradas; apagarlo es opt-out explicito del
+// operador en tylluan.toml, nunca el defecto silencioso.
+fn default_capabilities_enforce() -> bool { true }
 fn default_coherence_gate_hybrid_enabled() -> bool { false }
 fn default_coherence_semantic_scope() -> String { "off".to_string() }
 fn default_mark_uploads_untrusted() -> bool { false }
@@ -4428,6 +4432,19 @@ pub fn persist_inference_point(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// K-06 (D8): capabilities_enforce encendido por defecto; solo un
+    /// opt-out explicito del operador lo apaga.
+    #[test]
+    fn capabilities_enforce_defaults_on() {
+        let omitted: TylluanConfig = toml::from_str("").expect("empty config parses");
+        assert!(omitted.security_capabilities_enforce_enabled());
+        assert!(SecurityConfig::default().capabilities_enforce);
+        let opt_out: TylluanConfig =
+            toml::from_str("[security]\ncapabilities_enforce = false\n")
+                .expect("explicit opt-out parses");
+        assert!(!opt_out.security_capabilities_enforce_enabled());
+    }
 
     /// D-4: sin `[logging]` la rotación está activa con defaults seguros
     /// (50 MiB × 5); `0` la desactiva explícitamente.

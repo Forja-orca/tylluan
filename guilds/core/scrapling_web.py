@@ -142,7 +142,7 @@ def extract_structured(url: str = "", schema_hint: str = "",
 
     if not HAS_SCRAPLING and not HAS_FALLBACK:
         return ("❌ No scraping engine available. "
-                "Install: pip install scrapling requests beautifulsoup4")
+                "Install: pip install 'scrapling>=0.2,<1' 'requests>=2.28,<3' 'beautifulsoup4>=4.12,<5'")
 
     html = _fetch(target, dynamic=False)
     if not html:
