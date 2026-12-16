@@ -40,14 +40,15 @@ async fn test_grant_approval_flow() {
         guild: "bash".into(),
         tool_name: "bash_execute".into(),
         agent_id: "test-agent".into(),
+        author_principal: "token:test-agent".into(),
         reason: "CAPABILITY_BLOCKED: bash in Strict profile".into(),
         arguments: serde_json::Map::new(),
         tx,
         expires_at: tokio::time::Instant::now() + Duration::from_secs(300),
     }).await;
 
-    // Verify hex ID format (used for collision-safe short IDs)
-    assert_eq!(grant_id.len(), 8, "Grant ID should be 8 hex chars, got: '{grant_id}'");
+    // Verify hex ID format (32 hex chars: unguessable, K-01)
+    assert_eq!(grant_id.len(), 32, "Grant ID should be 32 hex chars, got: '{grant_id}'");
     assert!(grant_id.chars().all(|c| c.is_ascii_hexdigit()), "Grant ID must be hex");
 
     // Verify grant appears in list_pending
@@ -88,6 +89,7 @@ async fn test_grant_rejection_flow() {
         guild: "vision".into(),
         tool_name: "vision_analyze".into(),
         agent_id: "reject-test-agent".into(),
+        author_principal: "token:reject-test-agent".into(),
         reason: "CAPABILITY_BLOCKED".into(),
         arguments: serde_json::Map::new(),
         tx,
@@ -155,10 +157,26 @@ async fn test_message_stream_returns_sse_error_for_empty_intent() {
         "id": 7,
     });
 
-    let response = a2a::a2a_jsonrpc_handler(
-        axum::extract::State(state),
-        axum::body::Bytes::from(serde_json::to_vec(&body).unwrap()),
-    ).await;
+    // A-01: message/stream exige principal; el harness instala el de
+    // una credencial writer vinculada, como el middleware.
+    let principal = {
+        use tylluan_kernel::transport::http::auth::{AclAuthKind, AclContext, Principal};
+        Principal {
+            role: Some("writer".to_string()),
+            auth_kind: Some(AclAuthKind::AgentToken),
+            bound_agent_id: Some("a2a-client".to_string()),
+            principal_key: Some("token:a2a-client".to_string()),
+            context: Some(AclContext::HttpAuthenticated {
+                role: "writer".to_string(),
+            }),
+        }
+    };
+    let response = principal
+        .scope(a2a::a2a_jsonrpc_handler(
+            axum::extract::State(state),
+            axum::body::Bytes::from(serde_json::to_vec(&body).unwrap()),
+        ))
+        .await;
 
     let content_type = response
         .headers()

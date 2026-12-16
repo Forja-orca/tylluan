@@ -164,7 +164,7 @@ pub fn validate_peer_url(url: &str) -> Result<(), String> {
 pub fn peer_url_is_explicitly_local(url: &str) -> bool {
     reqwest::Url::parse(url.trim())
         .ok()
-        .and_then(|u| u.host_str().map(|h| host_is_non_public(h)))
+        .and_then(|u| u.host_str().map(host_is_non_public))
         .unwrap_or(false)
 }
 
@@ -281,9 +281,8 @@ mod tests {
     #[test]
     fn a14_external_address_no_ssrf_to_loopback() {
         let public_peer = "https://peer.example:47004";
-        assert_eq!(
+        assert!(
             validate_external_address("203.0.113.9:47004", public_peer).unwrap_err().contains("not public"),
-            true,
             "203.0.113.0/24 es documentación: no público"
         );
         assert!(validate_external_address("8.8.8.8:47004", public_peer).is_ok());

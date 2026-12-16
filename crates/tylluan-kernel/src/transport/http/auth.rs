@@ -1516,7 +1516,7 @@ pub async fn bearer_auth_middleware(
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static CALLS: AtomicU64 = AtomicU64::new(0);
-            if CALLS.fetch_add(1, Ordering::Relaxed) % 1024 == 0
+            if CALLS.fetch_add(1, Ordering::Relaxed).is_multiple_of(1024)
                 && state.agent_rate_limiter.len() > 1000
             {
                 state.agent_rate_limiter
@@ -2733,8 +2733,10 @@ mod fase1_operator_tests {
     /// Pentest A-07: default_role amplio no se hereda como admin.
     #[test]
     fn a07_rol_de_guild_capado_nunca_admin() {
-        let mut acl = AclConfig::default();
-        acl.default_role = "admin".into();
+        let mut acl = AclConfig {
+            default_role: "admin".into(),
+            ..Default::default()
+        };
         acl.roles.insert("writer".into(), vec!["knowledge".into()]);
         acl.roles.insert("admin".into(), vec!["*".into()]);
         assert_eq!(guild_role_for("bash", &acl), "writer");

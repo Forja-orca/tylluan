@@ -307,16 +307,15 @@ pub async fn handle_tylluan_do(
 
     // T-DSH-114: interruptor del centinela por MCP (deterministico, sin guild,
     // sin herramienta nueva: CONTRACT-01 sigue con 6 sovereign tools).
-    if sentinel_cmd::handle_sentinel_intent(&intent).is_some() {
-        if let Err(e) = require_class(
+    if sentinel_cmd::handle_sentinel_intent(&intent).is_some()
+        && let Err(e) = require_class(
             &principal,
             crate::transport::http::auth::MinClass::AgentRead,
             "sentinel",
         )
         .await
-        {
-            return Ok(e);
-        }
+    {
+        return Ok(e);
     }
     if let Some(result) = sentinel_cmd::handle_sentinel_intent(&intent) {
         let is_err = result.get("ok") == Some(&serde_json::json!(false));
