@@ -13,7 +13,11 @@ fotografía consistente de esas bases más un fichero `backup-manifest.json` que
 describe qué se copió.
 
 - La copia se puede hacer **con Tylluan encendido**: no interrumpe nada.
-- Copia las **12 bases** del hub.
+- Copia **todas las bases** del hub (las 15 conocidas y cualquier otra
+  `.db` que haya en la carpeta de datos). Si una base existe pero no se
+  puede copiar, el comando **falla** en vez de entregar una copia parcial
+  como si fuera buena. El manifiesto (`backup-manifest.json`) lleva la
+  huella SHA-256 de cada fichero y anota cualquier base que faltara.
 - **No** copia tus secretos salvo que se lo pidas explícitamente (ver punto 5).
 - Un backup que nunca se ha restaurado no es un backup de verdad: haz una
   prueba de restauración de vez en cuando (punto 6).
@@ -47,8 +51,28 @@ Qué debe aparecer:
 - una línea por cada base copiada (`✅ ... (db, N bytes)`);
 - al final, `N database(s) backed up` y la ruta del `backup-manifest.json`.
 
-Si avisa de que una base "not found, skipping", esa base no existía en ese
-momento; revisa que estás lanzando el comando desde la carpeta correcta.
+Si avisa de que una base falta ("not found"), esa base no existía en ese
+momento y queda anotada en el manifiesto: la copia está **incompleta** y
+la comprobación del punto 6.2 la dará por fallida. Revisa que estás
+lanzando el comando desde la carpeta correcta. Con `--require-all`, el
+comando se niega a copiar si falta cualquier base esperada:
+
+```
+tylluan-cli backup <carpeta-de-destino> --require-all
+```
+
+### 3.1. Copia cifrada (recomendado si sale de casa)
+
+```
+TYLLUAN_BACKUP_KEY=<64 caracteres hexadecimales> tylluan-cli backup <carpeta-de-destino> --encrypt --require-all
+```
+
+- La clave se pasa por variable de entorno, nunca como argumento.
+- Si pides cifrado y la clave falta o no vale, **no se escribe nada**:
+  jamás una copia en claro en silencio. Lo mismo si tu `tylluan.toml`
+  pide `encrypt_at_rest = true` y olvidas `--encrypt`.
+- Guarda la clave **fuera** de la copia (papel en casa, gestor de
+  contraseñas): sin ella la copia cifrada no se puede restaurar.
 
 ## 4. Guardar la copia en un USB
 
@@ -147,15 +171,18 @@ el programa guarda una "foto" del estado actual en una carpeta
 
 ### 6.2. Si solo quieres comprobar que la copia sirve (sin tocar tu Tylluan)
 
-Restaura en una carpeta aparte, con un puerto libre (un número que no esté
-usando nada; por ejemplo uno entre 47100 y 47199, y nunca el de tu Tylluan):
+Usa el simulacro (**drill**): restaura en una carpeta desechable y
+comprueba la huella SHA-256 y la integridad de cada base, sin tocar tu
+hub. Si un solo byte de la copia cambió, o falta alguna base, falla:
 
 ```
-tylluan-cli restore <carpeta-de-la-copia> --target-dir <carpeta-nueva> --port <puerto-libre>
+tylluan-cli verify-backup <carpeta-de-la-copia>
 ```
 
-Si el comando se queja de que el puerto está ocupado, prueba otro número. Esto
-no modifica tu hub actual: es la forma recomendada de probar una copia.
+Para una copia cifrada, define antes `TYLLUAN_BACKUP_KEY` igual que al
+crearla. Haz este simulacro **cada vez que hagas una copia** y al menos
+una vez al mes con la copia que guardes fuera de casa: una copia que
+nunca se ha restaurado no es una copia de verdad.
 
 ## 7. Qué pasa si Tylluan está encendido
 
@@ -182,15 +209,22 @@ no modifica tu hub actual: es la forma recomendada de probar una copia.
 - Un Tylluan distinto (otra instalación, otro directorio de datos) no impide
   restaurar: solo bloquea el kernel del destino que estás restaurando.
 
-## 8. Comprobar que la copia está bien
+## 8. Comprobar que la copia está bien y la regla 3-2-1-1-0
 
-- Abre `backup-manifest.json` con un editor de texto: debe listar las bases y su
-  tamaño.
-- Haz una restauración de prueba con `--target-dir` (punto 6.2) y comprueba que
-  aparecen todas las bases en la carpeta nueva. Para arrancar un Tylluan sobre
-  esa copia restaurada hace falta indicarle esa carpeta como DATA_DIR (ajuste
-  avanzado): si quieres hacer esa prueba completa, pide ayuda a alguien técnico
-  — no hace falta para saber que la copia se restauró bien.
+- El simulacro `verify-backup` (punto 6.2) es la comprobación: huellas
+  SHA-256 + integridad de cada base restaurada.
+- **3-2-1-1-0**, la regla de las copias que sobreviven a un desastre:
+  - **3** copias de tus datos (la que usa Tylluan + 2 copias de seguridad).
+  - **2** soportes distintos (por ejemplo, el disco del equipo y un USB).
+  - **1** copia fuera de casa (USB en casa de un familiar, o nube cifrada
+    con tu clave: la copia `--encrypt` está hecha para eso).
+  - **1** copia inmutable o desconectada (un USB que solo se conecta para
+    copiar y luego se guarda: un ransomware no puede cifrar lo que no
+    está conectado).
+  - **0** errores sin verificar: cada copia pasa su `verify-backup`.
+- La copia automática diaria del kernel vive en el mismo disco: protege
+  de un borrado accidental, no de que muera el disco. La que te salva es
+  la de fuera, cifrada y verificada.
 
 ## 9. Problemas frecuentes
 
@@ -199,7 +233,9 @@ no modifica tu hub actual: es la forma recomendada de probar una copia.
 | `nothing backed up — no usable source database found` | No encontró bases en la carpeta desde la que lanzaste el comando | Lánzalo desde la carpeta de tu `tylluan.toml` |
 | `size mismatch for ...` | La copia está incompleta o se corrompió | Vuelve a hacer el backup y cópiala de nuevo al USB |
 | `rechazando restore in situ ...` | El kernel sigue vivo | Páralo con `tylluan-cli stop --port <puerto>` y repite |
-| `not found, skipping` | Esa base no existía al hacer la copia | Normal si nunca usaste esa función; si esperabas esa base, revisa la carpeta de trabajo |
+| `not found` / `BACKUP INCOMPLETO` | Esa base no existía al hacer la copia y quedó anotada | Revisa la carpeta de trabajo / DATA_DIR; el drill dará la copia por fallida hasta resolverlo |
+| `SHA-256 mismatch` | La copia cambió o se corrompió (aunque sea un byte) | No restaures de esa copia: usa otra y vuelve a copiar |
+| `cifrado pedido pero TYLLUAN_BACKUP_KEY...` | Pediste `--encrypt` sin clave válida | Define la clave (64 hex); no se escribió nada, ni en claro |
 
 ## 10. Glosario mínimo
 
