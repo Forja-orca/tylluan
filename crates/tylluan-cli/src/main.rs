@@ -178,6 +178,30 @@ enum Commands {
         /// (only to a trusted destination; never a repo)
         #[arg(long = "with-secrets")]
         with_secrets: bool,
+        /// Encrypt every backed-up file (XChaCha20-Poly1305). Requires
+        /// TYLLUAN_BACKUP_KEY (64 hex chars) in the environment; without a
+        /// valid key the backup fails and writes NOTHING (fail-closed,
+        /// never a silent plaintext copy)
+        #[arg(long)]
+        encrypt: bool,
+        /// Fail (writing nothing) if any expected database is missing,
+        /// instead of recording it in the manifest as incomplete
+        #[arg(long = "require-all")]
+        require_all: bool,
+    },
+    /// Restore drill: restore a backup into a scratch directory and verify
+    /// SHA-256 + quick_check of every file, without touching the live hub.
+    /// Exits non-zero if one byte was altered or the backup is incomplete
+    VerifyBackup {
+        /// Backup directory containing backup-manifest.json
+        dir: PathBuf,
+        /// Scratch directory for the drill restore (default: temp dir,
+        /// deleted afterwards unless --keep)
+        #[arg(long = "target-dir")]
+        target_dir: Option<PathBuf>,
+        /// Keep the drill restore instead of deleting it
+        #[arg(long)]
+        keep: bool,
     },
     /// Restore hub databases from a directory produced by `tylluan-cli backup`
     /// (refuses to run while the kernel of the target is up; snapshots current state first)
@@ -1476,8 +1500,11 @@ def test_{snake}_tool_registered():
                 Err(_) => println!("❌ Hub is OFFLINE — start it with 'tylluan start'"),
             }
         }
-        Commands::Backup { dir, db, with_secrets } => {
-            backup::run_backup(&dir, &db, with_secrets)?;
+        Commands::Backup { dir, db, with_secrets, encrypt, require_all } => {
+            backup::run_backup(&dir, &db, with_secrets, encrypt, require_all)?;
+        }
+        Commands::VerifyBackup { dir, target_dir, keep } => {
+            backup::run_verify_backup(&dir, target_dir.as_deref(), keep)?;
         }
         Commands::Restore { dir, target_dir, port } => {
             backup::run_restore(&dir, port.unwrap_or(inst_port), target_dir.as_deref()).await?;
