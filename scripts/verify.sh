@@ -146,6 +146,14 @@ if [ "$RUN_RUST" = "1" ]; then
     else
         fail "cargo test -p tylluan-kernel --test repo_import -- repo-import deja de exigir clase Operador o el validador de URL (U03)"
     fi
+    # Oleada 1.5/1.6: cableado handler->autoridad de memoria (credencial
+    # real, superficie operador, olvido efectivo). Nacio con la oleada y
+    # T8 exige cablearlo desde el nacimiento, no grandfathered.
+    if $RUST_CARGO test -p tylluan-kernel --test authority_wiring_oleada1; then
+        ok "cargo test -p tylluan-kernel --test authority_wiring_oleada1"
+    else
+        fail "cargo test -p tylluan-kernel --test authority_wiring_oleada1 -- la autoridad de memoria deja de venir de la credencial real o el olvido deja de ser efectivo (1.5/1.6)"
+    fi
     if $RUST_CARGO test -p tylluan-kernel --test contracts_test; then
         ok "cargo test -p tylluan-kernel --test contracts_test"
     else
