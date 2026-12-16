@@ -8,7 +8,7 @@
 //! Lo que aquí se afirma y no se puede afirmar en la suite adversarial:
 //!   * sin credencial no hay code aunque la petición SÍ lleve `client_id`;
 //!   * sin consentimiento previo P1 no emite nada (200 HTML, sin redirect);
-//!   * con consentimiento previo son CERO acciones humanas (302 directo);
+//!   * A-12: con consentimiento previo pero sin opt-in del operador se vuelve a pedir la credencial (nada de 302 directo);
 //!   * denegar no emite y no se recuerda;
 //!   * 5 credenciales erróneas por IP → 429 (no un sexto intento);
 //!   * otro `redirect_uri` del mismo cliente no hereda el consentimiento;
@@ -254,7 +254,7 @@ async fn correct_credential_issues_a_working_jwt() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn remembered_consent_needs_zero_human_actions() {
+async fn a12_remembered_consent_asks_again_without_operator_opt_in() {
     let app = build_router(state("d15_remember", Some(MASTER)).await);
     let uri = authorize_uri(CLIENT, REDIRECT, "");
     let page = get(&app, &uri).await;
@@ -271,10 +271,12 @@ async fn remembered_consent_needs_zero_human_actions() {
     .await;
     assert_eq!(reply.status, StatusCode::TEMPORARY_REDIRECT);
 
-    // Segunda conexión: P1 no aparece, el code sale directo (302).
+    // A-12: segunda conexion con el mismo client_id+redirect (lo que haria
+    // un proceso local suplantando al cliente): SIN opt-in del operador no
+    // hay code directo, vuelve P1 a pedir la credencial.
     let again = get(&app, &uri).await;
-    assert_eq!(again.status, StatusCode::TEMPORARY_REDIRECT, "consentimiento recordado");
-    assert!(!code_from(&again.location.clone().unwrap()).is_empty());
+    assert_eq!(again.status, StatusCode::OK, "A-12: sin opt-in vuelve a P1");
+    assert!(again.location.is_none(), "A-12: ningun code sin humano");
 
     // Otro redirect del mismo cliente NO hereda el consentimiento.
     let other = get(&app, &authorize_uri(CLIENT, "http://127.0.0.1:5000/cb", "")).await;

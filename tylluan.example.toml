@@ -26,6 +26,13 @@ transport = ["http", "sse"]
 # solo a proposito, sabiendo que escribe en la cache compartida de HF.
 # allow_hf_download = false
 
+# oauth_remembered_consent (A-12): `false` por defecto. Con `true`, un
+# consentimiento OAuth recordado (client_id + redirect_uri, 30 dias) emite
+# codes sin que teclees tu credencial. El client_id es autodeclarado y sin
+# secreto: un proceso local que conozca el par podria suplantar al cliente.
+# Activalo solo si aceptas ese riesgo a cambio de comodidad.
+# oauth_remembered_consent = false
+
 # Security timeouts for tool execution and handshakes
 [nexus.timeouts]
 handshake_secs = 30

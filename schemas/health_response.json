@@ -76,6 +76,21 @@
       "minLength": 1,
       "description": "D1: el estado de embeddings en lenguaje llano para el operador"
     },
+    "python": {
+      "type": "string",
+      "enum": ["missing", "sin_venv"],
+      "description": "D7: missing = sin Python usable; sin_venv = Python del sistema por falta del .venv del instalador. Omitido en instalacion sana"
+    },
+    "sesiones": {
+      "type": "string",
+      "enum": ["degradadas"],
+      "description": "D7: sesiones persistidas no recuperadas al arrancar (SQLite ocupada). Omitido si se recuperaron"
+    },
+    "reranker": {
+      "type": "string",
+      "enum": ["activo", "desactivado", "degradado_rrf", "liberado_por_inactividad"],
+      "description": "D2: estado del reranker; degradado_rrf degrada readiness, desactivado es decision de config. Omitido si aun no se intento cargar"
+    },
     "guilds_down": {
       "type": "array",
       "items": {

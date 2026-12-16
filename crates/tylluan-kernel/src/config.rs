@@ -766,6 +766,16 @@ pub struct NexusConfig {
     #[serde(default)]
     pub dev_mode: bool,
 
+    /// A-12 (pentest): permitir que un consentimiento OAuth recordado
+    /// (client_id + redirect_uri, 30 dias) emita codes SIN que el operador
+    /// teclee su credencial. El client_id es autodeclarado y sin secreto:
+    /// cualquier proceso local que conozca el par y escuche en el puerto
+    /// loopback del redirect exacto puede suplantar al cliente consentido.
+    /// Por defecto `false`: cada authorize pide la credencial al humano.
+    /// Ponlo a `true` solo si aceptas ese riesgo a cambio de comodidad.
+    #[serde(default)]
+    pub oauth_remembered_consent: bool,
+
     /// Expose all kernel utility tools via MCP (not just the 6 sovereign).
     /// Enables agents without native tools to call
     /// health, doctor, memory_search, graph ops directly without tylluan_do routing.
@@ -847,6 +857,7 @@ impl Default for NexusConfig {
             timeouts: TimeoutsConfig::default(),
             bm25_retriever: false,
             dev_mode: false,
+            oauth_remembered_consent: false,
             expose_guild_tools: false,
             allowed_origins: Vec::new(),
             allowed_hosts: Vec::new(),

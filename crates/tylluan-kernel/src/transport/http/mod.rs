@@ -881,6 +881,14 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
     // (token maestro) y persiste los consentimientos en el mismo directorio
     // de datos que el secreto JWT. La credencial NO se guarda: solo se
     // compara en memoria (ver `docs/internal/PLAN_oauth_f2_*`).
+    // A-12: consentimiento recordado solo con opt-in de config.
+    let oauth_remembered = crate::config::TylluanConfig::load_cached()
+        .ok()
+        .and_then(|c| c.try_read().ok().map(|g| g.nexus.oauth_remembered_consent))
+        .unwrap_or(false);
+    if oauth_remembered {
+        tracing::warn!("⚠️ [A-12] oauth_remembered_consent=true: un consentimiento recordado emitira codes sin credencial del operador (client_id+redirect conocidos bastan). Riesgo aceptado por config.");
+    }
     let oauth_operator = auth_token.clone();
     let oauth_data_dir = std::path::PathBuf::from(
         std::env::var("TYLLUAN_DATA_DIR").unwrap_or_else(|_| "data".to_string()),
@@ -913,7 +921,10 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
             let mut s = match silva.load_sessions_if_free_with_retry(3, std::time::Duration::from_millis(250)).await {
                 Ok(s) => s,
                 Err(e) => {
-                    warn!("🌲 SilvaDB: {e}; arranco sin las sesiones persistidas");
+                    // D7: visible en /health (sesiones=degradadas, readiness
+                    // degradado), no solo en el log.
+                    marcar_sesiones_degradadas(true);
+                    warn!("🌲 SilvaDB: {e}; arranco sin las sesiones persistidas (visible en /health como sesiones=degradadas)");
                     Default::default()
                 }
             };
@@ -937,6 +948,7 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                 .with_dev_mode(dev_mode)
                 .with_persisted_secret(&oauth_data_dir)
                 .with_operator_credential(oauth_operator)
+                .with_remembered_consent(oauth_remembered)
                 .with_consent_dir(&oauth_data_dir),
         ),
         metrics_ring: metrics_ring.clone(),
@@ -1014,7 +1026,10 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
     ).await {
         Ok(n) if n > 0 => info!("T-DSH-152: {n} sesiones de agente recuperadas de silva.db"),
         Ok(_) => {}
-        Err(e) => tracing::warn!("T-DSH-152: sesiones de agente no recuperadas tras reintentos acotados: {e}"),
+        Err(e) => {
+            marcar_sesiones_degradadas(true);
+            tracing::warn!("T-DSH-152: sesiones de agente no recuperadas tras reintentos acotados: {e} (visible en /health como sesiones=degradadas)")
+        }
     }
 
     info!("🗺️  Repo map: building in background (the HTTP port opens first)");
@@ -1463,10 +1478,22 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
         }
         let arc = registry_clone.arc();
         let reg = arc.read().await;
-        let knowledge_running = reg.guilds.get("knowledge").map(|g| g.is_running()).unwrap_or(false);
+        let knowledge = reg.guilds.get("knowledge");
+        let knowledge_running = knowledge.map(|g| g.is_running()).unwrap_or(false);
+        let knowledge_reason = knowledge.and_then(|g| g.down_reason);
         drop(reg);
         if !knowledge_running {
-            tracing::warn!("⚠️ Knowledge guild not running — skipping auto-linking");
+            // D7: no un «skipping» mudo: la razon cerrada y su arreglo, o el
+            // hecho de que es lazy y simplemente aun no ha arrancado.
+            match knowledge_reason {
+                Some(razon) => tracing::warn!(
+                    "⚠️ Auto-linking omitido: el guild 'knowledge' esta caido ({razon:?}). {}",
+                    razon.diagnostico()
+                ),
+                None => tracing::warn!(
+                    "⚠️ Auto-linking omitido: el guild 'knowledge' aun no esta en marcha (arrancara al primer uso si es lazy); se reintentara en el proximo arranque pasado el cooldown"
+                ),
+            }
             return;
         }
         tracing::info!("🕸️ Starting auto-linking from existing nodes...");
@@ -2130,6 +2157,32 @@ where
     }
 }
 
+/// D7: sesiones persistidas no recuperadas al arrancar (SQLite ocupada tras
+/// los reintentos acotados). Antes era solo un warn y /health decia ok: el
+/// operador no sabia que las sesiones anteriores se habian perdido. Ahora
+/// degrada readiness y sale como `sesiones: "degradadas"` en /health.
+static SESIONES_DEGRADADAS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn marcar_sesiones_degradadas(degradadas: bool) {
+    SESIONES_DEGRADADAS.store(degradadas, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn sesiones_degradadas() -> bool {
+    SESIONES_DEGRADADAS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// D7: una degradacion declarada fuera de los guilds (sesiones perdidas,
+/// reranker en fallback) convierte `ok` en `degraded`; nunca enmascara un
+/// `failed` ni inventa un fallo donde solo hay degradacion.
+pub fn readiness_con_degradacion(base: Readiness, degradado_extra: bool) -> Readiness {
+    if degradado_extra && base == Readiness::Ok {
+        Readiness::Degraded
+    } else {
+        base
+    }
+}
+
 pub fn readiness_tras_consulta(
     boot_ready: bool,
     registro_disponible: bool,
@@ -2264,8 +2317,9 @@ pub struct HealthResponse {
     /// esperan backoff). Lista vacía = todos los always_on arriba. Los lazy no aparecen.
     pub guilds_down: Vec<String>,
     /// H-20261122-INSTALLPS1-WINDOWS-LIMPIO: `"missing"` si el kernel no encontró un Python 3
-    /// usable (p. ej. solo el alias de la Tienda). Se omite cuando hay intérprete, para no
-    /// cambiar el JSON de las instalaciones sanas.
+    /// usable (p. ej. solo el alias de la Tienda). D7: `"sin_venv"` si hay Python
+    /// pero es el del sistema porque falta el `.venv` del instalador. Se omite
+    /// en la instalacion sana (con .venv), para no cambiar su JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python: Option<String>,
     /// D1: `activo` | `degradado` | `apagado`. Siempre presente: la
@@ -2275,11 +2329,23 @@ pub struct HealthResponse {
     /// D1: el mismo estado en lenguaje llano para el operador.
     #[serde(default)]
     pub embeddings_aviso: String,
+    /// D7: `"degradadas"` si las sesiones persistidas no se pudieron recuperar
+    /// al arrancar (SQLite ocupada). Se omite cuando se recuperaron.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sesiones: Option<String>,
+    /// D2: estado del reranker en una palabra: `activo`, `desactivado`
+    /// (por config, no es fallo) o `degradado_rrf` (deberia estar y el
+    /// recall ordena solo con RRF; la causa y el arreglo van en
+    /// /health?verbose=true). Se omite si aun no se intento cargar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reranker: Option<String>,
 }
 
 /// U55 (T6646): lista `down` para /health?verbose — name, restarts_5m,
-/// crash_backoff y reason_code del conjunto CERRADO. Sin texto libre: el
-/// texto (last_error) vive solo en /api/v1/guilds (ruta autenticada, clase A).
+/// crash_backoff y reason_code del conjunto CERRADO. D7: ademas
+/// `diagnostico`, el arreglo en lenguaje llano de esa razon (texto fijo del
+/// conjunto cerrado, sin rutas). Sin texto libre del error: el detalle
+/// (last_error redactado) vive solo en /api/v1/guilds (autenticada, clase A).
 pub fn guilds_down_summary(
     all: &[crate::registry::guild_process::GuildStatus],
 ) -> Vec<serde_json::Value> {
@@ -2290,6 +2356,7 @@ pub fn guilds_down_summary(
             "restarts_5m": g.restarts_5m,
             "crash_backoff": g.crash_backoff,
             "reason_code": g.down_reason,
+            "diagnostico": g.down_reason.map(|r| r.diagnostico()),
         }))
         .collect()
 }
@@ -2348,10 +2415,12 @@ async fn health_handler(
             .map(|eng| eng.engine_id())
             .unwrap_or_default();
         let embeddings_loaded = emb.estado == "activo";
-        let reranker_loaded = state.server.as_ref()
+        // D2: estado del reranker (causa + arreglo en el JSON verbose).
+        let reranker_estado = state.server.as_ref()
             .and_then(|s| s.try_read().ok())
-            .map(|s| s.reranker.is_loaded())
-            .unwrap_or(false);
+            .map(|s| s.reranker.estado())
+            .unwrap_or(crate::router::embeddings::RerankerEstado::SinInicializar);
+        let reranker_loaded = reranker_estado == crate::router::embeddings::RerankerEstado::Activo;
 
         // D3: cobertura vectorial medible (memoria antigua sin vector).
         let skip_types = state
@@ -2423,7 +2492,13 @@ async fn health_handler(
                     "error": state.repo_map.failure(),
                 },
                 "embeddings": { "ok": embeddings_loaded, "estado": emb.estado, "aviso": emb.aviso, "model": embedding_model, "cobertura": cobertura },
-                "reranker":   { "ok": reranker_loaded, "model": "jina-reranker-v1-turbo-en" },
+                // D2: causa + arreglo en lenguaje llano, no solo ok=false.
+                "reranker":   {
+                    "ok": reranker_loaded,
+                    "model": "jina-reranker-v1-turbo-en",
+                    "estado": reranker_estado.codigo(),
+                    "detalle": reranker_estado.health_json(),
+                },
                 "silva":      { "ok": node_count > 0, "nodes": node_count, "edges": edge_count },
                 "guilds":     { "ok": active_guilds > 0, "active": active_guilds, "total": total_guilds, "down": guilds_down },
                 "mesh":       { "ok": p2p_sessions > 0 || dht_peers > 0,
@@ -2482,9 +2557,20 @@ async fn health_handler(
     let (registro_ok, guilds) =
         guilds_para_health(state.registry.list_guilds(None), REGISTRO_TIMEOUT).await;
     let (total, up, en_backoff, caidos) = always_on_summary(&guilds);
-    let readiness = readiness_con_embeddings(
-        readiness_tras_consulta(ready, registro_ok, total, up, en_backoff),
-        emb,
+    // D7: sesiones perdidas al arrancar degradan aunque los guilds esten bien.
+    // D2: reranker en fallback RRF (deberia estar y no esta) tambien degrada;
+    // desactivado por config o liberado por TTL, no.
+    // D1: embeddings degradados (configurados sin motor) tambien degradan.
+    let reranker_estado = state.server.as_ref()
+        .and_then(|s| s.try_read().ok())
+        .map(|s| s.reranker.estado())
+        .unwrap_or(crate::router::embeddings::RerankerEstado::SinInicializar);
+    let readiness = readiness_con_degradacion(
+        readiness_con_embeddings(
+            readiness_tras_consulta(ready, registro_ok, total, up, en_backoff),
+            emb,
+        ),
+        sesiones_degradadas() || reranker_estado.degradado(),
     );
 
     let resp = HealthResponse {
@@ -2495,10 +2581,20 @@ async fn health_handler(
         sentinel: Some(crate::security::sentinel::health_json()),
         readiness: readiness.as_str().to_string(),
         guilds_down: caidos,
-        python: crate::registry::guild_process::python_no_disponible()
-            .then(|| "missing".to_string()),
+        python: if crate::registry::guild_process::python_no_disponible() {
+            Some("missing".to_string())
+        } else if crate::registry::guild_process::python_sin_venv() {
+            Some("sin_venv".to_string())
+        } else {
+            None
+        },
         embeddings: emb.estado.to_string(),
         embeddings_aviso: emb.aviso.to_string(),
+        sesiones: sesiones_degradadas().then(|| "degradadas".to_string()),
+        reranker: match reranker_estado {
+            crate::router::embeddings::RerankerEstado::SinInicializar => None,
+            ref estado => Some(estado.codigo().to_string()),
+        },
     };
     (readiness.http_status(), Json(resp)).into_response()
 }
@@ -2959,6 +3055,35 @@ mod tests {
         assert_eq!(Readiness::Failed.as_str(), "failed");
     }
     use super::*;
+
+    /// D7: una degradacion declarada (sesiones perdidas por SQLite ocupada,
+    /// reranker en fallback) degrada un `ok`, pero no enmascara un `failed`
+    /// ni degrada si no hay degradacion.
+    #[test]
+    fn d7_readiness_con_degradacion() {
+        assert_eq!(readiness_con_degradacion(Readiness::Ok, true), Readiness::Degraded);
+        assert_eq!(readiness_con_degradacion(Readiness::Ok, false), Readiness::Ok);
+        assert_eq!(readiness_con_degradacion(Readiness::Degraded, true), Readiness::Degraded);
+        assert_eq!(readiness_con_degradacion(Readiness::Failed, true), Readiness::Failed);
+    }
+
+    /// D7: /health?verbose dice el arreglo en lenguaje llano por guild caido
+    /// (diagnostico del conjunto cerrado), sin texto libre ni rutas.
+    #[test]
+    fn d7_guilds_down_lleva_diagnostico_accionable() {
+        use crate::registry::guild_process::{DownReason, GuildStatus};
+        let statuses = vec![GuildStatus {
+            name: "lento".to_string(), running: false, always_on: true, tools_count: 0,
+            idle_seconds: 0, restarts_5m: 1, total_calls: 0, last_latency_ms: None,
+            launcher_type: "python".to_string(), capabilities: None, agent_roles: vec![],
+            down_reason: Some(DownReason::HandshakeTimeout), crash_backoff: false,
+        }];
+        let down = guilds_down_summary(&statuses);
+        assert_eq!(down[0]["reason_code"], serde_json::json!("handshake_timeout"));
+        let diag = down[0]["diagnostico"].as_str().expect("diagnostico presente");
+        assert!(diag.contains("handshake_secs"), "el arreglo nombra el knob: {diag}");
+        assert!(!diag.contains("/home"), "sin rutas en health: {diag}");
+    }
 
     #[test]
     fn test_find_workspace_root_from_nested_cwd() {

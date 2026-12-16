@@ -69,6 +69,7 @@ En `~/.tylluan/tylluan.toml` verifica, como mínimo:
 host = "127.0.0.1"        # loopback siempre; exposición vía proxy TLS (§6)
 port = 47004
 dev_mode = false          # nunca true en producción (bypass de auth local)
+# oauth_remembered_consent = false  # A-12: true = consentimiento OAuth recordado emite sin credencial (riesgo de suplantacion local; defecto seguro false)
 transport = ["http", "sse"]   # sin "stdio" en servicio: EOF apaga el kernel
 
 [memory]
@@ -146,6 +147,30 @@ journalctl --user -u tylluan.service -f   # logs
 
 `/health` sin token devuelve solo el estado básico; el detalle
 (`?verbose=true`) exige loopback o token maestro.
+
+### Supervisión autorreparable (D4)
+
+La unidad de usuario no sobrevive a un reemplazo de máquina: si el disco o el
+`$HOME` cambian, systemd se queda «sin-unidad» y el kernel parado hasta que
+alguien lo rearranca a mano. La reparación es un solo comando, idempotente
+(ejecutarlo con todo sano no cambia nada):
+
+```bash
+bash scripts/supervision-reparar.sh           # diagnostica y repara
+bash scripts/supervision-reparar.sh --check   # solo diagnostica (rc 3 si hay algo reparable)
+```
+
+El script, en lenguaje llano: comprueba que hay systemd y binario, reinstala
+la unidad si falta o apunta a un binario que ya no existe (respetando una
+unidad existente que apunte a un binario real; deja `.bak` si regenera),
+habilita el arranque automático, intenta activar `linger`, arranca el
+servicio si está parado o en `failed` y verifica `/health` (un `degraded`
+cuenta como vivo pero se avisa con los `guilds_down`). Sin systemd o sin
+binario no inventa nada: sale con código 4 y el paso manual. Ponlo también
+en tu chequeo periódico (p. ej. semanal) con `--check`: si un día devuelve
+3, la supervisión se ha roto y el mismo script sin `--check` la repara.
+Simulación completa sin tocar systemd real:
+`bash scripts/test_supervision_reparar.sh`.
 
 ## 5. Conectar un cliente MCP
 

@@ -178,6 +178,10 @@ fn test_real_health_response_struct_matches_schema() {
         // D1: estado de embeddings siempre presente (nunca degradación silenciosa).
         embeddings: "activo".to_string(),
         embeddings_aviso: "La búsqueda por significado está activa.".to_string(),
+        // D7: sesiones degradadas (None = recuperadas); aditivo y opcional.
+        sesiones: None,
+        // D2: estado del reranker (None = sin inicializar); aditivo y opcional.
+        reranker: None,
     };
 
     // 2. Serialize real struct instance

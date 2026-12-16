@@ -1004,6 +1004,163 @@ pub fn onnx_runtime_ort_compatible() -> bool {
     true
 }
 
+/// D2: version de ONNX Runtime que este binario necesita, en lenguaje llano.
+/// El pin es `ort =2.0.0-rc.10` / `ort-sys =2.0.0-rc.10` (ORT_API_VERSION
+/// 22), asi que la dylib tiene que ser 1.22.x o mas nueva;
+/// `scripts/install_onnxruntime.sh` instala exactamente 1.22.0 (alineado).
+pub fn ort_requerido() -> String {
+    format!("1.{}.x o mas nueva", ort::MINOR_VERSION)
+}
+
+/// D2: version de la dylib ONNX que se encuentra en esta maquina, si se
+/// puede leer sin llamar a `ort` (mismos pasos seguros de la sonda de
+/// compatibilidad). `None` = no hay dylib cargable o no declara version.
+/// Solo para diagnostico: la puerta de arranque sigue siendo
+/// [`onnx_runtime_ort_compatible`].
+pub fn onnx_version_encontrada() -> Option<String> {
+    let candidate = onnx_dylib_candidate();
+    let lib = unsafe { libloading::Library::new(&candidate) }.ok()?;
+    let base_getter: libloading::Symbol<unsafe extern "system" fn() -> *const ort_sys::OrtApiBase> =
+        unsafe { lib.get(b"OrtGetApiBase") }.ok()?;
+    let base = unsafe { base_getter() };
+    if base.is_null() {
+        return None;
+    }
+    let version_ptr = unsafe { ((*base).GetVersionString)() };
+    if version_ptr.is_null() {
+        return None;
+    }
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(version_ptr) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// D2: por que el reranker no esta rerankeando. Conjunto cerrado: /health y
+/// el log dicen la causa y el arreglo en lenguaje llano en vez del generico
+/// «fallback a RRF puro» que salia igual para config, dylib y pesos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RerankerCausa {
+    DesactivadoPorConfig,
+    OnnxAusenteOIncompatible,
+    ModeloAusente,
+    CargaFallida,
+}
+
+impl RerankerCausa {
+    pub fn codigo(self) -> &'static str {
+        match self {
+            RerankerCausa::DesactivadoPorConfig => "desactivado_por_config",
+            RerankerCausa::OnnxAusenteOIncompatible => "onnx_ausente_o_incompatible",
+            RerankerCausa::ModeloAusente => "modelo_ausente",
+            RerankerCausa::CargaFallida => "carga_fallida",
+        }
+    }
+
+    /// Diagnostico accionable. Solo la causa ONNX lleva versiones (la
+    /// encontrada se pasa aparte para no sondear la dylib al formatear).
+    pub fn diagnostico(self, version_encontrada: Option<&str>) -> String {
+        match self {
+            RerankerCausa::DesactivadoPorConfig => {
+                "Reranker desactivado a proposito ([silva] reranker_enabled=false): el recall ordena solo con RRF. No es un fallo.".to_string()
+            }
+            RerankerCausa::OnnxAusenteOIncompatible => format!(
+                "El reranker no puede arrancar: falta ONNX Runtime o es incompatible (encontrada: {}; necesaria: {}). El recall sigue funcionando, ordenando solo con RRF (peor orden, misma memoria). Arreglo: bash scripts/install_onnxruntime.sh, o apunta ORT_DYLIB_PATH a una libonnxruntime compatible, y reinicia.",
+                version_encontrada.unwrap_or("ninguna cargable"),
+                ort_requerido()
+            ),
+            RerankerCausa::ModeloAusente => {
+                "El reranker no puede arrancar: faltan los pesos del modelo en disco y las descargas estan apagadas (allow_hf_download=false). El recall ordena solo con RRF. Arreglo: deja los pesos en la carpeta de modelos o activa [nexus] allow_hf_download=true a proposito.".to_string()
+            }
+            RerankerCausa::CargaFallida => {
+                "El reranker no pudo cargar (ver el detalle en el log de arranque). El recall ordena solo con RRF hasta que cargue; se reintenta en la siguiente recarga.".to_string()
+            }
+        }
+    }
+}
+
+/// D2: clasifica el error de carga del reranker en causa cerrada.
+pub fn clasificar_fallo_reranker(error: &str) -> RerankerCausa {
+    let e = error.to_ascii_lowercase();
+    if e.contains("onnx runtime dylib") || e.contains("incompatible with the pinned ort") {
+        RerankerCausa::OnnxAusenteOIncompatible
+    } else if e.contains("allow_hf_download") || e.contains("no está completo") || e.contains("no esta completo") {
+        RerankerCausa::ModeloAusente
+    } else {
+        RerankerCausa::CargaFallida
+    }
+}
+
+/// D2: estado visible del reranker para /health y el log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RerankerEstado {
+    /// Cargado y rerankeando.
+    Activo,
+    /// Apagado por config: no degrada.
+    Desactivado,
+    /// Deberia estar y no esta: recall en RRF puro, degrada readiness.
+    FallbackRrf { causa: RerankerCausa, detalle: String },
+    /// Liberado por TTL de inactividad: se recarga al usarlo, no degrada.
+    Liberado,
+    /// Aun nadie lo ha intentado cargar en este proceso.
+    SinInicializar,
+}
+
+impl RerankerEstado {
+    pub fn codigo(&self) -> &'static str {
+        match self {
+            RerankerEstado::Activo => "activo",
+            RerankerEstado::Desactivado => "desactivado",
+            RerankerEstado::FallbackRrf { .. } => "degradado_rrf",
+            RerankerEstado::Liberado => "liberado_por_inactividad",
+            RerankerEstado::SinInicializar => "sin_inicializar",
+        }
+    }
+
+    pub fn degradado(&self) -> bool {
+        matches!(self, RerankerEstado::FallbackRrf { .. })
+    }
+
+    /// JSON para /health?verbose: estado, causa y arreglo en lenguaje llano,
+    /// con las versiones ONNX cuando la causa es la dylib.
+    pub fn health_json(&self) -> serde_json::Value {
+        match self {
+            RerankerEstado::Activo => serde_json::json!({
+                "ok": true, "estado": self.codigo(),
+            }),
+            RerankerEstado::Desactivado => serde_json::json!({
+                "ok": false, "estado": self.codigo(),
+                "causa": RerankerCausa::DesactivadoPorConfig.codigo(),
+                "diagnostico": RerankerCausa::DesactivadoPorConfig.diagnostico(None),
+            }),
+            RerankerEstado::FallbackRrf { causa, detalle } => {
+                let encontrada = if *causa == RerankerCausa::OnnxAusenteOIncompatible {
+                    onnx_version_encontrada()
+                } else {
+                    None
+                };
+                serde_json::json!({
+                    "ok": false, "estado": self.codigo(),
+                    "causa": causa.codigo(),
+                    "diagnostico": causa.diagnostico(encontrada.as_deref()),
+                    "detalle": detalle,
+                    "ort_requerido": ort_requerido(),
+                    "ort_encontrado": encontrada,
+                })
+            }
+            RerankerEstado::Liberado => serde_json::json!({
+                "ok": false, "estado": self.codigo(),
+                "diagnostico": "Reranker liberado por inactividad (TTL); se recarga solo en la proxima consulta.",
+            }),
+            RerankerEstado::SinInicializar => serde_json::json!({
+                "ok": false, "estado": self.codigo(),
+                "diagnostico": "El reranker aun no se ha intentado cargar en este proceso.",
+            }),
+        }
+    }
+}
+
 /// Resolves the effective ONNX thread cap considering:
 /// 1. `TYLLUAN_ORT_THREADS` environment variable (highest priority override).
 /// 2. `ORT_NUM_THREADS` environment variable.
@@ -1752,6 +1909,8 @@ pub struct RerankerSlot {
     loader: std::sync::Mutex<Option<RerankLoader>>,
     load_gate: std::sync::Mutex<()>,
     last_use: std::sync::atomic::AtomicU64,
+    /// D2: estado visible (activo/desactivado/fallback RRF con causa).
+    estado: std::sync::Mutex<RerankerEstado>,
 }
 
 impl Default for RerankerSlot {
@@ -1767,7 +1926,40 @@ impl RerankerSlot {
             loader: std::sync::Mutex::new(None),
             load_gate: std::sync::Mutex::new(()),
             last_use: std::sync::atomic::AtomicU64::new(0),
+            estado: std::sync::Mutex::new(RerankerEstado::SinInicializar),
         }
+    }
+
+    /// D2: estado visible para /health y el log.
+    pub fn estado(&self) -> RerankerEstado {
+        // Si hay motor cargado manda eso, diga lo que diga el registro.
+        if self.is_loaded() {
+            return RerankerEstado::Activo;
+        }
+        self.estado
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn marcar_desactivado(&self) {
+        *self.estado.lock().unwrap_or_else(|p| p.into_inner()) = RerankerEstado::Desactivado;
+    }
+
+    /// D2: registra el fallback a RRF con su causa y lo grita en lenguaje
+    /// llano (antes: un warn generico identico para config, dylib y pesos).
+    pub fn marcar_fallback(&self, causa: RerankerCausa, detalle: String) {
+        let encontrada = if causa == RerankerCausa::OnnxAusenteOIncompatible {
+            onnx_version_encontrada()
+        } else {
+            None
+        };
+        tracing::warn!(
+            "⚠️ [D2] {} Detalle: {detalle}",
+            causa.diagnostico(encontrada.as_deref())
+        );
+        *self.estado.lock().unwrap_or_else(|p| p.into_inner()) =
+            RerankerEstado::FallbackRrf { causa, detalle };
     }
 
     /// ¿Hay reranker cargado ahora mismo? (observación, no marca uso)
@@ -1790,6 +1982,7 @@ impl RerankerSlot {
     pub fn install(&self, engine: Arc<RerankEngine>) {
         *self.engine.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(engine);
         self.last_use.store(now_secs(), std::sync::atomic::Ordering::Relaxed);
+        *self.estado.lock().unwrap_or_else(|p| p.into_inner()) = RerankerEstado::Activo;
     }
 
     pub fn set_loader(&self, loader: RerankLoader) {
@@ -1811,6 +2004,7 @@ impl RerankerSlot {
         }
         *guard = None;
         drop(guard);
+        *self.estado.lock().unwrap_or_else(|p| p.into_inner()) = RerankerEstado::Liberado;
         tracing::info!(
             idle_secs = now_secs().saturating_sub(last),
             ttl_secs,
@@ -1849,7 +2043,9 @@ impl RerankerSlot {
                 true
             }
             Err(err) => {
-                tracing::warn!(error = %err, "D-160 f2: no se pudo recargar el reranker");
+                // D2: la recarga fallida tambien deja causa visible en health.
+                let detalle = format!("{err:#}");
+                self.marcar_fallback(clasificar_fallo_reranker(&detalle), detalle);
                 false
             }
         }
@@ -2448,6 +2644,51 @@ mod tests {
         // Newer minor: ort only WARNS (Ordering::Greater), never panics → compatible.
         assert!(ort_version_compatible(&format!("1.{}.0", ort::MINOR_VERSION + 1)));
         assert!(ort_version_compatible("1.99.9"));
+    }
+
+    /// D2: cada causa del fallback se clasifica y su diagnostico dice el
+    /// arreglo en lenguaje llano (con versiones en la causa ONNX).
+    #[test]
+    fn d2_clasifica_causas_del_fallback_reranker() {
+        assert_eq!(
+            clasificar_fallo_reranker("ONNX Runtime dylib missing or incompatible with the pinned ort (needs GetVersionString 1.22.x)"),
+            RerankerCausa::OnnxAusenteOIncompatible
+        );
+        assert_eq!(
+            clasificar_fallo_reranker("RerankEngine deshabilitado (D-166): allow_hf_download=false y jinaai/jina-reranker no está completo"),
+            RerankerCausa::ModeloAusente
+        );
+        assert_eq!(
+            clasificar_fallo_reranker("Reranker init failed: session error"),
+            RerankerCausa::CargaFallida
+        );
+        let diag = RerankerCausa::OnnxAusenteOIncompatible.diagnostico(Some("1.5.2"));
+        assert!(diag.contains("1.5.2"), "version encontrada: {diag}");
+        assert!(diag.contains(&ort_requerido()), "version necesaria: {diag}");
+        assert!(diag.contains("install_onnxruntime.sh"), "arreglo: {diag}");
+        assert!(diag.contains("RRF"), "consecuencia en lenguaje llano: {diag}");
+        // El pin ort/ort-sys rc.10 exige ORT 1.22: el script instala 1.22.0.
+        assert_eq!(ort::MINOR_VERSION, 22, "si sube el pin, actualiza install_onnxruntime.sh");
+    }
+
+    /// D2: solo el fallback degrada; desactivado por config y liberado por
+    /// TTL no. El slot registra la causa y health_json la expone.
+    #[test]
+    fn d2_estado_del_slot_solo_degrada_en_fallback() {
+        let slot = RerankerSlot::new();
+        assert_eq!(slot.estado(), RerankerEstado::SinInicializar);
+        assert!(!slot.estado().degradado());
+
+        slot.marcar_desactivado();
+        assert_eq!(slot.estado().codigo(), "desactivado");
+        assert!(!slot.estado().degradado(), "apagarlo a proposito no es degradacion");
+
+        slot.marcar_fallback(RerankerCausa::ModeloAusente, "sin pesos".to_string());
+        assert_eq!(slot.estado().codigo(), "degradado_rrf");
+        assert!(slot.estado().degradado());
+        let json = slot.estado().health_json();
+        assert_eq!(json["causa"], "modelo_ausente");
+        assert!(json["diagnostico"].as_str().unwrap().contains("allow_hf_download"));
     }
 
     // ─── T-DSH-54: caché de huellas (sin modelos reales ni red) ───────────

@@ -29,7 +29,7 @@ async fn r13_authorize_refuses_without_dev_mode() {
     let app = build_router(state);
     let mut req = Request::builder()
         .method("GET")
-        .uri("/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&code_challenge=abc&code_challenge_method=S256")
+        .uri("/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256")
         .body(Body::empty())
         .unwrap();
     req.extensions_mut()
@@ -114,7 +114,7 @@ async fn r15_loopback_enforced_and_r12_dev_mode_intact() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&code_challenge=abc&code_challenge_method=S256")
+                .uri("/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -130,7 +130,7 @@ async fn r15_loopback_enforced_and_r12_dev_mode_intact() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/oauth/authorize?redirect_uri=http%3A%2F%2Fevil.example%2Fcb&code_challenge=abc&code_challenge_method=S256")
+                .uri("/oauth/authorize?redirect_uri=http%3A%2F%2Fevil.example%2Fcb&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256")
                 .body(Body::empty())
                 .unwrap(),
         )
