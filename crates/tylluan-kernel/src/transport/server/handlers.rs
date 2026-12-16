@@ -984,8 +984,11 @@ mod tests {
             "content".to_string(),
             serde_json::json!("D-9/H2 probe: an anonymous write must still reach the Layer 2 judge"),
         );
-        let result = server
-            .handle_kernel_tool("tylluan_remember", Some(args))
+        // «Anonymous» = sin agent_id en el payload, pero con credencial
+        // writer: sin principal la superficie deniega (A-01/A-05) y el
+        // juez ni se alcanzaría.
+        let result = principal_for("writer", None, "token:anon-writer")
+            .scope(server.handle_kernel_tool("tylluan_remember", Some(args)))
             .await
             .expect("anonymous remember must not error at the transport level");
         assert_ne!(result.is_error, Some(true), "anonymous remember must succeed");
@@ -999,7 +1002,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_doctor_diagnose_returns_report() {
         let server = test_server().await;
-        let result = server.handle_kernel_tool("doctor_diagnose", None).await;
+        let result = crate::transport::http::auth::Principal::internal()
+            .scope(server.handle_kernel_tool("doctor_diagnose", None)).await;
         assert!(result.is_ok(), "diagnose should succeed");
         let r = result.unwrap();
         assert_eq!(r.is_error, Some(false));
@@ -1021,8 +1025,8 @@ mod tests {
         crate::runtime::tasks::global().beat("u25-mcp-loop");
 
         let server = test_server().await;
-        let result = server
-            .handle_kernel_tool("health", None)
+        let result = crate::transport::http::auth::Principal::internal()
+            .scope(server.handle_kernel_tool("health", None))
             .await
             .expect("health no debe fallar");
         assert_eq!(result.is_error, Some(false));
@@ -1278,7 +1282,8 @@ mod tests {
         // hint, and 'coloquio_digest'/'whats_new' have the same pattern for
         // 'channel_id' -- the exact bug that already bit an agent live in Coloquio.
         let server = test_server().await;
-        let result = server.handle_kernel_tool("list_available_guilds", None).await;
+        let result = crate::transport::http::auth::Principal::internal()
+            .scope(server.handle_kernel_tool("list_available_guilds", None)).await;
         assert!(result.is_ok());
         let r = result.unwrap();
         assert_eq!(r.is_error, Some(false));
@@ -1304,7 +1309,8 @@ mod tests {
     async fn test_doctor_repair_benchmark_returns_results() {
         let server = test_server().await;
         let args = Some(serde_json::json!({"target": "benchmark"}).as_object().unwrap().clone());
-        let result = server.handle_kernel_tool("doctor_repair", args).await;
+        let result = crate::transport::http::auth::Principal::internal()
+            .scope(server.handle_kernel_tool("doctor_repair", args)).await;
         let r = result.unwrap();
         assert_eq!(r.is_error, Some(false));
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -1316,7 +1322,8 @@ mod tests {
     async fn test_doctor_repair_empty_target_returns_error() {
         let server = test_server().await;
         let args = Some(serde_json::json!({"target": ""}).as_object().unwrap().clone());
-        let result = server.handle_kernel_tool("doctor_repair", args).await;
+        let result = crate::transport::http::auth::Principal::internal()
+            .scope(server.handle_kernel_tool("doctor_repair", args)).await;
         assert!(result.is_ok());
         let r = result.unwrap();
         assert_eq!(r.is_error, Some(true), "empty target should error");
@@ -1326,7 +1333,8 @@ mod tests {
     async fn test_doctor_repair_storage_returns_result() {
         let server = test_server().await;
         let args = Some(serde_json::json!({"target": "storage"}).as_object().unwrap().clone());
-        let result = server.handle_kernel_tool("doctor_repair", args).await;
+        let result = crate::transport::http::auth::Principal::internal()
+            .scope(server.handle_kernel_tool("doctor_repair", args)).await;
         assert!(result.is_ok(), "repair storage should succeed");
         let r = result.unwrap();
         assert_eq!(r.is_error, Some(false));
@@ -1383,7 +1391,8 @@ mod tests {
     async fn test_doctor_repair_unknown_target_returns_error() {
         let server = test_server().await;
         let args = Some(serde_json::json!({"target": "nonexistent"}).as_object().unwrap().clone());
-        let result = server.handle_kernel_tool("doctor_repair", args).await;
+        let result = crate::transport::http::auth::Principal::internal()
+            .scope(server.handle_kernel_tool("doctor_repair", args)).await;
         assert!(result.is_ok());
         let r = result.unwrap();
         assert_eq!(r.is_error, Some(true), "unknown target should error");
@@ -1397,7 +1406,8 @@ mod tests {
         // contract (approved design decision 1: no fabricated metadata).
         let server = test_server().await;
         let args = Some(serde_json::json!({"agent_id": "test-agent"}).as_object().unwrap().clone());
-        let result = server.handle_kernel_tool("undo_last_action", args).await;
+        let result = crate::transport::http::auth::Principal::internal()
+            .scope(server.handle_kernel_tool("undo_last_action", args)).await;
         assert!(result.is_ok());
         let r = result.unwrap();
         assert_eq!(r.is_error, Some(true), "no record must error clearly");
@@ -1424,7 +1434,8 @@ mod tests {
             },
         );
         let args = Some(serde_json::json!({"agent_id": "test-agent"}).as_object().unwrap().clone());
-        let result = server.handle_kernel_tool("undo_last_action", args).await;
+        let result = crate::transport::http::auth::Principal::internal()
+            .scope(server.handle_kernel_tool("undo_last_action", args)).await;
         // Guild isn't loaded in the test server, so the rollback call itself
         // can't run — the contract surface must still be exercised: spec
         // parsed, param bound, and the entry KEPT for a retry after
@@ -1465,7 +1476,8 @@ mod tests {
             },
         );
         let args = Some(serde_json::json!({"agent_id": "test-agent"}).as_object().unwrap().clone());
-        let result = server.handle_kernel_tool("undo_last_action", args).await;
+        let result = crate::transport::http::auth::Principal::internal()
+            .scope(server.handle_kernel_tool("undo_last_action", args)).await;
         assert!(result.is_ok());
         let r = result.unwrap();
         let text = r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>();
@@ -1503,8 +1515,8 @@ mod tests {
         args.insert("decision".to_string(), serde_json::json!("hold"));
         args.insert("reason".to_string(), serde_json::json!("falta saber si es produccion"));
         args.insert("agent_id".to_string(), serde_json::json!("agent-b"));
-        let result = server
-            .handle_kernel_tool("approve_action", Some(args))
+        let result = principal_for("writer", Some("agent-b"), "token:agent-b")
+            .scope(server.handle_kernel_tool("approve_action", Some(args)))
             .await
             .expect("hold no debe fallar a nivel de transporte");
 
@@ -1540,8 +1552,8 @@ mod tests {
         let mut args = serde_json::Map::new();
         args.insert("requestId".to_string(), serde_json::json!("hold-d184-sinmotivo"));
         args.insert("decision".to_string(), serde_json::json!("hold"));
-        let result = server
-            .handle_kernel_tool("approve_action", Some(args))
+        let result = principal_for("writer", Some("agent-b"), "token:agent-b")
+            .scope(server.handle_kernel_tool("approve_action", Some(args)))
             .await
             .expect("no debe fallar a nivel de transporte");
 
@@ -1569,8 +1581,8 @@ mod tests {
         args.insert("requestId".to_string(), serde_json::json!("reject-plan-d189"));
         args.insert("approved".to_string(), serde_json::json!(false));
         args.insert("agent_id".to_string(), serde_json::json!("agent-b"));
-        let result = server
-            .handle_kernel_tool("approve_action", Some(args))
+        let result = principal_for("writer", Some("agent-b"), "token:agent-b")
+            .scope(server.handle_kernel_tool("approve_action", Some(args)))
             .await
             .expect("rechazar no debe fallar a nivel de transporte");
 
@@ -1593,8 +1605,8 @@ mod tests {
         args.insert("requestId".to_string(), serde_json::json!("reject-plan-ajeno"));
         args.insert("approved".to_string(), serde_json::json!(false));
         args.insert("agent_id".to_string(), serde_json::json!("agent-b"));
-        let result = server
-            .handle_kernel_tool("approve_action", Some(args))
+        let result = principal_for("writer", Some("agent-b"), "token:agent-b")
+            .scope(server.handle_kernel_tool("approve_action", Some(args)))
             .await
             .expect("no debe fallar a nivel de transporte");
 
@@ -1619,6 +1631,10 @@ mod tests {
     // prueba ese hilo de identidad en la entrada real (`handle_kernel_tool`), con
     // `whoami` como observable: devuelve en `agent_id` la identidad con la que se
     // resolvió la llamada (read-only, sin efectos en disco).
+    // Pentest A: el harness instala el Principal completo que instala el
+    // middleware (rol + tipo de credencial + binding + clave), no solo
+    // ACL_AGENT_ID: sin principal la superficie deniega y whoami exige
+    // clase agent-read.
 
     /// Utilidad: qué identidad resolvió el dispatch para esta llamada.
     async fn resolucion_de_identidad(server: &TylluanServer) -> String {
@@ -1640,11 +1656,8 @@ mod tests {
         let server = test_server().await;
         let mut args = serde_json::Map::new();
         args.insert("agent_id".to_string(), serde_json::json!("otro-agente"));
-        let result = crate::transport::http::auth::ACL_AGENT_ID
-            .scope(
-                "agente-vinculado".to_string(),
-                server.handle_kernel_tool("whoami", Some(args)),
-            )
+        let result = principal_for("writer", Some("agente-vinculado"), "token:vinculado")
+            .scope(server.handle_kernel_tool("whoami", Some(args)))
             .await
             .expect("no debe fallar a nivel de transporte");
         assert_eq!(result.is_error, Some(true), "suplantar debe rechazarse: {}", tool_text(&result));
@@ -1663,11 +1676,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn d5033b_token_vinculado_sin_agent_id_resuelve_por_la_credencial() {
         let server = test_server().await;
-        let identity = crate::transport::http::auth::ACL_AGENT_ID
-            .scope(
-                "agente-vinculado".to_string(),
-                resolucion_de_identidad(&server),
-            )
+        let identity = principal_for("writer", Some("agente-vinculado"), "token:vinculado")
+            .scope(resolucion_de_identidad(&server))
             .await;
         assert_eq!(
             identity.as_str(),
@@ -1684,11 +1694,8 @@ mod tests {
         let server = test_server().await;
         let mut args = serde_json::Map::new();
         args.insert("agent_id".to_string(), serde_json::json!("anonymous"));
-        let result = crate::transport::http::auth::ACL_AGENT_ID
-            .scope(
-                "agente-vinculado".to_string(),
-                server.handle_kernel_tool("whoami", Some(args)),
-            )
+        let result = principal_for("writer", Some("agente-vinculado"), "token:vinculado")
+            .scope(server.handle_kernel_tool("whoami", Some(args)))
             .await
             .expect("no debe fallar a nivel de transporte");
         assert_eq!(result.is_error, Some(false), "declararse anonymous no es suplantar: {}", tool_text(&result));
@@ -1701,31 +1708,45 @@ mod tests {
         );
     }
 
-    /// Caso 3 de dsh (T5372), reformulado tras T5377/T5375: por HTTP no hay camino
-    /// sin middleware (`http/mod.rs:1432-1447` mete `/mcp`, `/messages`,
-    /// `/api/v1/mcp`, `sse_routes` y `/a2a` en `protected_routes` con
-    /// `bearer_auth_middleware`, y este scopea `ACL_AGENT_ID` siempre — con
-    /// `String::new()` si no traes bearer, que `auth.rs:126` convierte en `None`).
-    /// O sea: `None` sale de la CREDENCIAL (sin binding o sin token), no del camino.
-    /// Este test fija ese limite en el harness: sin credencial vinculada la guarda
-    /// no dispara y manda el payload. Cerrar eso es decision de José (D-A y D5032b),
-    /// no de esta capa.
+    /// Caso 3 de dsh (T5372), reformulado tras pentest A: ya no hay
+    /// camino «sin credencial y manda el payload». Sin principal la
+    /// superficie deniega (A-01); con credencial writer SIN binding,
+    /// declarar un nombre libre sigue permitido como atribución de
+    /// continuidad (reclamar una identidad vinculada lo corta H-35) y
+    /// no declarar nada resuelve a `anonymous`.
     #[tokio::test(flavor = "multi_thread")]
-    async fn d5033b_sin_vinculo_en_la_credencial_gana_el_payload() {
+    async fn d5033b_sin_principal_deniega_y_sin_vinculo_nombre_libre() {
         let server = test_server().await;
-        let identity = resolucion_de_identidad(&server).await;
+        let sin_principal = server
+            .handle_kernel_tool("whoami", None)
+            .await
+            .expect("no debe fallar a nivel de transporte");
+        assert_eq!(sin_principal.is_error, Some(true));
+        assert!(
+            tool_text(&sin_principal).contains("no authorization context"),
+            "sin principal deniega, no resuelve anonymous: {}",
+            tool_text(&sin_principal)
+        );
+
+        let sin_vinculo = principal_for("writer", None, "token:sin-vinculo");
+        let identity = sin_vinculo
+            .scope(resolucion_de_identidad(&server))
+            .await;
         assert_eq!(
             identity.as_str(),
             "anonymous",
-            "sin credencial ni binding, el dispatch no tiene identidad autenticada"
+            "credencial sin binding y sin agent_id: no hay identidad que aplicar"
         );
         let mut args = serde_json::Map::new();
         args.insert("agent_id".to_string(), serde_json::json!("cualquiera"));
-        let result = server
-            .handle_kernel_tool("whoami", Some(args))
+        let result = sin_vinculo
+            .scope(server.handle_kernel_tool("whoami", Some(args)))
             .await
             .expect("no debe fallar a nivel de transporte");
-        assert_eq!(result.is_error, Some(false), "sin binding la guarda no se aplica: {}", tool_text(&result));
+        assert_eq!(result.is_error, Some(false), "nombre libre sin binding: {}", tool_text(&result));
+        let value: serde_json::Value =
+            serde_json::from_str(&tool_text(&result)).expect("whoami responde JSON");
+        assert_eq!(value["agent_id"].as_str(), Some("cualquiera"));
     }
 
     /// Caso que añade @hermes (T5375, H-HER-AO-02): con credencial de gremio la
@@ -1737,13 +1758,24 @@ mod tests {
     async fn d5033b_credencial_de_gremio_no_deja_reclamar_otro_agente() {
         let server = test_server().await;
 
+        // Credencial de guild con rol writer (guild_roles): whoami
+        // exige agent-read; lo que se prueba es el binding.
+        let gremio = {
+            use crate::transport::http::auth::{AclAuthKind, AclContext, Principal};
+            Principal {
+                role: Some("writer".to_string()),
+                auth_kind: Some(AclAuthKind::GuildToken),
+                bound_agent_id: Some("guild:vision".to_string()),
+                principal_key: Some("guild:vision".to_string()),
+                context: Some(AclContext::HttpAuthenticated {
+                    role: "writer".to_string(),
+                }),
+            }
+        };
         let mut args = serde_json::Map::new();
         args.insert("agent_id".to_string(), serde_json::json!("claude-code"));
-        let resultado = crate::transport::http::auth::ACL_AGENT_ID
-            .scope(
-                "guild:vision".to_string(),
-                server.handle_kernel_tool("whoami", Some(args)),
-            )
+        let resultado = gremio
+            .scope(server.handle_kernel_tool("whoami", Some(args)))
             .await
             .expect("no debe fallar a nivel de transporte");
         assert_eq!(resultado.is_error, Some(true), "un gremio no puede ser otro agente: {}", tool_text(&resultado));
@@ -1753,11 +1785,8 @@ mod tests {
             tool_text(&resultado)
         );
 
-        let identity = crate::transport::http::auth::ACL_AGENT_ID
-            .scope(
-                "guild:vision".to_string(),
-                resolucion_de_identidad(&server),
-            )
+        let identity = gremio
+            .scope(resolucion_de_identidad(&server))
             .await;
         assert_eq!(
             identity.as_str(),
@@ -1796,8 +1825,10 @@ mod tests {
         );
 
         let server = test_server().await;
-        let identity = crate::transport::http::auth::ACL_AGENT_ID
-            .scope(String::new(), resolucion_de_identidad(&server))
+        // Principal writer sin binding: scope instala ACL_AGENT_ID=""
+        // igual que el middleware con un bearer sin vincular.
+        let identity = principal_for("writer", None, "token:sin-vincular")
+            .scope(resolucion_de_identidad(&server))
             .await;
         assert_eq!(
             identity.as_str(),
