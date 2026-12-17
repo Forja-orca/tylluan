@@ -32,5 +32,16 @@ tylluan-common = { path = "../tylluan-common" }
 # D6: cifrado autenticado del backup (STREAM, por trozos; nunca en claro si se pide)
 chacha20poly1305 = { version = "0.10", features = ["stream"] }
 
+# Oleada2-C bloque 5: verificación minisign del manifiesto de actualización (MIT, cero deps)
+minisign-verify = "0.3"
+# Oleada2-C bloque 9b: recuperación familiar verificable (MIT-OR-Apache) + age (MIT-OR-Apache)
+vsss-rs = { version = "3.4", default-features = false, features = ["std"] }
+age = "0.11"
+p256 = { version = "0.13", features = ["arithmetic"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+
 [dev-dependencies]
 tempfile = "3"
+# Oleada2-C bloque 6: servicio Windows (MIT-OR-Apache), solo en Windows
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"

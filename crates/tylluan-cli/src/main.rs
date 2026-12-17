@@ -8,7 +8,12 @@ use sysinfo::System;
 use sha2::{Digest, Sha256};
 
 mod backup;
+mod recovery;
 mod repair_fts;
+mod service_install;
+mod update_manifest;
+#[cfg(windows)]
+mod windows_service_impl;
 mod setup_hint;
 mod stop;
 
@@ -148,6 +153,34 @@ enum Commands {
         /// Instalar la release nueva (orden explicita; nunca silencioso)
         #[arg(long)]
         install: bool,
+        /// Clave publica minisign del equipo (fichero .pub). Si la fijas, la
+        /// firma del manifiesto es obligatoria. Tambien: TYLLUAN_UPDATE_PUBKEY
+        #[arg(long = "update-pubkey")]
+        update_pubkey: Option<PathBuf>,
+        /// Exigir firma del manifiesto aunque no haya clave fijada (error si falta)
+        #[arg(long = "require-signature", conflicts_with = "no_require_signature")]
+        require_signature: bool,
+        /// No exigir firma aunque haya clave fijada (decision tuya, con aviso)
+        #[arg(long = "no-require-signature")]
+        no_require_signature: bool,
+        /// Permitir volver a una version/secuencia anterior a proposito
+        #[arg(long = "allow-downgrade")]
+        allow_downgrade: bool,
+        /// No comprobar que el binario nuevo arranca (sin rollback automatico)
+        #[arg(long = "no-health-check")]
+        no_health_check: bool,
+    },
+    /// Servicio del sistema: instalar/desinstalar/estado (orden explicita;
+    /// Linux systemd de usuario por defecto, Windows servicio)
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+    /// Recuperacion familiar verificable (2-de-3 por defecto, configurable):
+    /// reparte la clave que cifra un fichero entre personas de confianza
+    Recovery {
+        #[command(subcommand)]
+        action: RecoveryAction,
     },
     /// Create a new guild or other scaffold
     New {
@@ -388,6 +421,74 @@ enum SetupHintAction {
         /// Actually write the redacted files (default: dry-run only)
         #[arg(long)]
         confirm: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Instalar el servicio (idempotente; --dry-run muestra sin tocar)
+    Install {
+        /// user (default, sin admin) | system (requiere permisos)
+        #[arg(long, default_value = "user")]
+        scope: String,
+        /// Mostrar la unidad que se escribiria sin tocar nada
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Sin endurecimiento systemd (si necesitas escribir fuera de tu carpeta)
+        #[arg(long = "no-hardening")]
+        no_hardening: bool,
+        /// No arrancar el servicio ahora, solo dejarlo instalado
+        #[arg(long = "no-start")]
+        no_start: bool,
+        /// Argumentos extra para `start` (p. ej. -- --port 47005)
+        #[arg(last = true)]
+        extra_args: Vec<String>,
+    },
+    /// Retirar el servicio que instalamos
+    Uninstall {
+        #[arg(long, default_value = "user")]
+        scope: String,
+    },
+    /// Estado del servicio
+    Status {
+        #[arg(long, default_value = "user")]
+        scope: String,
+    },
+    /// Solo Windows: punto de entrada cuando el sistema lanza el servicio
+    Run,
+}
+
+#[derive(Subcommand)]
+enum RecoveryAction {
+    /// Cifrar un fichero con age y repartir su clave en partes verificables
+    Split {
+        /// Fichero a proteger (p. ej. la clave de la base de datos)
+        #[arg(long)]
+        file: PathBuf,
+        /// Carpeta donde dejar payload.age y share-<i>.json
+        #[arg(long)]
+        out: PathBuf,
+        /// Partes necesarias para recuperar (default 2)
+        #[arg(long, default_value_t = recovery::DEFAULT_THRESHOLD)]
+        threshold: usize,
+        /// Partes totales a repartir (default 3)
+        #[arg(long, default_value_t = recovery::DEFAULT_SHARES)]
+        shares: usize,
+        /// Sobrescribir un reparto existente (las partes viejas dejan de servir)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Reconstruir el fichero desde las partes (al menos el umbral)
+    Combine {
+        /// Ficheros share-<i>.json (uno por persona que aporta su parte)
+        #[arg(long = "share")]
+        share: Vec<PathBuf>,
+        /// Fichero payload.age del reparto
+        #[arg(long)]
+        payload: PathBuf,
+        /// Donde escribir el fichero recuperado (tu eliges; nunca la base viva)
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -1241,7 +1342,7 @@ async fn main() -> Result<()> {
 
             let _ = std::env::set_current_dir(&original_dir);
         }
-        Commands::Update { check, install } => {
+        Commands::Update { check, install, update_pubkey, require_signature, no_require_signature, allow_downgrade, no_health_check } => {
             println!("🔍 Checking for updates...");
             let repo = "Forja-orca/tylluan";
             let current_ver = env!("CARGO_PKG_VERSION");
@@ -1271,8 +1372,12 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
                 std::cmp::Ordering::Less => {
-                    println!("✅ Tylluan v{current_ver} is already newer than v{latest_ver}; not downgrading.");
-                    return Ok(());
+                    if allow_downgrade {
+                        println!("⚠️ Vuelta atras explicita (--allow-downgrade): v{current_ver} → v{latest_ver}. Tu decides.");
+                    } else {
+                        println!("✅ Tylluan v{current_ver} is already newer than v{latest_ver}; not downgrading. (Para volver atras a proposito: --allow-downgrade)");
+                        return Ok(());
+                    }
                 }
                 std::cmp::Ordering::Greater => {
                     println!("📦 Update available: v{current_ver} → v{latest_ver}");
@@ -1322,6 +1427,78 @@ async fn main() -> Result<()> {
                     "checksums.txt has no entry for {archive_name}; refusing to update"
                 ))?;
 
+            // Oleada2-C bloque 5: manifiesto firmado (minisign) + anti-rollback.
+            // Interruptores del operador documentados en update_manifest.rs.
+            let policy = if no_require_signature {
+                update_manifest::SignaturePolicy::Relaxed
+            } else if require_signature {
+                update_manifest::SignaturePolicy::Require
+            } else {
+                update_manifest::SignaturePolicy::Default
+            };
+            let pubkey_text: Option<String> = match &update_pubkey {
+                Some(path) => Some(std::fs::read_to_string(path).with_context(|| {
+                    format!("no se pudo leer la clave publica {}", path.display())
+                })?),
+                None => std::env::var("TYLLUAN_UPDATE_PUBKEY").ok()
+                    .and_then(|path| std::fs::read_to_string(path).ok()),
+            };
+            let manifest_url = format!("{base_url}/update-manifest.json");
+            let manifest_resp = client.get(&manifest_url).send().await.ok();
+            let manifest_bytes: Option<Vec<u8>> = match manifest_resp {
+                Some(resp) if resp.status().is_success() => {
+                    resp.bytes().await.ok().map(|b| b.to_vec())
+                }
+                _ => None,
+            };
+            let signature_text: Option<String> = match client
+                .get(format!("{manifest_url}.minisig")).send().await {
+                Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
+                _ => None,
+            };
+            let mut verified_manifest: Option<update_manifest::UpdateManifest> = None;
+            match (&manifest_bytes, policy) {
+                (Some(bytes), _) => {
+                    let decision = update_manifest::decide_signature(
+                        policy, pubkey_text.as_deref(), bytes, signature_text.as_deref())?;
+                    match decision {
+                        update_manifest::SignatureDecision::Verified =>
+                            println!("🔏 Firma del manifiesto verificada (minisign)."),
+                        update_manifest::SignatureDecision::ChecksumOnlyNoKey =>
+                            println!("⚠️ Sin clave publica fijada: se verifica solo el checksum. Fija la clave del equipo con --update-pubkey para exigir firma."),
+                        update_manifest::SignatureDecision::RelaxedByOperator =>
+                            println!("⚠️ Firma no exigida por decision tuya (--no-require-signature)."),
+                    }
+                    let manifest = update_manifest::parse_manifest(bytes)?;
+                    if manifest.version.trim_start_matches('v') != latest_ver
+                        || manifest.archive != archive_name {
+                        anyhow::bail!(
+                            "el manifiesto no corresponde a esta release ({} / {}); no se instala",
+                            manifest.version, manifest.archive);
+                    }
+                    if !manifest.sha256.eq_ignore_ascii_case(&expected_hash) {
+                        anyhow::bail!("el manifiesto firmado y checksums.txt no coinciden; no se instala");
+                    }
+                    let bin_dir = std::env::current_exe()?
+                        .parent().map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let state = update_manifest::load_state(&bin_dir);
+                    update_manifest::check_anti_rollback(&manifest, &state, allow_downgrade)?;
+                    verified_manifest = Some(manifest);
+                }
+                (None, update_manifest::SignaturePolicy::Default)
+                    if pubkey_text.is_none() => {
+                    println!("⚠️ La release no publica manifiesto firmado y no tienes clave fijada: se sigue con checksum independiente (uso normal).");
+                }
+                (None, update_manifest::SignaturePolicy::Relaxed) => {
+                    println!("⚠️ Sin manifiesto firmado; sigues por decision tuya (--no-require-signature).");
+                }
+                (None, _) => {
+                    anyhow::bail!(
+                        "la release no publica update-manifest.json y la firma es obligatoria                          en tu configuracion; no se instala. Relaja con --no-require-signature si es tu decision.");
+                }
+            }
+
             println!("📦 Downloading {archive_name} ...");
             let download_resp = client.get(&download_url).send().await?;
             if !download_resp.status().is_success() {
@@ -1343,17 +1520,42 @@ async fn main() -> Result<()> {
             std::fs::create_dir_all(&stage)
                 .with_context(|| format!("Could not create staging dir {}", stage.display()))?;
 
-            let result = (|| -> Result<Vec<PathBuf>> {
-                let staged = extract_update_binaries(&bytes, &stage)?;
-                install_staged_binaries(&staged, parent)
-            })();
+            let names = update_binary_names();
+            let names_vec: Vec<String> = names.to_vec();
+            let staged = extract_update_binaries(&bytes, &stage);
+            let result = staged.and_then(|staged| {
+                let parent_buf = parent.to_path_buf();
+                let cli_name = names_vec[1].clone();
+                update_manifest::install_with_rollback(
+                    parent,
+                    &names_vec,
+                    || install_staged_binaries(&staged, &parent_buf).map(|_| ()),
+                    || {
+                        if no_health_check {
+                            println!("⚠️ Health-check desactivado por ti (--no-health-check): sin rollback automatico si no arranca.");
+                            return Ok("sin health-check".to_string());
+                        }
+                        update_manifest::health_check_binary(&parent_buf.join(&cli_name))
+                    },
+                )?;
+                Ok(names_vec.iter().map(|n| parent.join(n)).collect::<Vec<PathBuf>>())
+            });
             let _ = std::fs::remove_dir_all(&stage);
             let installed = result?;
+            if let Some(manifest) = &verified_manifest {
+                update_manifest::save_state(parent, manifest)?;
+            }
             for path in &installed {
                 println!("✅ Installed {}", path.display());
             }
             println!("✅ Updated to Tylluan v{latest_ver}");
             println!("   Restart the kernel with 'tylluan start' for changes to take effect.");
+        }
+        Commands::Service { action } => {
+            handle_service(action)?;
+        }
+        Commands::Recovery { action } => {
+            handle_recovery(action)?;
         }
         Commands::New { what } => match what {
             NewWhat::Guild { name } => {
@@ -2182,6 +2384,185 @@ fn models_dir_approx_size(dir: &std::path::Path) -> u64 {
         }
     }
     total
+}
+
+fn parse_scope(scope: &str) -> Result<service_install::Scope> {
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "user" => Ok(service_install::Scope::User),
+        "system" => Ok(service_install::Scope::System),
+        other => anyhow::bail!("--scope debe ser user o system (recibido: {other})"),
+    }
+}
+
+fn home_dir() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .ok_or_else(|| anyhow::anyhow!("no se encontro tu carpeta personal (HOME)"))
+}
+
+/// Bloque 6: servicio idempotente. Linux systemd; Windows windows-service.
+fn handle_service(action: ServiceAction) -> Result<()> {
+    match action {
+        ServiceAction::Run => {
+            #[cfg(windows)]
+            {
+                windows_service_impl::run()
+            }
+            #[cfg(not(windows))]
+            {
+                anyhow::bail!(
+                    "`service run` es el punto de entrada de Windows; en Linux el servicio                      lo lanza systemd y a mano se arranca con `tylluan start`."
+                )
+            }
+        }
+        ServiceAction::Install { scope, dry_run, no_hardening, no_start, extra_args } => {
+            let exe = std::env::current_exe()?;
+            #[cfg(windows)]
+            {
+                let _ = (scope, no_hardening);
+                if dry_run {
+                    println!("(dry-run) Se crearia el servicio Windows 'tylluan' -> {} service run {}",
+                        exe.display(), extra_args.join(" "));
+                    println!("Requiere consola de administrador. Sin --dry-run se instala de verdad.");
+                    return Ok(());
+                }
+                println!("{}", windows_service_impl::install(exe, &extra_args, !no_start)?);
+                return Ok(());
+            }
+            #[cfg(not(windows))]
+            {
+                let scope = parse_scope(&scope)?;
+                let home = home_dir()?;
+                let workdir = home.join(".tylluan");
+                std::fs::create_dir_all(&workdir).ok();
+                let cfg = service_install::ServiceConfig {
+                    name: "tylluan".into(),
+                    exe,
+                    workdir,
+                    scope,
+                    hardening: !no_hardening,
+                    extra_args,
+                };
+                match service_install::install_unit(&cfg, &home, dry_run)? {
+                    service_install::InstallOutcome::DryRun(path, content) => {
+                        println!("(dry-run) Se escribiria {}:\n{content}", path.display());
+                        println!("Sin --dry-run: se escribe y se activa con systemctl. Tu decides.");
+                    }
+                    service_install::InstallOutcome::Unchanged(path) => {
+                        println!("✅ Servicio ya instalado e identico ({}); no se toco nada.", path.display());
+                    }
+                    outcome => {
+                        let path = match outcome {
+                            service_install::InstallOutcome::Created(p)
+                            | service_install::InstallOutcome::Updated(p) => p,
+                            _ => unreachable!(),
+                        };
+                        println!("✅ Unidad escrita en {}", path.display());
+                        if no_start {
+                            println!("   No arrancado (--no-start). Activalo con: systemctl {} enable --now tylluan.service",
+                                if scope == service_install::Scope::User { "--user" } else { "" });
+                        } else {
+                            service_install::run_systemctl(scope, "tylluan", "install")?;
+                            println!("✅ Servicio activado. Logs: journalctl {} -u tylluan.service -f",
+                                if scope == service_install::Scope::User { "--user" } else { "" });
+                            if scope == service_install::Scope::User {
+                                println!("   Para que arranque sin sesion grafica: loginctl enable-linger $USER");
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+        ServiceAction::Uninstall { scope } => {
+            #[cfg(windows)]
+            {
+                let _ = scope;
+                println!("{}", windows_service_impl::uninstall()?);
+                return Ok(());
+            }
+            #[cfg(not(windows))]
+            {
+                let scope = parse_scope(&scope)?;
+                let home = home_dir()?;
+                let cfg = service_install::ServiceConfig {
+                    name: "tylluan".into(),
+                    exe: std::env::current_exe()?,
+                    workdir: home.join(".tylluan"),
+                    scope,
+                    hardening: true,
+                    extra_args: vec![],
+                };
+                let _ = service_install::run_systemctl(scope, "tylluan", "uninstall");
+                if service_install::uninstall_unit(&cfg, &home)? {
+                    println!("✅ Servicio retirado. Tus datos en ~/.tylluan no se tocaron.");
+                } else {
+                    println!("El servicio no estaba instalado; nada que retirar.");
+                }
+                Ok(())
+            }
+        }
+        ServiceAction::Status { scope } => {
+            #[cfg(windows)]
+            {
+                let _ = scope;
+                println!("{}", windows_service_impl::status()?);
+                return Ok(());
+            }
+            #[cfg(not(windows))]
+            {
+                let scope = parse_scope(&scope)?;
+                let home = home_dir()?;
+                let path = service_install::unit_dir(scope, &home).join("tylluan.service");
+                if path.exists() {
+                    println!("Unidad instalada en {}", path.display());
+                    let _ = service_install::run_systemctl(scope, "tylluan", "status");
+                } else {
+                    println!("Servicio no instalado. Instalarlo (tu decision): tylluan service install");
+                    println!("O sigue arrancando a mano con `tylluan start`: nada se bloquea sin servicio.");
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Bloque 9b: recuperacion familiar verificable, opt-in.
+fn handle_recovery(action: RecoveryAction) -> Result<()> {
+    match action {
+        RecoveryAction::Split { file, out, threshold, shares, force } => {
+            let payload = std::fs::read(&file)
+                .with_context(|| format!("no se pudo leer {}", file.display()))?;
+            let paths = recovery::split_recovery(&payload, &out, threshold, shares, force)?;
+            println!("✅ Reparto {threshold}-de-{shares} creado en {}", out.display());
+            println!("   payload.age: el fichero cifrado (guardalo con la copia de seguridad).");
+            for path in &paths {
+                println!("   {} -> una persona de confianza distinta", path.display());
+            }
+            println!("   Con {threshold} partes se recupera; con menos, no. Ensayalo ahora con:");
+            println!("   tylluan recovery combine --share {} --share {} --payload {} --out /tmp/ensayo",
+                paths[0].display(), paths[1].display(), out.join("payload.age").display());
+            Ok(())
+        }
+        RecoveryAction::Combine { share, payload, out } => {
+            let recovered = recovery::combine_recovery(&share, &payload)?;
+            if out.exists() {
+                anyhow::bail!(
+                    "{} ya existe; no lo sobrescribo. Elige otro --out o muevelo tu primero.",
+                    out.display());
+            }
+            std::fs::write(&out, recovered)
+                .with_context(|| format!("no se pudo escribir {}", out.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600));
+            }
+            println!("✅ Fichero recuperado en {} (solo tu puedes leerlo).", out.display());
+            Ok(())
+        }
+    }
 }
 
 /// Parse a release version, accepting the optional `v` prefix.
