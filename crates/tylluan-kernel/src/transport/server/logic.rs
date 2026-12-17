@@ -61,7 +61,7 @@ impl super::TylluanServer {
     pub async fn synthesize_context(&self, query: &str) -> String {
         let mut synthesis = String::from("SINTESIS DE CONCURRENCIA SOBERANA (v3.1)\n");
         synthesis.push_str("-------------------------------------------\n");
-        let embedding = self.matcher.engine().and_then(|engine| tokio::task::block_in_place(|| engine.embed(query)).ok());
+        let embedding = self.matcher.engine().and_then(|engine| tokio::task::block_in_place(|| engine.embed_query(query)).ok());
 
         synthesis.push_str("\nESTATUTO SOBERANO:\n");
         if let Ok(nodes) = self.silva.get_identity_nodes().await {
@@ -117,6 +117,38 @@ impl super::TylluanServer {
         let guard_result = ExecutionGuard::check(&tool_name, &channel, &risk_level);
         if !guard_result.allowed {
             return Ok(error_result(&guard_result.reason.unwrap_or_else(|| "Acceso denegado por política de seguridad.".to_string())));
+        }
+
+        // Oleada 2 bloque 8: señal ProtectAI en cascada. Solo si el
+        // operador eligió gate_dangerous y solo ante herramienta de riesgo
+        // alto (efecto peligroso/irreversible): pide su aprobación en vez
+        // de ejecutar. Uso normal y riesgo bajo/medio jamás pasan por aquí;
+        // en off/signal no hay fricción nueva.
+        if risk_level == RiskLevel::High
+            && crate::security::injection_classifier::classifier_enabled()
+        {
+            let args_text = request
+                .arguments
+                .as_ref()
+                .map(|a| serde_json::Value::Object(a.clone()).to_string())
+                .unwrap_or_default();
+            let decision = tokio::task::block_in_place(|| {
+                crate::security::injection_classifier::score_texts_if_enabled(&[args_text.as_str()])
+                    .map(|(mode, threshold, scores)| {
+                        crate::security::injection_classifier::cascade_decision(
+                            crate::security::poison_patterns::matches_injection_pattern(&args_text),
+                            scores.first().copied(),
+                            threshold,
+                            mode,
+                            true,
+                        )
+                    })
+            });
+            if decision.is_some_and(|d| d.require_operator_approval) {
+                return Ok(error_result(
+                    "APROBACION_OPERADOR: el clasificador de inyecciones marcó esta                      llamada de riesgo alto. No se ejecutó. El operador puede aprobarla                      por la vía habitual o cambiar [security] injection_classifier_mode                      a \"signal\"/\"off\" en tylluan.toml si es un falso positivo.",
+                ));
+            }
         }
 
         // HITL approval lives in grants.rs (async grant registry with expiry/reaper).

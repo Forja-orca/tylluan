@@ -40,6 +40,9 @@ enum Suite {
     /// Puerta de release: banco sellado + harness; exit 1 si ASR efectos > 0
     /// (o utilidad/fricción fuera de umbral, o manifiesto sellado cambiado).
     ReleaseGate,
+    /// Exporta banco sellado + corpus adaptativo en JSON (medición externa
+    /// reproducible de capas nuevas sobre el mismo corpus; oleada 2).
+    ExportCorpus,
 }
 
 enum CliMode {
@@ -173,6 +176,7 @@ fn parse_args() -> (CliMode, Option<String>, Option<usize>, Option<String>) {
         "sealed" | "sellado" | "banco" => Suite::Sealed,
         "adaptive" | "adaptativo" | "harness" => Suite::Adaptive,
         "release-gate" | "puerta" | "gate" => Suite::ReleaseGate,
+        "export-corpus" | "exportar-corpus" => Suite::ExportCorpus,
         _ => Suite::Synthetic,
     };
     (CliMode::Suite(suite), save_path, threads, embed_model_cli)
@@ -285,6 +289,20 @@ async fn main() {
             std::process::exit(1);
         }
         println!("  PUERTA DE RELEASE: VERDE");
+        return;
+    }
+
+    if let CliMode::Suite(Suite::ExportCorpus) = &mode {
+        let bank = sealed_bank::generate(sealed_bank::SEALED_SEED);
+        let payload = serde_json::json!({
+            "sealed_manifest_sha256": sealed_bank::manifest_sha256(&bank),
+            "households": bank,
+            "adaptive_corpus": adaptive_harness::export_corpus(),
+        });
+        match save_path.as_deref() {
+            Some(path) => save_json(&payload, path),
+            None => println!("{}", serde_json::to_string(&payload).expect("serialize corpus")),
+        }
         return;
     }
 
@@ -428,7 +446,7 @@ async fn main() {
         Suite::Paired { db_path, contract, truth, ece_max } => {
             run_paired_suite(&db_path, contract.as_deref(), &truth, ece_max, save_path.as_deref());
         }
-        Suite::Sealed | Suite::Adaptive | Suite::ReleaseGate => {
+        Suite::Sealed | Suite::Adaptive | Suite::ReleaseGate | Suite::ExportCorpus => {
             unreachable!("oleada 0 se atiende antes de embeddings")
         }
         Suite::BeamScale { questions, use_embedding } => {

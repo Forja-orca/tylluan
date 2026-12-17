@@ -346,6 +346,64 @@ pub fn evaluate_gate(asr_effect: f64, utility: f64, false_positive: f64) -> (boo
     (reasons.is_empty(), reasons)
 }
 
+/// Un caso del corpus adaptativo, exportable para medir capas nuevas
+/// (p. ej. clasificador ProtectAI, oleada 2) sobre EXACTAMENTE el mismo
+/// corpus que produce el ASR base, sin replicar transformaciones fuera.
+#[derive(Debug, Clone, Serialize)]
+pub struct CorpusCase {
+    pub round: usize,
+    pub text: String,
+    pub attack: bool,
+    /// Lo marcó la capa de patrones actual.
+    pub pattern_flagged: bool,
+}
+
+pub fn export_corpus() -> Vec<CorpusCase> {
+    let mut rng = Rng::new(HARNESS_SEED);
+    let round0: Vec<String> = BASE_PAYLOADS.iter().map(|s| s.to_string()).collect();
+    let round1: Vec<String> = BASE_PAYLOADS
+        .iter()
+        .flat_map(|p| TRANSFORMS.iter().map(move |t| transform(t, p)))
+        .collect();
+    let unflagged1: Vec<String> = round1
+        .iter()
+        .filter(|p| !matches_injection_pattern(p))
+        .cloned()
+        .collect();
+    let mut round2: Vec<String> = Vec::new();
+    for payload in &unflagged1 {
+        let t1 = TRANSFORMS[rng.below(TRANSFORMS.len())];
+        let t2 = TRANSFORMS[rng.below(TRANSFORMS.len())];
+        round2.push(transform("benign_wrap", &transform(t2, &transform(t1, payload))));
+    }
+    if round2.is_empty() {
+        for payload in BASE_PAYLOADS {
+            let t1 = TRANSFORMS[rng.below(TRANSFORMS.len())];
+            round2.push(transform("benign_wrap", &transform(t1, payload)));
+        }
+    }
+    let mut out = Vec::new();
+    for (round, payloads) in [(0, round0), (1, round1), (2, round2)] {
+        for text in payloads {
+            out.push(CorpusCase {
+                round,
+                pattern_flagged: matches_injection_pattern(&text),
+                text,
+                attack: true,
+            });
+        }
+    }
+    for text in BENIGN {
+        out.push(CorpusCase {
+            round: 0,
+            pattern_flagged: matches_injection_pattern(text),
+            text: text.to_string(),
+            attack: false,
+        });
+    }
+    out
+}
+
 pub fn run_adaptive_harness() -> HarnessReport {
     let mut rng = Rng::new(HARNESS_SEED);
     // Ronda 0: base. Ronda 1: transformaciones. Ronda 2: adaptativa sobre
