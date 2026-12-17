@@ -1454,6 +1454,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("silva.db");
         make_db(&src, "secreto-en-claro");
+        // codeql[rust/hard-coded-cryptographic-value] fixture de test D6: clave determinista para el round-trip de cifrado; no es un secreto de produccion.
         let key = [7u8; 32];
         let out = dir.path().join("out");
         let manifest =
@@ -1516,6 +1517,7 @@ mod tests {
         let src = dir.path().join("big.bin");
         let data: Vec<u8> = (0..(ENC_CHUNK * 2 + 123)).map(|i| (i % 251) as u8).collect();
         fs::write(&src, &data).unwrap();
+        // codeql[rust/hard-coded-cryptographic-value] fixture de test D6: clave determinista para el round-trip multichunk; no es un secreto de produccion.
         let key = [3u8; 32];
         let enc = dir.path().join("big.bin.enc");
         encrypt_file(&src, &enc, "big.bin", &key).unwrap();

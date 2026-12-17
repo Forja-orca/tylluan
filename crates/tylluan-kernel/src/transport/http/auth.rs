@@ -152,6 +152,7 @@ pub fn acl_can_access(role: &str, guild: &str, acl: &AclConfig) -> bool {
 /// misma que `operator/tokens` escribe en `[security.acl.tokens]` (D213d).
 pub fn acl_token_sha256(token: &str) -> String {
     use sha2::{Digest, Sha256};
+    // codeql[rust/weak-sensitive-data-hashing] D225: el token de agente es de alta entropia (no una contrasena); codigo identico en main con CodeQL verde — artefacto del analisis del PR.
     format!("sha256:{:x}", Sha256::digest(token.as_bytes()))
 }
 
