@@ -755,7 +755,7 @@ impl super::SilvaDB {
             results.truncate(limit);
             return Ok((results, None));
         };
-        let emb = self.query_embed_cache.get_or_embed(query, |q| engine.embed_batch_coalesced(q))?;
+        let emb = self.query_embed_cache.get_or_embed(query, |q| engine.embed_query_coalesced(q))?;
         let results = self
             .search_hybrid_for_recall(query, Some(&emb), limit, type_filter, false, include_archived)
             .await?;

@@ -1759,6 +1759,20 @@ pub struct SilvaConfig {
     #[serde(default = "default_bool_true")]
     pub reranker_enabled: bool,
 
+    /// Oleada 2 bloque 2 — qué reranker usa el recall, decisión del
+    /// operador en lenguaje llano:
+    /// - `"auto"` (default): mmarco int8 local (Apache-2.0, español) si está
+    ///   provisionado en `models/pinned/`; si no, el Jina histórico cacheado.
+    /// - `"mmarco"`: solo el local fijado por hash; sin él, RRF puro.
+    /// - `"jina"`: solo el histórico (inglés).
+    /// - `"none"`: sin reranker, orden RRF (uso normal intacto, algo menos
+    ///   preciso). Cambiarlo no exige recompilar: editar tylluan.toml y
+    ///   reiniciar. Ningún valor descarga en runtime con
+    ///   `[nexus] allow_hf_download = false`; mmarco no descarga nunca
+    ///   (solo el instalador provisiona, con hash fijado).
+    #[serde(default = "default_reranker_model")]
+    pub reranker_model: String,
+
     /// H-51 (propuesta C de H-49, T2099): retencion acotada de `coloquio_memory`
     /// por canal, ejecutada por NightConsolidation (DecayPhase via
     /// `SilvaDB::prune_coloquio_retention`). Con N>0 se borran los nodos del
@@ -1802,6 +1816,7 @@ impl Default for SilvaConfig {
             embed_batching_routing_enabled: false,
             embed_warm_start: true,
             reranker_enabled: true,
+            reranker_model: default_reranker_model(),
             recall_abstain_min_score: default_recall_abstain_min_score(),
             coloquio_retention_turns: 0,
             dcr_policy: default_dcr_policy(),
@@ -2042,6 +2057,27 @@ pub struct SecurityConfig {
     /// defecto: sin `enabled`/`model_path` la capa 2 se omite (fail-open).
     #[serde(default)]
     pub write_gate_judge: SentinelConfig,
+    /// Oleada 2 bloque 8 — clasificador de inyecciones ProtectAI DeBERTa
+    /// (Apache-2.0) como SEÑAL en cascada junto a los patrones. Interruptor
+    /// del operador, en llano:
+    /// - `"off"` (default hasta que la medición lo justifique): no se carga
+    ///   el modelo, cero coste, comportamiento histórico exacto.
+    /// - `"signal"`: puntúa y registra; NUNCA bloquea nada por sí solo.
+    /// - `"gate_dangerous"`: la señal solo añade fricción (aprobación
+    ///   humana) cuando el efecto pedido es peligroso/irreversible; el uso
+    ///   normal (recordar, buscar, resumir) jamás se bloquea por esta señal.
+    ///
+    /// El modelo es local fijado por hash (`models/pinned/`), provisionado
+    /// por el instalador; el kernel no lo descarga en runtime. Si falta o
+    /// falla, la señal es `None` y todo sigue como hoy (fail-open en uso
+    /// normal; las herramientas peligrosas conservan su puerta dura de
+    /// siempre, que no depende de este clasificador).
+    #[serde(default = "default_injection_classifier_mode")]
+    pub injection_classifier_mode: String,
+    /// Umbral de probabilidad de inyección (0..1) para marcar la señal.
+    /// Default 0,5; subirlo = menos marcas y menos fricción.
+    #[serde(default = "default_injection_classifier_threshold")]
+    pub injection_classifier_threshold: f32,
 }
 
 /// T-DSH-109: configuración del centinela local de write_gate L2.
@@ -2098,6 +2134,9 @@ fn default_intent_filter() -> bool { true }
 // operador en tylluan.toml, nunca el defecto silencioso.
 fn default_capabilities_enforce() -> bool { true }
 fn default_coherence_gate_hybrid_enabled() -> bool { false }
+fn default_reranker_model() -> String { "auto".to_string() }
+fn default_injection_classifier_mode() -> String { "off".to_string() }
+fn default_injection_classifier_threshold() -> f32 { 0.5 }
 fn default_coherence_semantic_scope() -> String { "off".to_string() }
 fn default_mark_uploads_untrusted() -> bool { false }
 fn default_judge_dedup_window_secs() -> u64 { 60 }
@@ -2122,6 +2161,8 @@ impl Default for SecurityConfig {
             judge_dedup_max_entries: default_judge_dedup_max_entries(),
             sentinel: SentinelConfig::default(),
             write_gate_judge: SentinelConfig::default(),
+            injection_classifier_mode: default_injection_classifier_mode(),
+            injection_classifier_threshold: default_injection_classifier_threshold(),
         }
     }
 }
@@ -4560,6 +4601,29 @@ port = 47004
 transport = [\"stdio\", \"http\"]
 ").unwrap();
         assert_eq!(explicit.nexus.transport, vec!["stdio".to_string(), "http".to_string()]);
+    }
+
+    /// Oleada 2: los interruptores de modelos/clasificador son del
+    /// operador, con defaults seguros y cambio por TOML sin recompilar.
+    #[test]
+    fn oleada2_interruptores_del_operador() {
+        let def = TylluanConfig::default();
+        assert_eq!(def.silva.reranker_model, "auto");
+        assert_eq!(def.security.injection_classifier_mode, "off");
+        assert_eq!(def.security.injection_classifier_threshold, 0.5);
+        assert!(!def.nexus.allow_hf_download, "sin descarga runtime por defecto");
+
+        let parsed: TylluanConfig = toml::from_str(
+            "[memory]\nembedding_model = \"multilingual-e5-small-int8\"\nvector_dimensions = 384\n\
+             [silva]\nreranker_model = \"none\"\n\
+             [security]\ninjection_classifier_mode = \"signal\"\ninjection_classifier_threshold = 0.9\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.memory.embedding_model, "multilingual-e5-small-int8");
+        assert_eq!(parsed.memory.vector_dimensions, 384);
+        assert_eq!(parsed.silva.reranker_model, "none");
+        assert_eq!(parsed.security.injection_classifier_mode, "signal");
+        assert_eq!(parsed.security.injection_classifier_threshold, 0.9);
     }
 
     /// Audit Finding #6: default_port() must be 47004 to uphold CONTRACT-01

@@ -2133,7 +2133,7 @@ async fn main() -> anyhow::Result<()> {
                                 let _ = tokio::task::block_in_place(|| {
                                     silva_warmup
                                         .query_embed_cache
-                                        .get_or_embed(&key, move |_| Ok(engine_q.embed(&text_inner).unwrap_or_default()))
+                                        .get_or_embed(&key, move |_| Ok(engine_q.embed_query(&text_inner).unwrap_or_default()))
                                 });
                             }
                             info!("🌱 Embed warm-start: {}/{} guild descriptions embedded", warmed, catalog.len());
