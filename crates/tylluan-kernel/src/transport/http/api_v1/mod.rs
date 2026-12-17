@@ -967,7 +967,7 @@ async fn silva_edge_search_handler(State(state): State<Arc<HttpState>>, Json(q):
         Some(e) => e,
         None => return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "embedding engine not available"}))).into_response(),
     };
-    let query_vec = match engine.embed(&q.query) {
+    let query_vec = match engine.embed_query(&q.query) {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     };

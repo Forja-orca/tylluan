@@ -45,6 +45,11 @@ db_path = "data/tylluan.db"
 #   "mxbai-embed-large" — full quality, 1024-dim native (default since 2026-09-30)
 #   "bge-m3"             — previous default, also 1024-dim native, still fully supported
 #   "none"               — BM25 text search only, zero download, works on any hardware
+#   "multilingual-e5-small-int8" — 384-dim, ES/EN, ~135 MB en disco, local fijado
+#                          por hash (provisiona con scripts/provision_pinned_models.sh;
+#                          el kernel nunca lo descarga). Con vector_dimensions = 384.
+#   "paraphrase-multilingual-minilm-int8" — alternativa 384-dim medida peor en
+#                          el banco sellado; queda como opción del operador.
 # Tip: use "none" on first boot or low-RAM devices, upgrade later with tylluan-cli download-models
 embedding_model = "mxbai-embed-large"
 # CRITICAL: the embedding model MUST be 1024-dim native (mxbai-embed-large and
@@ -63,6 +68,10 @@ vector_limit = 5000
 # recall_abstain_min_score = 0.0
 # Cross-encoder reranker; false = pure RRF (cheaper, lower quality).
 # reranker_enabled = true
+# Which reranker: "auto" (default: mmarco int8 local si está provisionado,
+# si no el Jina cacheado), "mmarco" (solo local fijado, Apache-2.0, español),
+# "jina" (solo el histórico) o "none" (sin reranker, orden RRF).
+# reranker_model = "auto"
 
 [mesh.gossip]
 # Peer knowledge synchronisation over the mesh.
@@ -260,6 +269,14 @@ repeat_penalty = 1.1
 # judge_dedup_window_secs = 60
 # Maximo de veredictos en memoria; se recortan primero los mas antiguos.
 # judge_dedup_max_entries = 256
+# Clasificador de inyecciones ProtectAI (señal en cascada, oleada 2):
+# "off" (default: no se carga, cero coste), "signal" (puntúa y registra,
+# nunca bloquea) o "gate_dangerous" (solo añade aprobación del operador a
+# efectos peligrosos; el uso normal jamás se bloquea por esta señal).
+# Modelo local fijado por hash, provisionado por el instalador
+# (scripts/provision_pinned_models.sh protectai); sin él, sin señal.
+# injection_classifier_mode = "off"
+# injection_classifier_threshold = 0.5
 
 # Docker sandbox for bash/code guilds (opt-in, disabled by default)
 # When enabled, bash and code guilds run in an isolated Docker container

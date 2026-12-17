@@ -127,7 +127,7 @@ pub async fn memory_search_handler(State(state): State<Arc<HttpState>>, Query(p)
     let limit = p.limit.unwrap_or(20);
     let query_embedding = state.matcher.engine().and_then(|e| {
         tokio::task::block_in_place(|| {
-            state.silva.query_embed_cache.get_or_embed(query, |q| e.embed_batch_coalesced(q))
+            state.silva.query_embed_cache.get_or_embed(query, |q| e.embed_query_coalesced(q))
         })
         .ok()
     });

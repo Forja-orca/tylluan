@@ -124,3 +124,45 @@ url = "https://huggingface.co/onnx-community/Llama-3.2-3B-Instruct-ONNX"
 license = "llama3.2"
 maintainer = "onnx-community (base: Meta)"
 notes = "Custom Meta license, NOT Apache/MIT -- has commercial-use restrictions above 700M MAU. Flag before recommending as default for any redistribution scenario."
+
+# ── Oleada 2: modelos locales fijados por hash (bloques 2 y 8) ─────────────
+# Provisionados SOLO por el instalador (scripts/provision_pinned_models.sh),
+# revisión + SHA-256 fijados en crates/tylluan-kernel/src/router/embeddings.rs
+# y security/injection_classifier.rs. El kernel nunca los descarga en runtime.
+# Medición y límites: docs/guides/MODELOS_LOCALES_OPERADOR.md.
+
+[[slots.pinned_local]]
+id = "multilingual-e5-small-int8"
+url = "https://huggingface.co/intfloat/multilingual-e5-small"
+onnx_file = "onnx/model_qint8_avx512_vnni.onnx"
+license = "mit"
+maintainer = "intfloat (Microsoft)"
+size_mb = 135
+notes = "Embeddings 384d ES/EN int8. Adoptado para perfil ligero si pasa la puerta del banco sellado; prefijos query:/passage: obligatorios (los pone el motor)."
+
+[[slots.pinned_local]]
+id = "paraphrase-multilingual-minilm-int8"
+url = "https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+onnx_file = "onnx/model_quint8_avx2.onnx"
+license = "apache-2.0"
+maintainer = "sentence-transformers"
+size_mb = 128
+notes = "Alternativa A/B medida peor que e5-small en el banco sellado; opción del operador, no default."
+
+[[slots.pinned_local]]
+id = "mmarco-mminilmv2-int8"
+url = "https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+onnx_file = "onnx/model_quint8_avx2.onnx"
+license = "apache-2.0"
+maintainer = "cross-encoder"
+size_mb = 136
+notes = "Reranker multilingüe (español) int8 top-50 bajo demanda; sustituye al Jina solo-inglés cuando el operador lo provisiona ([silva] reranker_model)."
+
+[[slots.pinned_local]]
+id = "protectai-deberta-prompt-injection-v2"
+url = "https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2"
+onnx_file = "onnx/model.onnx"
+license = "apache-2.0"
+maintainer = "ProtectAI"
+size_mb = 747
+notes = "Clasificador de inyecciones fp32, señal en cascada apagada por defecto ([security] injection_classifier_mode). Pasa de largo la guía de 150 MB: solo si el operador lo pide y la medición lo justifica."

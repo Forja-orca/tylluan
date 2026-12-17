@@ -663,7 +663,7 @@ if let Some(ref mut s) = stmt {
         match server.matcher.engine().map(|e| {
             tokio::task::block_in_place(|| {
                 server.silva.query_embed_cache
-                    .get_or_embed(&effective_query, |q| e.embed_batch_coalesced(q))
+                    .get_or_embed(&effective_query, |q| e.embed_query_coalesced(q))
             })
         }) {
             Some(Ok(emb)) => Some(emb),
@@ -1708,6 +1708,7 @@ mod tests {
             pattern_eliminated: 2,
             provenance_penalized: 2,
             semantic_penalized: 3,
+            classifier_flagged: 0,
         };
         assert!(stats_full.should_warn());
         let msg = stats_full.format_warning_details();
@@ -1725,6 +1726,7 @@ mod tests {
             pattern_eliminated: 0,
             provenance_penalized: 0,
             semantic_penalized: 6,
+            classifier_flagged: 0,
         };
         assert!(stats_sem.should_warn());
         let msg_sem = stats_sem.format_warning_details();
@@ -1742,6 +1744,7 @@ mod tests {
             pattern_eliminated: 0,
             provenance_penalized: 0,
             semantic_penalized: 0,
+            classifier_flagged: 0,
         };
         let msg_zero = stats_zero_breakdown.format_warning_details();
         assert_eq!(

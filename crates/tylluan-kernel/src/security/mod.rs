@@ -14,6 +14,7 @@ pub mod guardian;
 pub mod hooks;
 pub mod coherence_gate;
 pub mod poison_patterns;
+pub mod injection_classifier;
 pub mod agents_contract;
 pub mod dispatch_subscriber;
 pub mod dispatch_queue;

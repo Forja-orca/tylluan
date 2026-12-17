@@ -100,6 +100,10 @@ keyring = "3"
 
 # OAuth 2.0 + PKCE local server
 sha2 = "0.10"
+# Oleada 2 bloque 8: tokenizer del clasificador ProtectAI local. Ya estaba
+# en el árbol vía fastembed (misma versión unificada en Cargo.lock) y como
+# dev-dependency; pasa a dependencia normal sin añadir supply-chain nueva.
+tokenizers = { version = "0.22", default-features = false }
 # RUNTIME-CARDS: card_id = BLAKE3(arnes|nombre); puro Rust (sin runtime C)
 blake3 = { version = "1", default-features = false }
 base64 = "0.22"
