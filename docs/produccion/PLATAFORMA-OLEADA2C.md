@@ -24,7 +24,7 @@ volver atrás, sobrescribir un reparto). El uso normal nunca se bloquea.
 
 ## 5. Actualización firmada anti-rollback
 
-- Manifiesto `update-manifest.json` firmado con minisign
+- Manifiesto de actualización firmado con minisign (fichero de release update-manifest.json, no vive en el repo)
   (`minisign-verify`, MIT, cero dependencias), secuencia monótona
   anti-rollback guardada junto a los binarios, health-check tras instalar
   y rollback automático a los binarios anteriores si el nuevo no arranca.

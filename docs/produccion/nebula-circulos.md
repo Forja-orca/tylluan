@@ -29,7 +29,7 @@ operador (`federation::nebula::authorize`), con revocación y caducidad.
 
 ## Ejemplo: dos hogares + faro
 
-`circulo-familia.json` (el faro puede ser un VPS pequeño o un hogar con IP
+Fichero del círculo, p. ej. circulo-familia.json (el faro puede ser un VPS pequeño o un hogar con IP
 pública; los hogares no necesitan abrir puertos):
 
 ```json
@@ -38,7 +38,7 @@ pública; los hogares no necesitan abrir puertos):
   "cidr": "10.42.0.0/24",
   "enabled": true,
   "lighthouse": "faro",
-  "lighthouse_endpoint": "faro.tu-dominio.example:4242",
+  "lighthouse_endpoint": "faro.tu-dominio.example (puerto UDP 4242 de Nebula)",
   "members": [
     {"name": "faro",   "overlay_ip": "10.42.0.1"},
     {"name": "casa-a", "overlay_ip": "10.42.0.2"},

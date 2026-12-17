@@ -278,14 +278,16 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn partes_y_payload_quedan_en_0600() {
-        use std::os::unix::fs::PermissionsExt;
-        let (dir, paths) = ensayo(2, 3);
-        for p in paths.iter().chain([dir.path().join("payload.age")].iter()) {
-            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "{} debe ser 0600, es {mode:o}", p.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (dir, paths) = ensayo(2, 3);
+            for p in paths.iter().chain([dir.path().join("payload.age")].iter()) {
+                let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{} debe ser 0600, es {mode:o}", p.display());
+            }
         }
     }
 
