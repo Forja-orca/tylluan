@@ -10,6 +10,10 @@ use sha2::{Digest, Sha256};
 mod backup;
 mod recovery;
 mod repair_fts;
+// Todos sus llamadores están bajo #[cfg(not(windows))]; sin este gate el
+// módulo compila muerto en Windows y clippy -D warnings (--all-targets,
+// pre-push) lo rechaza por dead_code. En Linux no cambia nada.
+#[cfg(not(windows))]
 mod service_install;
 mod update_manifest;
 #[cfg(windows)]
@@ -2386,6 +2390,7 @@ fn models_dir_approx_size(dir: &std::path::Path) -> u64 {
     total
 }
 
+#[cfg(not(windows))]
 fn parse_scope(scope: &str) -> Result<service_install::Scope> {
     match scope.trim().to_ascii_lowercase().as_str() {
         "user" => Ok(service_install::Scope::User),
@@ -2394,6 +2399,7 @@ fn parse_scope(scope: &str) -> Result<service_install::Scope> {
     }
 }
 
+#[cfg(not(windows))]
 fn home_dir() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -2428,7 +2434,7 @@ fn handle_service(action: ServiceAction) -> Result<()> {
                     return Ok(());
                 }
                 println!("{}", windows_service_impl::install(exe, &extra_args, !no_start)?);
-                return Ok(());
+                Ok(())
             }
             #[cfg(not(windows))]
             {
@@ -2480,7 +2486,7 @@ fn handle_service(action: ServiceAction) -> Result<()> {
             {
                 let _ = scope;
                 println!("{}", windows_service_impl::uninstall()?);
-                return Ok(());
+                Ok(())
             }
             #[cfg(not(windows))]
             {
@@ -2508,7 +2514,7 @@ fn handle_service(action: ServiceAction) -> Result<()> {
             {
                 let _ = scope;
                 println!("{}", windows_service_impl::status()?);
-                return Ok(());
+                Ok(())
             }
             #[cfg(not(windows))]
             {
