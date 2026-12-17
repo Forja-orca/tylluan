@@ -494,7 +494,7 @@ export function ColoquioMessagesPanel({
                               />
                             );
                           }
-                          if (isPatch) return <PatchAttachmentViewer key={idx} url={url} name={att.name || att.file} token={bridge?.getToken()} />;
+                          if (isPatch) return <PatchAttachmentViewer key={idx} url={url} name={att.name || att.file}  />;
                           return (
                             <a
                               key={idx}

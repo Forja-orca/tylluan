@@ -10,6 +10,7 @@ import * as scopes from './api/scopes';
 import * as system from './api/system';
 import * as memory from './api/memory';
 import * as security from './api/security';
+import { getCsrfToken, purgeLegacyMasterToken, setCsrfToken } from './token-storage';
 export type { CollectiveSuggestResult } from './api/memory';
 
 // ============ CONTRACTS (TypeScript Interfaces) ============
@@ -391,7 +392,9 @@ export interface AutoResearchSummary {
 
 export class NexusBridge {
   private baseUrl: string;
-  private token: string;
+  // Oleada 2 bloque 1: sin token maestro en el navegador. La sesion
+  // vive en cookie HttpOnly del kernel; aqui solo el CSRF en memoria.
+  private csrfToken: string = '';
   private sseController: AbortController | null = null;
   private reconnectAttempts = 0;
   private maxReconnectDelay = 60000;
@@ -407,22 +410,74 @@ export class NexusBridge {
     baseUrl?: string
   ) {
     this.baseUrl = baseUrl || window.location.origin;
-    this.token = localStorage.getItem('tylluan_token') || '';
+    purgeLegacyMasterToken();
+    this.csrfToken = getCsrfToken();
     this.onEventCallback = onEvent;
     this.onStatusCallback = onStatus;
   }
 
-  setToken(token: string) {
-    this.token = token.trim();
-    if (this.token) {
-      localStorage.setItem('tylluan_token', this.token);
-    } else {
-      localStorage.removeItem('tylluan_token');
+  /**
+   * Login del panel: presenta el token maestro una vez y el kernel
+   * emite la cookie HttpOnly. El maestro no se guarda en ningun sitio
+   * del navegador. Devuelve true si la sesion quedo abierta.
+   */
+  async loginWithMasterToken(token: string): Promise<boolean> {
+    purgeLegacyMasterToken();
+    const resp = await window.fetch(`${this.baseUrl}/api/v1/panel/session/login`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: token.trim() }),
+    });
+    if (!resp.ok) {
+      this.csrfToken = '';
+      setCsrfToken('');
+      return false;
+    }
+    const data = await resp.json().catch(() => ({}));
+    this.csrfToken = typeof data.csrf_token === 'string' ? data.csrf_token : '';
+    setCsrfToken(this.csrfToken);
+    NexusBridge.fetchCache.clear();
+    return true;
+  }
+
+  /** Recupera la sesion tras recargar: la cookie manda, /me da el CSRF. */
+  async restoreSession(): Promise<boolean> {
+    purgeLegacyMasterToken();
+    try {
+      const resp = await window.fetch(`${this.baseUrl}/api/v1/panel/session/me`, {
+        credentials: 'include',
+      });
+      if (!resp.ok) return false;
+      const data = await resp.json().catch(() => ({}));
+      if (typeof data.csrf_token === 'string' && data.csrf_token) {
+        this.csrfToken = data.csrf_token;
+        setCsrfToken(this.csrfToken);
+      }
+      return data.authenticated === true;
+    } catch {
+      return false;
     }
   }
 
-  getToken() {
-    return this.token;
+  /** Cierra la sesion en el servidor (revocable al instante). */
+  async logout(): Promise<void> {
+    try {
+      await window.fetch(`${this.baseUrl}/api/v1/panel/session/logout`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: this.csrfToken ? { 'X-CSRF-Token': this.csrfToken } : {},
+      });
+    } catch {
+      // Sin red la cookie caduca sola; el CSRF local se borra igual.
+    }
+    this.csrfToken = '';
+    setCsrfToken('');
+    NexusBridge.fetchCache.clear();
+  }
+
+  hasPanelSession(): boolean {
+    return this.csrfToken.length > 0;
   }
 
   getBaseUrl(): string {
@@ -434,7 +489,7 @@ export class NexusBridge {
     onStatus: (online: boolean, attempts?: number) => void
   ): NexusBridge {
     const b = new NexusBridge(onEvent, onStatus, this.baseUrl);
-    b.setToken(this.token);
+    b.csrfToken = this.csrfToken;
     return b;
   }
 
@@ -444,7 +499,7 @@ export class NexusBridge {
     // A request carrying its own AbortSignal must not share a cached promise:
     // aborting it would reject every other caller of the same URL.
     const useCache = method === 'GET' && !options.signal;
-    const cacheKey = `${url}:${this.token}`;
+    const cacheKey = url;
 
     if (useCache) {
       const cached = NexusBridge.fetchCache.get(cacheKey);
@@ -455,8 +510,9 @@ export class NexusBridge {
 
     const isFormData = options.body instanceof FormData;
     const headers = new Headers(options.headers);
-    if (this.token) {
-      headers.set('Authorization', `Bearer ${this.token}`);
+    // Mutante por cookie = CSRF. Las lecturas no llevan friccion.
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && this.csrfToken) {
+      headers.set('X-CSRF-Token', this.csrfToken);
     }
     if (!isFormData && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
@@ -478,6 +534,7 @@ export class NexusBridge {
       try {
         const resp = await window.fetch(url, {
           ...options,
+          credentials: 'include',
           headers,
           signal: controller.signal,
         });
@@ -528,13 +585,11 @@ export class NexusBridge {
     this.sseController = controller;
 
     const headers: Record<string, string> = { Accept: 'text/event-stream' };
-    if (this.token) {
-      headers['Authorization'] = `Bearer ${this.token}`;
-    }
 
     const run = async () => {
       try {
         const resp = await fetch(`${this.baseUrl}/api/v1/events`, {
+          credentials: 'include',
           headers,
           signal: controller.signal,
         });
@@ -754,13 +809,14 @@ export async function setSilvaShareable(bridge: NexusBridge, nodeId: string, sha
 
 export async function startGuild(name: string): Promise<{ status: string }> {
   const BASE = window.location.origin;
-  const token = localStorage.getItem('tylluan_token') || '';
   const headers: HeadersInit = { 'Content-Type': 'application/json' };
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
+  const csrf = getCsrfToken();
+  if (csrf) {
+    headers['X-CSRF-Token'] = csrf;
   }
-  const res = await fetch(`${BASE}/api/v1/guilds/${name}/start`, { 
+  const res = await fetch(`${BASE}/api/v1/guilds/${name}/start`, {
     method: 'POST',
+    credentials: 'include',
     headers
   });
   return res.json();

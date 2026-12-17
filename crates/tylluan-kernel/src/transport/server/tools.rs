@@ -150,6 +150,10 @@ impl super::TylluanServer {
     }
 
     /// Defines the built-in kernel tools using the enriched TylluanTool Registry.
+    /// Oleada 0.3: solo tools con brazo de despacho en handlers.rs y
+    /// clase en KERNEL_TOOL_CLASSES (decide.rs). Las 13 anunciadas sin
+    /// despacho (memory_write, agent_send_mail, reflect…) se retiraron:
+    /// anunciaban una superficie que siempre devolvía error.
     pub fn kernel_tools() -> Vec<TylluanTool> {
         vec![
             TylluanTool::new(
@@ -403,131 +407,6 @@ impl super::TylluanServer {
                 RiskLevel::Medium,
             ),
             TylluanTool::new(
-                "memory_write",
-                "Store a document in long-term hybrid memory for semantic indexing.",
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "content": { "type": "string", "description": "Text to remember." },
-                        "metadata": { "type": "object", "description": "Optional metadata (tags, source)." }
-                    },
-                    "required": ["content"]
-                }),
-                ToolCategory::Memory,
-                RiskLevel::Medium,
-            ),
-            TylluanTool::new(
-                "memory_search",
-                "Search long-term memory using hybrid semantic+keyword search (RRF).",
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string" },
-                        "limit": { "type": "number", "default": 5 }
-                    },
-                    "required": ["query"]
-                }),
-                ToolCategory::Memory,
-                RiskLevel::Low,
-            ),
-            TylluanTool::new(
-                "graph_add_triple",
-                "Add a semantic Subject-Predicate-Object triple (GraphRAG) to SilvaDB.",
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "source": { "type": "string" },
-                        "relation": { "type": "string" },
-                        "target": { "type": "string" },
-                        "metadata": { "type": "object" }
-                    },
-                    "required": ["source", "relation", "target"]
-                }),
-                ToolCategory::Memory,
-                RiskLevel::Medium,
-            ),
-            TylluanTool::new(
-                "silva_get_context",
-                "BFS traversal of the knowledge graph to find related context nodes.",
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "nodeId": { "type": "string" },
-                        "maxDepth": { "type": "number", "default": 2 }
-                    },
-                    "required": ["nodeId"]
-                }),
-                ToolCategory::Memory,
-                RiskLevel::Low,
-            ),
-            TylluanTool::new(
-                "silva_find_clusters",
-                "Find connected community clusters in the knowledge graph.",
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "minSize": { "type": "number", "default": 2 }
-                    }
-                }),
-                ToolCategory::Memory,
-                RiskLevel::Low,
-            ),
-            TylluanTool::new(
-                "generate_cluster_summary",
-                "Generate a cognitive summary of a cluster of knowledge nodes.",
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "nodeIds": { "type": "array", "items": { "type": "string" } }
-                    },
-                    "required": ["nodeIds"]
-                }),
-                ToolCategory::Skill,
-                RiskLevel::Low,
-            ),
-            TylluanTool::new(
-                "agent_send_mail",
-                "Send an asynchronous message/task to another Agent ID via Mailbox.",
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "receiverId": { "type": "string" },
-                        "payload": { "type": "object" }
-                    },
-                    "required": ["receiverId", "payload"]
-                }),
-                ToolCategory::Kernel,
-                RiskLevel::Low,
-            ),
-            TylluanTool::new(
-                "agent_query_memory",
-                "Query consolidated sovereign knowledge (lessons, concepts) via topic search.",
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Semantic query." },
-                        "topic": { "type": "string", "description": "Filter by specific topic key." },
-                        "limit": { "type": "number", "default": 5 }
-                    }
-                }),
-                ToolCategory::Memory,
-                RiskLevel::Low,
-            ),
-            TylluanTool::new(
-                "agent_check_inbox",
-                "Check for unread messages in the agent inbox.",
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "agentId": { "type": "string" },
-                        "markAsRead": { "type": "boolean", "default": true }
-                    },
-                    "required": ["agentId"]
-                }),
-                ToolCategory::Kernel,
-                RiskLevel::Low,
-            ),
-            TylluanTool::new(
                 "list_pending_actions",
                 "List all tool calls currently awaiting human approval.",
                 serde_json::json!({"type": "object", "properties": {}}),
@@ -560,33 +439,6 @@ impl super::TylluanServer {
                 RiskLevel::High,
             ),
             TylluanTool::new(
-                "agent_clear_bridge",
-                "Clear the volatile session memory (Session Bridge).",
-                serde_json::json!({"type": "object", "properties": {}}),
-                ToolCategory::Kernel,
-                RiskLevel::Medium,
-            ),
-            TylluanTool::new(
-                "agent_brain_report",
-                "Generate a sovereign health report of the brain (SilvaDB stats, disk usage).",
-                serde_json::json!({"type": "object", "properties": {}}),
-                ToolCategory::Memory,
-                RiskLevel::Low,
-            ),
-            TylluanTool::new(
-                "agent_synthesize_context",
-                "Synthesize a rich context briefing from memory, identity, and session bridge for LLM decision-making.",
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Context query to synthesize around." }
-                    },
-                    "required": ["query"]
-                }),
-                ToolCategory::Memory,
-                RiskLevel::Low,
-            ),
-            TylluanTool::new(
                 "ponder",
                 "Allows the agent to take a moment to think and reason before acting.",
                 serde_json::json!({
@@ -596,13 +448,6 @@ impl super::TylluanServer {
                     },
                     "required": ["thought"]
                 }),
-                ToolCategory::Kernel,
-                RiskLevel::Low,
-            ),
-            TylluanTool::new(
-                "reflect",
-                "Analyze the current session bridge and memory to identify contradictions or missing links.",
-                serde_json::json!({"type": "object", "properties": {}}),
                 ToolCategory::Kernel,
                 RiskLevel::Low,
             ),

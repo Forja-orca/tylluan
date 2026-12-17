@@ -45,6 +45,11 @@ db_path = "data/tylluan.db"
 #   "mxbai-embed-large" — full quality, 1024-dim native (default since 2026-09-30)
 #   "bge-m3"             — previous default, also 1024-dim native, still fully supported
 #   "none"               — BM25 text search only, zero download, works on any hardware
+#   "multilingual-e5-small-int8" — 384-dim, ES/EN, ~135 MB en disco, local fijado
+#                          por hash (provisiona con scripts/provision_pinned_models.sh;
+#                          el kernel nunca lo descarga). Con vector_dimensions = 384.
+#   "paraphrase-multilingual-minilm-int8" — alternativa 384-dim medida peor en
+#                          el banco sellado; queda como opción del operador.
 # Tip: use "none" on first boot or low-RAM devices, upgrade later with tylluan-cli download-models
 embedding_model = "mxbai-embed-large"
 # CRITICAL: the embedding model MUST be 1024-dim native (mxbai-embed-large and
@@ -63,6 +68,10 @@ vector_limit = 5000
 # recall_abstain_min_score = 0.0
 # Cross-encoder reranker; false = pure RRF (cheaper, lower quality).
 # reranker_enabled = true
+# Which reranker: "auto" (default: mmarco int8 local si está provisionado,
+# si no el Jina cacheado), "mmarco" (solo local fijado, Apache-2.0, español),
+# "jina" (solo el histórico) o "none" (sin reranker, orden RRF).
+# reranker_model = "auto"
 
 [mesh.gossip]
 # Peer knowledge synchronisation over the mesh.
@@ -211,6 +220,11 @@ repeat_penalty = 1.1
 # whole tylluan_do dispatch path. Defaults to true -- leave commented out
 # to inherit that safe default, or set explicitly to false to opt out.
 # intent_filter = true
+# Juez determinista local de la capa 2 (reglas, sin modelo ni red): responde
+# cuando el juez llama.cpp opcional esta apagado. Defecto seguro: true.
+# Ponlo a false si prefieres que sin modelo solo actue la capa 1; el texto
+# normal pasa igual con true o con false. Es tu decision, no una jaula.
+# deterministic_judge_fallback = true
 # Encrypt SQLite databases at rest using SQLCipher (AES-256). Defaults to
 # true only on binaries built with `--features encryption` (not in the
 # default feature set -- bundles SQLCipher+OpenSSL, unsupported on Windows
@@ -255,6 +269,14 @@ repeat_penalty = 1.1
 # judge_dedup_window_secs = 60
 # Maximo de veredictos en memoria; se recortan primero los mas antiguos.
 # judge_dedup_max_entries = 256
+# Clasificador de inyecciones ProtectAI (señal en cascada, oleada 2):
+# "off" (default: no se carga, cero coste), "signal" (puntúa y registra,
+# nunca bloquea) o "gate_dangerous" (solo añade aprobación del operador a
+# efectos peligrosos; el uso normal jamás se bloquea por esta señal).
+# Modelo local fijado por hash, provisionado por el instalador
+# (scripts/provision_pinned_models.sh protectai); sin él, sin señal.
+# injection_classifier_mode = "off"
+# injection_classifier_threshold = 0.5
 
 # Docker sandbox for bash/code guilds (opt-in, disabled by default)
 # When enabled, bash and code guilds run in an isolated Docker container
@@ -379,7 +401,10 @@ admin = ["*"]
 # [security.write_gate_judge]
 # T-DSH-115: juez de gramatica de write_gate en servidor EFIMERO propio
 # (patron del centinela: CPU, hilos<=4, prioridad baja, descarga por inactividad).
-# NO usa el llama-server del usuario. Apagado por defecto (sin model_path).
+# NO usa el llama-server del usuario. Apagado por defecto (sin model_path):
+# llama.cpp (MIT) es opcional y solo lo enciende el operador con su modelo.
+# Sin ese juez, responde el juez determinista local (ver la clave
+# deterministic_judge_fallback en la seccion [security] de arriba).
 # enabled = false
 # model_path = "E:\\modelos\\Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
 # llama_server_path = "C:\\ruta\\llama-server.exe"
@@ -406,6 +431,30 @@ admin = ["*"]
 # max_cpu_pct = 85
 # El modo se cambia en caliente (sin reiniciar) por POST /api/v1/security/sentinel/mode
 # o `tylluan sentinel mode <off|observe|enforce>`; ambos exigen clase operador.
+
+[security.panel_session]
+# Sesion del panel web (oleada 2 bloque 1): el token maestro ya no se
+# guarda en el navegador; al entrar se crea una cookie HttpOnly que el
+# JavaScript no puede leer y que se puede revocar. Todo es decision
+# tuya, operador:
+# enabled = true       # false: sin login por cookie (el panel solo
+#                      # entra en modo dev loopback; agentes sin cambio)
+# ttl_hours = 12       # horas SIN actividad antes de caducar (1..720);
+#                      # el uso renueva: NO hay caducidad absoluta.
+#                      # Cambiarlo pide reiniciar el kernel.
+# cookie_secure = false # true solo si sirves el panel por HTTPS;
+#                      # en http local dejalo false o no podras entrar.
+#                      # Cambiarlo pide reiniciar el kernel.
+# csrf_protection = true # exige cabecera anti-CSRF en cambios hechos
+#                      # con la cookie; el panel la manda solo. El Origin
+#                      # se valida solo si la peticion lo trae.
+
+[security.guardian_cedar]
+# Segundo motor del guardian (oleada 2 bloque 3, Cedar Apache-2.0):
+# cruza las reglas G-01/G-02/G-06/G-07/G-12 con el motor propio en el
+# doctor. No juzga peticiones ni bloquea herramientas.
+# mode = "enforce"     # enforce: discrepancia o error = hallazgo
+#                      # observe: solo audita | off: no corre (nombrado)
 
 [runtime]
 # T-DSH-130 (ADR-025 R4): apagado ordenado con deadline de join.

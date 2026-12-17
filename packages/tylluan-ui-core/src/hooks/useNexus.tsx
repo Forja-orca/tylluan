@@ -31,7 +31,7 @@ interface NexusContextType {
   sysStatus: any | null;
   agentProfiles: AgentProfile[];
   bridge: NexusBridge | null;
-  setToken: (token: string) => void;
+  loginWithMasterToken: (token: string) => Promise<boolean>;
   refreshData: () => Promise<void>;
   refreshGraph: () => Promise<void>;
   clearLogs: () => void;
@@ -209,6 +209,8 @@ export const NexusProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
 
     bridgeRef.current = bridge;
+    // Sesion del panel: si la cookie sigue viva, recupera el CSRF.
+    void bridge.restoreSession();
     bridge.connectEvents();
 
     // Fetch initial health_detailed immediately on mount
@@ -229,11 +231,11 @@ export const NexusProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [refreshData, refreshGraph]);
 
-  const setToken = (token: string) => {
-    if (bridgeRef.current) {
-      bridgeRef.current.setToken(token);
-      refreshData();
-    }
+  const loginWithMasterToken = async (token: string): Promise<boolean> => {
+    if (!bridgeRef.current) return false;
+    const ok = await bridgeRef.current.loginWithMasterToken(token);
+    if (ok) refreshData();
+    return ok;
   };
 
   const clearLogs = useCallback(() => {
@@ -246,7 +248,7 @@ export const NexusProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       loading, error,
       goldenSignals, guildsUtilization, memoryRetention, sloSummary,
       interoception, healthDetailed, sysStatus, agentProfiles,
-      bridge: bridgeRef.current, setToken, refreshData, refreshGraph, clearLogs
+      bridge: bridgeRef.current, loginWithMasterToken, refreshData, refreshGraph, clearLogs
     }}>
       {children}
     </NexusContext.Provider>

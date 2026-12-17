@@ -135,14 +135,16 @@ function App() {
     addToast(msg, type, guild);
   }, [addToast]);
 
-  const handleSaveToken = useCallback((token: string) => {
-    if (bridge) {
-      bridge.setToken(token);
-    } else {
-      localStorage.setItem('tylluan_token', token);
+  const handleSaveToken = useCallback(async (token: string) => {
+    // Oleada 2 bloque 1: login una vez, cookie HttpOnly; el token
+    // maestro no se guarda en el navegador.
+    const ok = bridge ? await bridge.loginWithMasterToken(token) : false;
+    if (!ok) {
+      notify('Token rechazado: revisa tu .tylluan-token e inténtalo otra vez', 'error');
+      return;
     }
     setAuthModalOpen(false);
-    notify('Token de autenticación guardado correctamente', 'info');
+    notify('Sesión del panel abierta (cookie HttpOnly)', 'info');
     refreshData();
   }, [bridge, notify, refreshData]);
 
@@ -799,7 +801,6 @@ function App() {
         isOpen={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         onSave={handleSaveToken}
-        initialToken={bridge?.getToken()}
       />
 
       {/* Notifications Layer */}

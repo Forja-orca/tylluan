@@ -546,7 +546,7 @@ impl GuildMatcher {
 
         // Compute query embedding if not provided and engine is loaded
         let own_emb = if query_embedding.is_none() {
-            self.engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().and_then(|e| e.embed(query).ok())
+            self.engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().and_then(|e| e.embed_query(query).ok())
         } else { None };
         let q_emb = query_embedding.or(own_emb.as_deref());
 
@@ -1074,7 +1074,7 @@ impl GuildMatcher {
     pub fn find_lazy_candidates(&self, query: &str, threshold: f32) -> Vec<MatchResult> {
         let engine_opt = self.engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         if let Some(engine) = engine_opt
-            && let Ok(q_emb) = engine.embed(query) {
+            && let Ok(q_emb) = engine.embed_query(query) {
                 let mut results: Vec<MatchResult> = Vec::new();
                 for g in &self.catalog {
                     if let Some(emb) = &g.embedding {

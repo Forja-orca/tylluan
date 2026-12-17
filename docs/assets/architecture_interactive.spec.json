@@ -123,7 +123,7 @@
       "sources": [
         {
           "path": "crates/tylluan-kernel/src/transport/http/auth.rs",
-          "line": 859,
+          "line": 882,
           "symbol": "operator_class_required",
           "label": "operator vs agent class"
         }
@@ -218,7 +218,7 @@
       "sources": [
         {
           "path": "crates/tylluan-kernel/src/router/embeddings.rs",
-          "line": 190,
+          "line": 312,
           "symbol": "EmbeddingEngine",
           "label": "EmbeddingEngine"
         }
@@ -293,7 +293,7 @@
       "sources": [
         {
           "path": "crates/tylluan-kernel/src/federation/mod.rs",
-          "line": 62,
+          "line": 63,
           "symbol": "PeerDb",
           "label": "PeerDb"
         }

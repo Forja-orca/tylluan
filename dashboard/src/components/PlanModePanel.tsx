@@ -14,6 +14,7 @@ import { cn } from '../lib/utils';
 interface BackendPlan {
   status: 'plan';
   plan_id: string;
+  content_hash?: string;
   guild: string;
   tool: string;
   risk_level: 'Low' | 'Medium' | 'High';
@@ -32,6 +33,7 @@ interface PlanDetails {
 
 export interface PlanResponse {
   plan_id?: string;
+  content_hash?: string;
   plan: boolean;
   would_execute: PlanDetails;
   routing_trace: string[];
@@ -91,6 +93,7 @@ export default function PlanModePanel({ bridge, notify }: PlanModePanelProps) {
         const { destructive, profile } = riskToDisplay(backendPlan.risk_level);
         setPlanResult({
           plan_id: backendPlan.plan_id,
+          content_hash: backendPlan.content_hash,
           plan: true,
           would_execute: {
             guild: backendPlan.guild,
@@ -142,6 +145,8 @@ export default function PlanModePanel({ bridge, notify }: PlanModePanelProps) {
               requestId: planResult.plan_id,
               approved: true,
               grant_level: 'this_time',
+              // 1.3: aprobación ligada al hash exacto del plan revisado.
+              expected_hash: planResult.content_hash,
             }
           })
         });

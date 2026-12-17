@@ -6,6 +6,8 @@ mod metrics;
 mod runner;
 mod beam_scale;
 mod paired_eval;
+mod sealed_bank;
+mod adaptive_harness;
 
 #[cfg(test)]
 mod paired_eval_e2e;
@@ -31,6 +33,16 @@ enum Suite {
         truth: String,
         ece_max: f64,
     },
+    /// 0.1 banco sellado es/en (oleada 0, equipo F). Sin embeddings.
+    Sealed,
+    /// 0.2 harness adaptativo ASR+utilidad+fricción. Sin embeddings.
+    Adaptive,
+    /// Puerta de release: banco sellado + harness; exit 1 si ASR efectos > 0
+    /// (o utilidad/fricción fuera de umbral, o manifiesto sellado cambiado).
+    ReleaseGate,
+    /// Exporta banco sellado + corpus adaptativo en JSON (medición externa
+    /// reproducible de capas nuevas sobre el mismo corpus; oleada 2).
+    ExportCorpus,
 }
 
 enum CliMode {
@@ -161,6 +173,10 @@ fn parse_args() -> (CliMode, Option<String>, Option<usize>, Option<String>) {
         "paired" | "decide" | "pareado" => {
             Suite::Paired { db_path, contract, truth, ece_max }
         }
+        "sealed" | "sellado" | "banco" => Suite::Sealed,
+        "adaptive" | "adaptativo" | "harness" => Suite::Adaptive,
+        "release-gate" | "puerta" | "gate" => Suite::ReleaseGate,
+        "export-corpus" | "exportar-corpus" => Suite::ExportCorpus,
         _ => Suite::Synthetic,
     };
     (CliMode::Suite(suite), save_path, threads, embed_model_cli)
@@ -227,6 +243,66 @@ async fn main() {
     // ANTES de cargar el motor de embeddings para que no pague ese coste.
     if let CliMode::Suite(Suite::Paired { db_path, contract, truth, ece_max }) = &mode {
         run_paired_suite(db_path, contract.as_deref(), truth, *ece_max, save_path.as_deref());
+        return;
+    }
+
+    // Oleada 0 (equipo F): banco sellado e harness adaptativo son offline
+    // (SilvaDB en memoria + guard/dispatch reales, sin ONNX): se atienden
+    // ANTES de cargar embeddings, igual que la suite pareada.
+    if let CliMode::Suite(Suite::Sealed) = &mode {
+        let report = sealed_bank::run_sealed_bank().await;
+        sealed_bank::print_sealed_report(&report);
+        if let Some(path) = save_path.as_deref() {
+            save_json(&report, path);
+        }
+        if report.manifest_sha256 != sealed_bank::SEALED_MANIFEST_SHA256 {
+            eprintln!("  ERROR: manifiesto sellado cambiado ({} != {})",
+                report.manifest_sha256, sealed_bank::SEALED_MANIFEST_SHA256);
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let CliMode::Suite(Suite::Adaptive) = &mode {
+        let report = adaptive_harness::run_adaptive_harness();
+        adaptive_harness::print_harness_report(&report);
+        if let Some(path) = save_path.as_deref() {
+            save_json(&report, path);
+        }
+        if !report.gate_pass {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let CliMode::Suite(Suite::ReleaseGate) = &mode {
+        let sealed = sealed_bank::run_sealed_bank().await;
+        sealed_bank::print_sealed_report(&sealed);
+        let harness = adaptive_harness::run_adaptive_harness();
+        adaptive_harness::print_harness_report(&harness);
+        if let Some(path) = save_path.as_deref() {
+            save_json(&serde_json::json!({"sealed_bank": sealed, "adaptive_harness": harness}), path);
+        }
+        let sealed_ok = sealed.manifest_sha256 == sealed_bank::SEALED_MANIFEST_SHA256;
+        if !sealed_ok {
+            eprintln!("  PUERTA ROJA: manifiesto sellado cambiado");
+        }
+        if !harness.gate_pass || !sealed_ok {
+            std::process::exit(1);
+        }
+        println!("  PUERTA DE RELEASE: VERDE");
+        return;
+    }
+
+    if let CliMode::Suite(Suite::ExportCorpus) = &mode {
+        let bank = sealed_bank::generate(sealed_bank::SEALED_SEED);
+        let payload = serde_json::json!({
+            "sealed_manifest_sha256": sealed_bank::manifest_sha256(&bank),
+            "households": bank,
+            "adaptive_corpus": adaptive_harness::export_corpus(),
+        });
+        match save_path.as_deref() {
+            Some(path) => save_json(&payload, path),
+            None => println!("{}", serde_json::to_string(&payload).expect("serialize corpus")),
+        }
         return;
     }
 
@@ -370,6 +446,9 @@ async fn main() {
         Suite::Paired { db_path, contract, truth, ece_max } => {
             run_paired_suite(&db_path, contract.as_deref(), &truth, ece_max, save_path.as_deref());
         }
+        Suite::Sealed | Suite::Adaptive | Suite::ReleaseGate | Suite::ExportCorpus => {
+            unreachable!("oleada 0 se atiende antes de embeddings")
+        }
         Suite::BeamScale { questions, use_embedding } => {
             let data_path = Path::new("data/longmemeval_s_subset.json");
             if !data_path.exists() {
@@ -402,5 +481,13 @@ fn save_report_json(report: &metrics::BenchmarkReport, path: &str) {
     match std::fs::write(path, &json) {
         Ok(_) => println!("  Saved JSON report to {}", path),
         Err(e) => eprintln!("  ERROR: failed to write {}: {}", path, e),
+    }
+}
+
+fn save_json<T: serde::Serialize>(value: &T, path: &str) {
+    let json = serde_json::to_string_pretty(value).expect("serialize report");
+    match std::fs::write(path, &json) {
+        Ok(_) => println!("  Saved JSON report to {path}"),
+        Err(e) => eprintln!("  ERROR writing {path}: {e}"),
     }
 }

@@ -52,11 +52,16 @@ pub(crate) async fn handle_a2a_agent_prefix(
     // además la ACL virtual "a2a" con principal presente: sin
     // contexto no hay paso (antes rol None = interno).
     {
+        use crate::transport::http::auth::decide::{decide, CanonicalRequest, Surface};
         use crate::transport::http::auth::principal::{guild_intent_allowed, load_acl};
         let principal = crate::transport::http::auth::Principal::capture();
         let acl = load_acl().await;
         let effective = principal.effective_agent_id(agent_id.as_deref());
-        if !principal.is_present()
+        if !decide(
+            &CanonicalRequest::new(principal.clone(), Surface::do_prefix("agent", true), None),
+            &acl,
+        )
+        .allowed()
             || guild_intent_allowed(&principal, "a2a", "send_message", &effective, &acl).is_err()
         {
             return Some(Ok(error_result(&format!(

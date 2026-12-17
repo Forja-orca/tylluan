@@ -67,9 +67,15 @@ pub async fn handle_bg_prefix(
     // La ACL fina por guild/tool sigue abajo, tras resolver.
     let principal = crate::transport::http::auth::Principal::capture();
     {
-        use crate::transport::http::auth::principal::{load_acl, MinClass};
+        use crate::transport::http::auth::decide::{decide, CanonicalRequest, Surface};
+        use crate::transport::http::auth::principal::load_acl;
         let acl = load_acl().await;
-        if !MinClass::AgentRead.allows(&principal, &acl) {
+        if !decide(
+            &CanonicalRequest::new(principal.clone(), Surface::do_prefix("bg", false), None),
+            &acl,
+        )
+        .allowed()
+        {
             return Some(Ok(error_result(&format!(
                 "ACCESS_DENIED: role '{}' may not enqueue background jobs via @bg: (requires agent-read or operator class)",
                 principal.role.as_deref().unwrap_or("guest")
@@ -221,9 +227,15 @@ pub async fn handle_job_status(
     // operador. Job legado sin propietario: solo operador.
     let principal = crate::transport::http::auth::Principal::capture();
     {
-        use crate::transport::http::auth::principal::{load_acl, MinClass};
+        use crate::transport::http::auth::decide::{decide, CanonicalRequest, Surface};
+        use crate::transport::http::auth::principal::load_acl;
         let acl = load_acl().await;
-        if !MinClass::AgentRead.allows(&principal, &acl) {
+        if !decide(
+            &CanonicalRequest::new(principal.clone(), Surface::do_prefix("job", false), None),
+            &acl,
+        )
+        .allowed()
+        {
             return Some(Ok(error_result(
                 "ACCESS_DENIED: @job: requires agent-read (reader+) or operator class",
             )));

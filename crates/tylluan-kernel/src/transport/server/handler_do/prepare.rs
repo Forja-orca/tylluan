@@ -62,6 +62,7 @@ fn pick_tool_schema(tools: &[rmcp::model::Tool], name: &str) -> Option<serde_jso
 /// Returns early-`Err(CallToolResult)` for soft failures (ACL, rate-limit,
 /// missing guild/tool). On `Ok` all downstream code can assume the call is
 /// safe and prepared.
+#[allow(clippy::result_large_err)] // Err frio (denegacion en llano); boxear CallToolResult en 3 firmas internas no aporta (oleada2 clippy)
 pub(super) async fn resolve_and_prepare_tool_call(
     server: &TylluanServer,
     routing_intent: &str,

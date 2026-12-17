@@ -65,7 +65,8 @@ async fn approve_call(
     request_id: &str,
     agent_id: Option<&str>,
 ) -> (StatusCode, String) {
-    let mut arguments = serde_json::json!({ "requestId": request_id, "approved": true });
+    let hash = grants::get_plan(request_id).await.map(|p| p.content_hash);
+    let mut arguments = serde_json::json!({ "requestId": request_id, "approved": true, "expected_hash": hash });
     if let Some(aid) = agent_id {
         arguments["agent_id"] = serde_json::json!(aid);
     }

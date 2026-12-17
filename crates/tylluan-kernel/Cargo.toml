@@ -56,6 +56,17 @@ hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace", "fs", "compression-br", "compression-gzip"] }
+# Oleada 2 bloque 1: sesiones del panel con cookie HttpOnly. Licencia MIT
+# (maxcountryman/tower-sessions). El SessionStore es propio sobre rusqlite
+# (transport/http/panel_session.rs); no se usa ningun store de terceros.
+tower-sessions = { version = "0.14", default-features = false, features = ["axum-core"] }
+# Tipos de fecha/duracion del Record de tower-sessions (MIT OR Apache-2.0).
+time = "0.3"
+# Oleada 2 bloque 3: guardian Cedar. Licencia Apache-2.0
+# (cedar-policy/cedar). Solo el evaluador; el wrapper fail-closed es propio
+# (security/cedar_guardian.rs) porque Cedar salta en silencio la politica
+# que da error (skip-on-error) y eso en un forbid seria fail-open.
+cedar-policy = { version = "4", default-features = false }
 
 # Utilities (crossterm: removed with TUI. parking_lot: used by tokio)
 parking_lot = "0.12"
@@ -100,6 +111,10 @@ keyring = "3"
 
 # OAuth 2.0 + PKCE local server
 sha2 = "0.10"
+# Oleada 2 bloque 8: tokenizer del clasificador ProtectAI local. Ya estaba
+# en el árbol vía fastembed (misma versión unificada en Cargo.lock) y como
+# dev-dependency; pasa a dependencia normal sin añadir supply-chain nueva.
+tokenizers = { version = "0.22", default-features = false }
 # RUNTIME-CARDS: card_id = BLAKE3(arnes|nombre); puro Rust (sin runtime C)
 blake3 = { version = "1", default-features = false }
 base64 = "0.22"
@@ -151,7 +166,10 @@ semantic = []
 
 # Encryption at rest via SQLCipher (AES-256).
 # Bundles SQLCipher + OpenSSL from source — no system deps needed on Linux/macOS/ARM/Docker.
-# Windows native: not supported (use Docker Desktop instead).
+# Windows native: supported with nasm installed (CI job sqlcipher-vendored,
+# oleada2-C); licenses MIT (rusqlite) + BSD-3-Clause (SQLCipher) + Apache-2.0 (OpenSSL).
+# Operator switch: [security] encrypt_at_rest in tylluan.toml (default true
+# only in encryption builds; false = plaintext by operator decision).
 # Build with: cargo build --features encryption
 # Then set [security] encrypt_at_rest = true and TYLLUAN_DB_KEY env var (64-char hex).
 encryption = ["rusqlite/bundled-sqlcipher-vendored-openssl"]

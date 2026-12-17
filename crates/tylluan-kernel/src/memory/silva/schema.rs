@@ -93,7 +93,7 @@ impl super::SilvaDB {
                 );")?;
 
             let schema_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
-            const SCHEMA_VERSION: i32 = 31;
+            const SCHEMA_VERSION: i32 = 33;
 
             if schema_version < 1 {
                 migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN conflicted INTEGER NOT NULL DEFAULT 0");
@@ -465,6 +465,106 @@ impl super::SilvaDB {
                     "🌲 SilvaDB: nodes_fts recreado con tokenizador Unicode y {} nodos reindexados (v31, D5)",
                     nodos
                 );
+            }
+
+            if schema_version < 32 {
+                // Oleada 1 bloque 1.5: autoridad de memoria no maleable.
+                // Columnas aditivas + linaje + confirmaciones + fuentes
+                // revocadas. Backfill legacy conservador desde provenance
+                // (techo Agent, jamás Confirmed) y SIN firma: lo legacy se
+                // ve en recall pero no gobierna efectos hasta reescribirse
+                // por una ruta firmada o confirmarse... la confirmación
+                // exige firma válida, así que lo legacy se eleva solo
+                // reescribiéndolo por canal autenticado. Reversible:
+                // DROP TABLE node_lineage/operator_confirmations/
+                // revoked_sources + DROP COLUMN authority/origin/channel/
+                // confirmed_by/auth_revoked/auth_signature/auth_key_id
+                // + PRAGMA user_version = 31.
+                migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN provenance TEXT NOT NULL DEFAULT 'unverified'");
+                migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN authority INTEGER NOT NULL DEFAULT 0");
+                migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN origin TEXT");
+                migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN channel TEXT");
+                migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN confirmed_by TEXT");
+                migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN auth_revoked INTEGER NOT NULL DEFAULT 0");
+                migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN auth_signature TEXT");
+                migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN auth_key_id TEXT");
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS node_lineage (
+                        child_id TEXT NOT NULL,
+                        parent_id TEXT NOT NULL,
+                        PRIMARY KEY (child_id, parent_id)
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_node_lineage_parent ON node_lineage(parent_id);
+                     CREATE TABLE IF NOT EXISTS operator_confirmations (
+                        node_id TEXT PRIMARY KEY,
+                        content_hash TEXT NOT NULL,
+                        confirmed_by TEXT NOT NULL,
+                        confirmed_at INTEGER NOT NULL
+                     );
+                     CREATE TABLE IF NOT EXISTS revoked_sources (
+                        origin TEXT PRIMARY KEY,
+                        reason TEXT NOT NULL DEFAULT '',
+                        revoked_at INTEGER NOT NULL
+                     );
+                     UPDATE nodes SET authority = CASE provenance
+                        WHEN 'user_direct' THEN 2
+                        WHEN 'agent_generated' THEN 2
+                        WHEN 'federation_peer' THEN 1
+                        ELSE 0 END
+                     WHERE auth_signature IS NULL;",
+                )?;
+                tracing::info!("🌲 SilvaDB: autoridad de memoria + linaje + confirmaciones (v32, oleada1-1.5)");
+            }
+
+            if schema_version < 33 {
+                // Oleada 1 bloques 1.6+1.7: bitemporal + tumbas y BM25-es.
+                // - node_history/node_tombstones aditivas (la historia
+                //   empieza aquí; no se fabrica pasado).
+                // - nodes_fts recreado: unicode61 remove_diacritics 0
+                //   (ñ≠n; antes porter+unicode61 plegaba ñ→n) y texto
+                //   pre-normalizado es (tildes plegadas, stopwords fuera,
+                //   stemmer ligero) vía fts_index_text. Contenido original
+                //   intacto: rollback = revertir código, PRAGMA
+                //   user_version=32 y reconstruir el índice (rebuild_fts)
+                //   o dejar que la migración del código viejo lo rehaga;
+                //   sin rebuild el recall degrada, no corrompe.
+                // - norm_version en silva_kv para futuras reglas.
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS node_history (
+                        node_id TEXT NOT NULL,
+                        version INTEGER NOT NULL,
+                        content TEXT NOT NULL,
+                        content_hash TEXT NOT NULL,
+                        valid_from INTEGER,
+                        valid_until INTEGER,
+                        recorded_from INTEGER NOT NULL,
+                        recorded_until INTEGER,
+                        authority INTEGER NOT NULL DEFAULT 0,
+                        origin TEXT,
+                        PRIMARY KEY (node_id, version)
+                     );
+                     CREATE TABLE IF NOT EXISTS node_tombstones (
+                        id TEXT PRIMARY KEY,
+                        content_hash TEXT NOT NULL DEFAULT '',
+                        reason TEXT NOT NULL DEFAULT '',
+                        forgotten_at INTEGER NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_tombstones_hash ON node_tombstones(content_hash);
+                     CREATE TABLE IF NOT EXISTS silva_kv (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL,
+                        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                     );",
+                )?;
+                conn.execute_batch("DROP TABLE IF EXISTS nodes_fts;")?;
+                conn.execute_batch(&super::fts::create_nodes_fts_sql())?;
+                super::fts::fts_rebuild(&conn)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO silva_kv (key, value) VALUES ('norm_version', ?1)",
+                    rusqlite::params![tylluan_common::text_tokenizer::NORM_VERSION.to_string()],
+                )?;
+                tracing::info!("🌲 SilvaDB: bitemporal + tumbas + BM25-es norm_version={} (v33, oleada1-1.6/1.7)",
+                    tylluan_common::text_tokenizer::NORM_VERSION);
             }
             if schema_version < SCHEMA_VERSION {
                 conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;

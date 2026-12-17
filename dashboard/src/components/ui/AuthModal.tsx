@@ -43,8 +43,9 @@ export function AuthModal({
 
   useEffect(() => {
     if (isOpen) {
-      const stored = initialToken || localStorage.getItem('tylluan_token') || '';
-      setTokenInput(stored);
+      // Sin token guardado que precargar: el maestro no vive en el
+      // navegador (cookie HttpOnly de sesion).
+      setTokenInput(initialToken);
       setCopiedToken(false);
       setError(null);
     }
@@ -234,7 +235,7 @@ export function AuthModal({
               En la raíz del proyecto Tylluan: <span className="text-slate-300">.tylluan-token</span>
             </p>
             <p className="text-[11px] text-slate-500">
-              El token se conservará localmente en <span className="text-slate-400">localStorage</span> para mantener la sesión activa.
+              El token se presenta una vez para abrir sesión y no se guarda en el navegador: el kernel emite una cookie HttpOnly que el JavaScript no puede leer.
             </p>
           </div>
 

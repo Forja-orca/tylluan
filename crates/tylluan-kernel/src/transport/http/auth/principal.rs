@@ -25,7 +25,7 @@
 //!   vinculados, así que la flota normal no pierde su nombre.
 
 use super::{
-    acl_can_access, current_acl_context, current_acl_role, current_auth_kind,
+    current_acl_context, current_acl_role, current_auth_kind,
     current_bound_agent_id, operator_gate_allows, role_tier, AclAuthKind, AclContext,
     RoleTier, ACL_AGENT_ID, ACL_AUTH_KIND, ACL_CONTEXT, ACL_PRINCIPAL, ACL_ROLE,
 };
@@ -171,6 +171,76 @@ impl Principal {
                 || bound.strip_prefix("guild:").is_some_and(|g| g == owner);
         }
         self.canonical_agent_id() == owner
+    }
+
+    /// Identidad de origen estable para autoridad/revocación: binding >
+    /// clave de credencial > contexto local. Nunca un nombre declarado
+    /// en el payload (eso sería suplantable y no revocable por fuente).
+    pub fn origin_id(&self) -> String {
+        if let Some(bound) = &self.bound_agent_id {
+            return bound.clone();
+        }
+        if self.principal_key.is_some() {
+            return self.canonical_agent_id();
+        }
+        match self.context {
+            Some(AclContext::StdioLocalTrusted) => "agent:stdio-local".to_string(),
+            Some(AclContext::InternalTrusted) => "agent:internal".to_string(),
+            Some(AclContext::DevBypass) => "agent:dev-bypass".to_string(),
+            _ if self.is_operator() => "operator:local".to_string(),
+            _ => "unauthenticated".to_string(),
+        }
+    }
+
+    /// Identidad del operador para confirmaciones (solo tiene sentido
+    /// si `is_operator()`; el llamante lo exige antes).
+    pub fn operator_id(&self) -> String {
+        if let Some(bound) = &self.bound_agent_id {
+            return format!("operator:{bound}");
+        }
+        match self.context {
+            Some(AclContext::StdioLocalTrusted) => "operator:stdio-local".to_string(),
+            Some(AclContext::InternalTrusted) => "operator:internal".to_string(),
+            Some(AclContext::DevBypass) => "operator:dev-bypass".to_string(),
+            _ => match &self.principal_key {
+                Some(k) => format!(
+                    "operator:{}",
+                    k.rsplit(':').next().unwrap_or(k)
+                ),
+                None => "operator:local".to_string(),
+            },
+        }
+    }
+
+    /// Credencial de canal para una escritura de memoria por superficie
+    /// de AGENTE (`tylluan_remember`, REST `memory/write`): techo Agent
+    /// aunque la credencial sea clase operador (stdio/master) — quien
+    /// escribe ahí es el arnés, no el operador dictando; lo confirmado
+    /// solo nace de `confirm_memory_by_operator`. Guild ⇒ techo Guild.
+    /// Sin principal: Import no confiable (fail-closed, nunca Agent).
+    pub fn agent_write_credential(&self) -> crate::memory::authority::ChannelCredential {
+        use crate::memory::authority::ChannelCredential;
+        if let Some(guild) = self.guild_name() {
+            return ChannelCredential::guild(guild);
+        }
+        if !self.is_present() {
+            return ChannelCredential::import("unauthenticated");
+        }
+        ChannelCredential::agent(self.origin_id())
+    }
+
+    /// Credencial para ingesta de documentos/nodos (`ingest`, REST
+    /// `silva/node`): el contenido es importado aunque lo suba el
+    /// operador — techo Import; si la credencial es de guild, Guild.
+    pub fn import_write_credential(
+        &self,
+        surface: &str,
+    ) -> crate::memory::authority::ChannelCredential {
+        use crate::memory::authority::ChannelCredential;
+        if let Some(guild) = self.guild_name() {
+            return ChannelCredential::guild(guild);
+        }
+        ChannelCredential::import(format!("import:{surface}:{}", self.origin_id()))
     }
 
     /// Partes primitivas para persistir el principal en un payload
@@ -349,8 +419,8 @@ pub fn guild_tool_is_write(tool_name: &str) -> bool {
 
 /// ¿Puede el principal llamar directamente a esta tool de guild?
 /// Misma regla en MCP directo, REST directo y `tylluan_do` (A-06):
-/// ACL por guild, bash/filesystem directos solo operador (paridad C3),
-/// reader solo lectura, permisos por agente del agente efectivo.
+/// la juzga la frontera única `decide()` (oleada 1.1); aquí solo se
+/// traduce la denegación a mensaje.
 pub fn guild_tool_call_allowed(
     principal: &Principal,
     guild: &str,
@@ -358,22 +428,11 @@ pub fn guild_tool_call_allowed(
     effective_agent_id: &str,
     acl: &AclConfig,
 ) -> Result<(), String> {
-    if !principal.is_present() {
-        return Err("ACCESS_DENIED: no authorization context for this invocation".into());
-    }
-    if matches!(guild, "bash" | "filesystem") && !principal.is_operator() {
-        // La llamada DIRECTA a bash/filesystem salta intent/audit: solo
-        // operador, igual que REST C3. Por tylluan_do sigue mandando la
-        // ACL por guild del rol (ver `guild_intent_allowed`).
-        return Err(format!(
-            "ACCESS_DENIED: direct calls to guild '{guild}' require the operator class; use tylluan_do with a role that has access"
-        ));
-    }
-    guild_intent_allowed(principal, guild, tool_name, effective_agent_id, acl)
+    guild_decision(principal, guild, tool_name, effective_agent_id, acl, true)
 }
 
-/// Regla para despacho por intent (`tylluan_do`, `@bg:`): ACL por guild
-/// del rol, reader solo tools de lectura, permisos por agente.
+/// Regla para despacho por intent (`tylluan_do`, `@bg:`): misma
+/// frontera `decide()` sin la restricción de llamada directa.
 pub fn guild_intent_allowed(
     principal: &Principal,
     guild: &str,
@@ -381,28 +440,42 @@ pub fn guild_intent_allowed(
     effective_agent_id: &str,
     acl: &AclConfig,
 ) -> Result<(), String> {
-    if !principal.is_present() {
-        return Err("ACCESS_DENIED: no authorization context for this invocation".into());
-    }
-    if !principal.is_operator() {
-        let role = principal.role.as_deref().unwrap_or("guest");
-        if !acl_can_access(role, guild, acl) {
-            return Err(format!(
-                "ACCESS_DENIED: role '{role}' does not have access to guild '{guild}'"
-            ));
+    guild_decision(principal, guild, tool_name, effective_agent_id, acl, false)
+}
+
+fn guild_decision(
+    principal: &Principal,
+    guild: &str,
+    tool_name: &str,
+    effective_agent_id: &str,
+    acl: &AclConfig,
+    direct: bool,
+) -> Result<(), String> {
+    use super::decide::{decide, CanonicalRequest, Decision, DenyReason, Surface};
+    let req = CanonicalRequest::with_effective(
+        principal.clone(),
+        Surface::guild_tool(guild, tool_name, direct),
+        effective_agent_id.to_string(),
+    );
+    match decide(&req, acl) {
+        Decision::Allow => Ok(()),
+        Decision::Deny(DenyReason::NoContext) => {
+            Err("ACCESS_DENIED: no authorization context for this invocation".into())
         }
-        if principal.tier(acl) < RoleTier::Writer && guild_tool_is_write(tool_name) {
-            return Err(format!(
-                "ACCESS_DENIED: role '{role}' is read-only and tool '{tool_name}' writes; ask the operator for a writer role"
-            ));
-        }
+        Decision::Deny(DenyReason::DirectGuildOperatorOnly) => Err(format!(
+            "ACCESS_DENIED: direct calls to guild '{guild}' require the operator class; use tylluan_do with a role that has access"
+        )),
+        Decision::Deny(DenyReason::GuildAcl) => Err(format!(
+            "ACCESS_DENIED: role '{}' does not have access to guild '{guild}'",
+            principal.role.as_deref().unwrap_or("guest")
+        )),
+        Decision::Deny(DenyReason::ReadOnlyWriteTool) => Err(format!(
+            "ACCESS_DENIED: role '{}' is read-only and tool '{tool_name}' writes; ask the operator for a writer role",
+            principal.role.as_deref().unwrap_or("guest")
+        )),
+        Decision::Deny(DenyReason::AgentToolDenied(msg)) => Err(msg),
+        Decision::Deny(other) => Err(format!("ACCESS_DENIED: {other:?}")),
     }
-    if let Some(msg) =
-        super::check_agent_id_tool_allowed(effective_agent_id, tool_name, acl)
-    {
-        return Err(msg);
-    }
-    Ok(())
 }
 
 /// Fuerza los campos de identidad de unos args de guild a la identidad
@@ -627,6 +700,42 @@ mod tests {
         assert!(owner_scope_visible(None, &writer, "w1"));
         assert!(!owner_scope_writable(Some("user:alice/session:s1/agent:victima"), &writer, "w1"));
         assert!(owner_scope_writable(Some("agent:w1/notas"), &writer, "w1"));
+    }
+
+    #[test]
+    fn credencial_de_canal_desde_principal_real() {
+        use crate::memory::authority::{Authority, Channel};
+        // Agente vinculado: techo Agent, origen = binding (no declarado).
+        let agent = principal("writer", AclAuthKind::AgentToken, Some("muse"), "token:m");
+        let cred = agent.agent_write_credential();
+        assert_eq!(cred.channel(), Channel::Agent);
+        assert_eq!(cred.channel().ceiling(), Authority::Agent);
+        assert_eq!(cred.origin(), "muse");
+        // Guild: techo Untrusted.
+        let guild = principal("writer", AclAuthKind::GuildToken, Some("guild:knowledge"), "token:g");
+        let cred = guild.agent_write_credential();
+        assert_eq!(cred.channel(), Channel::Guild);
+        assert_eq!(cred.origin(), "guild:knowledge");
+        // Clase operador escribiendo por superficie de agente: sigue Agent
+        // (el arnés no confirma por dictado; confirma el operador aparte).
+        let cred = Principal::internal().agent_write_credential();
+        assert_eq!(cred.channel(), Channel::Agent);
+        assert_eq!(cred.origin(), "agent:internal");
+        // Sin principal: Import no confiable, jamás Agent.
+        let anon = Principal {
+            role: None,
+            auth_kind: None,
+            bound_agent_id: None,
+            principal_key: None,
+            context: None,
+        };
+        let cred = anon.agent_write_credential();
+        assert_eq!(cred.channel(), Channel::Import);
+        assert_eq!(cred.channel().ceiling(), Authority::Untrusted);
+        // Ingesta: Import aunque sea operador.
+        let cred = Principal::internal().import_write_credential("ingest");
+        assert_eq!(cred.channel(), Channel::Import);
+        assert!(cred.origin().starts_with("import:ingest:"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
