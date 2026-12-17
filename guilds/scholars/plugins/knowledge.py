@@ -4,7 +4,7 @@ TylluanNexus Knowledge Guild — Automatic knowledge graph triple extraction.
 This guild provides a tool to extract subject-predicate-object triples
 from text for populating the SilvaDB knowledge graph.
 
-Requires: pip install gliner
+Requires: pip install 'gliner>=1.0,<2'
 """
 
 import importlib.util

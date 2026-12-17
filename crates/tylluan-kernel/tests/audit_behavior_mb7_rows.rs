@@ -148,6 +148,21 @@ async fn fake_mcp_handler(
     }
 }
 
+
+/// D-89: una tool externa nueva nace en cuarentena hasta que el operador
+/// aprueba su fingerprint; sin eso guild.tools queda vacio y el despacho
+/// ni audita. El test aprueba como haria el operador.
+async fn approve_baseline(state: &std::sync::Arc<tylluan_kernel::transport::http::HttpState>, server: &str, tool: &str) {
+    let srv = state.server.clone().expect("server presente");
+    let tylluan_server = srv.write().await;
+    let mut reg = tylluan_server.registry.write().await;
+    let guild = reg.guilds.get_mut(server).expect("guild registrado");
+    let fp = guild.tool_integrity.quarantine_fingerprint(tool).expect("tool en cuarentena D-89").to_string();
+    assert!(guild.tool_integrity.approve(tool, &fp).await, "aprobar baseline");
+    guild.refresh_tools().await.expect("refresh tools");
+    assert!(!guild.tools.is_empty(), "tool activa tras aprobar baseline");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn mb7_rows_2_and_4_write_audit_rows() {
     // Seam de audit: DB temporal única de este proceso (un solo #[test] por binario).
@@ -159,14 +174,21 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
 
     let state = support::test_state_custom("mb7", Some(MASTER.into()), false)
         .await;
-    // Credencial: el TOKEN MAESTRO (clase operador), no un JWT OAuth. Desde
-    // e1bff54a (A-06/A-07/H-01) la identidad de [security.external_acl] es la
-    // AUTENTICADA (bound o canónica "oauth:<hash>"), nunca el agent_id
-    // declarado: un JWT scope=mcp es guest, no operador, y su hash canónico
-    // cambia en cada ejecución (iat/exp), así que ninguna entrada estática de
-    // la ACL puede coincidir. Solo la clase operador declara agent_id, que es
-    // lo que la matriz D-96 necesita para ejercitar "mb7-outside" Y
-    // "mb7-allowed" con un solo portador.
+    // Flota writer configurada (K-01/H-02): sin rol, el JWT cae a guest y
+    // ponder/external quedan denegados antes de auditar.
+    support::configure_acl(&state, "writer", &["*"]).await;
+    // Credenciales distintas para permitido/denegado en external_acl: la
+    // identidad es la de la credencial (canonica), no el nombre declarado.
+    let jwt_allowed = state.oauth.sign_jwt("mb7-jti-allowed", 300);
+    let jwt_outside = state.oauth.sign_jwt("mb7-jti-outside", 300);
+    let canonical_allowed = format!(
+        "oauth:{}",
+        &tylluan_kernel::transport::http::auth::acl_token_sha256(&jwt_allowed)[7..23]
+    );
+    let canonical_outside = format!(
+        "oauth:{}",
+        &tylluan_kernel::transport::http::auth::acl_token_sha256(&jwt_outside)[7..23]
+    );
 
     // Servidor MCP falso en loopback.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -211,6 +233,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
             .await
             .expect("el MCP falso debe conectar (initialize + tools/list)");
     }
+    approve_baseline(&state, SERVER, FAKE_TOOL).await;
 
     let app = build_router(state.clone());
     let mut failures: Vec<String> = Vec::new();
@@ -344,6 +367,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
             .await
             .expect("el MCP falso sin schema debe conectar");
     }
+    approve_baseline(&state, NOSCHEMA_SERVER, NOSCHEMA_TOOL).await;
 
     let unique_rejected = format!(
         "{NOSCHEMA_SERVER} rechazado {} {}",
@@ -402,7 +426,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
         let mut cfg = state.config.write().await;
         cfg.security.external_acl.enabled = true;
         cfg.security.external_acl.agents.insert(
-            "mb7-allowed".to_string(),
+            canonical_allowed.clone(),
             vec![SERVER.to_string()],
         );
     }
@@ -413,7 +437,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     );
     let (_std, body_denied) = mcp_call(
         &app,
-        MASTER,
+        &jwt_outside,
         "tylluan_do",
         json!({ "intent": intent_denied, "agent_id": "mb7-outside" }),
     )
@@ -458,7 +482,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     );
     let (_sth, body_hint) = mcp_call(
         &app,
-        MASTER,
+        &jwt_outside,
         "tylluan_do",
         json!({ "intent": intent_hint, "guild_hint": SERVER, "agent_id": "mb7-outside" }),
     )
@@ -478,7 +502,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     let rest_req = Request::builder()
         .method("POST")
         .uri(format!("/api/v1/guilds/{SERVER}/call/{FAKE_TOOL}"))
-        .header(header::AUTHORIZATION, format!("Bearer {MASTER}"))
+        .header(header::AUTHORIZATION, format!("Bearer {jwt_outside}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(json!({ "agent_id": "mb7-outside" }).to_string()))
         .unwrap();
@@ -493,7 +517,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
         &db,
         "SELECT intent, guild, tool_name, agent_id, status FROM guild_audit_log \
          WHERE result_preview LIKE '%(REST guild path)%' AND agent_id = ?1 LIMIT 1",
-        "mb7-outside",
+        &canonical_outside,
     )
     .await
     .is_none()
@@ -511,7 +535,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     );
     let (_sta, body_allowed) = mcp_call(
         &app,
-        MASTER,
+        &jwt_allowed,
         "tylluan_do",
         json!({ "intent": intent_allowed, "agent_id": "mb7-allowed" }),
     )

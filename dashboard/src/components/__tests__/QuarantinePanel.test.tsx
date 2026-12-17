@@ -166,7 +166,7 @@ describe('QuarantinePanel (LOTE AE — ASI06 Judge & D-12 Contract)', () => {
       render(<QuarantinePanel bridge={bridge} />);
       await waitFor(() => expect(screen.getByText(/quar-node-1/)).toBeInTheDocument());
 
-      const releaseBtn = screen.getByRole('button', { name: /dejar que recuerde el nodo quar-node-1/i });
+      const releaseBtn = screen.getByRole('button', { name: /Dejar que recuerde el nodo quar-node-1/i });
       fireEvent.click(releaseBtn);
 
       // El diálogo modal de confirmación debe aparecer
@@ -196,7 +196,7 @@ describe('QuarantinePanel (LOTE AE — ASI06 Judge & D-12 Contract)', () => {
       await waitFor(() => expect(screen.getByText(/quar-node-1/)).toBeInTheDocument());
 
       // Abrir confirmación
-      fireEvent.click(screen.getByRole('button', { name: /dejar que recuerde el nodo quar-node-1/i }));
+      fireEvent.click(screen.getByRole('button', { name: /Dejar que recuerde el nodo quar-node-1/i }));
 
       // Confirmar liberación
       const confirmBtn = screen.getByRole('button', { name: /confirmar liberación/i });

@@ -279,8 +279,19 @@ if [ "$RUN_DOCS" = "1" ]; then
     # agentic markdown file, REVIEW.md always third, CLAUDE.md imports REVIEW.md.
     # REGLA 13 (TL 2026-11-09): ningun `#[test]` envuelto en `#[cfg(unix|windows)]`.
     # El incidente ya se repitio dos veces (recuentos distintos por SO, CI rojo).
-    PY_CFG="python"
-    if [ -x ".venv/bin/python" ]; then PY_CFG=".venv/bin/python"; fi
+    # Probe python3 too (same pattern as CFG_DEAD_PY/DOC_LINK_PY below):
+    # a clean Linux box often has only python3 and no .venv, and fixing
+    # PY_CFG="python" made these three blocking gates fail with
+    # "python no encontrado" while python3 sat on PATH -- which is also
+    # what turned test_verify_semantics.sh T1/T2 red on such a machine.
+    PY_CFG=""
+    if [ -x ".venv/bin/python" ]; then
+        PY_CFG=".venv/bin/python"
+    else
+        for cand in python3 python; do
+            if command -v "$cand" >/dev/null 2>&1; then PY_CFG="$cand"; break; fi
+        done
+    fi
     if command -v "$PY_CFG" >/dev/null 2>&1 || [ -x "$PY_CFG" ]; then
         if "$PY_CFG" scripts/check_cfg_test_gate.py; then
             ok "REGLA 13: ningun #[test] gateado por SO (check_cfg_test_gate.py)"
@@ -391,6 +402,20 @@ if [ "$RUN_DOCS" = "1" ]; then
         ok "Pilar 2 contract gate (schemas/ + live endpoints if reachable)"
     else
         fail "Pilar 2 contract gate — see scripts/check_contracts.sh output above"
+    fi
+
+    # Connection-funnel gate (H-07/C-10): user-facing surfaces must not
+    # reintroduce the legacy SSE transport or the old 3030 port; the
+    # canonical endpoint is /mcp with a Bearer token. Blocking, same
+    # python3-probe pattern as the REGLA 13 gate above.
+    SSE_PY=""
+    for cand in python3 python; do
+        if command -v "$cand" >/dev/null 2>&1; then SSE_PY="$cand"; break; fi
+    done
+    if [ -n "$SSE_PY" ] && "$SSE_PY" scripts/check_no_legacy_sse.py; then
+        ok "connection funnel: no legacy SSE/3030 in user surfaces (check_no_legacy_sse.py)"
+    else
+        fail "connection funnel drift — see scripts/check_no_legacy_sse.py output above"
     fi
 
     # Build-lock PARE window gate (T2977 v2, deep, 2026-11-07): while PARE.flag exists

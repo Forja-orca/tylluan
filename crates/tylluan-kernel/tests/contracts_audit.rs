@@ -17,20 +17,23 @@ use tylluan_kernel::transport::http::api_v1::api_contracts::{
 };
 
 const TEAM: [&str; 2] = ["alice", "bob"];
+use tylluan_kernel::transport::http::auth::ACL_AGENT_ID;
 
 async fn new_contract(state: &Arc<HttpState>) -> String {
-    let (status, Json(body)) = contract_create_handler(
-        State(state.clone()),
-        Json(CreateContractRequest {
-            task: "tarea de prueba".to_string(),
-            budget: Some(10),
-            team: TEAM.iter().map(|s| s.to_string()).collect(),
-            consolidator: "alice".to_string(),
-            channel_id: "general".to_string(),
-            agent_id: None,
-        }),
-    )
-    .await;
+    let (status, Json(body)) = ACL_AGENT_ID.scope("alice".to_string(), async {
+    contract_create_handler(
+            State(state.clone()),
+            Json(CreateContractRequest {
+                task: "tarea de prueba".to_string(),
+                budget: Some(10),
+                team: TEAM.iter().map(|s| s.to_string()).collect(),
+                consolidator: "alice".to_string(),
+                channel_id: "general".to_string(),
+                agent_id: None,
+            }),
+        )
+    .await
+    }).await;
     assert_eq!(status, axum::http::StatusCode::CREATED, "create: {body}");
     body["contract_id"].as_str().expect("contract_id").to_string()
 }
@@ -40,15 +43,17 @@ async fn deliver_rejects_agent_not_in_roster() {
     let state = support::test_state("contracts_audit_roster").await;
     let id = new_contract(&state).await;
 
-    let (status, Json(body)) = contract_deliver_handler(
-        State(state.clone()),
-        Path(id.clone()),
-        Json(DeliverRequest {
-            agent_id: "mallory".to_string(),
-            summary: "no soy del equipo".to_string(),
-        }),
-    )
-    .await;
+    let (status, Json(body)) = ACL_AGENT_ID.scope("mallory".to_string(), async {
+    contract_deliver_handler(
+            State(state.clone()),
+            Path(id.clone()),
+            Json(DeliverRequest {
+                agent_id: "mallory".to_string(),
+                summary: "no soy del equipo".to_string(),
+            }),
+        )
+    .await
+    }).await;
     assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "deliver: {body}");
     assert_eq!(body["error"], "agent not in contract roster");
 }
@@ -58,26 +63,30 @@ async fn deliver_rejects_duplicate_participant() {
     let state = support::test_state("contracts_audit_dup").await;
     let id = new_contract(&state).await;
 
-    let (status, _) = contract_deliver_handler(
-        State(state.clone()),
-        Path(id.clone()),
-        Json(DeliverRequest {
-            agent_id: "alice".to_string(),
-            summary: "primera".to_string(),
-        }),
-    )
-    .await;
+    let (status, _) = ACL_AGENT_ID.scope("alice".to_string(), async {
+    contract_deliver_handler(
+            State(state.clone()),
+            Path(id.clone()),
+            Json(DeliverRequest {
+                agent_id: "alice".to_string(),
+                summary: "primera".to_string(),
+            }),
+        )
+    .await
+    }).await;
     assert_eq!(status, axum::http::StatusCode::OK);
 
-    let (status, Json(body)) = contract_deliver_handler(
-        State(state.clone()),
-        Path(id.clone()),
-        Json(DeliverRequest {
-            agent_id: "alice".to_string(),
-            summary: "segunda".to_string(),
-        }),
-    )
-    .await;
+    let (status, Json(body)) = ACL_AGENT_ID.scope("alice".to_string(), async {
+    contract_deliver_handler(
+            State(state.clone()),
+            Path(id.clone()),
+            Json(DeliverRequest {
+                agent_id: "alice".to_string(),
+                summary: "segunda".to_string(),
+            }),
+        )
+    .await
+    }).await;
     assert_eq!(status, axum::http::StatusCode::CONFLICT, "deliver: {body}");
     assert_eq!(body["error"], "duplicate delivery");
 }
@@ -88,16 +97,18 @@ async fn partial_vote_is_not_majority_over_roster() {
     let id = new_contract(&state).await;
 
     // 1 voto de 1 emitido ya no es mayoria: el quorum se mide sobre el roster (2).
-    let (status, Json(body)) = contract_vote_handler(
-        State(state.clone()),
-        Path(id.clone()),
-        Json(VoteRequest {
-            agent_id: "alice".to_string(),
-            vote: "approve".to_string(),
-            cycles: Some(5),
-        }),
-    )
-    .await;
+    let (status, Json(body)) = ACL_AGENT_ID.scope("alice".to_string(), async {
+    contract_vote_handler(
+            State(state.clone()),
+            Path(id.clone()),
+            Json(VoteRequest {
+                agent_id: "alice".to_string(),
+                vote: "approve".to_string(),
+                cycles: Some(5),
+            }),
+        )
+    .await
+    }).await;
     assert_eq!(status, axum::http::StatusCode::OK, "vote: {body}");
     assert_eq!(body["majority"], false, "1 de 2 no es mayoria: {body}");
 }
@@ -107,28 +118,32 @@ async fn tie_is_not_majority() {
     let state = support::test_state("contracts_audit_tie").await;
     let id = new_contract(&state).await;
 
-    let (status, _) = contract_vote_handler(
-        State(state.clone()),
-        Path(id.clone()),
-        Json(VoteRequest {
-            agent_id: "alice".to_string(),
-            vote: "approve".to_string(),
-            cycles: Some(5),
-        }),
-    )
-    .await;
+    let (status, _) = ACL_AGENT_ID.scope("alice".to_string(), async {
+    contract_vote_handler(
+            State(state.clone()),
+            Path(id.clone()),
+            Json(VoteRequest {
+                agent_id: "alice".to_string(),
+                vote: "approve".to_string(),
+                cycles: Some(5),
+            }),
+        )
+    .await
+    }).await;
     assert_eq!(status, axum::http::StatusCode::OK);
 
-    let (status, Json(body)) = contract_vote_handler(
-        State(state.clone()),
-        Path(id.clone()),
-        Json(VoteRequest {
-            agent_id: "bob".to_string(),
-            vote: "reject".to_string(),
-            cycles: None,
-        }),
-    )
-    .await;
+    let (status, Json(body)) = ACL_AGENT_ID.scope("bob".to_string(), async {
+    contract_vote_handler(
+            State(state.clone()),
+            Path(id.clone()),
+            Json(VoteRequest {
+                agent_id: "bob".to_string(),
+                vote: "reject".to_string(),
+                cycles: None,
+            }),
+        )
+    .await
+    }).await;
     assert_eq!(status, axum::http::StatusCode::OK, "vote: {body}");
     assert_eq!(body["majority"], false, "empate 1-1 no es mayoria: {body}");
 }
@@ -138,16 +153,18 @@ async fn vote_rejects_agent_not_in_roster() {
     let state = support::test_state("contracts_audit_vote_roster").await;
     let id = new_contract(&state).await;
 
-    let (status, Json(body)) = contract_vote_handler(
-        State(state.clone()),
-        Path(id.clone()),
-        Json(VoteRequest {
-            agent_id: "mallory".to_string(),
-            vote: "approve".to_string(),
-            cycles: Some(5),
-        }),
-    )
-    .await;
+    let (status, Json(body)) = ACL_AGENT_ID.scope("mallory".to_string(), async {
+    contract_vote_handler(
+            State(state.clone()),
+            Path(id.clone()),
+            Json(VoteRequest {
+                agent_id: "mallory".to_string(),
+                vote: "approve".to_string(),
+                cycles: Some(5),
+            }),
+        )
+    .await
+    }).await;
     assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "vote: {body}");
     assert_eq!(body["error"], "agent not in contract roster");
 }
@@ -171,15 +188,17 @@ async fn persist_failure_returns_500() {
         conn.execute_batch("DROP TABLE work_contracts").expect("drop table");
     }
 
-    let (status, Json(body)) = contract_deliver_handler(
-        State(state.clone()),
-        Path(id.clone()),
-        Json(DeliverRequest {
-            agent_id: "alice".to_string(),
-            summary: "esto no debe persistir".to_string(),
-        }),
-    )
-    .await;
+    let (status, Json(body)) = ACL_AGENT_ID.scope("alice".to_string(), async {
+    contract_deliver_handler(
+            State(state.clone()),
+            Path(id.clone()),
+            Json(DeliverRequest {
+                agent_id: "alice".to_string(),
+                summary: "esto no debe persistir".to_string(),
+            }),
+        )
+    .await
+    }).await;
     assert_eq!(
         status,
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -196,23 +215,23 @@ async fn close_by_non_consolidator_is_forbidden() {
     let state = support::test_state("contracts_audit_close").await;
     let id = new_contract(&state).await;
 
-    let (status, Json(body)) = contract_close_handler(
-        State(state.clone()),
-        Path(id.clone()),
-        Json(CloseRequest {
-            agent_id: "bob".to_string(),
-            summary: "no soy consolidador".to_string(),
-        }),
-    )
-    .await;
+    let (status, Json(body)) = ACL_AGENT_ID.scope("bob".to_string(), async {
+    contract_close_handler(
+            State(state.clone()),
+            Path(id.clone()),
+            Json(CloseRequest {
+                agent_id: "bob".to_string(),
+                summary: "no soy consolidador".to_string(),
+            }),
+        )
+    .await
+    }).await;
     assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "close: {body}");
 }
 
 // D-69: bearer token binding must also protect the BWC REST handlers, not only
 // the general tool dispatcher. These tests scope the same task-local installed
 // by bearer_auth_middleware; no network or live kernel is involved.
-use tylluan_kernel::transport::http::auth::ACL_AGENT_ID;
-
 fn create_request(agent_id: Option<&str>) -> CreateContractRequest {
     CreateContractRequest {
         task: "D-69 binding".to_string(),

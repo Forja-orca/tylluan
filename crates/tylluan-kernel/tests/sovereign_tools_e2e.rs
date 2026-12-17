@@ -42,10 +42,12 @@ async fn create_server(dir: &str) -> TylluanServer {
     TylluanServer::new(registry, matcher, silva, mailbox, doctor, node_router)
 }
 
-/// Sin scope no hay principal en el task-local y handle_kernel_tool deniega (A-01); el interno es el de stdio/CLI/tests de proceso (principal.rs:72). Estos tests prueban el comportamiento de la tool, no la denegacion: donde esperan error es por validacion, no por ACL.
-async fn call_tool(server: &TylluanServer, name: &str, args: Option<JsonObject>) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+
+/// Frontera interna (stdio): el principal interno que produccion instala;
+/// sin el, handle_kernel_tool deniega por diseno (sin contexto).
+async fn call_tool(server: &TylluanServer, tool: &str, args: Option<JsonObject>) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
     tylluan_kernel::transport::http::auth::Principal::internal()
-        .scope(server.handle_kernel_tool(name, args))
+        .scope(server.handle_kernel_tool(tool, args))
         .await
 }
 
@@ -431,6 +433,7 @@ async fn test_tylluan_graph_missing_command_returns_error() {
     // Either stats result (default) or an error — both are valid; must not panic
     let _ = text;
 }
+
 
 // ── Invariant: no new sovereign tools added silently ─────────────────────────
 

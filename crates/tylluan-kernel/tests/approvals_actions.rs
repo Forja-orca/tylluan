@@ -13,7 +13,6 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use tower::ServiceExt;
 use tylluan_kernel::security::grants;
-use tylluan_kernel::transport::http::auth::{AclAuthKind, AclContext, Principal};
 
 /// Inicializa los stores (OnceLock: llamarlo en cada test es seguro) para que
 /// ningún test dependa del orden de ejecución de los demás.
@@ -35,18 +34,6 @@ async fn seed(id: &str, autor: &str) {
     .await;
 }
 
-fn principal(who: &str) -> Principal {
-    Principal {
-        role: Some("writer".to_string()),
-        auth_kind: Some(AclAuthKind::AgentToken),
-        bound_agent_id: Some(who.to_string()),
-        principal_key: Some(format!("token:{who}")),
-        context: Some(AclContext::HttpAuthenticated {
-            role: "writer".to_string(),
-        }),
-    }
-}
-
 async fn post(app: &axum::Router, path: &str, body: serde_json::Value, who: &str) -> (StatusCode, serde_json::Value) {
     let req = Request::builder()
         .method("POST")
@@ -54,7 +41,11 @@ async fn post(app: &axum::Router, path: &str, body: serde_json::Value, who: &str
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let resp = principal(who).scope(app.clone().oneshot(req)).await.unwrap();
+    // Identidad como en producción: principal de agente vinculado a `who`
+    // (antes bastaba ACL_AGENT_ID; desde A-07 la ausencia de principal deniega).
+    let resp = support::agent_principal(who)
+        .scope(async { app.clone().oneshot(req).await.unwrap() })
+        .await;
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap_or_default();
     let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);

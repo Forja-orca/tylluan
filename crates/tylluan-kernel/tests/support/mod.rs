@@ -193,3 +193,43 @@ pub fn build_test_app(state: Arc<HttpState>) -> axum::Router {
 pub fn loopback_connect_info() -> axum::extract::ConnectInfo<std::net::SocketAddr> {
     axum::extract::ConnectInfo("127.0.0.1:50217".parse().expect("literal valida"))
 }
+
+/// Principal de agente autenticado (token vinculado a `who`, rol writer):
+/// lo que `bearer_auth_middleware` instala en producción para un token de
+/// agente. Los tests que llaman handlers/router sin middleware deben
+/// instalarlo con `principal.scope(...)`; sin principal, la ausencia
+/// deniega (fail-closed A-01), no es «interno».
+pub fn agent_principal(who: &str) -> tylluan_kernel::transport::http::auth::Principal {
+    use tylluan_kernel::transport::http::auth::{AclAuthKind, AclContext, Principal};
+    Principal {
+        role: Some("writer".to_string()),
+        auth_kind: Some(AclAuthKind::AgentToken),
+        bound_agent_id: Some(who.to_string()),
+        principal_key: Some(format!("test:{who}")),
+        context: Some(AclContext::HttpAuthenticated { role: "writer".to_string() }),
+    }
+}
+
+/// Principal operador (token maestro): clase operador sin binding.
+pub fn operator_principal() -> tylluan_kernel::transport::http::auth::Principal {
+    use tylluan_kernel::transport::http::auth::{AclAuthKind, AclContext, Principal};
+    Principal {
+        role: Some("admin".to_string()),
+        auth_kind: Some(AclAuthKind::MasterToken),
+        bound_agent_id: None,
+        principal_key: Some("test:operator".to_string()),
+        context: Some(AclContext::HttpAuthenticated { role: "admin".to_string() }),
+    }
+}
+
+/// Configura la ACL como haría el operador en tylluan.toml: rol por
+/// defecto para credenciales sin entrada (p. ej. JWT OAuth, D-71) y
+/// guilds de ese rol. Sin esto, el JWT cae a guest sin guilds.
+pub async fn configure_acl(state: &Arc<HttpState>, default_role: &str, guilds: &[&str]) {
+    let mut cfg = state.config.write().await;
+    cfg.security.acl.default_role = default_role.to_string();
+    cfg.security.acl.roles.insert(
+        default_role.to_string(),
+        guilds.iter().map(|g| g.to_string()).collect(),
+    );
+}

@@ -161,7 +161,7 @@ def _tokenize_smol(text, max_len=200):
     try:
         import numpy as np
     except ImportError:
-        raise RuntimeError("night_reasoner: falta numpy, solo necesario para el modelo local SmolLM2 (ruta onnxruntime). Instalar: pip install numpy, o fijarlo con hash en guilds/requirements-hashes.txt para la instalacion base.")
+        raise RuntimeError("night_reasoner: falta numpy, solo necesario para el modelo local SmolLM2 (ruta onnxruntime). Instalar: pip install 'numpy>=1.26,<3', o fijarlo con hash en guilds/requirements-hashes.txt para la instalacion base.")
     tok = _get_tokenizer()
     if tok is not None:
         enc = tok.encode(text)
@@ -180,7 +180,7 @@ def _generate_smol(prompt, max_tokens=None):
     try:
         import numpy as np
     except ImportError:
-        raise RuntimeError("night_reasoner: falta numpy, solo necesario para el modelo local SmolLM2 (ruta onnxruntime). Instalar: pip install numpy, o fijarlo con hash en guilds/requirements-hashes.txt para la instalacion base.")
+        raise RuntimeError("night_reasoner: falta numpy, solo necesario para el modelo local SmolLM2 (ruta onnxruntime). Instalar: pip install 'numpy>=1.26,<3', o fijarlo con hash en guilds/requirements-hashes.txt para la instalacion base.")
     sess = _load_smol()
     max_tokens = max_tokens or _MAX_NEW_TOKENS
     input_ids = _tokenize_smol(prompt, max_len=200)

@@ -3,9 +3,9 @@
 # These packages are only needed for specific guilds.
 # Install the ones you need:
 #
-#   pip install Pillow pypdf          # vision (lightweight) + pdf
-#   pip install transformers torch    # vision (full SmolVLM2 — ~2 GB download)
-#   pip install playwright && playwright install chromium  # browser
+#   pip install --require-hashes -r guilds/requirements-hashes.txt  # exactas con hash
+#   (transformers/torch: instala versiones con techo desde pyproject, nunca a pelo)
+#   (playwright: idem, con techo; luego `playwright install chromium`)
 
 # ── Knowledge guild (GLiNER — improves triple extraction quality) ─────────────
 # Without gliner, knowledge.py uses a regex fallback (works, lower precision).
@@ -13,11 +13,11 @@
 # gliner>=1.0.0
 
 # ── PDF guild ─────────────────────────────────────────────────────────────────
-pypdf>=4.0.0
-pdfplumber>=0.11.0
+pypdf>=6.21.4,<7
+pdfplumber>=0.11.0,<1
 
 # ── Vision guild (image analysis) ─────────────────────────────────────────────
-Pillow>=10.0.0
+Pillow>=13.0,<14
 
 # ── Vision guild (SmolVLM2 — heavy, CPU inference, ~2 GB model download) ──────
 # transformers>=4.40.0
@@ -28,12 +28,12 @@ Pillow>=10.0.0
 
 # ── Builders guild (formatter plugin) ──────────────────────────────────────────
 # formatter.py shells out to `ruff format`; without ruff the formatter plugin fails.
-ruff>=0.17.0
+ruff>=0.17.0,<1
 
 # ── Vision / Night guilds (ONNX inference + array ops) ─────────────────────────
 # vision.py and night_reasoner.py import onnxruntime and numpy; without them the
 # vision guild and nightly reasoning fail. Verified installable on Python 3.14.
-onnxruntime>=1.32.0
-numpy>=2.5.0
+onnxruntime>=1.32.0,<2
+numpy>=2.5.0,<3
 
 # ── Web search guild ──────────────────────────────────────────────────────────

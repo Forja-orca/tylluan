@@ -423,7 +423,7 @@ def _install_llama_server():
     Three paths, in order:
     1. Precompiled CPU binary from GitHub Releases (17.5MB, no compilation)
     2. Precompiled CUDA binary (235MB) if NVIDIA GPU detected
-    3. pip install llama-cpp-python (compiles from source, slow but works everywhere)
+    3. pip install 'llama-cpp-python>=0.3,<1' (compiles from source, slow but works everywhere)
     """
     import platform
     import subprocess as sp
@@ -501,31 +501,15 @@ def _install_llama_server():
         except Exception as e:
             sys.stderr.write(f"[llama_backend] Precompiled download failed: {e}\n")
 
-    # Fallback: pip install (compiles from source)
-    sys.stderr.write("[llama_backend] Precompiled binary unavailable, installing via pip...\n")
-    result = sp.run(
-        [sys.executable, "-m", "pip", "install", "llama-cpp-python"],
-        capture_output=True, text=True, timeout=600
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"Failed to install llama-cpp-python: {result.stderr[-300:]}")
-
-    # After pip install, search for the binary in Scripts/
-    path = _find_llama_server()
-    if path:
-        return path
-
-    # Last resort: search in site-packages for compiled binary
-    import site
-    for sp_dir in site.getsitepackages():
-        for root, dirs, files in os.walk(sp_dir):
-            for f in files:
-                if f in ("llama-server", "llama-server.exe"):
-                    return os.path.join(root, f)
-
+    # C-08 (D8): sin fallback de instalacion pip sin fijar: compilar e instalar
+    # lo ultimo que resuelva pip ese dia es superficie de cadena de
+    # suministro. Si el binario precompilado fijado no esta, se falla con
+    # la instruccion con techo y decide el operador.
     raise RuntimeError(
-        "llama-server not found after all installation attempts. "
-        "Please install llama.cpp manually: pip install llama-cpp-python"
+        "llama-server precompiled binary unavailable and automatic pip "
+        "installation is disabled (C-08). Install it yourself with a "
+        "pinned range, e.g. pip install 'llama-cpp-python>=0.3,<1', "
+        "or place a llama-server binary on PATH."
     )
 
 
@@ -632,7 +616,7 @@ async def _start_llama_server_locked():
 
     server_path = _find_llama_server()
     if not server_path:
-        # Blocking pip install (up to 300s) -- run off the event loop thread so
+        # Blocking download (up to 300s) -- run off the event loop thread so
         # other tool calls to this guild (e.g. backend_health) don't hang too.
         # Found live: a first query_model call blocked the whole guild process
         # for minutes, timing out every other call including health checks.

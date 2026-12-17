@@ -25,6 +25,7 @@ pub(crate) mod fts;
 pub mod graph;
 pub mod nodes;
 pub mod kv;
+pub mod reembed;
 pub mod recall_contract;
 pub mod search;
 pub mod anchors;
@@ -693,8 +694,12 @@ impl SilvaDB {
 }
 
 pub(crate) fn jaccard_similarity(a: &str, b: &str) -> f64 {
-    let set_a: std::collections::HashSet<&str> = a.split_whitespace().collect();
-    let set_b: std::collections::HashSet<&str> = b.split_whitespace().collect();
+    // D5: tokens Unicode (CJK bigramas, hindi entero), no split_whitespace:
+    // una frase china era un solo "token" y el Jaccard salía 0 o 1.
+    let set_a: std::collections::HashSet<String> =
+        tylluan_common::text_tokenizer::tokenize(a).into_iter().collect();
+    let set_b: std::collections::HashSet<String> =
+        tylluan_common::text_tokenizer::tokenize(b).into_iter().collect();
     if set_a.is_empty() && set_b.is_empty() { return 0.0; }
     let intersection = set_a.intersection(&set_b).count();
     let union = set_a.union(&set_b).count();

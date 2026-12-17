@@ -376,6 +376,10 @@ make_sandbox() {
     # (su semantica real la prueban sus propios --self-test y el job de CI).
     printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$sbx/scripts/check_model_catalog.py"
     printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$sbx/scripts/check_installer_order.py"
+    # H-07/C-10 (2026-12-16): check_no_legacy_sse.py es un gate .py bloqueante
+    # del embudo de conexion; el descubrimiento "check_*.sh" no lo ve y el
+    # sandbox no tiene las superficies de usuario que escanea: stub neutro.
+    printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$sbx/scripts/check_no_legacy_sse.py"
 }
 
 # splice_broken_wiring <verify.sh copy> <gate>

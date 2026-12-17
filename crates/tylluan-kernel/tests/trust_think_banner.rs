@@ -71,8 +71,8 @@ async fn tylluan_think_banners_untrusted_nodes() {
     tylluan_kernel::security::grants::init_plan_store();
 
     let state = support::test_state_custom("t11", Some(MASTER_TOKEN.to_string()), false).await;
-    // Bearer maestro (operador): el JWT scope=mcp no tiene rol ACL y queda guest en las sovereign tools (A-07); lo que se prueba aqui es el banner, no la autenticacion.
-    let jwt = MASTER_TOKEN;
+    support::configure_acl(&state, "writer", &["*"]).await;
+    let jwt = state.oauth.sign_jwt("t11-jti", 300);
     let app = build_router(state.clone());
     let silva = state.silva.clone();
 
@@ -103,7 +103,7 @@ async fn tylluan_think_banners_untrusted_nodes() {
 
     let body = mcp_tool(
         &app,
-        jwt,
+        &jwt,
         "tylluan_think",
         serde_json::json!({ "query": "ZZTHINKTOKEN", "agent_id": "t11" }),
     )

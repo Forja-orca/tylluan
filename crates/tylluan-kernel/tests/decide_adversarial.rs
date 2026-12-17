@@ -37,7 +37,11 @@ const DECIDE_PATH: &str = "/api/v1/decide";
 
 /// Estado con auth de producción (dev_mode=false) y el master token fijo.
 async fn authed_state() -> std::sync::Arc<tylluan_kernel::transport::http::HttpState> {
-    support::test_state_custom("decide_adv", Some(MASTER_TOKEN.to_string()), false).await
+    let state = support::test_state_custom("decide_adv", Some(MASTER_TOKEN.to_string()), false).await;
+    // Operador que concede clase agente al JWT OAuth (D-71): sin esto cae a
+    // guest y la clase AgentRead de /api/v1/decide lo deniega (H-02).
+    support::configure_acl(&state, "reader", &["knowledge", "coloquio"]).await;
+    state
 }
 
 /// POST JSON a /api/v1/decide con bearer dado; devuelve (status, cuerpo).
@@ -306,9 +310,7 @@ async fn v3_free_question_abstains_no_model_provider() {
 
 // ── Vector 4: clase agente, no operador ──────────────────────────────────────
 // ADR-021 §5.1/§153: la tool es de clase AGENTE. Fija: (a) sin credenciales
-// → 401; (b) JWT guest (scope=mcp sin rol) → 403 insufficient_role
-//    (required_class=AgentRead: la ruta exige rol lector; no 401 ni 404);
-// (c) la ruta NO está
+// → 401; (b) JWT de agente → aceptada (no 401/403/404); (c) la ruta NO está
 // en la tabla pura de clase-operador (auth.rs). NOTA para el TL: el middleware
 // actual deja pasar el master token por rutas no-operador; si "operador
 // denegado" (turno 1219) debe significar 403 también para el master token,
@@ -334,13 +336,7 @@ async fn v4_decide_is_agent_class_not_operator() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "sin bearer no hay decide");
 
-    // (b) JWT OAuth mcp (tier guest, sin rol) → la ruta /decide es AgentRead:
-    // el middleware responde 403 insufficient_role ANTES del handler. Esto
-    // fija el contrato real endurecido: la ruta está montada (no 404), la
-    // credencial autenticó (no 401) y un guest no alcanza la superficie de
-    // agente (403 con required_class=AgentRead). La admisión de una
-    // credencial de agente con rol reader no se puede emitir desde este
-    // arnés (sign_jwt_claims es privado, oauth.rs:190).
+    // (b) JWT de agente (clase agente) → el endpoint existe y lo acepta.
     let jwt = state.oauth.sign_jwt("decide-adv-agent", 60);
     let app = build_router(state);
     let (status, resp) = post_decide(
@@ -349,11 +345,8 @@ async fn v4_decide_is_agent_class_not_operator() {
         serde_json::json!({"state": "x", "questions": {"q": {"kind": "boolean"}}}),
     )
     .await;
-    assert_ne!(status, StatusCode::UNAUTHORIZED, "JWT guest auténtico rechazado como anónimo: {resp}");
-    assert_eq!(status, StatusCode::FORBIDDEN, "guest sin rol debe chocar con AgentRead: {resp}");
-    assert_eq!(resp["error"], "insufficient_role", "error esperado insufficient_role: {resp}");
-    assert_eq!(resp["required_class"], "AgentRead", "la ruta decide debe ser AgentRead: {resp}");
-    assert_eq!(resp["role"], "guest", "sign_jwt emite tier guest: {resp}");
+    assert_ne!(status, StatusCode::UNAUTHORIZED, "JWT de agente auténtico rechazado: {resp}");
+    assert_ne!(status, StatusCode::FORBIDDEN, "la tool es clase agente, no operador: {resp}");
     assert_ne!(status, StatusCode::NOT_FOUND, "endpoint POST /api/v1/decide no montado: {resp}");
 }
 

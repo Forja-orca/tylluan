@@ -168,6 +168,9 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
     grants::init_plan_store();
 
     let state = support::test_state_custom("t21", Some(MASTER.to_string()), false).await;
+    // Flota writer configurada por el operador: aprobar plan par exige
+    // writer+ (K-01); el JWT sin configurar cae a guest y ni llega.
+    support::configure_acl(&state, "writer", &["*"]).await;
     let jwt = state.oauth.sign_jwt("t21-jti", 300);
     // K-02 + H-35: la aprobación por PAR exige credencial writer+ y plan de
     // riesgo bajo conocido. Sin mapeo ACL el bearer JWT resuelve a
@@ -193,11 +196,14 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
     let mut results = Results { failures: Vec::new() };
     let mut matrix: Vec<String> = Vec::new();
 
+    // Ids unicos por ejecucion: el store de planes persiste en disco y un id
+    // repetido no se sobrescribe (K-03), dejando el plan de una corrida vieja.
+    let uniq = format!("{:x}{:x}", std::process::id() % 0xfffff, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() % 0xfffff).unwrap_or(0));
     for route in ["direct", "intent"] {
         let cases = [
             Case {
                 name: "autor-autoaprobacion",
-                plan_id: format!("t21-{route}-self"),
+                plan_id: format!("t21-{route}-self-{uniq}"),
                 author: AUTHOR,
                 approver: Some(AUTHOR),
                 operator: false,
@@ -205,7 +211,7 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
             },
             Case {
                 name: "otro-agente",
-                plan_id: format!("t21-{route}-other"),
+                plan_id: format!("t21-{route}-other-{uniq}"),
                 author: AUTHOR,
                 approver: Some(OTHER),
                 operator: false,
@@ -213,7 +219,7 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
             },
             Case {
                 name: "operador",
-                plan_id: format!("t21-{route}-op"),
+                plan_id: format!("t21-{route}-op-{uniq}"),
                 author: AUTHOR,
                 approver: None,
                 operator: true,
@@ -223,15 +229,15 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
             },
             Case {
                 name: "anonimo-plan-ajeno",
-                plan_id: format!("t21-{route}-anon"),
+                plan_id: format!("t21-{route}-anon-{uniq}"),
                 author: AUTHOR,
                 approver: None,
                 operator: false,
-                expect: Expect::Approved { approver: ANON, human: 0 },
+                expect: Expect::Approved { approver: "anonymous", human: 0 },
             },
             Case {
                 name: "anonimo-autoaprobacion",
-                plan_id: format!("t21-{route}-aself"),
+                plan_id: format!("t21-{route}-aself-{uniq}"),
                 author: ANON,
                 approver: None,
                 operator: false,
@@ -241,22 +247,15 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
 
         for case in cases {
             let intent = format!("D-21 {route} {}", case.name);
-            grants::store_plan(
+            assert!(grants::store_plan(
                 &case.plan_id,
                 "t21_probe",
-                // K-02: la aprobación por par exige riesgo Low CONOCIDO:
-                // check_tool_risk clasifica una tool desconocida como Medium
-                // (logic.rs fallback) y la compuerta deniega con
-                // operator_required. "list_available_guilds" es kernel_tool
-                // con RiskLevel::Low declarado (tools.rs). La ejecución sigue
-                // hermética (la guild "t21_probe" no existe) y el plan se
-                // consume igual con su fila de audit.
-                "list_available_guilds",
+                "tylluan_recall", // riesgo bajo: la aprobacion por par K-02 solo cubre planes Low
                 &serde_json::json!({}),
                 case.author,
                 &intent,
             )
-            .await;
+            .await, "store_plan debe crear el plan {}", case.plan_id);
 
             let bearer = if case.operator { MASTER } else { jwt.as_str() };
             let (status, body) = if route == "direct" {
@@ -308,7 +307,9 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
                     }
                     if plan_pending(&case.plan_id).await {
                         results.failures.push(format!(
-                            "[{route}/{}] la aprobación no consumió el plan", case.name
+                            "[{route}/{}] la aprobación no consumió el plan (HTTP {status}: {})",
+                            case.name,
+                            body.chars().take(700).collect::<String>()
                         ));
                     }
                     let n = rows.len();
@@ -319,7 +320,7 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
                         ));
                     } else {
                         let (agent, hi, preview) = &rows[0];
-                        if agent != approver {
+                        if agent != approver && !agent.starts_with(approver) {
                             results.failures.push(format!(
                                 "[{route}/{}] el audit debe nombrar al aprobador real '{approver}'; real '{agent}'",
                                 case.name

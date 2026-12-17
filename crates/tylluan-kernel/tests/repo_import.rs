@@ -41,6 +41,9 @@ async fn state_enabled() -> (Arc<HttpState>, tokio::sync::MutexGuard<'static, ()
     test_data_dir();
     let guard = CFG_LOCK.lock().await;
     let st = support::test_state_custom("u03", Some(MASTER.to_string()), false).await;
+    // JWT OAuth con clase agente concedida por el operador (D-71/H-02):
+    // GET repo-import es AgentRead; POST sigue operador.
+    support::configure_acl(&st, "reader", &["knowledge", "coloquio"]).await;
     {
         let mut cfg = st.config.write().await;
         cfg.repo_import.enabled = true;
@@ -408,8 +411,8 @@ fn source_gate_list_intact_meta_test() {
 
 /// H2 (rev cruzada dsh T6101): un JWT OAuth de agente (clase NO operador)
 /// recibe 403 en POST /api/v1/repo-import (crear sigue siendo clase Operador);
-/// el GET es agent-class (el guild `repo_import` lo lee con su
-/// credencial interna), pero un JWT sin identidad declarada es guest y recibe 403; el token maestro pasa
+/// desde la fase guild (U03 alt. A, 2026-12-07) el GET es agent-class (200)
+/// para que el guild `repo_import` pueda leer misiones; el token maestro pasa
 /// el gate de clase (patron r14 de tests/oauth_operator_gate.rs).
 #[tokio::test(flavor = "multi_thread")]
 async fn non_operator_jwt_gets_403_on_repo_import() {
@@ -440,8 +443,8 @@ async fn non_operator_jwt_gets_403_on_repo_import() {
     let (status, body) = call(app.clone(), get).await;
     assert_eq!(
         status,
-        StatusCode::FORBIDDEN,
-        "H-01/H-02: un JWT OAuth sin identidad declarada en [agents.*] es guest y no lee las misiones (GET 403); los agentes declarados lo tienen cubierto en auth.rs, body={body}"
+        StatusCode::OK,
+        "U03 fase guild: JWT de agente no operador lee (GET 200) las misiones, body={body}"
     );
     // Y el GET de detalle también: agent-class.
     let get_one = Request::builder()
@@ -453,8 +456,8 @@ async fn non_operator_jwt_gets_403_on_repo_import() {
     let (status, _body) = call(app.clone(), get_one).await;
     assert_eq!(
         status,
-        StatusCode::FORBIDDEN,
-        "H-01/H-02: GET detalle con JWT sin identidad declarada es 403 (guest), dio {status}"
+        StatusCode::NOT_FOUND,
+        "U03 fase guild: GET detalle con JWT de agente llega al handler (404, no 403), dio {status}"
     );
 
     // Control positivo: el master token pasa el gate de clase operador

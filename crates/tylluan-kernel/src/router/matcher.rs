@@ -279,6 +279,16 @@ impl GuildMatcher {
         self.engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some()
     }
 
+    /// D1 (logs 2026-12-16): ¿puede recargarse el motor denso si el TTL lo
+    /// soltó? Health lo necesita para no declarar «degradado» un motor que
+    /// simplemente duerme y se recarga solo al usarse.
+    pub fn engine_reloadable(&self) -> bool {
+        self.engine_loader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
     /// D-160: suelta el motor si lleva `ttl_secs` sin usarse.
     ///
     /// `ttl_secs == 0` es «nunca liberar» (default histórico). Devuelve `true`
@@ -1086,11 +1096,16 @@ impl GuildMatcher {
 
 }
 
-/// Tokenize a string into words for keyword matching (lowercase, min 2 chars).
+/// Tokenize a string into words for keyword matching (lowercase, min 2 bytes).
+///
+/// D5: delega en el tokenizador Unicode compartido — CJK sin espacios sale
+/// como unigramas+bigramas y el hindi no se parte en el virama; ES/EN da
+/// exactamente los mismos tokens que el split anterior. El filtro de
+/// longitud es el histórico (bytes, no caracteres).
 pub fn tokenize(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .map(|w: &str| w.to_lowercase())
-        .filter(|w: &String| w.len() >= 2)
+    tylluan_common::text_tokenizer::tokenize(text)
+        .into_iter()
+        .filter(|w| w.len() >= 2)
         .collect()
 }
 

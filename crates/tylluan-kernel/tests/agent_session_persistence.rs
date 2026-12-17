@@ -19,26 +19,6 @@ use tylluan_kernel::transport::http::api_v1::api_agents::{
     self, AgentRegistry, HeartbeatRequest, StartSessionRequest, StopSessionRequest,
 };
 
-/// A-07: la superficie de sesiones exige principal. El harness instala el que
-/// el middleware pondría para un token de agente vinculado a `who`: start/stop
-/// comparan el `agent_id` declarado con el binding y heartbeat usa el binding.
-fn as_agent<F>(who: &str, fut: F) -> impl std::future::Future<Output = F::Output>
-where
-    F: std::future::Future,
-{
-    use tylluan_kernel::transport::http::auth::{AclAuthKind, AclContext, Principal};
-    let principal = Principal {
-        role: Some("writer".to_string()),
-        auth_kind: Some(AclAuthKind::AgentToken),
-        bound_agent_id: Some(who.to_string()),
-        principal_key: Some(format!("token:{who}")),
-        context: Some(AclContext::HttpAuthenticated {
-            role: "writer".to_string(),
-        }),
-    };
-    async move { principal.scope(fut).await }
-}
-
 /// Crea una sesión por la API real, "reinicia" (registro nuevo, misma DB) y
 /// comprueba que se recupera con sus campos intactos.
 #[tokio::test(flavor = "multi_thread")]
@@ -46,14 +26,15 @@ async fn session_survives_restart_and_rehydrates_from_silva() {
     let state = support::test_state("t152_start").await;
     state.agent_registry.set_silva(state.silva.clone());
 
-    let response = as_agent("watcher-1", api_agents::agent_session_start_handler(
-        State(state.clone()),
-        Json(StartSessionRequest {
-            agent_id: "watcher-1".to_string(),
-            max_responses: 7,
-        }),
-    ))
-    .await;
+    let response = support::agent_principal("watcher-1")
+        .scope(api_agents::agent_session_start_handler(
+            State(state.clone()),
+            Json(StartSessionRequest {
+                agent_id: "watcher-1".to_string(),
+                max_responses: 7,
+            }),
+        ))
+        .await;
     assert_eq!(response.status(), 200, "POST session/start debe aceptar");
     assert!(state.agent_registry.sessions.contains_key("watcher-1"));
 
@@ -90,23 +71,25 @@ async fn stopped_session_stays_stopped_after_restart() {
     let state = support::test_state("t152_stop").await;
     state.agent_registry.set_silva(state.silva.clone());
 
-    let start = as_agent("watcher-2", api_agents::agent_session_start_handler(
-        State(state.clone()),
-        Json(StartSessionRequest {
-            agent_id: "watcher-2".to_string(),
-            max_responses: 3,
-        }),
-    ))
-    .await;
+    let start = support::agent_principal("watcher-2")
+        .scope(api_agents::agent_session_start_handler(
+            State(state.clone()),
+            Json(StartSessionRequest {
+                agent_id: "watcher-2".to_string(),
+                max_responses: 3,
+            }),
+        ))
+        .await;
     assert_eq!(start.status(), 200);
 
-    let stop = as_agent("watcher-2", api_agents::agent_session_stop_handler(
-        State(state.clone()),
-        Json(StopSessionRequest {
-            agent_id: "watcher-2".to_string(),
-        }),
-    ))
-    .await;
+    let stop = support::agent_principal("watcher-2")
+        .scope(api_agents::agent_session_stop_handler(
+            State(state.clone()),
+            Json(StopSessionRequest {
+                agent_id: "watcher-2".to_string(),
+            }),
+        ))
+        .await;
     assert_eq!(stop.status(), 200);
 
     let restarted = AgentRegistry::new(7200);
@@ -130,23 +113,25 @@ async fn heartbeat_updates_persisted_timestamp() {
     let state = support::test_state("t152_heartbeat").await;
     state.agent_registry.set_silva(state.silva.clone());
 
-    let start = as_agent("watcher-3", api_agents::agent_session_start_handler(
-        State(state.clone()),
-        Json(StartSessionRequest {
-            agent_id: "watcher-3".to_string(),
-            max_responses: 5,
-        }),
-    ))
-    .await;
+    let start = support::agent_principal("watcher-3")
+        .scope(api_agents::agent_session_start_handler(
+            State(state.clone()),
+            Json(StartSessionRequest {
+                agent_id: "watcher-3".to_string(),
+                max_responses: 5,
+            }),
+        ))
+        .await;
     assert_eq!(start.status(), 200);
 
-    let beat = as_agent("watcher-3", api_agents::agent_heartbeat_handler(
-        State(state.clone()),
-        Json(HeartbeatRequest {
-            agent_id: "watcher-3".to_string(),
-        }),
-    ))
-    .await;
+    let beat = support::agent_principal("watcher-3")
+        .scope(api_agents::agent_heartbeat_handler(
+            State(state.clone()),
+            Json(HeartbeatRequest {
+                agent_id: "watcher-3".to_string(),
+            }),
+        ))
+        .await;
     assert_eq!(beat.status(), 200, "el heartbeat debe aceptarse");
 
     let restarted = AgentRegistry::new(7200);

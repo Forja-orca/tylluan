@@ -47,7 +47,8 @@ const ALICE: &str = "alice";
 const BOB: &str = "bob";
 
 async fn new_contract(state: &Arc<HttpState>) -> String {
-    let (status, Json(body)) = contract_create_handler(
+    let (status, Json(body)) = ACL_AGENT_ID.scope(ALICE.to_string(), async {
+        contract_create_handler(
         State(state.clone()),
         Json(CreateContractRequest {
             task: "tarea de regresion B-1".to_string(),
@@ -57,8 +58,8 @@ async fn new_contract(state: &Arc<HttpState>) -> String {
             channel_id: "general".to_string(),
             agent_id: None,
         }),
-    )
-    .await;
+        ).await
+    }).await;
     assert_eq!(status, StatusCode::CREATED, "create: {body}");
     body["contract_id"].as_str().expect("contract_id").to_string()
 }
@@ -148,4 +149,38 @@ async fn vote_rejects_claim_of_another_bound_agent() {
         StatusCode::FORBIDDEN,
         "el bearer ligado a '{ALICE}' no puede votar como '{BOB}'. Respuesta: {body}"
     );
+}
+
+/// A-17 (D8): tick exige identidad actuante y roster; sin identidad no
+/// consume presupuesto aunque declare un miembro del equipo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tick_rejects_unbound_claim_and_accepts_roster_member() {
+    use tylluan_kernel::transport::http::api_v1::api_contracts::{
+        TickRequest, contract_tick_handler,
+    };
+    let state = support::test_state("bwc_tick_a17").await;
+    let id = new_contract(&state).await;
+    // Sin identidad instalada: declarar "alice" no basta.
+    let (status, _) = contract_tick_handler(
+        State(state.clone()), Path(id.clone()),
+        Json(TickRequest { agent_id: ALICE.to_string() }),
+    ).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Miembro del roster con su credencial: ok.
+    let (status, Json(body)) = ACL_AGENT_ID.scope(ALICE.to_string(), async {
+        contract_tick_handler(
+            State(state.clone()), Path(id.clone()),
+            Json(TickRequest { agent_id: ALICE.to_string() }),
+        ).await
+    }).await;
+    assert_eq!(status, StatusCode::OK, "tick: {body}");
+    assert_eq!(body["remaining"], 9);
+    // Fuera del roster con credencial propia: 403.
+    let (status, _) = ACL_AGENT_ID.scope("mallory".to_string(), async {
+        contract_tick_handler(
+            State(state.clone()), Path(id.clone()),
+            Json(TickRequest { agent_id: "mallory".to_string() }),
+        ).await
+    }).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

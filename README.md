@@ -50,11 +50,17 @@ You bring the model and the client (Claude Code, Cursor, VS Code, …). Tylluan 
 These are the only two platforms Tylluan tests and supports: **Windows x86_64 and Linux x86_64 (WSL included)**. Releases published up to 0.17.x also shipped macOS (Apple Silicon) and Linux ARM64 binaries: they remain available on the [releases page](https://github.com/forja-orca/tylluan/releases), but they are no longer tested or supported.
 
 ```bash
-# Linux (WSL included) — pinned to the v0.17.4 release, not the moving main branch
-curl -fsSL https://raw.githubusercontent.com/Forja-orca/tylluan/v0.17.4/install.sh | bash
+# Linux (WSL included) — pinned to the v0.17.4 release, not the moving main
+# branch. Download, inspect, then run: piping a script straight into a
+# shell means executing whatever the network served (C-09).
+curl -fsSLO https://raw.githubusercontent.com/Forja-orca/tylluan/v0.17.4/install.sh
+less install.sh
+bash install.sh
 
-# Windows (PowerShell)
-irm https://raw.githubusercontent.com/Forja-orca/tylluan/v0.17.4/install.ps1 | iex
+# Windows (PowerShell): same idea — download, inspect, run.
+Invoke-WebRequest https://raw.githubusercontent.com/Forja-orca/tylluan/v0.17.4/install.ps1 -OutFile install.ps1
+notepad install.ps1
+.\install.ps1
 ```
 
 The installer downloads that release's tarball, verifies its SHA-256 against the
@@ -229,7 +235,7 @@ Two or more Tylluan instances can sync memories with peers you approve one by on
 
 ## Status
 
-2261 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
+2290 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
 
 - **Latest release:** v0.17.4 (2026-11-23). Work since then lives on `main`; see [CHANGELOG.md](CHANGELOG.md).
 - **What is planned and what is not:** [ROADMAP.md](ROADMAP.md). Current state of every claim: [STATUS.md](STATUS.md).

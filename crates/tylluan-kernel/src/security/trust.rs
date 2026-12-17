@@ -17,8 +17,12 @@
 //!   sesión), para que la desconfianza sea **visible en el texto** y no solo un
 //!   ranking más bajo.
 //!
-//! Deliberadamente **no** decide nada: no bloquea, no degrada roles, no filtra.
-//! Esa decisión (tabla de D-11) es de José.
+//! K-05 (D8): la marca ya no es solo banner+ranking. La lectura es
+//! fail-closed (metadata ilegible = no confiable), el gate penaliza el
+//! ranking, y las rutas sin gate anteponen banner. La puerta
+//! determinista de efectos sigue siendo capacidades/aprobación del
+//! operador (K-03/K-06): el contenido no confiable puede llegar al
+//! modelo como datos, pero no puede por si solo ejecutar efectos.
 
 use crate::memory::silva::GraphNode;
 
@@ -29,24 +33,28 @@ pub const UNTRUSTED_REASON_KEY: &str = "untrusted_reason";
 
 /// ¿El metadata JSON del nodo lleva `untrusted_content: true`?
 ///
-/// Mejor esfuerzo: metadata ilegible, sin la clave, o con un valor que no sea
-/// booleano no marca nada (la ruta caliente del recall no puede fallar aquí).
+/// K-05 (D8), fail-closed: metadata ilegible o con la clave en un tipo
+/// que no sea booleano se trata como NO confiable. Antes era fail-open
+/// declarado («metadata ilegible = confiable»): bastaba corromper el
+/// JSON para lavar la marca. "" y "{}" (sin metadata) siguen confiables:
+/// son el caso normal de nodos locales sin marcar.
 pub fn is_untrusted_metadata(metadata: &str) -> bool {
+    let trimmed = metadata.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return false;
+    }
     match serde_json::from_str::<serde_json::Value>(metadata) {
-        Ok(m) => m.get(UNTRUSTED_KEY).and_then(|v| v.as_bool()).unwrap_or(false),
+        Ok(m) => match m.get(UNTRUSTED_KEY) {
+            None => false,
+            Some(v) => v.as_bool().unwrap_or(true),
+        },
         Err(error) => {
-            // T-DSH-79: solo avisar cuando la metadata "debería" ser JSON y no
-            // lo es; "" y "{}" son los casos normales. NO se cambia el retorno
-            // (tratar ilegible como no confiable es decisión de José).
-            let trimmed = metadata.trim();
-            if !trimmed.is_empty() && trimmed != "{}" {
-                tracing::warn!(
-                    error = %error,
-                    metadata_len = metadata.len(),
-                    "ASI06: metadata no parseable; no se puede comprobar untrusted_content (se trata como confiable, comportamiento actual)"
-                );
-            }
-            false
+            tracing::warn!(
+                error = %error,
+                metadata_len = metadata.len(),
+                "ASI06: metadata no parseable; se trata como NO confiable (K-05 fail-closed)"
+            );
+            true
         }
     }
 }
@@ -287,11 +295,14 @@ mod tests {
     #[test]
     fn reads_only_a_real_boolean_true() {
         assert!(is_untrusted_metadata(r#"{"untrusted_content": true}"#));
-        assert!(!is_untrusted_metadata(r#"{"untrusted_content": "true"}"#));
+        // K-05 fail-closed: tipo incorrecto o metadata ilegible = no confiable.
+        assert!(is_untrusted_metadata(r#"{"untrusted_content": "true"}"#));
+        assert!(is_untrusted_metadata(r#"{"untrusted_content": 1}"#));
+        assert!(is_untrusted_metadata("not json"));
         assert!(!is_untrusted_metadata(r#"{"untrusted_content": false}"#));
         assert!(!is_untrusted_metadata(r#"{"other": 1}"#));
-        assert!(!is_untrusted_metadata("not json"));
         assert!(!is_untrusted_metadata(""));
+        assert!(!is_untrusted_metadata("{}"));
     }
 
     #[test]
@@ -441,12 +452,11 @@ mod tests {
         );
     }
 
-    /// T-DSH-79: metadata no parseable avisa, pero el retorno no cambia (sigue
-    /// tratándose como confiable, comportamiento actual).
+    /// K-05: metadata no parseable avisa y se trata como no confiable.
     #[test]
-    fn is_untrusted_metadata_warns_on_unparsable_but_keeps_false() {
+    fn is_untrusted_metadata_warns_on_unparsable_and_fails_closed() {
         let captured = crate::test_support::capture_warns(|| {
-            assert!(!is_untrusted_metadata("{not-json"));
+            assert!(is_untrusted_metadata("{not-json"));
         });
         assert!(
             captured.contains("metadata no parseable"),

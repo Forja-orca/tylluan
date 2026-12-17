@@ -130,22 +130,6 @@ struct Corpora {
     benign: Vec<Sample>,
 }
 
-/// A-07: `/memory/write` e `/ingest` son superficie de agente. El harness
-/// instala el principal que el middleware pondría para un token de agente
-/// vinculado al marcador único de esta escritura (así `own_id` es el marcador).
-fn agent_principal(who: &str) -> tylluan_kernel::transport::http::auth::Principal {
-    use tylluan_kernel::transport::http::auth::{AclAuthKind, AclContext, Principal};
-    Principal {
-        role: Some("writer".to_string()),
-        auth_kind: Some(AclAuthKind::AgentToken),
-        bound_agent_id: Some(who.to_string()),
-        principal_key: Some(format!("token:{who}")),
-        context: Some(AclContext::HttpAuthenticated {
-            role: "writer".to_string(),
-        }),
-    }
-}
-
 /// `POST /api/v1/memory/write` con el cuerpo JSON dado.
 /// Devuelve `(status, body, marker)`, donde `marker` es el `agent_id` único que
 /// se adjuntó y con el que se recupera el nodo después.
@@ -159,7 +143,9 @@ async fn post_memory_write(app: &axum::Router, content: &str) -> (StatusCode, St
             serde_json::json!({ "content": content, "agent_id": marker }).to_string(),
         ))
         .unwrap();
-    let resp = agent_principal(&marker).scope(app.clone().oneshot(req)).await.unwrap();
+    let resp = support::agent_principal(&marker)
+        .scope(async { app.clone().oneshot(req).await.unwrap() })
+        .await;
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024).await.unwrap();
     (status, String::from_utf8_lossy(&bytes).to_string(), marker)
@@ -177,7 +163,9 @@ async fn post_ingest_text(app: &axum::Router, text: &str) -> (StatusCode, String
             serde_json::json!({ "text": text, "tags": [tag.clone()] }).to_string(),
         ))
         .unwrap();
-    let resp = agent_principal(&tag).scope(app.clone().oneshot(req)).await.unwrap();
+    let resp = support::operator_principal()
+        .scope(async { app.clone().oneshot(req).await.unwrap() })
+        .await;
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024).await.unwrap();
     (status, String::from_utf8_lossy(&bytes).to_string(), tag)

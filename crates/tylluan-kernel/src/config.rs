@@ -766,6 +766,16 @@ pub struct NexusConfig {
     #[serde(default)]
     pub dev_mode: bool,
 
+    /// A-12 (pentest): permitir que un consentimiento OAuth recordado
+    /// (client_id + redirect_uri, 30 dias) emita codes SIN que el operador
+    /// teclee su credencial. El client_id es autodeclarado y sin secreto:
+    /// cualquier proceso local que conozca el par y escuche en el puerto
+    /// loopback del redirect exacto puede suplantar al cliente consentido.
+    /// Por defecto `false`: cada authorize pide la credencial al humano.
+    /// Ponlo a `true` solo si aceptas ese riesgo a cambio de comodidad.
+    #[serde(default)]
+    pub oauth_remembered_consent: bool,
+
     /// Expose all kernel utility tools via MCP (not just the 6 sovereign).
     /// Enables agents without native tools to call
     /// health, doctor, memory_search, graph ops directly without tylluan_do routing.
@@ -847,6 +857,7 @@ impl Default for NexusConfig {
             timeouts: TimeoutsConfig::default(),
             bm25_retriever: false,
             dev_mode: false,
+            oauth_remembered_consent: false,
             expose_guild_tools: false,
             allowed_origins: Vec::new(),
             allowed_hosts: Vec::new(),
@@ -2081,7 +2092,11 @@ fn default_encrypt_at_rest() -> bool {
 }
 
 fn default_intent_filter() -> bool { true }
-fn default_capabilities_enforce() -> bool { false }
+// K-06 (D8): enforcement de capacidades ENCENDIDO por defecto. La matriz
+// T-DSH-32 midio que encenderlo no bloquea llamadas legitimas de las
+// guilds con CAPABILITIES declaradas; apagarlo es opt-out explicito del
+// operador en tylluan.toml, nunca el defecto silencioso.
+fn default_capabilities_enforce() -> bool { true }
 fn default_coherence_gate_hybrid_enabled() -> bool { false }
 fn default_coherence_semantic_scope() -> String { "off".to_string() }
 fn default_mark_uploads_untrusted() -> bool { false }
@@ -2365,6 +2380,19 @@ pub fn guild_launcher_env(vision_model_path: &str) -> Vec<(String, String)> {
         env.push((KERNEL_BASE_ENV.to_string(), base));
     }
     env
+}
+
+/// D6: ¿pide la configuración cifrado en reposo? Fail-closed: si la
+/// configuración no se puede leer, es error, no un "no" silencioso — quien
+/// copia bases (backup automático) debe saber si está obligado a cifrar.
+pub async fn encrypt_at_rest_requested() -> anyhow::Result<bool> {
+    let cfg_lock = TylluanConfig::load_cached()
+        .map_err(|e| anyhow::anyhow!("no se pudo leer la configuración para saber si se pide cifrado: {e}"))?;
+    // Esperar al lector en vez de fallar el ciclo entero por una recarga
+    // de configuración en curso (el escritor la suelta enseguida); lo que
+    // nunca se hace es asumir "no" sin haber leído el valor real.
+    let cfg = cfg_lock.read().await;
+    Ok(cfg.security.encrypt_at_rest)
 }
 
 pub fn open_db(path: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
@@ -4404,6 +4432,19 @@ pub fn persist_inference_point(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// K-06 (D8): capabilities_enforce encendido por defecto; solo un
+    /// opt-out explicito del operador lo apaga.
+    #[test]
+    fn capabilities_enforce_defaults_on() {
+        let omitted: TylluanConfig = toml::from_str("").expect("empty config parses");
+        assert!(omitted.security_capabilities_enforce_enabled());
+        assert!(SecurityConfig::default().capabilities_enforce);
+        let opt_out: TylluanConfig =
+            toml::from_str("[security]\ncapabilities_enforce = false\n")
+                .expect("explicit opt-out parses");
+        assert!(!opt_out.security_capabilities_enforce_enabled());
+    }
 
     /// D-4: sin `[logging]` la rotación está activa con defaults seguros
     /// (50 MiB × 5); `0` la desactiva explícitamente.

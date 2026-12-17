@@ -23,17 +23,29 @@
 //! snapshots the current databases to `pre_restore_<timestamp>/`.
 
 use anyhow::{bail, Context, Result};
+use chacha20poly1305::aead::stream::{DecryptorBE32, EncryptorBE32};
+use chacha20poly1305::aead::{KeyInit, OsRng, Payload};
+use chacha20poly1305::{Key, XChaCha20Poly1305};
 use chrono::Local;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use sysinfo::{ProcessesToUpdate, System};
 
 pub(crate) const MANIFEST_NAME: &str = "backup-manifest.json";
 const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+/// D6: variable con la clave del backup cifrado (64 caracteres hex = 32 bytes).
+/// Nunca se acepta la clave como argumento CLI (quedaría en el historial/shell).
+pub(crate) const BACKUP_KEY_ENV: &str = "TYLLUAN_BACKUP_KEY";
+const ENC_MAGIC: &[u8] = b"TYLLUAN-BACKUP-ENC-v1\n";
+/// Nonce STREAM-BE32 de XChaCha20Poly1305: 24 - 5 de overhead = 19 bytes.
+const ENC_NONCE_LEN: usize = 19;
+const ENC_CHUNK: usize = 64 * 1024;
+const ENC_TAG: usize = 16;
 
 /// T-DSH-156 (H-60): the 12 databases the kernel keeps in DATA_DIR. The list
 /// mirrors the inventory measured in T-DSH-133 ("12/12 bases").
@@ -60,8 +72,25 @@ pub(crate) const SECRET_FILES: &[&str] = &["identity.key", "oauth_jwt_secret"];
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
+    /// D6: 2 = manifiesto con SHA-256 por fichero, lista de faltantes y
+    /// estado de cifrado. Los manifiestos antiguos (sin campo) son v1.
+    #[serde(default = "manifest_v1")]
+    pub version: u32,
     pub created_at: String,
+    /// D6: true si TODOS los ficheros guardados están cifrados (`<name>.enc`).
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<String>,
+    /// D6: bases pedidas que NO existían al copiar. Un backup con faltantes
+    /// es incompleto y el drill (`verify-backup`) lo declara fallido.
+    #[serde(default)]
+    pub missing: Vec<String>,
     pub entries: Vec<ManifestEntry>,
+}
+
+fn manifest_v1() -> u32 {
+    1
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -71,11 +100,230 @@ pub struct ManifestEntry {
     /// Where the database came from (informational; restore targets this
     /// unless `--target-dir` is given).
     pub source: String,
+    /// Size of the STORED file (`<name>` or `<name>.enc` when encrypted).
     pub size: u64,
+    /// D6: SHA-256 (hex) del fichero guardado. Ausente solo en manifiestos
+    /// v1 antiguos; restore avisa y el drill se niega a darlos por buenos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// D6: tamaño y SHA-256 del contenido en claro (para el drill tras
+    /// descifrar/restaurar). Sin cifrado coinciden con `size`/`sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_sha256: Option<String>,
+    #[serde(default)]
+    pub encrypted: bool,
     /// T-DSH-156: true for `identity.key` / `oauth_jwt_secret` (copied only
     /// with `--with-secrets`, not SQLite). Old manifests default to false.
     #[serde(default)]
     pub secret: bool,
+}
+
+impl ManifestEntry {
+    /// Nombre del fichero tal como está guardado en la carpeta del backup.
+    fn stored_name(&self) -> String {
+        if self.encrypted {
+            format!("{}.enc", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// D6: SHA-256 en streaming (una base puede pesar GB; no se carga en RAM).
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Permisos 600 en Unix para ficheros del backup (pueden contener memoria
+/// completa y, con `--with-secrets`, secretos). En Windows manda la ACL de
+/// la carpeta destino, que elige el operador.
+fn restrict_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// D6 fail-closed: clave del backup cifrado desde el entorno. Si se pidió
+/// cifrado y la clave falta o no vale, error claro ANTES de escribir nada:
+/// jamás una copia en claro silenciosa.
+fn backup_key_from_env() -> Result<[u8; 32]> {
+    let raw = std::env::var(BACKUP_KEY_ENV).map_err(|_| {
+        anyhow::anyhow!(
+            "cifrado pedido pero {BACKUP_KEY_ENV} no está definida: no se ha \
+             escrito ninguna copia (fail-closed, nunca en claro en silencio). \
+             Define {BACKUP_KEY_ENV} con 64 caracteres hexadecimales (32 bytes) \
+             y guarda esa clave fuera del backup"
+        )
+    })?;
+    parse_backup_key(&raw)
+}
+
+fn parse_backup_key(raw: &str) -> Result<[u8; 32]> {
+    let bytes = hex::decode(raw.trim()).map_err(|_| {
+        anyhow::anyhow!(
+            "{BACKUP_KEY_ENV} no es hexadecimal válido: no se ha escrito \
+             ninguna copia (fail-closed)"
+        )
+    })?;
+    bytes.try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "{BACKUP_KEY_ENV} debe tener 64 caracteres hexadecimales \
+             (32 bytes): no se ha escrito ninguna copia (fail-closed)"
+        )
+    })
+}
+
+/// D6: ¿pide `tylluan.toml` cifrado en reposo? Si lo pide, un backup en
+/// claro está prohibido aunque el operador olvide `--encrypt`.
+fn config_requests_encryption(toml_path: &Path) -> Result<bool> {
+    let text = match fs::read_to_string(toml_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", toml_path.display())),
+    };
+    let parsed: toml::Value =
+        toml::from_str(&text).with_context(|| format!("parsing {}", toml_path.display()))?;
+    Ok(parsed
+        .get("security")
+        .and_then(|s| s.get("encrypt_at_rest"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false))
+}
+
+fn enc_aad(name: &str) -> Vec<u8> {
+    format!("tylluan-backup-v1:{name}").into_bytes()
+}
+
+/// Cifra `src` (en claro) a `dst` por trozos STREAM-BE32 (detecta
+/// reordenación y truncado) con el nombre ligado como AAD (impide
+/// intercambiar ficheros entre entradas del manifiesto).
+fn encrypt_file(src: &Path, dst: &Path, name: &str, key: &[u8; 32]) -> Result<()> {
+    use chacha20poly1305::aead::rand_core::RngCore;
+    let mut nonce = [0u8; ENC_NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce);
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    let mut encryptor = Some(EncryptorBE32::from_aead(cipher, (&nonce).into()));
+    let aad = enc_aad(name);
+
+    let mut input = fs::File::open(src).with_context(|| format!("opening {}", src.display()))?;
+    let mut output =
+        fs::File::create(dst).with_context(|| format!("creating {}", dst.display()))?;
+    output.write_all(ENC_MAGIC)?;
+    output.write_all(&nonce)?;
+
+    // Lookahead de un trozo para saber cuál es el último (encrypt_last).
+    let mut current = vec![0u8; ENC_CHUNK];
+    let mut current_len = read_full(&mut input, &mut current)?;
+    loop {
+        let mut next = vec![0u8; ENC_CHUNK];
+        let next_len = read_full(&mut input, &mut next)?;
+        let payload = Payload { msg: &current[..current_len], aad: &aad };
+        if next_len == 0 {
+            let ct = encryptor
+                .take()
+                .expect("encryptor presente hasta el último trozo")
+                .encrypt_last(payload)
+                .map_err(|_| anyhow::anyhow!("cifrando {name}: fallo AEAD"))?;
+            output.write_all(&ct)?;
+            break;
+        }
+        let ct = encryptor
+            .as_mut()
+            .expect("encryptor presente")
+            .encrypt_next(payload)
+            .map_err(|_| anyhow::anyhow!("cifrando {name}: fallo AEAD"))?;
+        output.write_all(&ct)?;
+        current = next;
+        current_len = next_len;
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
+/// Descifra `src` a `dst`. Cualquier byte alterado, truncado o clave
+/// equivocada produce error (AEAD), nunca contenido parcial dado por bueno:
+/// el llamante borra `dst` si esto falla.
+fn decrypt_file(src: &Path, dst: &Path, name: &str, key: &[u8; 32]) -> Result<()> {
+    let mut input = fs::File::open(src).with_context(|| format!("opening {}", src.display()))?;
+    let mut header = vec![0u8; ENC_MAGIC.len() + ENC_NONCE_LEN];
+    input
+        .read_exact(&mut header)
+        .with_context(|| format!("{name}: fichero cifrado truncado (sin cabecera)"))?;
+    if &header[..ENC_MAGIC.len()] != ENC_MAGIC {
+        bail!("{name}: no es un fichero de backup cifrado de Tylluan (cabecera desconocida)");
+    }
+    let nonce = &header[ENC_MAGIC.len()..];
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    let mut decryptor = Some(DecryptorBE32::from_aead(cipher, nonce.into()));
+    let aad = enc_aad(name);
+
+    let mut output =
+        fs::File::create(dst).with_context(|| format!("creating {}", dst.display()))?;
+    let ct_chunk = ENC_CHUNK + ENC_TAG;
+    let mut current = vec![0u8; ct_chunk];
+    let mut current_len = read_full(&mut input, &mut current)?;
+    if current_len == 0 {
+        bail!("{name}: fichero cifrado truncado (sin contenido)");
+    }
+    loop {
+        let mut next = vec![0u8; ct_chunk];
+        let next_len = read_full(&mut input, &mut next)?;
+        let payload = Payload { msg: &current[..current_len], aad: &aad };
+        let pt = if next_len == 0 {
+            decryptor
+                .take()
+                .expect("decryptor presente hasta el último trozo")
+                .decrypt_last(payload)
+        } else {
+            decryptor
+                .as_mut()
+                .expect("decryptor presente")
+                .decrypt_next(payload)
+        }
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{name}: descifrado fallido (clave equivocada o fichero \
+                 alterado/truncado); no se restaura nada de esta entrada"
+            )
+        })?;
+        output.write_all(&pt)?;
+        if next_len == 0 {
+            break;
+        }
+        current = next;
+        current_len = next_len;
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
+/// Lee hasta llenar `buf` o EOF; devuelve bytes leídos.
+fn read_full(input: &mut fs::File, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = input.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
 }
 
 /// Escape a string for inlining as a SQLite single-quoted literal.
@@ -296,18 +544,33 @@ fn resolve_sources_from(
     Ok(sources)
 }
 
-/// Back up `sources` into `dir` and write the manifest.
-/// Missing or non-SQLite database files are skipped with a warning; a failing
-/// `quick_check` on the source is a warning too (a rescue copy of a damaged
-/// database is better than none — the restore side re-validates). Sensitive
-/// files (`SECRET_FILES`) are copied verbatim.
-pub(crate) fn backup_files(dir: &Path, sources: &[PathBuf]) -> Result<Manifest> {
-    fs::create_dir_all(dir)
-        .with_context(|| format!("creating backup dir {}", dir.display()))?;
-
+/// Back up `sources` into `dir` and write the manifest (D6).
+///
+/// Completeness contract: every source that EXISTS is backed up or the
+/// whole backup fails before writing the manifest — a partial backup is
+/// never reported as success. Sources that do not exist are recorded in
+/// `manifest.missing` (and fail the drill); with `require_all` they fail
+/// the backup itself, before anything is written. A non-SQLite existing
+/// file (SQLCipher-encrypted or corrupt) is an error, not a silent skip:
+/// this CLI cannot VACUUM an encrypted database, and pretending otherwise
+/// is how backups end up missing exactly the protected data.
+///
+/// With `key`, every stored file is XChaCha20-Poly1305 STREAM ciphertext
+/// (`<name>.enc`); the plaintext temp is deleted as soon as it is encrypted.
+/// A failing `quick_check` on the source is still only a warning (a rescue
+/// copy of a damaged database is better than none — restore re-validates,
+/// and the SHA-256 in the manifest pins exactly what was rescued).
+pub(crate) fn backup_files(
+    dir: &Path,
+    sources: &[PathBuf],
+    key: Option<&[u8; 32]>,
+    require_all: bool,
+) -> Result<Manifest> {
+    // ---- Preflight: decide todo ANTES de escribir un solo byte. ----
     let mut seen_names: Vec<String> = Vec::new();
-    let mut entries: Vec<ManifestEntry> = Vec::new();
-
+    let mut present: Vec<(String, PathBuf, bool)> = Vec::new(); // (name, src, secret)
+    let mut missing: Vec<String> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
     for src in sources {
         let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
@@ -318,19 +581,51 @@ pub(crate) fn backup_files(dir: &Path, sources: &[PathBuf]) -> Result<Manifest> 
                  back them up separately or rename one"
             );
         }
+        seen_names.push(name.clone());
         if !src.exists() {
-            println!("  ⚠️  {} not found, skipping", src.display());
+            missing.push(name);
             continue;
         }
         let secret = SECRET_FILES.contains(&name.as_str());
+        if !secret && !has_sqlite_header(src)? {
+            unreadable.push(format!("{} ({})", name, src.display()));
+            continue;
+        }
+        present.push((name, src.clone(), secret));
+    }
+    if !unreadable.is_empty() {
+        bail!(
+            "backup incompleto, no se ha escrito nada: {} fichero(s) existen \
+             pero no son SQLite en claro (¿cifrados con SQLCipher o \
+             corruptos?) y este CLI no puede copiarlos de forma consistente: \
+             {}. Usa la copia automática del kernel (que abre SQLCipher) o \
+             revisa esos ficheros; nunca se saltan en silencio",
+            unreadable.len(),
+            unreadable.join(", ")
+        );
+    }
+    if require_all && !missing.is_empty() {
+        bail!(
+            "backup incompleto (--require-all), no se ha escrito nada: \
+             faltan {} fuente(s): {}. Revisa TYLLUAN_DATA_DIR / tylluan.toml: \
+             copiar de la carpeta equivocada es el fallo clásico",
+            missing.len(),
+            missing.join(", ")
+        );
+    }
+    if present.is_empty() {
+        bail!("nothing backed up — no usable source database found in {sources:?}");
+    }
+    for name in &missing {
+        println!("  ⚠️  {name} not found (queda anotado en el manifiesto como faltante)");
+    }
+
+    fs::create_dir_all(dir)
+        .with_context(|| format!("creating backup dir {}", dir.display()))?;
+
+    let mut entries: Vec<ManifestEntry> = Vec::new();
+    for (name, src, secret) in &present {
         if !secret {
-            if !has_sqlite_header(src)? {
-                println!(
-                    "  ⚠️  {} is not a plain SQLite file (encrypted build?) — skipping",
-                    src.display()
-                );
-                continue;
-            }
             match quick_check(src) {
                 Ok(status) if status == "ok" => {}
                 Ok(status) => println!(
@@ -340,57 +635,125 @@ pub(crate) fn backup_files(dir: &Path, sources: &[PathBuf]) -> Result<Manifest> 
             }
         }
 
-        let dest = dir.join(&name);
-        let tmp = dir.join(format!(".{name}.tmp"));
-        if tmp.exists() {
-            fs::remove_file(&tmp)
-                .with_context(|| format!("removing stale {}", tmp.display()))?;
+        // Copia en claro a temporal; si hay clave, se cifra y el temporal
+        // en claro se borra inmediatamente.
+        let plain_tmp = dir.join(format!(".{name}.plain.tmp"));
+        let _ = fs::remove_file(&plain_tmp);
+        let copy_result = (|| -> Result<()> {
+            if *secret {
+                fs::copy(src, &plain_tmp).with_context(|| {
+                    format!("copying sensitive file {}", src.display())
+                })?;
+            } else {
+                let conn = open_source(src)?;
+                let sql =
+                    format!("VACUUM INTO '{}'", escape_sq_literal(&plain_tmp.to_string_lossy()));
+                conn.execute_batch(&sql)
+                    .with_context(|| format!("VACUUM INTO for {}", src.display()))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = copy_result {
+            let _ = fs::remove_file(&plain_tmp);
+            return Err(e);
         }
-        if secret {
-            fs::copy(src, &tmp).with_context(|| {
-                format!("copying sensitive file {}", src.display())
-            })?;
-        } else {
-            let conn = open_source(src)?;
-            let sql = format!("VACUUM INTO '{}'", escape_sq_literal(&tmp.to_string_lossy()));
-            conn.execute_batch(&sql)
-                .with_context(|| format!("VACUUM INTO for {}", src.display()))?;
-        }
+        restrict_permissions(&plain_tmp);
+        let plain_size = fs::metadata(&plain_tmp)?.len();
+        let plain_sha256 = sha256_file(&plain_tmp)?;
+
+        let (stored_tmp, stored_name) = match key {
+            Some(k) => {
+                let enc_tmp = dir.join(format!(".{name}.enc.tmp"));
+                let _ = fs::remove_file(&enc_tmp);
+                let enc_result = encrypt_file(&plain_tmp, &enc_tmp, name, k);
+                // El claro no sobrevive al cifrado, salga bien o mal.
+                let _ = fs::remove_file(&plain_tmp);
+                enc_result?;
+                (enc_tmp, format!("{name}.enc"))
+            }
+            None => (plain_tmp, name.clone()),
+        };
+        let dest = dir.join(&stored_name);
         if dest.exists() {
             fs::remove_file(&dest)
                 .with_context(|| format!("replacing existing {}", dest.display()))?;
         }
-        fs::rename(&tmp, &dest)
-            .with_context(|| format!("renaming {} into place", tmp.display()))?;
+        fs::rename(&stored_tmp, &dest)
+            .with_context(|| format!("renaming {} into place", stored_tmp.display()))?;
+        restrict_permissions(&dest);
 
         let size = fs::metadata(&dest)
             .with_context(|| format!("stat {}", dest.display()))?
             .len();
-        let kind = if secret { "sensible" } else { "db" };
-        println!("  ✅ {name} ({kind}, {size} bytes)");
+        let sha256 = sha256_file(&dest)?;
+        let kind = if *secret { "sensible" } else { "db" };
+        let lock = if key.is_some() { ", cifrado" } else { "" };
+        println!("  ✅ {name} ({kind}, {size} bytes{lock}, sha256 {}…)", &sha256[..12]);
         entries.push(ManifestEntry {
             name: name.clone(),
             source: src.display().to_string(),
             size,
-            secret,
+            sha256: Some(sha256),
+            plain_size: Some(plain_size),
+            plain_sha256: Some(plain_sha256),
+            encrypted: key.is_some(),
+            secret: *secret,
         });
-        seen_names.push(name);
     }
 
-    if entries.is_empty() {
-        bail!("nothing backed up — no usable source database found in {sources:?}");
+    let manifest = Manifest {
+        version: 2,
+        created_at: Local::now().to_rfc3339(),
+        encrypted: key.is_some(),
+        encryption: key.map(|_| "xchacha20poly1305-stream-be32".to_string()),
+        missing,
+        entries,
+    };
+    // Manifiesto atómico: tmp + sync + rename. Un manifiesto a medias no
+    // debe parecer un backup válido.
+    let manifest_tmp = dir.join(format!(".{MANIFEST_NAME}.tmp"));
+    {
+        let mut f = fs::File::create(&manifest_tmp)
+            .with_context(|| format!("writing manifest in {}", dir.display()))?;
+        f.write_all(
+            serde_json::to_string_pretty(&manifest)
+                .context("serializing manifest")?
+                .as_bytes(),
+        )?;
+        f.sync_all()?;
     }
-
-    let manifest = Manifest { created_at: Local::now().to_rfc3339(), entries };
-    fs::write(
-        dir.join(MANIFEST_NAME),
-        serde_json::to_string_pretty(&manifest).context("serializing manifest")?,
-    )
-    .with_context(|| format!("writing manifest in {}", dir.display()))?;
+    restrict_permissions(&manifest_tmp);
+    let manifest_path = dir.join(MANIFEST_NAME);
+    if manifest_path.exists() {
+        fs::remove_file(&manifest_path)?;
+    }
+    fs::rename(&manifest_tmp, &manifest_path)?;
     Ok(manifest)
 }
 
-pub(crate) fn run_backup(dir: &Path, extras: &[String], with_secrets: bool) -> Result<()> {
+pub(crate) fn run_backup(
+    dir: &Path,
+    extras: &[String],
+    with_secrets: bool,
+    encrypt: bool,
+    require_all: bool,
+) -> Result<()> {
+    // D6 fail-closed, antes de resolver o escribir nada:
+    //  - --encrypt sin clave válida => error, cero bytes escritos.
+    //  - tylluan.toml pide encrypt_at_rest y no hay --encrypt => error,
+    //    cero bytes escritos (nunca copia en claro silenciosa).
+    let key = if encrypt {
+        Some(backup_key_from_env()?)
+    } else if config_requests_encryption(Path::new("tylluan.toml"))? {
+        bail!(
+            "tylluan.toml pide [security] encrypt_at_rest = true: un backup \
+             en claro está prohibido (fail-closed) y no se ha escrito nada. \
+             Repite con --encrypt y {BACKUP_KEY_ENV} definida (64 hex), \
+             guardando la clave fuera del backup"
+        );
+    } else {
+        None
+    };
     if with_secrets {
         println!(
             "🔐 --with-secrets: se incluiran identity.key y oauth_jwt_secret. \
@@ -399,12 +762,23 @@ pub(crate) fn run_backup(dir: &Path, extras: &[String], with_secrets: bool) -> R
     }
     let sources = resolve_sources(extras, with_secrets)?;
     println!("🗄️  Backing up {} database source(s) → {}", sources.len(), dir.display());
-    let manifest = backup_files(dir, &sources)?;
+    let manifest = backup_files(dir, &sources, key.as_ref(), require_all)?;
     println!(
-        "✅ {} database(s) backed up; manifest at {}",
+        "✅ {} database(s) backed up{}; manifest at {}",
         manifest.entries.len(),
+        if manifest.encrypted { " (cifrado)" } else { "" },
         dir.join(MANIFEST_NAME).display()
     );
+    if !manifest.missing.is_empty() {
+        println!(
+            "⚠️  BACKUP INCOMPLETO: faltaban {} fuente(s) ({}). El drill \
+             `verify-backup` lo dará por fallido hasta que existan o uses \
+             la carpeta de datos correcta",
+            manifest.missing.len(),
+            manifest.missing.join(", ")
+        );
+    }
+    println!("💡 Verifica la copia (drill): tylluan-cli verify-backup {}", dir.display());
     println!("💡 Restore requires a stopped kernel: tylluan-cli restore {}", dir.display());
     Ok(())
 }
@@ -418,68 +792,179 @@ pub(crate) struct RestorePlan {
     pub pre_dir: PathBuf,
     /// T-DSH-156: el plan incluye ficheros sensibles (identity.key / oauth).
     pub has_secrets: bool,
+    /// D6: entradas verificadas (nombre, sha256 en claro esperado) para el drill.
+    pub verified: Vec<(String, Option<String>)>,
+    /// D6: faltantes anotados en el manifiesto (backup incompleto).
+    pub missing: Vec<String>,
+    /// D6: true si alguna entrada no traía SHA-256 (manifiesto v1 antiguo).
+    pub legacy_without_hash: bool,
+    /// Carpeta temporal con el claro descifrado; `execute_restore` la borra.
+    pub staging_dir: Option<PathBuf>,
 }
 
-/// Read + validate the manifest and every backup file: name traversal guard,
-/// presence, size match, SQLite header and fresh `quick_check` for databases
-/// (sensitive files are only checked for presence/size).
-pub(crate) fn plan_restore(dir: &Path, target_dir: Option<&Path>) -> Result<RestorePlan> {
+fn load_manifest(dir: &Path) -> Result<Manifest> {
     let mpath = dir.join(MANIFEST_NAME);
     let mtext = fs::read_to_string(&mpath).with_context(|| {
         format!("{} is not a tylluan backup (missing {MANIFEST_NAME})", dir.display())
     })?;
-    let manifest: Manifest =
-        serde_json::from_str(&mtext).context("parsing backup manifest")?;
+    serde_json::from_str(&mtext).context("parsing backup manifest")
+}
+
+/// Read + validate the manifest and every backup file before anything is
+/// replaced: name traversal guard, presence, size, SHA-256 of the stored
+/// file (D6: un solo byte alterado hace fallar el plan), decryption to a
+/// staging dir when encrypted (key required, fail-closed), plain SHA-256,
+/// SQLite header and fresh `quick_check` for databases.
+pub(crate) fn plan_restore(dir: &Path, target_dir: Option<&Path>) -> Result<RestorePlan> {
+    let manifest = load_manifest(dir)?;
     if manifest.entries.is_empty() {
         bail!("backup manifest lists no databases");
     }
+    // Clave solo si alguna entrada está cifrada; si falta, error claro
+    // antes de tocar ningún destino (fail-closed).
+    let key = if manifest.entries.iter().any(|e| e.encrypted) {
+        Some(backup_key_from_env().map_err(|e| {
+            anyhow::anyhow!("el backup está cifrado y no se puede restaurar sin clave: {e}")
+        })?)
+    } else {
+        None
+    };
 
     let mut steps: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut verified: Vec<(String, Option<String>)> = Vec::new();
     let mut has_secrets = false;
-    for entry in &manifest.entries {
-        let name_path = Path::new(&entry.name);
-        if entry.name.is_empty()
-            || entry.name.contains("..")
-            || name_path.components().count() != 1
-        {
-            bail!("manifest entry with unsafe name: {:?}", entry.name);
-        }
-        let src = dir.join(&entry.name);
-        if !src.exists() {
-            bail!("backup file missing: {}", src.display());
-        }
-        let actual = fs::metadata(&src)
-            .with_context(|| format!("stat {}", src.display()))?
-            .len();
-        if actual != entry.size {
-            bail!(
-                "size mismatch for {}: manifest says {} bytes, file has {} \
-                 (truncated copy?)",
-                entry.name,
-                entry.size,
-                actual
-            );
-        }
-        if entry.secret || SECRET_FILES.contains(&entry.name.as_str()) {
-            has_secrets = true;
-        } else {
-            if !has_sqlite_header(&src)? {
-                bail!("{} is not a plain SQLite file (encrypted or corrupt?)", entry.name);
+    let mut legacy_without_hash = false;
+    let mut seen: Vec<String> = Vec::new();
+    let mut staging_dir: Option<PathBuf> = None;
+
+    let plan_result = (|| -> Result<()> {
+        for entry in &manifest.entries {
+            let name_path = Path::new(&entry.name);
+            if entry.name.is_empty()
+                || entry.name.contains("..")
+                || name_path.components().count() != 1
+            {
+                bail!("manifest entry with unsafe name: {:?}", entry.name);
             }
-            // CVE-2026-119375 (E1 v2): isolate sidecars before opening so a
-            // tampered -wal next to the backup file is not read by SQLite.
-            // Only here (closed backup), never on live sources.
-            isolate_sidecars(&src)?;
-            let status = quick_check(&src)?;
-            if status != "ok" {
-                bail!("{} failed quick_check: {status}", entry.name);
+            if seen.contains(&entry.name) {
+                bail!("manifest lists {} twice", entry.name);
             }
+            seen.push(entry.name.clone());
+
+            let stored = dir.join(entry.stored_name());
+            if !stored.exists() {
+                bail!("backup file missing: {}", stored.display());
+            }
+            let actual = fs::metadata(&stored)
+                .with_context(|| format!("stat {}", stored.display()))?
+                .len();
+            if actual != entry.size {
+                bail!(
+                    "size mismatch for {}: manifest says {} bytes, file has {} \
+                     (truncated copy?)",
+                    entry.name,
+                    entry.size,
+                    actual
+                );
+            }
+            // D6: hash del fichero guardado. Esto es lo que caza el byte
+            // alterado que quick_check no ve (página libre, secreto, etc.).
+            match &entry.sha256 {
+                Some(expected) => {
+                    let got = sha256_file(&stored)?;
+                    if &got != expected {
+                        bail!(
+                            "SHA-256 mismatch for {}: manifest {}, file {} — \
+                             copia alterada o corrupta; no se restaura nada",
+                            entry.name,
+                            &expected[..12.min(expected.len())],
+                            &got[..12]
+                        );
+                    }
+                }
+                None => {
+                    legacy_without_hash = true;
+                    println!(
+                        "  ⚠️  {}: manifiesto antiguo sin SHA-256; solo se \
+                         comprueba tamaño/quick_check (haz un backup nuevo)",
+                        entry.name
+                    );
+                }
+            }
+
+            // Claro listo para restaurar: el propio fichero, o el descifrado
+            // en staging (nunca se descifra encima del destino).
+            let plain = if entry.encrypted {
+                let staging = match &staging_dir {
+                    Some(s) => s.clone(),
+                    None => {
+                        let s = std::env::temp_dir().join(format!(
+                            "tylluan-restore-staging-{}-{}",
+                            std::process::id(),
+                            Local::now().format("%Y%m%d%H%M%S%f")
+                        ));
+                        fs::create_dir_all(&s)?;
+                        staging_dir = Some(s.clone());
+                        s
+                    }
+                };
+                let out = staging.join(&entry.name);
+                decrypt_file(&stored, &out, &entry.name, key.as_ref().unwrap())?;
+                restrict_permissions(&out);
+                out
+            } else {
+                stored.clone()
+            };
+
+            if let Some(expected_plain) = &entry.plain_sha256 {
+                let got = sha256_file(&plain)?;
+                if &got != expected_plain {
+                    bail!(
+                        "SHA-256 en claro mismatch for {} tras descifrar; \
+                         no se restaura nada",
+                        entry.name
+                    );
+                }
+            }
+            if let Some(expected_size) = entry.plain_size {
+                let got = fs::metadata(&plain)?.len();
+                if got != expected_size {
+                    bail!("plain size mismatch for {}: {got} != {expected_size}", entry.name);
+                }
+            }
+
+            if entry.secret || SECRET_FILES.contains(&entry.name.as_str()) {
+                has_secrets = true;
+            } else {
+                if !has_sqlite_header(&plain)? {
+                    bail!("{} is not a plain SQLite file (encrypted or corrupt?)", entry.name);
+                }
+                // CVE-2026-119375 (E1 v2): isolate sidecars before opening so a
+                // tampered -wal next to the backup file is not read by SQLite.
+                // Only here (closed backup), never on live sources.
+                isolate_sidecars(&plain)?;
+                let status = quick_check(&plain)?;
+                if status != "ok" {
+                    bail!("{} failed quick_check: {status}", entry.name);
+                }
+            }
+            let target = match target_dir {
+                Some(base) => base.join(&entry.name),
+                None => PathBuf::from(&entry.source),
+            };
+            verified.push((
+                entry.name.clone(),
+                entry.plain_sha256.clone().or_else(|| entry.sha256.clone()),
+            ));
+            steps.push((plain, target));
         }
-        let target = match target_dir {
-            Some(base) => base.join(&entry.name),
-            None => PathBuf::from(&entry.source),
-        };
-        steps.push((src, target));
+        Ok(())
+    })();
+    if let Err(e) = plan_result {
+        if let Some(s) = &staging_dir {
+            let _ = fs::remove_dir_all(s);
+        }
+        return Err(e);
     }
 
     let ts = Local::now().format("%Y%m%d_%H%M%S");
@@ -488,7 +973,93 @@ pub(crate) fn plan_restore(dir: &Path, target_dir: Option<&Path>) -> Result<Rest
         None => resolve_data_dir(Path::new("tylluan.toml"))?
             .join(format!("pre_restore_{ts}")),
     };
-    Ok(RestorePlan { steps, pre_dir, has_secrets })
+    Ok(RestorePlan {
+        steps,
+        pre_dir,
+        has_secrets,
+        verified,
+        missing: manifest.missing.clone(),
+        legacy_without_hash,
+        staging_dir,
+    })
+}
+
+/// D6 drill de restauración verificable: restaura la copia en una carpeta
+/// desechable (nunca sobre el DATA_DIR vivo), comprueba SHA-256 en claro y
+/// `quick_check` de cada base restaurada, y declara el resultado. Falla
+/// (exit != 0) si: un byte está alterado, falta alguna base anotada en el
+/// manifiesto, el manifiesto es antiguo sin hashes, o la clave no vale.
+/// Esto es el "0" del 3-2-1-1-0: cero errores verificados, no supuestos.
+pub(crate) fn run_verify_backup(
+    dir: &Path,
+    target_dir: Option<&Path>,
+    keep: bool,
+) -> Result<()> {
+    let scratch;
+    let target = match target_dir {
+        Some(t) => t,
+        None => {
+            scratch = std::env::temp_dir().join(format!(
+                "tylluan-drill-{}-{}",
+                std::process::id(),
+                Local::now().format("%Y%m%d%H%M%S%f")
+            ));
+            &scratch
+        }
+    };
+    println!("🧪 Drill de restauración: {} → {}", dir.display(), target.display());
+    let plan = plan_restore(dir, Some(target))?;
+    if plan.legacy_without_hash {
+        bail!(
+            "drill FALLIDO: manifiesto antiguo sin SHA-256; no se puede \
+             verificar la integridad. Haz un backup nuevo y repite el drill"
+        );
+    }
+    if !plan.missing.is_empty() {
+        bail!(
+            "drill FALLIDO: backup incompleto, faltaban {} fuente(s): {}",
+            plan.missing.len(),
+            plan.missing.join(", ")
+        );
+    }
+    let verified = plan.verified.clone();
+    execute_restore(&plan)?;
+
+    let mut failures: Vec<String> = Vec::new();
+    for (name, expected_sha) in &verified {
+        let restored = target.join(name);
+        let mut ok = restored.exists();
+        if ok && let Some(expected) = expected_sha {
+            ok = sha256_file(&restored).map(|got| &got == expected).unwrap_or(false);
+        }
+        if ok && !SECRET_FILES.contains(&name.as_str()) {
+            ok = quick_check(&restored).map(|s| s == "ok").unwrap_or(false);
+        }
+        println!("  {} {name}", if ok { "✅" } else { "❌" });
+        if !ok {
+            failures.push(name.clone());
+        }
+    }
+    if target_dir.is_none() && !keep {
+        let _ = fs::remove_dir_all(target);
+    } else {
+        println!("📁 Restauración del drill conservada en {}", target.display());
+    }
+    if failures.is_empty() {
+        println!(
+            "✅ Drill OK: {}/{} fichero(s) restaurados y verificados (SHA-256 + quick_check)",
+            verified.len(),
+            verified.len()
+        );
+        Ok(())
+    } else {
+        bail!(
+            "drill FALLIDO: {} de {} fichero(s) no verifican: {}",
+            failures.len(),
+            verified.len(),
+            failures.join(", ")
+        )
+    }
 }
 
 /// HTTP `/health` probe for the kernel that would own the target port.
@@ -631,6 +1202,10 @@ pub(crate) fn execute_restore(plan: &RestorePlan) -> Result<PathBuf> {
             .with_context(|| format!("renaming {} into place", target.display()))?;
         println!("  ✅ {} restored → {}", target.file_name().unwrap_or_default().to_string_lossy(), target.display());
     }
+    // D6: el claro descifrado en staging no sobrevive a la restauración.
+    if let Some(staging) = &plan.staging_dir {
+        let _ = fs::remove_dir_all(staging);
+    }
     Ok(plan.pre_dir.clone())
 }
 
@@ -667,6 +1242,14 @@ pub(crate) async fn run_restore(
         );
     }
     let plan = plan_restore(dir, target_dir)?;
+    if !plan.missing.is_empty() {
+        println!(
+            "⚠️  Este backup era INCOMPLETO: faltaban {} fuente(s) ({}); \
+             se restaura lo que hay, pero esas bases no volverán",
+            plan.missing.len(),
+            plan.missing.join(", ")
+        );
+    }
     println!("♻️  Restoring {} database(s) from {}", plan.steps.len(), dir.display());
     if plan.has_secrets {
         println!(
@@ -780,7 +1363,7 @@ mod tests {
         make_db(&src_b, "beta");
 
         let out = dir.path().join("out");
-        let manifest = backup_files(&out, &[src_a.clone(), src_b.clone()]).unwrap();
+        let manifest = backup_files(&out, &[src_a.clone(), src_b.clone()], None, false).unwrap();
         assert_eq!(manifest.entries.len(), 2);
 
         let mtext = fs::read_to_string(out.join(MANIFEST_NAME)).unwrap();
@@ -795,19 +1378,171 @@ mod tests {
         assert!(!out.join(".tylluan.db.tmp").exists());
     }
 
+    /// D6: una base existente no-SQLite (cifrada SQLCipher o corrupta) ya no
+    /// se salta en silencio con éxito parcial: el backup entero falla y no
+    /// escribe manifiesto. MUTACIÓN: volver al `continue` con aviso deja
+    /// este test en rojo.
     #[test]
-    fn backup_skips_missing_and_non_sqlite_sources() {
+    fn backup_fails_closed_on_existing_non_sqlite_source() {
         let dir = tempfile::tempdir().unwrap();
         let good = dir.path().join("good.db");
         make_db(&good, "ok");
-        let missing = dir.path().join("missing.db");
         let encrypted = dir.path().join("encrypted.db");
         fs::write(&encrypted, [0x33u8; 64]).unwrap(); // random header, no magic
 
         let out = dir.path().join("out");
-        let manifest = backup_files(&out, &[good, missing, encrypted]).unwrap();
+        let err = backup_files(&out, &[good, encrypted], None, false).unwrap_err();
+        assert!(err.to_string().contains("no se ha escrito nada"), "got: {err}");
+        assert!(!out.join(MANIFEST_NAME).exists(), "sin manifiesto: no es un backup");
+    }
+
+    /// D6: las fuentes ausentes quedan anotadas en el manifiesto (backup
+    /// incompleto declarado), y con require_all el backup falla sin escribir.
+    #[test]
+    fn backup_records_missing_and_require_all_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.db");
+        make_db(&good, "ok");
+        let missing = dir.path().join("missing.db");
+
+        let out = dir.path().join("out");
+        let manifest =
+            backup_files(&out, &[good.clone(), missing.clone()], None, false).unwrap();
         assert_eq!(manifest.entries.len(), 1);
-        assert_eq!(manifest.entries[0].name, "good.db");
+        assert_eq!(manifest.missing, vec!["missing.db".to_string()]);
+        assert_eq!(manifest.version, 2);
+        assert!(manifest.entries[0].sha256.is_some());
+
+        let out2 = dir.path().join("out2");
+        let err = backup_files(&out2, &[good, missing], None, true).unwrap_err();
+        assert!(err.to_string().contains("require-all"), "got: {err}");
+        assert!(!out2.join(MANIFEST_NAME).exists());
+    }
+
+    /// D6 drill: un solo byte alterado (mismo tamaño, zona que quick_check
+    /// no ve) hace fallar plan_restore y el drill. Antes del arreglo el
+    /// restore aceptaba la copia alterada con exit 0.
+    #[test]
+    fn byte_alterado_falla_sha256_y_drill() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "payload");
+        let out = dir.path().join("out");
+        backup_files(&out, std::slice::from_ref(&src), None, false).unwrap();
+
+        // Drill íntegro pasa.
+        run_verify_backup(&out, Some(&dir.path().join("drill-ok")), false).unwrap();
+
+        let db = out.join("silva.db");
+        let mut bytes = fs::read(&db).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        fs::write(&db, &bytes).unwrap();
+
+        let err = plan_restore(&out, Some(&dir.path().join("r"))).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "got: {err}");
+        let err = run_verify_backup(&out, Some(&dir.path().join("drill-bad")), false)
+            .unwrap_err();
+        assert!(err.to_string().contains("SHA-256"), "got: {err}");
+    }
+
+    /// D6: backup cifrado de verdad — en disco no queda claro ni cabecera
+    /// SQLite, el manifiesto lleva hashes, y el drill descifra y verifica.
+    /// Clave equivocada o ausente: error claro, nada restaurado.
+    #[test]
+    fn backup_cifrado_roundtrip_y_clave_equivocada_falla() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "secreto-en-claro");
+        let key = [7u8; 32];
+        let out = dir.path().join("out");
+        let manifest =
+            backup_files(&out, std::slice::from_ref(&src), Some(&key), false).unwrap();
+        assert!(manifest.encrypted);
+        assert!(manifest.entries[0].encrypted);
+        assert!(!out.join("silva.db").exists(), "no debe quedar la base en claro");
+        let enc = fs::read(out.join("silva.db.enc")).unwrap();
+        assert!(!enc.starts_with(SQLITE_MAGIC));
+        assert!(
+            !String::from_utf8_lossy(&enc).contains("secreto-en-claro"),
+            "el marcador no debe leerse en el cifrado"
+        );
+        // Sin temporales en claro.
+        for e in fs::read_dir(&out).unwrap().flatten() {
+            assert!(
+                !e.file_name().to_string_lossy().contains("plain.tmp"),
+                "temporal en claro residual: {:?}",
+                e.file_name()
+            );
+        }
+
+        // Drill con la clave correcta (vía entorno, como el operador).
+        // Solo este test usa TYLLUAN_BACKUP_KEY en el módulo; se restaura
+        // el valor previo al terminar.
+        let prev = std::env::var(BACKUP_KEY_ENV).ok();
+        unsafe { std::env::set_var(BACKUP_KEY_ENV, hex::encode(key)) };
+        let drill = run_verify_backup(&out, Some(&dir.path().join("drill")), false);
+        // Clave equivocada: fail-closed.
+        unsafe { std::env::set_var(BACKUP_KEY_ENV, hex::encode([9u8; 32])) };
+        let wrong = plan_restore(&out, Some(&dir.path().join("r2")));
+        // Sin clave: fail-closed.
+        unsafe { std::env::remove_var(BACKUP_KEY_ENV) };
+        let nokey = plan_restore(&out, Some(&dir.path().join("r3")));
+        match prev {
+            Some(v) => unsafe { std::env::set_var(BACKUP_KEY_ENV, v) },
+            None => unsafe { std::env::remove_var(BACKUP_KEY_ENV) },
+        }
+        drill.unwrap();
+        assert!(wrong.is_err(), "clave equivocada debe fallar");
+        let err = nokey.unwrap_err();
+        assert!(err.to_string().contains("cifrado"), "got: {err}");
+    }
+
+    /// D6 fail-closed de clave: formatos inválidos se rechazan con error
+    /// claro (la ausencia de variable la cubre el test de contrato CLI).
+    #[test]
+    fn parse_backup_key_rechaza_invalidas() {
+        assert!(parse_backup_key(&"11".repeat(32)).is_ok());
+        assert!(parse_backup_key("corta").is_err());
+        assert!(parse_backup_key(&"zz".repeat(32)).is_err());
+        assert!(parse_backup_key(&"11".repeat(16)).is_err());
+    }
+
+    /// D6: encrypt/decrypt por trozos con fichero mayor que un chunk y
+    /// truncado detectado (STREAM last).
+    #[test]
+    fn encrypt_decrypt_multichunk_y_truncado() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("big.bin");
+        let data: Vec<u8> = (0..(ENC_CHUNK * 2 + 123)).map(|i| (i % 251) as u8).collect();
+        fs::write(&src, &data).unwrap();
+        let key = [3u8; 32];
+        let enc = dir.path().join("big.bin.enc");
+        encrypt_file(&src, &enc, "big.bin", &key).unwrap();
+        let dec = dir.path().join("big.out");
+        decrypt_file(&enc, &dec, "big.bin", &key).unwrap();
+        assert_eq!(fs::read(&dec).unwrap(), data);
+        // Nombre distinto (AAD) no descifra: no se pueden intercambiar ficheros.
+        assert!(decrypt_file(&enc, &dec, "otra.db", &key).is_err());
+        // Truncado: falla.
+        let bytes = fs::read(&enc).unwrap();
+        fs::write(&enc, &bytes[..bytes.len() - 10]).unwrap();
+        assert!(decrypt_file(&enc, &dec, "big.bin", &key).is_err());
+    }
+
+    /// D6: el drill declara fallido un backup incompleto (faltantes en el
+    /// manifiesto) aunque lo copiado esté íntegro.
+    #[test]
+    fn drill_falla_si_backup_incompleto() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "x");
+        let missing = dir.path().join("audit.db");
+        let out = dir.path().join("out");
+        backup_files(&out, &[src, missing], None, false).unwrap();
+        let err = run_verify_backup(&out, Some(&dir.path().join("drill")), false)
+            .unwrap_err();
+        assert!(err.to_string().contains("incompleto"), "got: {err}");
     }
 
     #[test]
@@ -823,7 +1558,7 @@ mod tests {
         make_db(&dup_b, "2");
 
         let out = dir.path().join("out");
-        let err = backup_files(&out, &[dup_a, dup_b]).unwrap_err();
+        let err = backup_files(&out, &[dup_a, dup_b], None, false).unwrap_err();
         assert!(err.to_string().contains("duplicate"), "got: {err}");
     }
 
@@ -873,7 +1608,7 @@ mod tests {
         fs::write(&oauth, b"ab".repeat(32)).unwrap();
 
         let out = dir.path().join("out");
-        let manifest = backup_files(&out, &[identity, oauth]).unwrap();
+        let manifest = backup_files(&out, &[identity, oauth], None, false).unwrap();
         assert_eq!(manifest.entries.len(), 2);
         assert!(manifest.entries.iter().all(|e| e.secret));
         assert_eq!(fs::read(out.join("identity.key")).unwrap(), b"dsh-identity-bytes");
@@ -896,7 +1631,7 @@ mod tests {
         let src = dir.path().join("tylluan.db");
         make_db(&src, "payload");
         let out = dir.path().join("out");
-        backup_files(&out, std::slice::from_ref(&src)).unwrap();
+        backup_files(&out, std::slice::from_ref(&src), None, false).unwrap();
 
         let db = out.join("tylluan.db");
         let full_len = fs::metadata(&db).unwrap().len();
@@ -908,11 +1643,19 @@ mod tests {
         // Restore requires path-safe names.
         let m: Manifest = serde_json::from_str(&fs::read_to_string(out.join(MANIFEST_NAME)).unwrap()).unwrap();
         let evil = Manifest {
+            version: 2,
             created_at: m.created_at,
+            encrypted: false,
+            encryption: None,
+            missing: vec![],
             entries: vec![ManifestEntry {
                 name: "..\\evil.db".into(),
                 source: "x".into(),
                 size: 1,
+                sha256: None,
+                plain_size: None,
+                plain_sha256: None,
+                encrypted: false,
                 secret: false,
             }],
         };
@@ -927,7 +1670,7 @@ mod tests {
         let src = dir.path().join("tylluan.db");
         make_db(&src, "state");
         let out = dir.path().join("out");
-        backup_files(&out, std::slice::from_ref(&src)).unwrap();
+        backup_files(&out, std::slice::from_ref(&src), None, false).unwrap();
 
         let target = dir.path().join("restored");
         let plan = plan_restore(&out, Some(&target)).unwrap();
@@ -942,7 +1685,7 @@ mod tests {
         make_db(&src, "old-state");
 
         let out = dir.path().join("out");
-        backup_files(&out, std::slice::from_ref(&src)).unwrap();
+        backup_files(&out, std::slice::from_ref(&src), None, false).unwrap();
 
         // Simulate live state diverging after the backup + a stale WAL pair.
         make_db(&src, "new-state");
@@ -997,7 +1740,7 @@ mod tests {
         let wal = dir.path().join("live.db-wal");
         fs::write(&wal, b"fake-wal-bytes").unwrap();
         let out = dir.path().join("backup");
-        let _ = backup_files(&out, std::slice::from_ref(&src));
+        let _ = backup_files(&out, std::slice::from_ref(&src), None, false);
         // The -wal must survive untouched (not renamed to .pre-restore).
         // Note: SQLite itself may remove a corrupt -wal when opening the DB,
         // so we only assert that isolate_sidecars was NOT called.

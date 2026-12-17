@@ -34,7 +34,7 @@ except Exception as _ts_err:
     py_parser = None
     rust_parser = None
     _TREE_SITTER_AVAILABLE = False
-    logger.warning("tree-sitter not available (%s) — install: pip install tree-sitter tree-sitter-python tree-sitter-rust", _ts_err)
+    logger.warning("tree-sitter not available (%s) — install: pip install 'tree-sitter>=0.23,<1' 'tree-sitter-python>=0.23,<1' 'tree-sitter-rust>=0.24,<1'", _ts_err)
 
 # ── AST Walkers ────────────────────────────────────────────────────────────────
 
@@ -227,7 +227,7 @@ def analyze_file_internal(file_path: Path) -> Dict[str, Any]:
     }
     
     if not _TREE_SITTER_AVAILABLE:
-        return {"status": "error", "reason": "tree-sitter not installed — run: pip install tree-sitter tree-sitter-python tree-sitter-rust"}
+        return {"status": "error", "reason": "tree-sitter not installed — run: pip install 'tree-sitter>=0.23,<1' 'tree-sitter-python>=0.23,<1' 'tree-sitter-rust>=0.24,<1'"}
 
     if ext == ".py":
         tree = py_parser.parse(content_bytes)

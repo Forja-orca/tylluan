@@ -466,6 +466,10 @@ fn exec_like_heuristic_measured_over_real_core_tools() {
         ],
         "falsos negativos medidos hoy sobre guilds/core"
     );
+    // Medido en f819052 (main 2026-12-16): las lineas se movieron con el
+    // crecimiento de browser/coloquio/scheduler/utils/vision y scheduler
+    // gano el helper interno `_run_at_for`. Siguen siendo nombres NO
+    // herramienta; el inventario se actualiza a proposito, no en silencio.
     let fragile_expected = vec![
         "browser:108 ensure_browser_running",
         "browser:139 send_cdp_command",

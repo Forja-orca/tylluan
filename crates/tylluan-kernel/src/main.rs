@@ -930,8 +930,11 @@ async fn main() -> anyhow::Result<()> {
     // 3) Reranker (Jina): misma condición que antes (ORT compatible + config).
     // catch_unwind dentro de la tarea = misma defensa que tenía el `main`
     // antes (no-op bajo panic="abort", pero convierte un panic en Err en debug).
-    let rerank_enabled =
-        onnx_runtime_ort_compatible() && config.silva.reranker_enabled;
+    // D2: separar las causas. Antes config apagada y dylib incompatible
+    // salian con el MISMO warn («dylib missing or incompatible») y /health
+    // no decia nada: el operador no sabia si habia un fallo o una decision.
+    let ort_compatible = onnx_runtime_ort_compatible();
+    let rerank_enabled = ort_compatible && config.silva.reranker_enabled;
     let rerank_handle = if rerank_enabled {
         let device = engine_device.clone();
         Some(tokio::task::spawn_blocking(move || {
@@ -1184,17 +1187,25 @@ async fn main() -> anyhow::Result<()> {
     // catch_unwind dentro de la tarea). Aquí solo se espera: si estaba
     // deshabilitado no hay handle y se conserva el warn original; si falló,
     // el mismo mensaje de fallback a RRF de antes.
-    let reranker = if !rerank_enabled {
-        warn!("⚠️ Reranker: ONNX Runtime dylib missing or incompatible with the pinned ort (checked before calling into ort) -- fallback a RRF puro");
+    let reranker = if !config.silva.reranker_enabled {
+        info!("🔀 Reranker desactivado por config ([silva] reranker_enabled=false): el recall ordena solo con RRF. No es un fallo.");
+        reranker_slot.marcar_desactivado();
+        None
+    } else if !ort_compatible {
+        reranker_slot.marcar_fallback(
+            tylluan_kernel::router::embeddings::RerankerCausa::OnnxAusenteOIncompatible,
+            "la sonda de compatibilidad ONNX/ort no paso al arrancar".to_string(),
+        );
         None
     } else if let Some(handle) = rerank_handle {
         match await_engine_load(handle).await {
             EngineLoadOutcome::Loaded(r) => {
-                info!("🔀 Reranker BGE listo");
+                info!("🔀 Reranker listo y activo");
                 Some(Arc::new(r))
             }
             EngineLoadOutcome::Failed(e) => {
-                warn!("⚠️ Reranker no disponible (fallback a RRF puro): {e}");
+                let causa = tylluan_kernel::router::embeddings::clasificar_fallo_reranker(&e);
+                reranker_slot.marcar_fallback(causa, e);
                 None
             }
         }
@@ -1617,18 +1628,27 @@ async fn main() -> anyhow::Result<()> {
     // U-BACKUP-AUTO (T7474): backup_all tenia definicion pero NINGUN call site
     // (hallazgo ronin-2: por eso no habia nada que restaurar en data/backups).
     // Programado cada 24h: un slot por dia de la semana (rotacion de 7 dias ya
-    // existente); el primer tick se salta para no correr VACUUM INTO al arrancar.
+    // existente). D6: el primer ciclo NO es «24h tras arrancar» (un kernel
+    // reiniciado a diario no copiaba nunca): manda la edad del manifiesto
+    // mas reciente (sin manifiesto, a los 5 min de arrancar; vencido, al
+    // minuto). Un ciclo incompleto devuelve Err y se registra como error,
+    // pero JAMAS rompe el arranque ni el kernel en marcha (tarea de fondo
+    // aislada); en instalacion nueva sin bases aun, backup_all aplaza el
+    // ciclo sin manifiesto en vez de fallar.
     {
         let backup_mgr = tylluan_kernel::memory::backup::BackupManager::new();
+        let (initial_secs, interval_secs) = backup_mgr.schedule();
         bg_spawn!(background_tasks, "backup-interval", "Memoria", tylluan_kernel::runtime::shutdown::WaitPolicy::Skip, async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(24 * 3600));
-            tylluan_kernel::runtime::tasks::global().set_interval("backup-interval", 86400);
-            interval.tick().await;
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(initial_secs),
+                Duration::from_secs(interval_secs),
+            );
+            tylluan_kernel::runtime::tasks::global().set_interval("backup-interval", interval_secs);
             loop {
                 interval.tick().await;
                 tylluan_kernel::runtime::tasks::global().beat("backup-interval");
                 if let Err(e) = backup_mgr.backup_all().await {
-                    tracing::warn!("⚠️ Scheduled backup failed: {}", e);
+                    tracing::error!("🛑 Scheduled backup failed/incomplete: {}", e);
                 }
             }
         });
@@ -1664,6 +1684,11 @@ async fn main() -> anyhow::Result<()> {
     server.reranker = reranker_slot.clone();
     if let Some(r) = reranker {
         reranker_slot.install(r);
+    }
+    // D2: el loader se instala siempre que la config lo quiere, tambien si la
+    // carga inicial fallo (dylib/pesos): antes un fallback al arrancar era
+    // para siempre, aunque el operador arreglara la causa sin reiniciar.
+    if config.silva.reranker_enabled {
         let rerank_device = engine_device.clone();
         reranker_slot.set_loader(std::sync::Arc::new(move || {
             RerankEngine::load_with_device(&rerank_device)
@@ -2119,15 +2144,79 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // ─── M22-3: Re-embed legacy episode/lesson nodes with distilled embeddings ──
+    // ─── M22-3 + D3: re-embed al arrancar ─────────────────────────────────
+    // M22 destila episode/lesson antiguos; D3 vectoriza por lotes con
+    // checkpoint TODA la memoria sin vector (antes: si el motor aún se
+    // estaba descargando a los 5 s, «M22 re-embed failed: no embedding
+    // engine available» y los antiguos quedaban solo por BM25).
     {
         let silva_re = Arc::clone(&silva);
         let matcher_re = Arc::clone(&matcher);
+        let embeddings_configurados = !config.memory.embedding_model.is_empty()
+            && config.memory.embedding_model != "none"
+            && config.memory.vector_dimensions != 0;
+        let reembed_skip_types = config.memory.reindex_skip_types.clone();
         bg_spawn!(background_tasks,  "retro-link-5s", "Memoria", tylluan_kernel::runtime::shutdown::WaitPolicy::Skip, async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            if !embeddings_configurados {
+                info!("📀 Re-embed: embeddings apagados por configuración (solo palabras exactas); nada que vectorizar");
+                return;
+            }
+            // Esperar al motor (descarga en segundo plano incluida), como
+            // el warmup de anchors: hasta 3 min antes de declarar degradado.
+            let mut engine = None;
+            for _ in 0..90u32 {
+                if let Some(arc) = matcher_re.engine_arc() {
+                    engine = Some(arc);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            let Some(engine) = engine else {
+                warn!("⚠️ Re-embed: sin motor de embeddings tras 3 min; la memoria antigua sigue solo por palabras exactas (health: embeddings=degradado)");
+                return;
+            };
             match crate::transport::server::handler_do::re_embed_legacy_nodes(&silva_re, &matcher_re).await {
                 Ok(n) => info!("📀 M22 re-embed: {} episode/lesson nodes distilled", n),
                 Err(e) => warn!("⚠️ M22 re-embed failed: {}", e),
+            }
+            let modelo = engine.engine_id();
+            let modelo_hash = engine.engine_hash();
+            let engine_lotes = engine.clone();
+            match tylluan_kernel::memory::silva::reembed::reembed_sin_vector_por_lotes(
+                &silva_re,
+                &modelo,
+                modelo_hash.as_deref(),
+                &reembed_skip_types,
+                32,
+                None,
+                Duration::from_millis(100),
+                move |textos| {
+                    let engine = engine_lotes.clone();
+                    async move { engine.embed_batch_coalesced_async(textos).await }
+                },
+            )
+            .await
+            {
+                Ok(r) => {
+                    info!(
+                        "📀 D3 re-embed sin vector: {} guardados, {} fallidos, {} lotes{}; cobertura {:.1}% -> {:.1}% ({}/{} con vector)",
+                        r.guardados,
+                        r.fallidos,
+                        r.lotes,
+                        if r.reanudado_desde.is_some() { " (reanudado de checkpoint)" } else { "" },
+                        r.cobertura_antes.porcentaje(),
+                        r.cobertura_despues.porcentaje(),
+                        r.cobertura_despues.con_vector,
+                        r.cobertura_despues.total,
+                    );
+                    if r.cobertura_despues.sin_vector > 0 {
+                        warn!(
+                            "⚠️ D3 re-embed: quedan {} recuerdos sin vector (solo palabras exactas); se reintentan en el próximo arranque",
+                            r.cobertura_despues.sin_vector
+                        );
+                    }
+                }
+                Err(e) => warn!("⚠️ D3 re-embed sin vector falló: {e}; el checkpoint conserva el progreso para el próximo arranque"),
             }
         });
     }

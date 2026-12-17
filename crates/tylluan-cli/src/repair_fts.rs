@@ -4,14 +4,17 @@
 //!   1. Inspecciona `nodes` / `nodes_fts` y cuenta huerfanos y sin indexar.
 //!   2. Copia de seguridad de la base (VACUUM INTO + manifiesto, igual que
 //!      `tylluan-cli backup`). Si el backup falla, ABORTA sin tocar la base.
-//!   3. Reconstruye `nodes_fts` (`INSERT ... VALUES('rebuild')`) dentro de una
+//!   3. Reconstruye `nodes_fts` reindexando pre-tokenizado (D5: el comando
+//!      `rebuild` de FTS5 reindexaria el texto crudo y desharia los
+//!      bigramas CJK / el hindi entero) dentro de una
 //!      transaccion y verifica que huerfanos=0 y sin indexar=0. Si la
 //!      verificacion falla, hace ROLLBACK: la base queda como estaba.
 //!
 //! Nunca se ejecuta solo: es un subcomando explicito del operador, sin arranque
 //! automatico ni endpoint. La razon esta en T-DSH-170: `DELETE FROM nodes_fts
 //! WHERE rowid` es un no-op silencioso en FTS5 de contenido externo cuando el
-//! nodo ya no existe; la reparacion fiable es `rebuild`.
+//! nodo ya no existe; la reparacion fiable es vaciar (`delete-all`) y
+//! reinsertar desde `nodes`.
 
 use anyhow::{bail, Context, Result};
 use rusqlite::{Connection, OpenFlags};
@@ -124,7 +127,7 @@ pub fn run_repair_fts(db: &Path, backup_dir: Option<&Path>, yes: bool) -> Result
     let backup_dir = backup_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_backup_dir(db));
-    crate::backup::backup_files(&backup_dir, &[db.to_path_buf()]).with_context(|| {
+    crate::backup::backup_files(&backup_dir, &[db.to_path_buf()], None, false).with_context(|| {
         format!(
             "backup previo fallido en {}; se ABORTA sin tocar la base",
             backup_dir.display()
@@ -139,8 +142,60 @@ pub fn run_repair_fts(db: &Path, backup_dir: Option<&Path>, yes: bool) -> Result
         let tx = conn
             .unchecked_transaction()
             .context("no se pudo abrir transaccion (otro proceso escribiendo?)")?;
-        tx.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')", [])
-            .context("rebuild de nodes_fts fallido")?;
+        // D5: delete-all + reinsercion pre-tokenizada con el mismo
+        // tokenizador del kernel. El 'rebuild' de FTS5 reindexaria el
+        // contenido crudo: chino como un token gigante, hindi en
+        // fragmentos.
+        // Se recrea la tabla virtual: una base anterior a v31 lleva
+        // unicode61 sin tokenchars y fragmentaria el hindi aunque el
+        // texto llegue pre-tokenizado.
+        tx.execute_batch("DROP TABLE IF EXISTS nodes_fts;")
+            .context("borrado de nodes_fts fallido")?;
+        tx.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE nodes_fts USING fts5(\
+                id UNINDEXED, content, metadata, \
+                content=nodes, content_rowid=rowid, \
+                tokenize=\"{}\"\
+             )",
+            tylluan_common::text_tokenizer::fts5_tokenize_arg()
+        ))
+        .context("recreacion de nodes_fts fallida")?;
+        {
+            let rows: Vec<(i64, String, String, String)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT rowid, id, content, COALESCE(metadata, '{}') FROM nodes",
+                    )
+                    .context("lectura de nodes para reindexar")?;
+                let mapped = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })
+                    .context("lectura de nodes para reindexar")?;
+                mapped.filter_map(|r| r.ok()).collect()
+            };
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO nodes_fts(rowid, id, content, metadata) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .context("preparando reinsercion en nodes_fts")?;
+            for (rowid, id, content, metadata) in &rows {
+                insert
+                    .execute(rusqlite::params![
+                        rowid,
+                        id,
+                        tylluan_common::text_tokenizer::fts_index_text(content),
+                        tylluan_common::text_tokenizer::fts_index_text(metadata)
+                    ])
+                    .context("reinsercion en nodes_fts fallida")?;
+            }
+        }
         let after = {
             let nodes: i64 = tx.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
             let indexed: i64 =

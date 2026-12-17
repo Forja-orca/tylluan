@@ -377,6 +377,12 @@ impl TylluanServer {
                     .and_then(|a| a.get("grant_level"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("this_time");
+                // K-03: hash del contenido que el aprobador vio en la lista.
+                let expected_hash = arguments.as_ref()
+                    .and_then(|a| a.get("expected_hash"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let via_intent = arguments
                     .as_ref()
                     .and_then(|a| a.get("_via_intent"))
@@ -528,6 +534,36 @@ impl TylluanServer {
                             )]));
                         }
                     }
+                    // K-03: si el aprobador declara el hash que vio y no
+                    // casa con el plan actual, no se ejecuta nada y el
+                    // plan sigue pendiente para re-revision.
+                    if !expected_hash.is_empty() && expected_hash != plan.content_hash {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(
+                                serde_json::json!({
+                                    "error": "plan_hash_mismatch",
+                                    "request_id": request_id,
+                                    "expected_hash": expected_hash,
+                                    "current_hash": plan.content_hash,
+                                    "hint": "the plan changed since it was listed; review it again",
+                                })
+                                .to_string(),
+                            )]));
+                    }
+                    // K-03: consumo atomico ligado al hash antes de ejecutar:
+                    // un cambio entre la comprobacion y la ejecucion no
+                    // puede colar otro contenido.
+                    let Some(plan) = crate::security::grants::take_plan(
+                        request_id,
+                        &plan.content_hash.clone(),
+                    ).await else {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(
+                                serde_json::json!({
+                                    "error": "plan_changed_or_expired",
+                                    "request_id": request_id,
+                                })
+                                .to_string(),
+                            )]));
+                    };
                     let approval_t0 = std::time::Instant::now();
                     let call_params = CallToolRequestParams::new(plan.tool.clone()).with_arguments(plan.args.clone());
                     let guild_name = plan.guild.clone();
@@ -541,7 +577,7 @@ impl TylluanServer {
                     // Measures guild execution time only, not intent->approval wait (unbounded
                     // human response time, not meaningful as a system-latency signal).
                     let approval_latency_ms = approval_t0.elapsed().as_millis() as u64;
-                    crate::security::grants::remove_plan(request_id).await;
+                    // El plan ya se consumio con take_plan antes de ejecutar.
                     if !plan.agent_id.is_empty() && plan.agent_id != "anonymous" {
                         let _ = self.journal.as_ref().map(|j| j.checkin(&plan.agent_id, "plan:executed"));
                     }

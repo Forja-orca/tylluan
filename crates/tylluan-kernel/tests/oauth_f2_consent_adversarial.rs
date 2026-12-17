@@ -237,18 +237,20 @@ async fn v1_no_code_without_credential() {
     assert_eq!(sneaky.status, StatusCode::OK);
     assert!(!has_code(&sneaky), "la credencial en query no emite nada");
 
-    // Con la credencial correcta sí (control positivo), y solo entonces el
-    // consentimiento recordado emite sin acciones humanas (por diseño, 30 días).
+    // Con la credencial correcta sí (control positivo). A-12: sin opt-in
+    // explícito del operador (oauth_remembered_consent), el consentimiento
+    // recordado NO emite sin humano: un client_id+redirect conocidos no
+    // bastan para suplantar al cliente aprobado. Vuelve a pedir credencial.
     let ok = approve_fresh(&app, CLIENT, REDIRECT, "").await;
     assert_eq!(ok.status, StatusCode::TEMPORARY_REDIRECT);
     assert!(has_code(&ok));
     let remembered = get(&app, &uri, None).await;
     assert_eq!(
         remembered.status,
-        StatusCode::TEMPORARY_REDIRECT,
-        "recordado tras aprobación explícita (por diseño)"
+        StatusCode::OK,
+        "A-12: sin opt-in del operador se vuelve a pedir credencial"
     );
-    assert!(has_code(&remembered));
+    assert!(!has_code(&remembered));
 }
 
 // ─────────────────── V2: reuso de consent_id/CSRF tras decidir ──────────────
@@ -431,9 +433,12 @@ async fn v4_consent_is_scoped_to_exact_client_and_redirect() {
     let ok = approve_fresh(&app, CLIENT, REDIRECT, "").await;
     assert_eq!(ok.status, StatusCode::TEMPORARY_REDIRECT);
 
-    // El par exacto está recordado (control positivo).
+    // A-12: ni siquiera el par exacto emite sin humano sin opt-in del
+    // operador (oauth_remembered_consent=false por defecto): client_id y
+    // redirect son autodeclarados y conocidos, no autentican a nadie.
     let exact = get(&app, &authorize_uri(CLIENT, REDIRECT, ""), None).await;
-    assert_eq!(exact.status, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(exact.status, StatusCode::OK);
+    assert!(!has_code(&exact));
 
     let variants = [
         // mismo cliente, redirect distinto

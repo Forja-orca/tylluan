@@ -72,6 +72,11 @@ pub(crate) fn unify_approvals(
             || (peer_writer && low_risk && puede_aprobar(&autor, requester, false));
         if let Some(obj) = item.as_object_mut() {
             obj.remove("author_principal");
+            // K-03: los valores (redactados) solo los ve quien puede
+            // aprobar; el autor ya sabe lo que pidio, un tercero no.
+            if !can_approve {
+                obj.remove("args_preview");
+            }
             obj.insert("kind".into(), serde_json::json!("plan"));
             obj.entry("state".to_string()).or_insert(serde_json::json!("pending"));
             obj.insert("can_approve".into(), serde_json::json!(can_approve));
@@ -100,6 +105,9 @@ pub struct ApproveRequest {
     /// Motivo para la auditoría (opcional al aprobar).
     #[serde(default)]
     pub reason: String,
+    /// K-03: hash de contenido que el aprobador vio en la lista.
+    #[serde(default)]
+    pub expected_hash: Option<String>,
 }
 
 /// `POST /api/v1/approvals/{id}/approve`.
@@ -132,6 +140,9 @@ pub async fn approve_handler(
     }
     if !req.reason.trim().is_empty() {
         args.insert("reason".to_string(), serde_json::json!(req.reason.trim()));
+    }
+    if let Some(hash) = req.expected_hash.as_deref().filter(|h| !h.is_empty()) {
+        args.insert("expected_hash".to_string(), serde_json::json!(hash));
     }
 
     let server = server_arc.read().await;

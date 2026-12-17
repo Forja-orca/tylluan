@@ -484,7 +484,7 @@ function App() {
 
           {/* Language Selector */}
 
-          <div role="group" aria-label={t('app.language.label')} className="hidden sm:flex items-center gap-1 bg-muted/60 border border-border rounded p-0.5">
+          <div role="group" aria-label={t('app.language.label')} className="flex items-center gap-1 bg-muted/60 border border-border rounded p-0.5">
             <button
               type="button"
               aria-pressed={lang === 'es'}
