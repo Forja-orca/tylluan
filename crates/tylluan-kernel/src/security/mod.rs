@@ -11,6 +11,7 @@ pub mod limits;
 pub mod circuit_breaker;
 pub mod grants;
 pub mod guardian;
+pub mod cedar_guardian;
 pub mod hooks;
 pub mod coherence_gate;
 pub mod poison_patterns;

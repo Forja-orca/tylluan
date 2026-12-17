@@ -7,6 +7,15 @@
 //! ordenados por regla y sujeto), asi que el replay es determinista y un
 //! estado limpio da cero falsos positivos medibles en test.
 //!
+//! Oleada 2 bloque 3: segundo motor Cedar (Apache-2.0) en
+//! `security::cedar_guardian`. Las reglas evaluadas se cruzan con
+//! politicas Cedar `forbid`; un error de evaluacion de Cedar
+//! (skip-on-error) pasa a `not_evaluated` nombrado + hallazgo que
+//! deniega/degrada + auditoria, nunca verde en silencio. Interruptor
+//! del operador: `[security.guardian_cedar] mode`
+//! (enforce/observe/off); el uso normal de agentes no se bloquea,
+//! esto solo juzga la foto del doctor.
+//!
 //! Contencion de este sub-bloque: el guardian OBSERVA en el doctor
 //! (`doctor_diagnose` / `GET /api/v1/doctor`) y degrada el estado con
 //! mensaje en llano. No borra nada y no se auto-cura: denegar en caliente
@@ -67,6 +76,12 @@ pub struct GuardianReport {
     pub findings: Vec<GuardianFinding>,
     pub evaluated_rules: Vec<String>,
     pub not_evaluated_rules: Vec<String>,
+    /// Modo efectivo del guardian Cedar (interruptor del operador).
+    pub cedar_mode: String,
+    /// Auditoria del cruce Cedar: errores not_evaluated, discrepancias
+    /// entre motores, modo off/observe. Vacia solo si Cedar corrio en
+    /// enforce y acordo con el motor Rust en todo.
+    pub cedar_audit: Vec<String>,
 }
 
 /// Una ruta de la foto. `class` es el nombre normalizado de su clase
@@ -94,6 +109,9 @@ pub struct ConfigFacts {
     pub capabilities_enforce: bool,
     pub expose_guild_tools: bool,
     pub allow_query_token: bool,
+    /// `[security.guardian_cedar] mode` tal cual lo escribio el operador;
+    /// el parseo (desconocido -> enforce) vive en cedar_guardian.
+    pub cedar_mode: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -126,9 +144,9 @@ fn norm(value: &str) -> String {
 const MUTATING: &[&str] = &["POST", "PUT", "PATCH", "DELETE", "*"];
 const KNOWN_CLASSES: &[&str] = &["public", "authenticated", "agent_read", "agent_write", "operator"];
 
-/// Evalua la foto. Puro y determinista: ordena hallazgos por
-/// (regla, sujeto, detalle) antes de devolverlos.
-pub fn evaluate(snapshot: &GuardianSnapshot) -> GuardianReport {
+/// Evalua la foto con el motor Rust. Puro y determinista: ordena
+/// hallazgos por (regla, sujeto, detalle) antes de devolverlos.
+fn evaluate_rust(snapshot: &GuardianSnapshot) -> GuardianReport {
     let mut findings: Vec<GuardianFinding> = Vec::new();
 
     // G-06: rutas duplicadas (metodo+plantilla). La segunda definicion no
@@ -264,7 +282,98 @@ pub fn evaluate(snapshot: &GuardianSnapshot) -> GuardianReport {
         findings,
         evaluated_rules: GUARDIAN_CATALOG.iter().filter(|r| r.evaluated).map(|r| r.id.to_string()).collect(),
         not_evaluated_rules: GUARDIAN_CATALOG.iter().filter(|r| !r.evaluated).map(|r| r.id.to_string()).collect(),
+        cedar_mode: crate::security::cedar_guardian::CedarMode::Enforce.as_str().to_string(),
+        cedar_audit: Vec::new(),
     }
+}
+
+/// Evalua la foto cruzando el motor Rust con el guardian Cedar segun el
+/// modo que eligio el operador en la foto (`config.cedar_mode`).
+///
+/// - `enforce` (default): regla Cedar no evaluada -> pasa a
+///   `not_evaluated` nombrada + hallazgo critico auditado (Deny del
+///   doctor). Discrepancia Cedar-dispara/Rust-limpio -> hallazgo.
+///   Discrepancia Rust-dispara/Cedar-limpio -> el hallazgo Rust manda
+///   y la discrepancia se audita (nunca verde en silencio).
+/// - `observe`: el cruce se audita, no degrada.
+/// - `off`: Cedar no corre; el informe nombra el modo y las reglas no
+///   evaluadas del catalogo siguen nombradas.
+pub fn evaluate(snapshot: &GuardianSnapshot) -> GuardianReport {
+    use crate::security::cedar_guardian::{evaluate_snapshot, CedarMode, CedarRuleVerdict};
+
+    let mode = CedarMode::parse(&snapshot.config.cedar_mode);
+    let mut report = evaluate_rust(snapshot);
+    report.cedar_mode = mode.as_str().to_string();
+    let outcome = evaluate_snapshot(snapshot, mode);
+    report.cedar_audit = outcome.audit;
+    if mode == CedarMode::Off {
+        return report;
+    }
+
+    for rule_outcome in &outcome.rules {
+        let rule_id = rule_outcome.rule.as_str();
+        let rust_triggered = report.findings.iter().any(|f| f.rule == rule_id);
+        match &rule_outcome.verdict {
+            CedarRuleVerdict::NotEvaluated { errors } => {
+                if mode == CedarMode::Enforce {
+                    report.evaluated_rules.retain(|r| r != rule_id);
+                    if !report.not_evaluated_rules.iter().any(|r| r == rule_id) {
+                        report.not_evaluated_rules.push(rule_id.to_string());
+                    }
+                    report.findings.push(finding(
+                        rule_id,
+                        "critica",
+                        format!("cedar:{rule_id}"),
+                        format!("la regla {rule_id} no se pudo evaluar en Cedar: {}", errors.join("; ")),
+                        format!(
+                            "La regla {rule_id} del guardian no se pudo comprobar (error de evaluacion Cedar). La trato como no evaluada y deniego el verde hasta revisarlo; no la doy por buena en silencio."
+                        ),
+                    ));
+                }
+            }
+            CedarRuleVerdict::Triggered if !rust_triggered => {
+                let audit = format!(
+                    "discrepancia de motores en {rule_id}: Cedar dispara y el motor Rust no; manda el lado que deniega"
+                );
+                tracing::warn!(target: "tylluan::guardian::cedar", "{audit}");
+                report.cedar_audit.push(audit);
+                if mode == CedarMode::Enforce {
+                    report.findings.push(finding(
+                        rule_id,
+                        "critica",
+                        format!("cedar:{rule_id}"),
+                        format!("Cedar dispara {rule_id} y el motor Rust no: discrepancia de motores"),
+                        format!(
+                            "Los dos motores del guardian discrepan en la regla {rule_id}. Hasta reconciliarlos trato el estado como sospechoso, no como verde."
+                        ),
+                    ));
+                }
+            }
+            CedarRuleVerdict::Clean if rust_triggered => {
+                let audit = format!(
+                    "discrepancia de motores en {rule_id}: el motor Rust dispara y Cedar no; el hallazgo Rust se mantiene"
+                );
+                tracing::warn!(target: "tylluan::guardian::cedar", "{audit}");
+                report.cedar_audit.push(audit);
+            }
+            _ => {}
+        }
+    }
+
+    // Orden del catalogo en ambas listas, hallazgos ordenados: el
+    // informe sigue siendo determinista byte a byte.
+    let catalog_order = |rules: &mut Vec<String>| {
+        rules.sort_by_key(|r| {
+            GUARDIAN_CATALOG.iter().position(|c| c.id == r).unwrap_or(usize::MAX)
+        });
+    };
+    catalog_order(&mut report.evaluated_rules);
+    catalog_order(&mut report.not_evaluated_rules);
+    report
+        .findings
+        .sort_by(|a, b| (&a.rule, &a.subject, &a.detail).cmp(&(&b.rule, &b.subject, &b.detail)));
+    report.findings.dedup();
+    report
 }
 
 /// Foto real del kernel: inventario `ROUTE_CLASSES` + config cargada.
@@ -283,6 +392,7 @@ pub fn kernel_snapshot(config: Option<&crate::config::TylluanConfig>) -> Guardia
             ("POST", "/oauth/authorize") => "credencial del operador + PKCE",
             ("POST", "/oauth/token") => "code de un uso + PKCE S256",
             ("POST", "/oauth/revoke") => "revocacion RFC 7009 del propio token",
+            ("POST", "/api/v1/panel/session/login") => "token maestro en el cuerpo (tiempo constante) + rate limit por IP; emite cookie HttpOnly",
             _ => return None,
         })
     }
@@ -329,8 +439,13 @@ pub fn kernel_snapshot(config: Option<&crate::config::TylluanConfig>) -> Guardia
             capabilities_enforce: cfg.security_capabilities_enforce_enabled(),
             expose_guild_tools: cfg.nexus.expose_guild_tools,
             allow_query_token: cfg.security.allow_query_token,
+            cedar_mode: cfg.security.guardian_cedar.mode.clone(),
         },
-        None => ConfigFacts { readable: false, ..Default::default() },
+        None => ConfigFacts {
+            readable: false,
+            cedar_mode: "enforce".to_string(),
+            ..Default::default()
+        },
     };
     GuardianSnapshot { routes, config }
 }
@@ -354,6 +469,7 @@ mod tests {
             capabilities_enforce: true,
             expose_guild_tools: false,
             allow_query_token: false,
+            cedar_mode: "enforce".into(),
         }
     }
 
@@ -443,6 +559,7 @@ mod tests {
                 capabilities_enforce: false,
                 expose_guild_tools: true,
                 allow_query_token: false,
+                cedar_mode: "enforce".into(),
             },
         };
         let report = evaluate(&snapshot);
@@ -471,5 +588,57 @@ mod tests {
             serde_json::to_string(&b).unwrap()
         );
         assert_eq!(a.findings.len(), 3);
+    }
+    /// Oleada 2 bloque 3: G-01..G-12 siempre nombradas entre evaluadas
+    /// y no evaluadas, en los tres modos del operador. Nunca una regla
+    /// desaparece ni se vende verde sin correr.
+    #[test]
+    fn cedar_g01_a_g12_siempre_nombradas_en_todo_modo() {
+        for mode in ["enforce", "observe", "off", "valor-raro"] {
+            let mut cfg = clean_config();
+            cfg.cedar_mode = mode.into();
+            let report = evaluate(&GuardianSnapshot { routes: vec![], config: cfg });
+            let mut named = report.evaluated_rules.clone();
+            named.extend(report.not_evaluated_rules.iter().cloned());
+            named.sort();
+            let expected: Vec<String> =
+                (1..=12).map(|n| format!("G-{n:02}")).collect();
+            assert_eq!(named, expected, "modo {mode}");
+            assert!(report.findings.is_empty(), "foto limpia, modo {mode}: {:?}", report.findings);
+        }
+        // Default seguro: valor raro = enforce nombrado como tal.
+        let mut cfg = clean_config();
+        cfg.cedar_mode = "valor-raro".into();
+        let report = evaluate(&GuardianSnapshot { routes: vec![], config: cfg });
+        assert_eq!(report.cedar_mode, "enforce");
+        // Off se nombra en la auditoria, no se traga.
+        let mut cfg = clean_config();
+        cfg.cedar_mode = "off".into();
+        let report = evaluate(&GuardianSnapshot { routes: vec![], config: cfg });
+        assert_eq!(report.cedar_mode, "off");
+        assert!(report.cedar_audit.iter().any(|a| a.contains("apagado por el operador")));
+        assert_eq!(report.not_evaluated_rules.len(), 7);
+    }
+
+    /// Interruptor del operador en accion: con una deriva de config
+    /// (G-12) el hallazgo existe en todo modo (motor Rust) y Cedar
+    /// acuerda en enforce sin auditoria de discrepancia; el uso normal
+    /// (foto limpia) no se bloquea en ningun modo.
+    #[test]
+    fn cedar_interruptor_no_bloquea_uso_normal_y_acuerda_en_deriva() {
+        for mode in ["enforce", "observe", "off"] {
+            let mut cfg = clean_config();
+            cfg.cedar_mode = mode.into();
+            cfg.dev_mode = true;
+            let report = evaluate(&GuardianSnapshot { routes: vec![], config: cfg });
+            assert!(
+                report.findings.iter().any(|f| f.rule == "G-12"),
+                "modo {mode}: {:?}",
+                report.findings
+            );
+            if mode == "enforce" {
+                assert!(report.cedar_audit.is_empty(), "acuerdo total: {:?}", report.cedar_audit);
+            }
+        }
     }
 }

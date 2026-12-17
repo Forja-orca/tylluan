@@ -432,6 +432,28 @@ admin = ["*"]
 # El modo se cambia en caliente (sin reiniciar) por POST /api/v1/security/sentinel/mode
 # o `tylluan sentinel mode <off|observe|enforce>`; ambos exigen clase operador.
 
+[security.panel_session]
+# Sesion del panel web (oleada 2 bloque 1): el token maestro ya no se
+# guarda en el navegador; al entrar se crea una cookie HttpOnly que el
+# JavaScript no puede leer y que se puede revocar. Todo es decision
+# tuya, operador:
+# enabled = true       # false: sin login por cookie (el panel solo
+#                      # entra en modo dev loopback; agentes sin cambio)
+# ttl_hours = 12       # horas de sesion sin actividad (1..720).
+#                      # Cambiarlo pide reiniciar el kernel.
+# cookie_secure = false # true solo si sirves el panel por HTTPS;
+#                      # en http local dejalo false o no podras entrar.
+#                      # Cambiarlo pide reiniciar el kernel.
+# csrf_protection = true # exige cabecera anti-CSRF en cambios hechos
+#                      # con la cookie; el panel la manda solo.
+
+[security.guardian_cedar]
+# Segundo motor del guardian (oleada 2 bloque 3, Cedar Apache-2.0):
+# cruza las reglas G-01/G-02/G-06/G-07/G-12 con el motor propio en el
+# doctor. No juzga peticiones ni bloquea herramientas.
+# mode = "enforce"     # enforce: discrepancia o error = hallazgo
+#                      # observe: solo audita | off: no corre (nombrado)
+
 [runtime]
 # T-DSH-130 (ADR-025 R4): apagado ordenado con deadline de join.
 # shutdown_timeout_ms = maximo de espera de las tareas de fondo registradas

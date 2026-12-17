@@ -5,7 +5,6 @@ import { renderUnifiedDiffHtml, sanitizeDisplayText, sanitizeHref } from '../../
 interface PatchAttachmentViewerProps {
   url: string;
   name: string;
-  token?: string;
 }
 
 const MAX_VISIBLE_PATCH_LINES = 1200;
@@ -13,7 +12,6 @@ const MAX_VISIBLE_PATCH_LINES = 1200;
 export const PatchAttachmentViewer: React.FC<PatchAttachmentViewerProps> = ({
   url,
   name,
-  token,
 }) => {
   const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -29,9 +27,8 @@ export const PatchAttachmentViewer: React.FC<PatchAttachmentViewerProps> = ({
       setLoading(true);
       setErr(null);
       try {
-        const headers: Record<string, string> = {};
-        if (token) headers['Authorization'] = `Bearer ${token}`;
-        const res = await fetch(url, { headers });
+        // Cookie HttpOnly de sesion; sin token legible por JS.
+        const res = await fetch(url, { credentials: 'include' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const text = await res.text();
         const lines = text.split(/\r?\n/);

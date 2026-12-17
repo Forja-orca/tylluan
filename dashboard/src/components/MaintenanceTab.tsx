@@ -7,7 +7,7 @@ import {
 import { cn } from '../lib/utils';
 import type { NexusBridge, MetricsHistory } from '../lib/nexus-bridge';
 import { useNexus } from '../hooks/useNexus';
-import { setMasterToken, purgeLegacyTokenCookie } from '../lib/nexus-bridge';
+import { purgeLegacyTokenCookie } from '../lib/nexus-bridge';
 import { SparklineChart } from './SparklineChart';
 
 interface Props {
@@ -816,9 +816,9 @@ export function MaintenanceTab({ bridge, notify }: Props) {
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 const input = e.currentTarget as HTMLInputElement;
-                purgeLegacyTokenCookie(); setMasterToken(input.value);
-                window.dispatchEvent(new CustomEvent('nexus_token_update', { detail: input.value }));
-                notify('Token actualizado en la sesión', 'info');
+                purgeLegacyTokenCookie();
+                void bridge?.loginWithMasterToken(input.value).then((ok) =>
+                  notify(ok ? 'Sesión del panel abierta (cookie HttpOnly)' : 'Token rechazado', ok ? 'info' : 'error'));
               }
             }}
             className="flex-1 px-3 py-1.5 bg-muted/40 border border-border rounded-md text-xs font-mono text-foreground focus:ring-2 focus:ring-primary focus:outline-none"
@@ -828,9 +828,9 @@ export function MaintenanceTab({ bridge, notify }: Props) {
             onClick={() => {
               const i = document.getElementById('nexus-token-input') as HTMLInputElement;
               if (i) {
-                purgeLegacyTokenCookie(); setMasterToken(i.value);
-                window.dispatchEvent(new CustomEvent('nexus_token_update', { detail: i.value }));
-                notify('Token actualizado en la sesión', 'info');
+                purgeLegacyTokenCookie();
+                void bridge?.loginWithMasterToken(i.value).then((ok) =>
+                  notify(ok ? 'Sesión del panel abierta (cookie HttpOnly)' : 'Token rechazado', ok ? 'info' : 'error'));
               }
             }}
             className="px-3.5 py-1.5 bg-muted/60 hover:bg-muted border border-border text-foreground rounded-md text-xs font-semibold shadow-sm flex items-center gap-1.5 transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
@@ -839,7 +839,7 @@ export function MaintenanceTab({ bridge, notify }: Props) {
           </button>
         </div>
         <div className="mt-2 text-[11px] text-muted-foreground">
-          Pulse Enter o Guardar Token para persistir en la sesión. Utilizado en APIs administrativas protegidas.
+          Pulse Enter o Guardar Token para abrir sesión: el kernel emite una cookie HttpOnly y el token no se guarda en el navegador.
         </div>
       </fieldset>
     </div>

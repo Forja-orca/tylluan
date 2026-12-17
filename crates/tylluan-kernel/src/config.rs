@@ -2086,6 +2086,77 @@ pub struct SecurityConfig {
     /// Default 0,5; subirlo = menos marcas y menos fricción.
     #[serde(default = "default_injection_classifier_threshold")]
     pub injection_classifier_threshold: f32,
+    /// Oleada 2 bloque 1: sesion del panel con cookie HttpOnly
+    /// (`[security.panel_session]`). Interruptores del operador, ver
+    /// [`PanelSessionConfig`]: default seguro, nada bloquea el uso normal
+    /// de agentes (el bearer por cabecera sigue valiendo siempre).
+    #[serde(default)]
+    pub panel_session: PanelSessionConfig,
+    /// Oleada 2 bloque 3: guardian Cedar (`[security.guardian_cedar]`).
+    /// Interruptor del operador, ver [`GuardianCedarConfig`].
+    #[serde(default)]
+    pub guardian_cedar: GuardianCedarConfig,
+}
+
+/// Oleada 2 bloque 1 — sesion del panel (cookie HttpOnly emitida por el
+/// kernel; el token maestro ya no vive en el navegador).
+///
+/// Cada puerta lleva su interruptor del operador (regla de Jose: defaults
+/// seguros pero configurables, friccion solo en lo peligroso):
+///
+/// | Interruptor | Default | Como cambiarlo | Efecto |
+/// |---|---|---|---|
+/// | `enabled` | `true` | `[security.panel_session] enabled = false` + reiniciar | Apaga el login por cookie del panel. El bearer por cabecera (agentes, curl, MCP) NO se toca; el panel solo entrara en dev_mode loopback. |
+/// | `ttl_hours` | `12` | `ttl_hours = 168` (1 semana) | Cuanto dura la sesion sin actividad antes de pedir el token otra vez. Se acota a 1..=720. |
+/// | `cookie_secure` | `false` | `cookie_secure = true` | Marca la cookie `Secure` (solo HTTPS). Default `false` porque el panel local va por `http://127.0.0.1`; activalo si sirves el panel tras HTTPS. |
+/// | `csrf_protection` | `true` | `csrf_protection = false` | Exige cabecera `X-CSRF-Token` + Origin permitido en peticiones mutantes autenticadas SOLO por cookie. Apagarlo deja la cookie como unica defensa (SameSite=Strict sigue). El bearer nunca lleva CSRF: no es ambiente. |
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelSessionConfig {
+    pub enabled: bool,
+    pub ttl_hours: u64,
+    pub cookie_secure: bool,
+    pub csrf_protection: bool,
+}
+
+impl Default for PanelSessionConfig {
+    fn default() -> Self {
+        Self { enabled: true, ttl_hours: 12, cookie_secure: false, csrf_protection: true }
+    }
+}
+
+impl PanelSessionConfig {
+    /// TTL acotado: un valor absurdo en config no crea sesiones eternas ni
+    /// de un minuto; se acota y el doctor/log lo puede nombrar.
+    pub fn ttl_hours_clamped(&self) -> u64 {
+        self.ttl_hours.clamp(1, 720)
+    }
+}
+
+/// Oleada 2 bloque 3 — guardian Cedar (segundo motor del guardian del
+/// doctor; el motor Rust de `security::guardian` sigue siendo la fuente
+/// de hallazgos detallados).
+///
+/// Interruptor del operador: `[security.guardian_cedar] mode = "..."`.
+///
+/// | `mode` | Default | Efecto |
+/// |---|---|---|
+/// | `"enforce"` | si | Si Cedar da error al evaluar una regla o discrepa del motor Rust, esa regla pasa a `not_evaluated` nombrada y el doctor deniega/degrada con hallazgo auditado. Nunca verde en silencio. |
+/// | `"observe"` | | Cedar evalua y los errores/discrepancias se auditan en log, pero no degradan el doctor. Las reglas no evaluadas se siguen nombrando. |
+/// | `"off"` | | Cedar no corre. El informe nombra el modo y las reglas no evaluadas; no se vende como evaluado. |
+///
+/// Un valor desconocido se trata como `"enforce"` (default seguro) y se
+/// nombra en el informe como modo efectivo, nunca se acepta en silencio.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuardianCedarConfig {
+    pub mode: String,
+}
+
+impl Default for GuardianCedarConfig {
+    fn default() -> Self {
+        Self { mode: "enforce".to_string() }
+    }
 }
 
 /// T-DSH-109: configuración del centinela local de write_gate L2.
@@ -2173,6 +2244,8 @@ impl Default for SecurityConfig {
             deterministic_judge_fallback: default_deterministic_judge_fallback(),
             injection_classifier_mode: default_injection_classifier_mode(),
             injection_classifier_threshold: default_injection_classifier_threshold(),
+            panel_session: PanelSessionConfig::default(),
+            guardian_cedar: GuardianCedarConfig::default(),
         }
     }
 }

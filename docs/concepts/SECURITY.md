@@ -84,18 +84,44 @@ rules (G-03, G-04, G-05, G-08..G-11) are listed in every report as
 `not_evaluated_rules` — named, never silently green. The signed shadow
 watcher and bounded self-healing are the next 1.2 sub-block.
 
+Since oleada 2 the evaluated rules are cross-checked by a second
+engine, Cedar (Apache-2.0, `security::cedar_guardian`): the same facts
+run as Cedar `forbid` policies. Cedar's own semantics skip a policy
+that errors during evaluation, which in a `forbid` would be fail-open;
+the wrapper converts any evaluation error into a named
+`not_evaluated` rule plus a denying, audited finding. Operator switch:
+`[security.guardian_cedar] mode = "enforce"` (default) / `"observe"`
+(audit only) / `"off"` (named in the report, rules still listed).
+Normal agent use is never blocked by this: it judges the doctor
+snapshot, not requests.
+
 ### Panel secrets out of persistent storage (1.4)
 
-The dashboard master token lives only in `sessionStorage` (gone when
-the tab closes), never in persistent `localStorage` or a JS-written
-cookie; legacy `localStorage` master/peer tokens and the legacy
-`nexus_token` cookie are purged on use. Federation peer tokens are not
-stored in the browser at all — the kernel custodies them; only a
-secret-free mDNS marker remains. Honest limit: `sessionStorage` is
-still readable by same-origin JS, so an XSS could read it during the
-session; the full close is a kernel-issued HttpOnly session cookie.
-What this removes is the token at rest on disk, which was the declared
-residual.
+Since oleada 2 the dashboard master token does not live in the browser
+at all. You present it once at panel login
+(`POST /api/v1/panel/session/login`) and the kernel issues a session
+cookie (`HttpOnly; SameSite=Strict; Path=/`, tower-sessions MIT with
+our own rusqlite `SessionStore` that stores only the SHA-256 of the
+session id). JavaScript cannot read the cookie, so an XSS cannot steal
+the credential; legacy `sessionStorage`/`localStorage` master tokens
+and the legacy `nexus_token` cookie are purged on use. Sessions are
+revocable instantly server-side (logout, `revoke-all`). Mutating
+requests authenticated only by cookie require an `X-CSRF-Token` header
+plus an allowed Origin; Bearer-header clients (agents, curl, MCP) are
+unchanged and carry no CSRF. Federation peer tokens are not stored in
+the browser either — the kernel custodies them; only a secret-free
+mDNS marker remains. Honest limit: an XSS in the panel page can still
+call the API while the session lives; it just cannot take the
+credential away. Operator switches (`[security.panel_session]`):
+`enabled=true`, `ttl_hours=12`, `cookie_secure=false` (local http;
+set true behind HTTPS), `csrf_protection=true`.
+
+Neither the panel session nor the Cedar guardian changes what tools
+the agent may use, computer use included: that stays the operator's
+own configuration (what the agent may touch, when, and its limits),
+with hard gates only on dangerous/irreversible effects inside that
+permission. These two blocks only change how the panel authenticates
+and how the doctor cross-checks its guardian rules.
 
 ### Federation Security
 

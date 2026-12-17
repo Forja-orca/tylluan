@@ -108,9 +108,8 @@ export function AddProviderDrawer({
       // Obtener ETag actual de /api/v1/config para cumplir R2 (D-101 / D-157)
       let etag: string | undefined;
       try {
-        const token = bridge?.getToken();
         const configRes = await window.fetch('/api/v1/config', {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          credentials: 'include',
         });
         etag = configRes.headers.get('x-config-etag') || undefined;
       } catch {
