@@ -14,7 +14,23 @@ const SOVEREIGN_TOOLS: [&str; 7] = [
 
 impl TylluanServer {
     /// Handle a kernel built-in tool call.
+    ///
+    /// Oleada 2: el futuro del despacho va en el heap (`Box::pin`).
+    /// cedar-policy activa `serde_json/preserve_order` en todo el
+    /// workspace y el `Map` de serde_json crece; con los futuros
+    /// anidados del despacho (approve_action re-despacha la tool del
+    /// plan) el marco en debug desbordaba la pila de 2 MiB del hilo
+    /// de test/tokio. Encajonar en la frontera protege tambien
+    /// produccion, no solo el test.
     pub async fn handle_kernel_tool(
+        &self,
+        name: &str,
+        arguments: Option<JsonObject>,
+    ) -> Result<CallToolResult, McpError> {
+        Box::pin(self.handle_kernel_tool_inner(name, arguments)).await
+    }
+
+    async fn handle_kernel_tool_inner(
         &self,
         name: &str,
         mut arguments: Option<JsonObject>,
