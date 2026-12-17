@@ -114,7 +114,13 @@ impl SqliteSessionStore {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = rusqlite::Connection::open(path)?;
+        // Debe pasar por el chokepoint de cifrado en reposo (config::open_db,
+        // SECURITY.md:56 / claim encrypt-at-rest-single-choke-point): esta BD
+        // guarda ids de sesión, roles y tokens CSRF en el data dir. Con
+        // encrypt_at_rest=true un `Connection::open` directo la crearía en
+        // claro; open_db aplica la clave SQLCipher primero y, si el binario no
+        // soporta cifrado, falla (fail-closed) y el llamador degrada a memoria.
+        let conn = crate::config::open_db(path)?;
         Self::init(conn)
     }
 
