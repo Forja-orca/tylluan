@@ -9,6 +9,7 @@ use crate::memory::mailbox::BlackboardMessage;
 use rmcp::model::CallToolRequestParams;
 use super::TylluanServer;
 
+#[allow(clippy::result_large_err)] // Err frio (denegacion en llano); boxear CallToolResult en 3 firmas internas no aporta (oleada2 clippy)
 pub(crate) async fn resolve_guild_name(
     server: &TylluanServer,
     intent: &str,

@@ -182,6 +182,7 @@ async fn handle_nodo_prefix(
 /// `tylluan_do` se juzga como superficie canónica en `decide()`, con
 /// su clase en DO_PREFIX_CLASSES (inventario 0.3). Un prefijo nuevo
 /// sin fila en la tabla deniega y pone rojo el test de inventario.
+#[allow(clippy::result_large_err)] // Err frio (denegacion en llano); boxear CallToolResult en 3 firmas internas no aporta (oleada2 clippy)
 async fn require_surface(
     principal: &crate::transport::http::auth::Principal,
     surface: crate::transport::http::auth::Surface,
