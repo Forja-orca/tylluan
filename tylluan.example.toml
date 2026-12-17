@@ -211,6 +211,11 @@ repeat_penalty = 1.1
 # whole tylluan_do dispatch path. Defaults to true -- leave commented out
 # to inherit that safe default, or set explicitly to false to opt out.
 # intent_filter = true
+# Juez determinista local de la capa 2 (reglas, sin modelo ni red): responde
+# cuando el juez llama.cpp opcional esta apagado. Defecto seguro: true.
+# Ponlo a false si prefieres que sin modelo solo actue la capa 1; el texto
+# normal pasa igual con true o con false. Es tu decision, no una jaula.
+# deterministic_judge_fallback = true
 # Encrypt SQLite databases at rest using SQLCipher (AES-256). Defaults to
 # true only on binaries built with `--features encryption` (not in the
 # default feature set -- bundles SQLCipher+OpenSSL, unsupported on Windows
@@ -379,7 +384,10 @@ admin = ["*"]
 # [security.write_gate_judge]
 # T-DSH-115: juez de gramatica de write_gate en servidor EFIMERO propio
 # (patron del centinela: CPU, hilos<=4, prioridad baja, descarga por inactividad).
-# NO usa el llama-server del usuario. Apagado por defecto (sin model_path).
+# NO usa el llama-server del usuario. Apagado por defecto (sin model_path):
+# llama.cpp (MIT) es opcional y solo lo enciende el operador con su modelo.
+# Sin ese juez, responde el juez determinista local (ver la clave
+# deterministic_judge_fallback en la seccion [security] de arriba).
 # enabled = false
 # model_path = "E:\\modelos\\Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
 # llama_server_path = "C:\\ruta\\llama-server.exe"

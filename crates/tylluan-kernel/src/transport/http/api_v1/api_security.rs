@@ -195,12 +195,16 @@ pub async fn sentinel_status_handler() -> impl axum::response::IntoResponse {
 /// Funcion aparte para poder probarla sin montar el handler.
 pub fn write_gate_stats_json() -> serde_json::Value {
     use crate::security::write_gate::{
-        judge_answered_count, judge_skipped_sentinel_count, judge_spawn_count,
+        judge_answered_count, judge_deterministic_count, judge_skipped_sentinel_count,
+        judge_spawn_count,
         judge_unavailable_count, LAYER2_POLICY,
     };
     serde_json::json!({
         "layer2_spawned": judge_spawn_count(),
         "layer2_answered": judge_answered_count(),
+        // Oleada2-D: subconjunto de answered dado por reglas locales sin
+        // modelo (interruptor: [security] deterministic_judge_fallback).
+        "layer2_deterministic": judge_deterministic_count(),
         "layer2_unavailable": judge_unavailable_count(),
         // D215: cuando el centinela local responde, la capa 2 no llega a invocarse.
         "layer2_skipped_sentinel": judge_skipped_sentinel_count(),
@@ -213,7 +217,7 @@ pub fn write_gate_stats_json() -> serde_json::Value {
         // SEG-ASI06: la política declarada viene de la constante nombrada, no de un literal.
         "layer2_fails_open": LAYER2_POLICY == "fail_open",
         "layer2_policy": LAYER2_POLICY,
-        "note": "layer 2 is fail-open BY DESIGN: when the ephemeral grammar judge is unavailable the node is written anyway and only layer 1 (deterministic) applied. In mode=observe layer 2 does not guard by design and /health shows it; layer2_unavailable > 0 means it was ASKED and could not answer; layer2_skipped_sentinel counts the times the local sentinel answered first, so spawned - answered - unavailable is NOT a hung judge.",
+        "note": "layer 2 is fail-open BY DESIGN: when no judge is available (llama.cpp judge off and [security] deterministic_judge_fallback=false) the node is written anyway and only layer 1 applied; layer2_deterministic counts answers from the local deterministic judge (subset of layer2_answered). In mode=observe layer 2 does not guard by design and /health shows it; layer2_unavailable > 0 means it was ASKED and could not answer; layer2_skipped_sentinel counts the times the local sentinel answered first, so spawned - answered - unavailable is NOT a hung judge.",
     })
 }
 

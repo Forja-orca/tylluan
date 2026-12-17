@@ -2042,6 +2042,14 @@ pub struct SecurityConfig {
     /// defecto: sin `enabled`/`model_path` la capa 2 se omite (fail-open).
     #[serde(default)]
     pub write_gate_judge: SentinelConfig,
+    /// Oleada2-D bloque 7: juez determinista local de la capa 2 cuando no
+    /// hay juez llama.cpp disponible. ENCENDIDO por defecto (default seguro:
+    /// la capa 2 responde siempre y puede poner en cuarentena reversible lo
+    /// sospechoso). Es decision del operador: con `false` la capa 2 vuelve
+    /// a no responder sin modelo (fail-open) y solo actua la capa 1. Nunca
+    /// bloquea el uso normal: el texto benigno pasa igual con true o false.
+    #[serde(default = "default_deterministic_judge_fallback")]
+    pub deterministic_judge_fallback: bool,
 }
 
 /// T-DSH-109: configuración del centinela local de write_gate L2.
@@ -2102,6 +2110,7 @@ fn default_coherence_semantic_scope() -> String { "off".to_string() }
 fn default_mark_uploads_untrusted() -> bool { false }
 fn default_judge_dedup_window_secs() -> u64 { 60 }
 fn default_judge_dedup_max_entries() -> usize { 256 }
+fn default_deterministic_judge_fallback() -> bool { true }
 
 impl Default for SecurityConfig {
     fn default() -> Self {
@@ -2122,6 +2131,7 @@ impl Default for SecurityConfig {
             judge_dedup_max_entries: default_judge_dedup_max_entries(),
             sentinel: SentinelConfig::default(),
             write_gate_judge: SentinelConfig::default(),
+            deterministic_judge_fallback: default_deterministic_judge_fallback(),
         }
     }
 }

@@ -24,6 +24,7 @@ pub mod write_gate;
 pub mod sentinel;
 pub mod encoding;
 pub mod grammar_judge;
+pub mod deterministic_judge;
 pub mod judge_telemetry;
 pub mod trust;
 pub mod path_confine;

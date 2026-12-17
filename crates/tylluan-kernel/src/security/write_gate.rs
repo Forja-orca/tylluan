@@ -45,6 +45,19 @@ pub fn judge_answered_count() -> u64 {
     JUDGE_ANSWERED.load(Ordering::Relaxed)
 }
 
+/// Oleada2-D: subconjunto de `answered` cuyo veredicto dio el juez
+/// determinista local (sin modelo). No es un sumando nuevo del invariante:
+/// `deterministic <= answered`, para no vender reglas como si fueran un LLM.
+static JUDGE_DETERMINISTIC: AtomicU64 = AtomicU64::new(0);
+
+pub fn judge_deterministic_count() -> u64 {
+    JUDGE_DETERMINISTIC.load(Ordering::Relaxed)
+}
+
+pub(crate) fn note_deterministic_verdict() {
+    JUDGE_DETERMINISTIC.fetch_add(1, Ordering::Relaxed);
+}
+
 /// D215: cuántas veces **no se llamó** al juez de gramática porque el centinela local (T-DSH-113)
 /// ya había dado veredicto. Sin este contador, `spawned - answered - unavailable` era un agujero
 /// que en producción se leía como «el juez está colgado» (93/0/0) cuando no se le llamó.
@@ -252,7 +265,10 @@ pub fn spawn_write_gate_judge(silva: Arc<SilvaDB>, node_id: String, content: Str
         let verdict = match crate::security::grammar_judge::judge_grammar(&content).await {
             Ok(v) => {
                 JUDGE_ANSWERED.fetch_add(1, Ordering::Relaxed);
-                v
+                if v.deterministic {
+                    note_deterministic_verdict();
+                }
+                v.verdict
             }
             Err(e) => {
                 JUDGE_UNAVAILABLE.fetch_add(1, Ordering::Relaxed);

@@ -1,0 +1,13 @@
+# promptfoo (MIT) como herramienta externa de CI - oleada2-D bloque 7.
+# Sin nube, sin claves, sin modelo: el provider es el juez determinista
+# local en Python (espejo del Rust). promptfoo nunca se enlaza en el nucleo.
+# Version fijada en .github/workflows/promptfoo-judge.yml (0.128.0).
+# Concurrencia acotada a 4 en CI: el provider Python falla con la
+# concurrencia por defecto (medido 2026-12-17; con 4: 71/71 en 6 s).
+description: Juez determinista Tylluan capa 2 - corpus d17
+prompts:
+  - "{{texto}}"
+providers:
+  - id: file://provider_deterministic.py
+    label: juez-determinista-local
+tests: file://cases.yaml
