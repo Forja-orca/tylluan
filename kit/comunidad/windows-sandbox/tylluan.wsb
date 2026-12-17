@@ -1,0 +1,18 @@
+<!-- Windows Sandbox (propietario, del SO) - plantilla kit comunidad.
+     Solo Windows Pro/Enterprise. Red desactivada y carpeta de solo
+     lectura por defecto; activar red/escritura es decision del operador
+     editando este fichero. Ajusta HostFolder a tu carpeta con el
+     instalador antes de abrir el .wsb. -->
+<Configuration>
+  <Networking>Disable</Networking>
+  <MappedFolders>
+    <MappedFolder>
+      <HostFolder>C:\tylluan-kit</HostFolder>
+      <SandboxFolder>C:\tylluan-kit</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>cmd.exe /c echo Sandbox Tylluan: instala desde C:\tylluan-kit y comprueba /health. El kit no instala nada solo.</Command>
+  </LogonCommand>
+</Configuration>
