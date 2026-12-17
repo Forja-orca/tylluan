@@ -69,6 +69,48 @@ pub enum SignatureDecision {
     RelaxedByOperator,
 }
 
+/// Resuelve la clave pública fijada por el operador: `--update-pubkey`
+/// manda; si no, `TYLLUAN_UPDATE_PUBKEY` (ruta a un fichero `.pub`).
+/// Revisión F oleada2: si el operador fijó la variable pero el fichero es
+/// ilegible (no existe, sin permiso, vacío), es ERROR DURO, nunca un
+/// fail-open silencioso a "sin clave" — fijarla expresa la intención de
+/// exigir firma, y perderla en silencio rebajaría la puerta sin avisar.
+/// Quien quiera relajarlo lo hace a propósito: des-fija la variable o usa
+/// `--no-require-signature` con una clave legible.
+pub fn resolve_pubkey(
+    flag_path: Option<&Path>,
+    env_path: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(path) = flag_path {
+        let text = std::fs::read_to_string(path).with_context(|| {
+            format!("no se pudo leer la clave publica {}", path.display())
+        })?;
+        if text.trim().is_empty() {
+            anyhow::bail!("la clave publica {} esta vacia; no se instala sin firma valida", path.display());
+        }
+        return Ok(Some(text));
+    }
+    match env_path {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() => anyhow::bail!(
+            "TYLLUAN_UPDATE_PUBKEY esta fijada pero vacia: o apunta a tu fichero .pub              o des-fijala; no sigo como si no hubiera clave (fail-open silencioso prohibido)"
+        ),
+        Some(raw) => {
+            let text = std::fs::read_to_string(raw).with_context(|| {
+                format!(
+                    "TYLLUAN_UPDATE_PUBKEY apunta a {raw} pero no se pudo leer: la firma                      era obligatoria en tu configuracion y no la rebajo en silencio.                      Corrige la ruta o des-fija la variable a proposito"
+                )
+            })?;
+            if text.trim().is_empty() {
+                anyhow::bail!(
+                    "TYLLUAN_UPDATE_PUBKEY apunta a {raw} pero el fichero esta vacio;                      no sigo como si no hubiera clave"
+                );
+            }
+            Ok(Some(text))
+        }
+    }
+}
+
 /// Verifica una firma minisign sobre `data`. Clave en formato fichero `.pub`
 /// (dos líneas) o base64 de una línea; firma en formato `.minisig`.
 pub fn verify_signature(public_key_text: &str, data: &[u8], signature_text: &str) -> Result<()> {
@@ -329,6 +371,30 @@ mod tests {
         verify_signature(PUBKEY, b"test", SIG).expect("vector oficial debe verificar");
         assert!(verify_signature(PUBKEY, b"test!", SIG).is_err());
         assert!(verify_signature(PUBKEY, b"test", "basura").is_err());
+    }
+
+    #[test]
+    fn pubkey_env_ilegible_es_error_duro_no_fail_open() {
+        // F oleada2: variable fijada a ruta inexistente => error, no None.
+        let err = resolve_pubkey(None, Some("/no/existe/clave.pub")).unwrap_err();
+        assert!(err.to_string().contains("TYLLUAN_UPDATE_PUBKEY"), "{err}");
+        assert!(resolve_pubkey(None, Some("  ")).is_err(), "vacia tambien es error");
+        // Sin fijar nada: uso normal sin clave, sin bloqueo.
+        assert_eq!(resolve_pubkey(None, None).unwrap(), None);
+        // Fichero legible via env y via flag.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("equipo.pub");
+        std::fs::write(&p, PUBKEY).unwrap();
+        assert_eq!(
+            resolve_pubkey(None, Some(p.to_str().unwrap())).unwrap().as_deref(),
+            Some(PUBKEY)
+        );
+        assert_eq!(
+            resolve_pubkey(Some(&p), Some("/no/existe")).unwrap().as_deref(),
+            Some(PUBKEY),
+            "el flag manda sobre el env"
+        );
+        assert!(resolve_pubkey(Some(Path::new("/no/existe.pub")), None).is_err());
     }
 
     #[test]

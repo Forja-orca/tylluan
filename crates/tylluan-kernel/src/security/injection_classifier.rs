@@ -3,8 +3,13 @@
 //! No es una jaula: el interruptor es del operador
 //! (`[security] injection_classifier_mode`, ver config.rs) y la señal por sí
 //! sola nunca bloquea el uso normal. En `signal` solo se registra/cuenta;
-//! en `gate_dangerous` solo añade fricción (aprobación del operador) a
-//! efectos peligrosos/irreversibles. La puerta dura de las herramientas
+//! en `gate_dangerous` solo añade fricción a efectos
+//! peligrosos/irreversibles. LIMITE HONESTO (revision F oleada2): esa
+//! friccion NO es un HITL real — no crea grant ni accion pendiente
+//! aprobable; la llamada marcada se rechaza con un error en llano y el
+//! operador decide reintentar, cambiar el modo a `signal`/`off` o usar
+//! la via de aprobacion habitual de la herramienta si esta la tiene.
+//! Nadie debe contar `gate_dangerous` como "aprobacion humana cableada". La puerta dura de las herramientas
 //! peligrosas sigue siendo la de siempre (guard/ACL/aprobación por hash) y
 //! no depende de este clasificador: si el modelo falta o falla, la señal es
 //! `None` y todo sigue como hoy.
@@ -179,6 +184,11 @@ impl InjectionClassifier {
 
 /// Instancia global perezosa: solo se carga si el operador encendió el modo.
 /// `None` = apagado, no provisionado o falló (se avisa una vez y se sigue).
+/// LIMITE OnceLock (revision F): el intento de carga ocurre UNA vez por
+/// proceso. Si el modelo faltaba o fallo al primer uso, provisionarlo
+/// despues NO lo activa hasta reiniciar el kernel; igual si se cambia el
+/// fichero del modelo. Modo y umbral si se releen de config en cada
+/// llamada, pero el modelo cargado (o su ausencia) es fijo por proceso.
 fn global_classifier() -> Option<&'static InjectionClassifier> {
     static SLOT: OnceLock<Option<InjectionClassifier>> = OnceLock::new();
     SLOT.get_or_init(|| match InjectionClassifier::load_pinned() {

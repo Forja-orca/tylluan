@@ -124,7 +124,7 @@ pub fn split_recovery(
         .collect();
 
     let ciphertext = age_encrypt(passphrase_from_scalar(&secret), payload)?;
-    std::fs::write(out_dir.join("payload.age"), ciphertext)
+    write_private(&out_dir.join("payload.age"), &ciphertext)
         .context("no se pudo escribir payload.age")?;
 
     let mut paths = Vec::with_capacity(total);
@@ -138,11 +138,34 @@ pub fn split_recovery(
             verifier_hex: verifier_hex.clone(),
         };
         let path = out_dir.join(format!("share-{}.json", i + 1));
-        std::fs::write(&path, serde_json::to_vec_pretty(&file)?)
+        // F oleada2: cada parte es material de clave; 0600 en Unix desde
+        // la creacion (nunca ventana legible por otros usuarios locales).
+        write_private(&path, &serde_json::to_vec_pretty(&file)?)
             .with_context(|| format!("no se pudo escribir {}", path.display()))?;
         paths.push(path);
     }
     Ok(paths)
+}
+
+/// Escribe material sensible con permisos 0600 en Unix (tambien si el
+/// fichero ya existia con permisos mas anchos: se estrechan). En Windows
+/// manda la ACL del directorio que elija el operador (limite declarado).
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 fn parse_verifier(share: &ShareFile) -> Result<Vec<ProjectivePoint>> {
@@ -252,6 +275,17 @@ mod tests {
             let chosen: Vec<PathBuf> = par.iter().map(|&i| paths[i].clone()).collect();
             let out = combine_recovery(&chosen, &dir.path().join("payload.age")).unwrap();
             assert_eq!(out, b"clave-de-la-base-de-datos-de-la-familia");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partes_y_payload_quedan_en_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, paths) = ensayo(2, 3);
+        for p in paths.iter().chain([dir.path().join("payload.age")].iter()) {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} debe ser 0600, es {mode:o}", p.display());
         }
     }
 

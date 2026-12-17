@@ -106,8 +106,11 @@ session id). JavaScript cannot read the cookie, so an XSS cannot steal
 the credential; legacy `sessionStorage`/`localStorage` master tokens
 and the legacy `nexus_token` cookie are purged on use. Sessions are
 revocable instantly server-side (logout, `revoke-all`). Mutating
-requests authenticated only by cookie require an `X-CSRF-Token` header
-plus an allowed Origin; Bearer-header clients (agents, curl, MCP) are
+requests authenticated only by cookie require an `X-CSRF-Token` header;
+the Origin guard validates `Origin` only when the request sends one
+(present-and-disallowed = 403, absent passes — Origin is never required).
+`ttl_hours` is an inactivity TTL (`Expiry::OnInactivity`) with no absolute
+cap: use renews the session until logout/revoke-all; Bearer-header clients (agents, curl, MCP) are
 unchanged and carry no CSRF. Federation peer tokens are not stored in
 the browser either — the kernel custodies them; only a secret-free
 mDNS marker remains. Honest limit: an XSS in the panel page can still

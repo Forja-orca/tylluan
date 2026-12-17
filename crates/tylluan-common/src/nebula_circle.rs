@@ -6,9 +6,10 @@
 //!   el operador instala en cada hogar. Tylluan solo genera la configuracion
 //!   (YAML por miembro) y el plan de comandos `nebula-cert` (CA + firma).
 //! - Alcanzable != autorizado. Que el tunel llegue a un hogar (ruta overlay
-//!   + firewall) no autoriza nada: la autorizacion vive en el kernel
-//!   (`federation::nebula::authorize`) con permisos por espacio/herramienta,
-//!   revocacion y caducidad. Este modulo modela la parte de red y la
+//!   + firewall) no autoriza nada. LIMITE (F): el contrato de autorizacion
+//!   del kernel (`federation::nebula::authorize`, permisos por
+//!   espacio/herramienta, revocacion y caducidad) esta testeado pero aun
+//!   NO cableado en la ruta viva de federacion; no es proteccion activa. Este modulo modela la parte de red y la
 //!   simulacion local honesta de dos hogares; no afirma tunel real.
 //! - Todo es decision del operador: circulo apagado por defecto
 //!   (`enabled = false`), puerto y grupos configurables, y emitir ficheros

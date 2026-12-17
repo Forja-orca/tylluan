@@ -1976,8 +1976,9 @@ pub struct SecurityConfig {
     pub external_acl: ExternalAclConfig,
     /// Enable SQLCipher encryption at rest. Defaults to true ONLY when the binary
     /// was compiled with the `encryption` feature — that feature is not in the
-    /// default feature set (bundles SQLCipher+OpenSSL from source, unsupported on
-    /// Windows native). Defaulting this to true unconditionally would silently
+    /// default feature set (bundles SQLCipher+OpenSSL from source; Windows
+    /// native supported with nasm, CI job sqlcipher-vendored oleada2-C).
+    /// Defaulting this to true unconditionally would silently
     /// report "encrypted" on standard builds that cannot actually encrypt.
     /// Key resolved from: TYLLUAN_DB_KEY env var > OS keychain > file fallback.
     #[serde(default = "default_encrypt_at_rest")]
@@ -2071,9 +2072,13 @@ pub struct SecurityConfig {
     /// - `"off"` (default hasta que la medición lo justifique): no se carga
     ///   el modelo, cero coste, comportamiento histórico exacto.
     /// - `"signal"`: puntúa y registra; NUNCA bloquea nada por sí solo.
-    /// - `"gate_dangerous"`: la señal solo añade fricción (aprobación
-    ///   humana) cuando el efecto pedido es peligroso/irreversible; el uso
-    ///   normal (recordar, buscar, resumir) jamás se bloquea por esta señal.
+    /// - `"gate_dangerous"`: la señal solo añade fricción cuando el efecto
+    ///   pedido es peligroso/irreversible; el uso normal (recordar, buscar,
+    ///   resumir) jamás se bloquea por esta señal. LIMITE: no crea grant
+    ///   HITL aprobable; rechaza la llamada marcada con error en llano y el
+    ///   operador reintenta o cambia el modo. El modelo se carga una vez
+    ///   por proceso (OnceLock): provisionarlo tras un fallo de carga pide
+    ///   reiniciar el kernel.
     ///
     /// El modelo es local fijado por hash (`models/pinned/`), provisionado
     /// por el instalador; el kernel no lo descarga en runtime. Si falta o
@@ -2107,9 +2112,9 @@ pub struct SecurityConfig {
 /// | Interruptor | Default | Como cambiarlo | Efecto |
 /// |---|---|---|---|
 /// | `enabled` | `true` | `[security.panel_session] enabled = false` + reiniciar | Apaga el login por cookie del panel. El bearer por cabecera (agentes, curl, MCP) NO se toca; el panel solo entrara en dev_mode loopback. |
-/// | `ttl_hours` | `12` | `ttl_hours = 168` (1 semana) | Cuanto dura la sesion sin actividad antes de pedir el token otra vez. Se acota a 1..=720. |
+/// | `ttl_hours` | `12` | `ttl_hours = 168` (1 semana) | TTL de INACTIVIDAD (Expiry::OnInactivity): cada uso renueva. NO hay TTL absoluto: una sesion usada a diario puede vivir indefinidamente hasta logout/revoke-all. Se acota a 1..=720. Cambiarlo pide reiniciar. |
 /// | `cookie_secure` | `false` | `cookie_secure = true` | Marca la cookie `Secure` (solo HTTPS). Default `false` porque el panel local va por `http://127.0.0.1`; activalo si sirves el panel tras HTTPS. |
-/// | `csrf_protection` | `true` | `csrf_protection = false` | Exige cabecera `X-CSRF-Token` + Origin permitido en peticiones mutantes autenticadas SOLO por cookie. Apagarlo deja la cookie como unica defensa (SameSite=Strict sigue). El bearer nunca lleva CSRF: no es ambiente. |
+/// | `csrf_protection` | `true` | `csrf_protection = false` | Exige cabecera `X-CSRF-Token` en peticiones mutantes autenticadas SOLO por cookie. El Origin se valida aparte y solo SI la peticion lo trae (presente y no permitido = 403; sin Origin pasa, no se exige). Apagarlo deja cookie+SameSite=Strict+guard de Origin. El bearer nunca lleva CSRF: no es ambiente. |
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PanelSessionConfig {

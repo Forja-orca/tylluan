@@ -3,7 +3,13 @@
 Licencia: **Nebula (slackhq/nebula) MIT**. Es un sidecar externo que
 instala el operador en cada hogar; Tylluan no lo enlaza, no lo empaqueta y
 no lo arranca solo. Tylluan emite el YAML por miembro y el plan de
-certificados (`nebula-cert`), y decide la autorización en el kernel.
+certificados (`nebula-cert`). LIMITE (F oleada2, bloque 9 NO cerrado):
+`federation::nebula::authorize` es el contrato de autorización testeado,
+pero HOY no está cableado en la ruta viva de recepción/dispatch de
+federación — ninguna petición real lo consulta todavía. No contar la
+autorización por círculo como protección activa hasta ese cableado
+(config del círculo en `tylluan.toml`, apagada por defecto, identidad del
+miembro ligada al par autenticado) con tests de ruta viva.
 
 **Alcanzable ≠ autorizado.** El túnel solo deja llegar al puerto de
 Tylluan (47004) entre miembros. Qué espacios se comparten y qué
@@ -63,11 +69,10 @@ certificados CA+firma, matriz de alcanzabilidad de dos hogares y
 autorización (sin permiso deniega, revocado/caducado deniega, uso normal
 con permiso pasa, dispatch peligroso con puerta dura e interruptor).
 
-**No probado**: túnel Nebula real entre dos hogares/VM, NAT traversal,
-`nebula -test` con el binario real (no está instalado en la máquina de
-desarrollo) y la consulta de `authorize` en la ruta viva de recepción de
-federación (hoy es el contrato testeado que esa ruta debe consultar; el
-cableado con config en `tylluan.toml` es el siguiente paso declarado).
+**No probado / no cableado**: túnel Nebula real entre dos hogares/VM,
+NAT traversal, `nebula -test` con el binario real y la consulta de
+`authorize` en la ruta viva de federación. El bloque 9 queda como
+emisión+contrato testeado, NO cerrado como protección en vivo.
 
 Checklist VM declarada (dueño: quien tenga dos VM/hogares; evidencia:
 salida de comandos, no afirmaciones):

@@ -864,11 +864,15 @@ impl CoherenceGate {
         let mut classifier_flagged = 0usize;
         // Señal en cascada (oleada 2): lote único, solo si el operador la
         // encendió; en off devuelve None sin cargar modelo ni gastar CPU.
+        // F oleada2: en off ni se clonan los textos (antes se clonaba el
+        // contenido de todos los candidatos en cada recall aunque el
+        // clasificador estuviera apagado: coste puro sin ganancia). En on
+        // se puntua por referencias, sin clonar tampoco.
         let classifier_scores: std::collections::HashMap<String, f32> = {
-            let texts: Vec<String> = results.iter().map(|(n, _)| n.content.clone()).collect();
             let scored = if crate::security::injection_classifier::classifier_enabled() {
                 tokio::task::block_in_place(|| {
-                    let refs: Vec<&str> = texts.iter().map(|t| t.as_str()).collect();
+                    let refs: Vec<&str> =
+                        results.iter().map(|(n, _)| n.content.as_str()).collect();
                     crate::security::injection_classifier::score_texts_if_enabled(&refs)
                 })
             } else {

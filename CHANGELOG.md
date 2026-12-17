@@ -20,9 +20,10 @@ All notable changes to Tylluan are documented here.
   false restores fail-open). promptfoo (MIT, pinned) measures the judge contract in CI with a local
   provider, no cloud or keys. Normal text is never blocked by either setting.
 - Nebula circles (MIT sidecar, operator-installed): Tylluan emits per-member YAML with a minimal firewall
-  and a `nebula-cert` plan (`tylluan-cli nebula check|emit`), and authorization stays in the kernel —
-  reachable is not authorized; dangerous dispatch (bash/filesystem/code) needs the operator's explicit
-  `allow_dangerous_dispatch`. Circle off by default. No real tunnel tested yet; VM checklist declared.
+  and a `nebula-cert` plan (`tylluan-cli nebula check|emit`). The kernel authorization contract
+  (`federation::nebula::authorize`; dangerous dispatch needs `allow_dangerous_dispatch`) is unit-tested
+  but NOT yet wired into the live federation route — declared limit, not closed as live protection.
+  Circle off by default. No real tunnel tested yet; VM checklist declared.
 - Community kit (`kit/comunidad/`, never a finished product): QEMU/Lima/Windows Sandbox/ESP32
   (ESP-IDF/Embassy)/Tauri contracts, checklists and dry-run scripts with licenses declared and
   read-only/no-network defaults. Operator switches, including computer use, in

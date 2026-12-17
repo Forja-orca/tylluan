@@ -121,9 +121,10 @@ impl super::TylluanServer {
 
         // Oleada 2 bloque 8: señal ProtectAI en cascada. Solo si el
         // operador eligió gate_dangerous y solo ante herramienta de riesgo
-        // alto (efecto peligroso/irreversible): pide su aprobación en vez
-        // de ejecutar. Uso normal y riesgo bajo/medio jamás pasan por aquí;
-        // en off/signal no hay fricción nueva.
+        // alto (efecto peligroso/irreversible). LIMITE (F): no crea grant
+        // HITL aprobable; rechaza con error en llano y el operador decide
+        // (reintentar / signal / off). Uso normal y riesgo bajo/medio
+        // jamás pasan por aquí; en off/signal no hay fricción nueva.
         if risk_level == RiskLevel::High
             && crate::security::injection_classifier::classifier_enabled()
         {
@@ -146,7 +147,7 @@ impl super::TylluanServer {
             });
             if decision.is_some_and(|d| d.require_operator_approval) {
                 return Ok(error_result(
-                    "APROBACION_OPERADOR: el clasificador de inyecciones marcó esta                      llamada de riesgo alto. No se ejecutó. El operador puede aprobarla                      por la vía habitual o cambiar [security] injection_classifier_mode                      a \"signal\"/\"off\" en tylluan.toml si es un falso positivo.",
+                    "APROBACION_OPERADOR: el clasificador de inyecciones marcó esta                      llamada de riesgo alto. No se ejecutó y NO queda una aprobación                      pendiente que pulsar (limite conocido de gate_dangerous). El                      operador puede reintentarla, o cambiar                      [security] injection_classifier_mode a \"signal\"/\"off\" en                      tylluan.toml si es un falso positivo.",
                 ));
             }
         }

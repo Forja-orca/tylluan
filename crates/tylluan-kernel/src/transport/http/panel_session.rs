@@ -18,8 +18,13 @@
 //! - Login/me/logout/revoke-all en `/api/v1/panel/session/*`.
 //! - CSRF: la cookie es ambiente, asi que las peticiones mutantes
 //!   autenticadas solo por cookie exigen `X-CSRF-Token` (token por
-//!   sesion guardado en el servidor, entregado al panel en memoria) y
-//!   Origin permitido (guard existente). El bearer por cabecera no es
+//!   sesion guardado en el servidor, entregado al panel en memoria).
+//!   El Origin lo valida el guard REST mutante SOLO si la peticion lo
+//!   trae (presente y no permitido = 403; ausente pasa: no se exige
+//!   Origin, clientes sin navegador no lo mandan).
+//! - TTL: `ttl_hours` es de INACTIVIDAD (Expiry::OnInactivity), sin TTL
+//!   absoluto: el uso renueva y una sesion activa puede vivir sin tope
+//!   hasta logout/revoke-all. `created_unix` se guarda pero no caduca. El bearer por cabecera no es
 //!   ambiente y no lleva CSRF: agentes y curl no notan nada.
 //!
 //! Interruptores del operador (`[security.panel_session]`, ver
@@ -259,7 +264,7 @@ pub fn panel_session_cookie(headers: &HeaderMap) -> Option<String> {
 
 /// CSRF de una peticion mutante autenticada por cookie: la cabecera
 /// debe igualar (tiempo constante) el token guardado en la sesion.
-/// El Origin lo juzga el guard existente para toda REST mutante.
+/// El Origin lo juzga el guard REST mutante solo si viene presente.
 pub fn csrf_ok(headers: &HeaderMap, session: &PanelSessionData) -> bool {
     match headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()) {
         Some(presented) => ExecutionGuard::secure_compare(presented.trim(), &session.csrf_token),

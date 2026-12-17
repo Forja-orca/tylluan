@@ -439,13 +439,15 @@ admin = ["*"]
 # tuya, operador:
 # enabled = true       # false: sin login por cookie (el panel solo
 #                      # entra en modo dev loopback; agentes sin cambio)
-# ttl_hours = 12       # horas de sesion sin actividad (1..720).
+# ttl_hours = 12       # horas SIN actividad antes de caducar (1..720);
+#                      # el uso renueva: NO hay caducidad absoluta.
 #                      # Cambiarlo pide reiniciar el kernel.
 # cookie_secure = false # true solo si sirves el panel por HTTPS;
 #                      # en http local dejalo false o no podras entrar.
 #                      # Cambiarlo pide reiniciar el kernel.
 # csrf_protection = true # exige cabecera anti-CSRF en cambios hechos
-#                      # con la cookie; el panel la manda solo.
+#                      # con la cookie; el panel la manda solo. El Origin
+#                      # se valida solo si la peticion lo trae.
 
 [security.guardian_cedar]
 # Segundo motor del guardian (oleada 2 bloque 3, Cedar Apache-2.0):

@@ -1436,13 +1436,12 @@ async fn main() -> Result<()> {
             } else {
                 update_manifest::SignaturePolicy::Default
             };
-            let pubkey_text: Option<String> = match &update_pubkey {
-                Some(path) => Some(std::fs::read_to_string(path).with_context(|| {
-                    format!("no se pudo leer la clave publica {}", path.display())
-                })?),
-                None => std::env::var("TYLLUAN_UPDATE_PUBKEY").ok()
-                    .and_then(|path| std::fs::read_to_string(path).ok()),
-            };
+            // F oleada2: TYLLUAN_UPDATE_PUBKEY fijada pero ilegible = error
+            // duro (resolve_pubkey), nunca fail-open silencioso a sin-clave.
+            let pubkey_text: Option<String> = update_manifest::resolve_pubkey(
+                update_pubkey.as_deref(),
+                std::env::var("TYLLUAN_UPDATE_PUBKEY").ok().as_deref(),
+            )?;
             let manifest_url = format!("{base_url}/update-manifest.json");
             let manifest_resp = client.get(&manifest_url).send().await.ok();
             let manifest_bytes: Option<Vec<u8>> = match manifest_resp {
@@ -1943,8 +1942,9 @@ transport = ["http", "sse"]
 # ── Security ─────────────────────────────────────────────────────────
 [security]
 # encrypt_at_rest left unset on purpose: defaults to true only on binaries built
-# with --features encryption (bundles SQLCipher+OpenSSL; not supported on Windows
-# native). Setting it to `true` here would be misleading on standard builds,
+# with --features encryption (bundles SQLCipher+OpenSSL; Windows native
+# supported with nasm, CI sqlcipher-vendored). Setting it to `true` here
+# would be misleading on standard builds,
 # which log a warning and run unencrypted instead of silently failing.
 # Key resolved from: TYLLUAN_DB_KEY env var > OS keychain > file fallback.
 

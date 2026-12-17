@@ -1,5 +1,9 @@
 //! Autorizacion de circulos Nebula (oleada2-D bloque 9).
 //!
+//! LIMITE (F oleada2): `authorize` aun NO se consulta en la ruta viva de
+//! federacion; es el contrato testeado pendiente de cableado con config
+//! del circulo apagada por defecto. No es proteccion activa todavia.
+//!
 //! Nebula (MIT, sidecar externo) solo da alcanzabilidad: un tunel que llega
 //! a otro hogar. Eso NO autoriza nada. Esta es la puerta que decide, con
 //! los permisos de federacion que ya existen (`PeerPermissions`):
