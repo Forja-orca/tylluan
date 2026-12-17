@@ -1,0 +1,28 @@
+# Lima (Apache-2.0) - plantilla kit comunidad, nunca acabado.
+# Uso del operador: limactl start kit/comunidad/lima/tylluan.yaml
+# Montaje de solo lectura por defecto; writable es decision del operador.
+vmType: "qemu"
+os: "Linux"
+arch: "default"
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img"
+    arch: "x86_64"
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: "aarch64"
+cpus: 2
+memory: "2GiB"
+disk: "10GiB"
+mounts:
+  - location: "~"
+    writable: false
+portForwards:
+  - guestPort: 47004
+    hostIP: "127.0.0.1"
+    hostPort: 47004
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      echo "VM Lima lista para instalar Tylluan (paso manual del operador)."
+      echo "El kit no descarga ni instala Tylluan solo."

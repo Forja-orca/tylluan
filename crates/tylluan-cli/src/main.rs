@@ -247,6 +247,13 @@ enum Commands {
         #[arg(long, short)]
         token: Option<String>,
     },
+    /// Circulos Nebula (sidecar MIT externo): emitir YAML + plan de
+    /// certificados, o comprobar un circulo. Tylluan no arranca Nebula ni
+    /// genera claves: eso lo hace el operador en su hogar.
+    Nebula {
+        #[command(subcommand)]
+        action: NebulaAction,
+    },
     /// Sentinel (write_gate L2 judge) control: status / mode
     Sentinel {
         #[command(subcommand)]
@@ -258,6 +265,74 @@ enum Commands {
         #[arg(long, short)]
         token: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum NebulaAction {
+    /// Comprobar un circulo (JSON) sin escribir nada
+    Check {
+        /// Fichero JSON del circulo (ver docs/produccion/nebula-circulos.md)
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Emitir YAML por miembro + plan-certificados.json en un directorio
+    Emit {
+        #[arg(long)]
+        config: PathBuf,
+        /// Directorio destino (se crea si no existe)
+        #[arg(long)]
+        out: PathBuf,
+        /// Regenerar aunque los ficheros ya existan
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+/// Oleada2-D: lee y valida el circulo; errores en llano para el operador.
+fn load_circle(config: &PathBuf) -> Result<tylluan_common::nebula_circle::Circle> {
+    let raw = std::fs::read_to_string(config)
+        .map_err(|e| anyhow::anyhow!("no se pudo leer {}: {e}", config.display()))?;
+    let circle: tylluan_common::nebula_circle::Circle = serde_json::from_str(&raw)
+        .map_err(|e| anyhow::anyhow!("{} no es un circulo valido: {e}", config.display()))?;
+    circle
+        .validate()
+        .map_err(|e| anyhow::anyhow!("circulo invalido: {e}"))?;
+    Ok(circle)
+}
+
+fn run_nebula(action: NebulaAction) -> Result<()> {
+    match action {
+        NebulaAction::Check { config } => {
+            let circle = load_circle(&config)?;
+            println!(
+                "Circulo '{}' valido: {} miembros, red {}, faro '{}', enabled={}",
+                circle.name,
+                circle.members.len(),
+                circle.cidr,
+                circle.lighthouse,
+                circle.enabled
+            );
+            if !circle.enabled {
+                println!("Nota: enabled=false; el circulo no da red hasta que el operador lo encienda.");
+            }
+            Ok(())
+        }
+        NebulaAction::Emit { config, out, force } => {
+            let circle = load_circle(&config)?;
+            let written = circle
+                .emit_to_dir(&out, force)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            for path in &written {
+                println!("escrito {}", path.display());
+            }
+            println!(
+                "Siguiente paso del operador: instala Nebula (MIT) en cada hogar, \
+                 ejecuta el plan de certificados en tu maquina y valida cada YAML \
+                 con: nebula -config <miembro>.yml -test"
+            );
+            Ok(())
+        }
+    }
 }
 
 /// T-DSH-116: subcomandos del registro de puntos de inferencia.
@@ -868,6 +943,9 @@ async fn main() -> Result<()> {
                 println!("⚠️ Some checks failed — review items marked ❌ above.");
                 println!("   Run 'tylluan doctor' again after resolving issues.");
             }
+        }
+        Commands::Nebula { action } => {
+            run_nebula(action)?;
         }
         Commands::Inference { action, port, token } => {
             run_inference(action, port.unwrap_or(inst_port), token).await?;
