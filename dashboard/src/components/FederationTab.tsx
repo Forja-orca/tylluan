@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { usePolling } from '../hooks/usePolling';
 import {
-  getMasterToken, rememberPeerMdnsMarker, peerHasMdnsMarker, forgetPeerMarker,
+  rememberPeerMdnsMarker, peerHasMdnsMarker, forgetPeerMarker,
 } from '../lib/nexus-bridge';
 import { 
  Network, 
@@ -143,11 +143,8 @@ export function FederationTab({ bridge, notify }: FederationTabProps) {
  const checkSinglePeerStatus = useCallback(async (url: string): Promise<{ online: boolean; nodesCount: number | null }> => {
  // Try detailed health first to get nodes count
  try {
- const token = getMasterToken();
+ // Sin credenciales al peer: el maestro no vive en el navegador.
  const headers: HeadersInit = {};
- if (token) {
- headers['Authorization'] = `Bearer ${token}`;
- }
  
  const controller = new AbortController();
  const id = setTimeout(() => controller.abort(), 2000); // 2s timeout

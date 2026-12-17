@@ -13,7 +13,7 @@ export type {
 } from './lib/api-client';
 export { NexusBridge } from './lib/api-client';
 export {
-  getMasterToken, setMasterToken,
+  getCsrfToken, setCsrfToken, purgeLegacyMasterToken,
   rememberPeerMdnsMarker, peerHasMdnsMarker, forgetPeerMarker,
   purgeLegacyTokenCookie,
 } from './lib/token-storage';

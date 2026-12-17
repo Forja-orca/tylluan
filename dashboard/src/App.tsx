@@ -19,7 +19,6 @@ import {
   RefreshCw
 } from 'lucide-react'
 import { useNexus } from './hooks/useNexus'
-import { setMasterToken } from './lib/nexus-bridge'
 import { useNexusSSE } from './hooks/useNexusSSE'
 import { usePolling } from './hooks/usePolling'
 import { useThemeManager } from './hooks/useThemeManager'
@@ -136,15 +135,16 @@ function App() {
     addToast(msg, type, guild);
   }, [addToast]);
 
-  const handleSaveToken = useCallback((token: string) => {
-    if (bridge) {
-      bridge.setToken(token);
-    } else {
-      // 1.4: sessionStorage, nunca localStorage persistente.
-      setMasterToken(token);
+  const handleSaveToken = useCallback(async (token: string) => {
+    // Oleada 2 bloque 1: login una vez, cookie HttpOnly; el token
+    // maestro no se guarda en el navegador.
+    const ok = bridge ? await bridge.loginWithMasterToken(token) : false;
+    if (!ok) {
+      notify('Token rechazado: revisa tu .tylluan-token e inténtalo otra vez', 'error');
+      return;
     }
     setAuthModalOpen(false);
-    notify('Token de autenticación guardado correctamente', 'info');
+    notify('Sesión del panel abierta (cookie HttpOnly)', 'info');
     refreshData();
   }, [bridge, notify, refreshData]);
 
@@ -801,7 +801,6 @@ function App() {
         isOpen={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         onSave={handleSaveToken}
-        initialToken={bridge?.getToken()}
       />
 
       {/* Notifications Layer */}

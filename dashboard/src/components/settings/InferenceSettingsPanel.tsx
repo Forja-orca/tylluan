@@ -415,9 +415,8 @@ export function InferenceSettingsPanel({
     if (!bridge) return;
     try {
       // Obtener ETag actual de /api/v1/config para cumplir R2 (D-101 / D-157)
-      const token = bridge?.getToken();
       const configRes = await window.fetch('/api/v1/config', {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: 'include',
       });
       const etag = configRes.headers.get('x-config-etag') || '';
       const query = etag ? `?etag=${encodeURIComponent(etag)}` : '';
