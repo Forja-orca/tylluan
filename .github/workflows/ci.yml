@@ -49,6 +49,10 @@ jobs:
       - run: cargo test -p tylluan-kernel --test d5018_u44_audit_chain_readers
       - run: cargo test -p tylluan-kernel --test repo_import
       - run: cargo test -p tylluan-kernel --test workspace_api
+      # Oleada2-D d17: con el juez determinista local la capa 2 responde sin
+      # backend llama.cpp, asi que este test ya puede correr en CI y afirmar
+      # la cuarentena (antes exigia un modelo que CI no tiene).
+      - run: cargo test -p tylluan-kernel --test d17_layer1_write_paths
       - run: cargo test -p tylluan-cli
       # Optional features get no --features anywhere else in CI, so tylluan-link's
       # mainline-dht code never compiled: it was written against the mainline 0.x
@@ -689,3 +693,43 @@ jobs:
       # Hermetico (mktemp, sin red ni cargo), corre en cada push.
       - name: install.sh U54 gate fixtures (meta-test)
         run: bash scripts/test_install_sh_u54_gate.sh
+
+  # Oleada2-C bloque 4: SQLCipher vendored (rusqlite bundled-sqlcipher-
+  # vendored-openssl; MIT + BSD SQLCipher + Apache-2.0 OpenSSL) compilado y
+  # testeado en Linux y Windows. Windows necesita nasm para OpenSSL vendored.
+  # Declarado: esto es CI, no una VM Windows local.
+  sqlcipher-vendored:
+    name: SQLCipher vendored (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: 1.99.1
+      - name: Install nasm (Windows, OpenSSL vendored)
+        if: runner.os == 'Windows'
+        run: choco install nasm -y
+      - name: SQLCipher round-trip + wrong key fail-closed
+        run: cargo test -p tylluan-kernel --features encryption --test sqlcipher_audit
+
+  # Oleada2-C bloques 5/6/9b: manifiesto firmado, servicio e instalador
+  # idempotente y recuperacion familiar. En Windows compila ademas el
+  # servicio windows-service (MIT-OR-Apache). Declarado: CI, no VM local.
+  platform-cli:
+    name: Platform CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: 1.99.1
+      - name: Update manifest + service install + family recovery tests
+        run: cargo test -p tylluan-cli

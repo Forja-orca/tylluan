@@ -185,6 +185,43 @@ skip = [
     # scraper's chain is pinned by html5ever/selectors, chrono-tz needs the newer phf.
     { name = "phf", version = "=0.11.3" },
     { name = "phf_shared", version = "=0.11.3" },
+    # Lote 62 (integración oleada 1+2): los skips que la rama externa ya traía y el
+    # merge perdió al resolverse con la línea de main, más los duplicados nuevos del
+    # lock fusionado (cadenas de cedar-policy/lalrpop/i18n-embed/rmcp). Regla del
+    # lote 59: se salta la copia más antigua de cada par; dueños verificados con
+    # `cargo tree -i` y parseo del lock (tomllib) el 2026-12-17.
+    { name = "base64", version = "=0.21.7" },
+    { name = "foldhash", version = "=0.1.5" },
+    { name = "hashbrown", version = "=0.15.5" },
+    # arrayvec: pretty 0.12 ← cedar-policy-formatter 4.16; la cadena nueva usa 0.7
+    { name = "arrayvec", version = "=0.5.2" },
+    # base64: 0.22.1 (axum/hyper-util/reqwest) vs 0.23.1 (serde_with 3.25)
+    { name = "base64", version = "=0.22.1" },
+    # crypto-common: aead 0.5/cipher 0.4 ← aes-gcm/chacha20poly1305; la pila nueva usa 0.2
+    { name = "crypto-common", version = "=0.1.7" },
+    # darling: rmcp 2.2 trae 0.23.0; queda 0.24.1 (0.20.11 ya saltado arriba)
+    { name = "darling", version = "=0.23.0" },
+    { name = "darling_core", version = "=0.23.0" },
+    { name = "darling_macro", version = "=0.23.0" },
+    # digest: blake2 ← argon2/snow y curve25519-dalek ← ed25519-dalek usan 0.10; la pila nueva 0.11
+    { name = "digest", version = "=0.10.7" },
+    # itertools: rav1e ← ravif y rayon-cond ← tokenizers (dev) usan 0.14; la nueva es 0.15
+    { name = "itertools", version = "=0.14.0" },
+    # phf_shared: chrono-tz usa 0.12.1; queda 0.14.0 (string_cache 0.11 ← lalrpop, build)
+    { name = "phf_shared", version = "=0.12.1" },
+    # rustc-hash: fluent-bundle ← fluent ← i18n-embed usan 1.1; la cadena nueva usa 2.1
+    { name = "rustc-hash", version = "=1.1.0" },
+    # string_cache: markup5ever ← html5ever ← scraper usan 0.8; la nueva (lalrpop) es 0.11
+    { name = "string_cache", version = "=0.8.9" },
+    # syn: thiserror-no-std usa 1.0.109; 2.0.118 ya saltado; queda 3.0.10 (ref-cast)
+    { name = "syn", version = "=1.0.109" },
+    # thiserror: fluent-syntax ← i18n-embed usan 1.0.69; la cadena nueva usa 2.0.21
+    { name = "thiserror", version = "=1.0.69" },
+    { name = "thiserror-impl", version = "=1.0.69" },
+    # toml: find-crate ← i18n-embed-fl usan 0.5.11; la cadena nueva usa 0.8
+    { name = "toml", version = "=0.5.11" },
+    # unicode-width: miette ← cedar-policy* usan 0.1.14; la cadena nueva usa 0.2
+    { name = "unicode-width", version = "=0.1.14" },
 ]
 
 [sources]

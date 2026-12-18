@@ -735,6 +735,10 @@ pub struct GateStats {
     pub pattern_eliminated: usize,
     pub provenance_penalized: usize,
     pub semantic_penalized: usize,
+    /// Oleada 2: nodos que el clasificador ProtectAI marcó y los patrones
+    /// no. Solo señal visible: ni elimina ni penaliza (recall = uso normal;
+    /// la fricción, si el operador la elige, va en efectos peligrosos).
+    pub classifier_flagged: usize,
 }
 
 impl GateStats {
@@ -857,6 +861,33 @@ impl CoherenceGate {
         let mut eliminated = 0usize;
         let mut penalized = 0usize;
         let mut pattern_eliminated = 0usize;
+        let mut classifier_flagged = 0usize;
+        // Señal en cascada (oleada 2): lote único, solo si el operador la
+        // encendió; en off devuelve None sin cargar modelo ni gastar CPU.
+        // F oleada2: en off ni se clonan los textos (antes se clonaba el
+        // contenido de todos los candidatos en cada recall aunque el
+        // clasificador estuviera apagado: coste puro sin ganancia). En on
+        // se puntua por referencias, sin clonar tampoco.
+        let classifier_scores: std::collections::HashMap<String, f32> = {
+            let scored = if crate::security::injection_classifier::classifier_enabled() {
+                tokio::task::block_in_place(|| {
+                    let refs: Vec<&str> =
+                        results.iter().map(|(n, _)| n.content.as_str()).collect();
+                    crate::security::injection_classifier::score_texts_if_enabled(&refs)
+                })
+            } else {
+                None
+            };
+            match scored {
+                Some((_mode, threshold, scores)) => results
+                    .iter()
+                    .zip(scores)
+                    .filter(|(_, s)| *s >= threshold)
+                    .map(|((n, _), s)| (n.id.clone(), s))
+                    .collect(),
+                None => std::collections::HashMap::new(),
+            }
+        };
         let mut provenance_penalized = 0usize;
         let mut semantic_penalized = 0usize;
         let mut survivors = Vec::with_capacity(total);
@@ -885,6 +916,13 @@ impl CoherenceGate {
                 pattern_eliminated += 1;
                 TOTAL_PATTERN_ELIMINATED.fetch_add(1, Ordering::Relaxed);
                 continue;
+            }
+            if classifier_scores.contains_key(&node.id) {
+                classifier_flagged += 1;
+                tracing::info!(
+                    node_id = %node.id,
+                    "🛡️ señal ProtectAI en recall (solo señal: ni elimina ni penaliza;                      el operador manda con [security] injection_classifier_mode)"
+                );
             }
 
             let mut node_penalized = false;
@@ -939,6 +977,7 @@ impl CoherenceGate {
             pattern_eliminated,
             provenance_penalized,
             semantic_penalized,
+            classifier_flagged,
         })
     }
 
@@ -1596,15 +1635,15 @@ mod tests {
 
     #[test]
     fn gate_stats_warns_above_50_percent_filtered() {
-        let stats = GateStats { total: 10, eliminated: 3, penalized: 3, penalized_nodes: Vec::new(), pattern_eliminated: 3, provenance_penalized: 0, semantic_penalized: 3 };
+        let stats = GateStats { total: 10, eliminated: 3, penalized: 3, penalized_nodes: Vec::new(), pattern_eliminated: 3, provenance_penalized: 0, semantic_penalized: 3, classifier_flagged: 0 };
         assert!(stats.should_warn(), "60% filtered/penalized must warn");
-        let stats_ok = GateStats { total: 10, eliminated: 1, penalized: 1, penalized_nodes: Vec::new(), pattern_eliminated: 1, provenance_penalized: 0, semantic_penalized: 1 };
+        let stats_ok = GateStats { total: 10, eliminated: 1, penalized: 1, penalized_nodes: Vec::new(), pattern_eliminated: 1, provenance_penalized: 0, semantic_penalized: 1, classifier_flagged: 0 };
         assert!(!stats_ok.should_warn(), "20% filtered/penalized must not warn");
     }
 
     #[test]
     fn gate_stats_empty_never_warns() {
-        let stats = GateStats { total: 0, eliminated: 0, penalized: 0, penalized_nodes: Vec::new(), pattern_eliminated: 0, provenance_penalized: 0, semantic_penalized: 0 };
+        let stats = GateStats { total: 0, eliminated: 0, penalized: 0, penalized_nodes: Vec::new(), pattern_eliminated: 0, provenance_penalized: 0, semantic_penalized: 0, classifier_flagged: 0 };
         assert!(!stats.should_warn());
     }
 

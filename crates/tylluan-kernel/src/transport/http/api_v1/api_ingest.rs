@@ -682,7 +682,15 @@ pub async fn ingest_handler(
         crate::security::trust::mark_if_layer1_flagged(&mut metadata_value, &content, "ingest");
     let metadata = metadata_value.to_string();
 
-    let upsert_result = silva.upsert_node(&node_id, &node_type_owned, &content, &metadata).await;
+    // Oleada 1.5: documento importado — credencial Import/Guild desde
+    // el principal, techo Untrusted diga lo que diga el documento.
+    let ingest_cred = crate::transport::http::auth::Principal::capture()
+        .import_write_credential("ingest");
+    let opts = crate::memory::silva::NodeWriteOptions::new("unverified")
+        .with_credential(ingest_cred.clone());
+    let upsert_result = silva
+        .upsert_node_with_validity(&node_id, &node_type_owned, &content, &metadata, opts)
+        .await;
 
     let node_id_final = node_id.clone();
     let wrote_ok = upsert_result.is_ok();
@@ -751,7 +759,9 @@ pub async fn ingest_handler(
                         crate::security::trust::mark_if_layer1_flagged(&mut meta_value, vision_desc, "vision_description");
                         let meta = meta_value.to_string();
                         let vision_node_id = format!("vision_desc__{}", uuid::Uuid::new_v4().simple());
-                        if silva.upsert_node(&vision_node_id, "vision_description", vision_desc, &meta).await.is_ok() {
+                        let vision_opts = crate::memory::silva::NodeWriteOptions::new("guild_output")
+                            .with_credential(crate::memory::authority::ChannelCredential::guild("vision"));
+                        if silva.upsert_node_with_validity(&vision_node_id, "vision_description", vision_desc, &meta, vision_opts).await.is_ok() {
                             crate::security::write_gate::spawn_write_gate_judge(
                                 silva.clone(),
                                 vision_node_id.clone(),

@@ -23,7 +23,7 @@ pub async fn handle_tylluan_think(
 
     let embedding = server.matcher.engine().and_then(|e| {
         tokio::task::block_in_place(|| {
-            server.silva.query_embed_cache.get_or_embed(&query, |q| e.embed_batch_coalesced(q))
+            server.silva.query_embed_cache.get_or_embed(&query, |q| e.embed_query_coalesced(q))
         })
         .ok()
     });

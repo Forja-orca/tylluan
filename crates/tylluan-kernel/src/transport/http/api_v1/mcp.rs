@@ -553,15 +553,20 @@ pub async fn mcp_handler(
     let server = server_arc.read().await;
 
     // A-10: tier de tasks MCP precalculado (sin await en guard).
+    // Oleada 1.1: los métodos tasks/* se juzgan en decide() con su
+    // clase de MCP_METHOD_CLASSES (inventario 0.3).
     let tasks_tier_denied = if method.starts_with("tasks/") {
         let principal = crate::transport::http::auth::Principal::capture();
         let acl = crate::transport::http::auth::principal::load_acl().await;
-        let min = if method == "tasks/get" {
-            crate::transport::http::auth::MinClass::AgentRead
-        } else {
-            crate::transport::http::auth::MinClass::AgentWrite
-        };
-        !min.allows(&principal, &acl)
+        !crate::transport::http::auth::decide(
+            &crate::transport::http::auth::CanonicalRequest::new(
+                principal,
+                crate::transport::http::auth::Surface::McpMethod { method: method.to_string() },
+                None,
+            ),
+            &acl,
+        )
+        .allowed()
     } else {
         false
     };

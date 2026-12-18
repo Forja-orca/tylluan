@@ -83,7 +83,24 @@ pub(crate) async fn handle_correct_prefix(
         Err(e) => return Some(Ok(error_result(&format!("Error reading node '{node_id}': {e}")))),
     };
 
-    // A-04: corregir es del operador o del propietario del nodo.
+    // A-04 + oleada 1.1: clase del prefijo en decide(); corregir es
+    // además del operador o del propietario del nodo.
+    {
+        use crate::transport::http::auth::decide::{decide, CanonicalRequest, Surface};
+        use crate::transport::http::auth::principal::load_acl;
+        let principal = crate::transport::http::auth::Principal::capture();
+        let acl = load_acl().await;
+        if !decide(
+            &CanonicalRequest::new(principal, Surface::do_prefix("correct", true), None),
+            &acl,
+        )
+        .allowed()
+        {
+            return Some(Ok(error_result(
+                "ACCESS_DENIED: @correct requires the operator or the node's owner (writer+)",
+            )));
+        }
+    }
     {
         use crate::transport::http::auth::principal::{load_acl, node_mutation_allowed};
         let principal = crate::transport::http::auth::Principal::capture();
@@ -143,9 +160,16 @@ pub(crate) async fn handle_correct_prefix(
         obj.insert("topic".to_string(), serde_json::Value::String(tk.clone()));
     }
 
-    if let Err(e) = silva.upsert_node_with_provenance(
-        &new_id, &node.node_type, &new_content, &meta.to_string(), "agent_generated",
-    ).await {
+    // Oleada 1.5: corrección por superficie de agente — credencial del
+    // principal (techo Agent; corregir no eleva lo corregido).
+    let opts = crate::memory::silva::NodeWriteOptions::new("agent_generated")
+        .with_credential(
+            crate::transport::http::auth::Principal::capture().agent_write_credential(),
+        );
+    if let Err(e) = silva
+        .upsert_node_with_validity(&new_id, &node.node_type, &new_content, &meta.to_string(), opts)
+        .await
+    {
         return Some(Ok(error_result(&format!("Failed to create corrected node: {e}"))));
     }
 

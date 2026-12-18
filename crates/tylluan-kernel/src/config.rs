@@ -1759,6 +1759,20 @@ pub struct SilvaConfig {
     #[serde(default = "default_bool_true")]
     pub reranker_enabled: bool,
 
+    /// Oleada 2 bloque 2 — qué reranker usa el recall, decisión del
+    /// operador en lenguaje llano:
+    /// - `"auto"` (default): mmarco int8 local (Apache-2.0, español) si está
+    ///   provisionado en `models/pinned/`; si no, el Jina histórico cacheado.
+    /// - `"mmarco"`: solo el local fijado por hash; sin él, RRF puro.
+    /// - `"jina"`: solo el histórico (inglés).
+    /// - `"none"`: sin reranker, orden RRF (uso normal intacto, algo menos
+    ///   preciso). Cambiarlo no exige recompilar: editar tylluan.toml y
+    ///   reiniciar. Ningún valor descarga en runtime con
+    ///   `[nexus] allow_hf_download = false`; mmarco no descarga nunca
+    ///   (solo el instalador provisiona, con hash fijado).
+    #[serde(default = "default_reranker_model")]
+    pub reranker_model: String,
+
     /// H-51 (propuesta C de H-49, T2099): retencion acotada de `coloquio_memory`
     /// por canal, ejecutada por NightConsolidation (DecayPhase via
     /// `SilvaDB::prune_coloquio_retention`). Con N>0 se borran los nodos del
@@ -1802,6 +1816,7 @@ impl Default for SilvaConfig {
             embed_batching_routing_enabled: false,
             embed_warm_start: true,
             reranker_enabled: true,
+            reranker_model: default_reranker_model(),
             recall_abstain_min_score: default_recall_abstain_min_score(),
             coloquio_retention_turns: 0,
             dcr_policy: default_dcr_policy(),
@@ -1961,8 +1976,9 @@ pub struct SecurityConfig {
     pub external_acl: ExternalAclConfig,
     /// Enable SQLCipher encryption at rest. Defaults to true ONLY when the binary
     /// was compiled with the `encryption` feature — that feature is not in the
-    /// default feature set (bundles SQLCipher+OpenSSL from source, unsupported on
-    /// Windows native). Defaulting this to true unconditionally would silently
+    /// default feature set (bundles SQLCipher+OpenSSL from source; Windows
+    /// native supported with nasm, CI job sqlcipher-vendored oleada2-C).
+    /// Defaulting this to true unconditionally would silently
     /// report "encrypted" on standard builds that cannot actually encrypt.
     /// Key resolved from: TYLLUAN_DB_KEY env var > OS keychain > file fallback.
     #[serde(default = "default_encrypt_at_rest")]
@@ -2042,6 +2058,110 @@ pub struct SecurityConfig {
     /// defecto: sin `enabled`/`model_path` la capa 2 se omite (fail-open).
     #[serde(default)]
     pub write_gate_judge: SentinelConfig,
+    /// Oleada2-D bloque 7: juez determinista local de la capa 2 cuando no
+    /// hay juez llama.cpp disponible. ENCENDIDO por defecto (default seguro:
+    /// la capa 2 responde siempre y puede poner en cuarentena reversible lo
+    /// sospechoso). Es decision del operador: con `false` la capa 2 vuelve
+    /// a no responder sin modelo (fail-open) y solo actua la capa 1. Nunca
+    /// bloquea el uso normal: el texto benigno pasa igual con true o false.
+    #[serde(default = "default_deterministic_judge_fallback")]
+    pub deterministic_judge_fallback: bool,
+    /// Oleada 2 bloque 8 — clasificador de inyecciones ProtectAI DeBERTa
+    /// (Apache-2.0) como SEÑAL en cascada junto a los patrones. Interruptor
+    /// del operador, en llano:
+    /// - `"off"` (default hasta que la medición lo justifique): no se carga
+    ///   el modelo, cero coste, comportamiento histórico exacto.
+    /// - `"signal"`: puntúa y registra; NUNCA bloquea nada por sí solo.
+    /// - `"gate_dangerous"`: la señal solo añade fricción cuando el efecto
+    ///   pedido es peligroso/irreversible; el uso normal (recordar, buscar,
+    ///   resumir) jamás se bloquea por esta señal. LIMITE: no crea grant
+    ///   HITL aprobable; rechaza la llamada marcada con error en llano y el
+    ///   operador reintenta o cambia el modo. El modelo se carga una vez
+    ///   por proceso (OnceLock): provisionarlo tras un fallo de carga pide
+    ///   reiniciar el kernel.
+    ///
+    /// El modelo es local fijado por hash (`models/pinned/`), provisionado
+    /// por el instalador; el kernel no lo descarga en runtime. Si falta o
+    /// falla, la señal es `None` y todo sigue como hoy (fail-open en uso
+    /// normal; las herramientas peligrosas conservan su puerta dura de
+    /// siempre, que no depende de este clasificador).
+    #[serde(default = "default_injection_classifier_mode")]
+    pub injection_classifier_mode: String,
+    /// Umbral de probabilidad de inyección (0..1) para marcar la señal.
+    /// Default 0,5; subirlo = menos marcas y menos fricción.
+    #[serde(default = "default_injection_classifier_threshold")]
+    pub injection_classifier_threshold: f32,
+    /// Oleada 2 bloque 1: sesion del panel con cookie HttpOnly
+    /// (`[security.panel_session]`). Interruptores del operador, ver
+    /// [`PanelSessionConfig`]: default seguro, nada bloquea el uso normal
+    /// de agentes (el bearer por cabecera sigue valiendo siempre).
+    #[serde(default)]
+    pub panel_session: PanelSessionConfig,
+    /// Oleada 2 bloque 3: guardian Cedar (`[security.guardian_cedar]`).
+    /// Interruptor del operador, ver [`GuardianCedarConfig`].
+    #[serde(default)]
+    pub guardian_cedar: GuardianCedarConfig,
+}
+
+/// Oleada 2 bloque 1 — sesion del panel (cookie HttpOnly emitida por el
+/// kernel; el token maestro ya no vive en el navegador).
+///
+/// Cada puerta lleva su interruptor del operador (regla de Jose: defaults
+/// seguros pero configurables, friccion solo en lo peligroso):
+///
+/// | Interruptor | Default | Como cambiarlo | Efecto |
+/// |---|---|---|---|
+/// | `enabled` | `true` | `[security.panel_session] enabled = false` + reiniciar | Apaga el login por cookie del panel. El bearer por cabecera (agentes, curl, MCP) NO se toca; el panel solo entrara en dev_mode loopback. |
+/// | `ttl_hours` | `12` | `ttl_hours = 168` (1 semana) | TTL de INACTIVIDAD (Expiry::OnInactivity): cada uso renueva. NO hay TTL absoluto: una sesion usada a diario puede vivir indefinidamente hasta logout/revoke-all. Se acota a 1..=720. Cambiarlo pide reiniciar. |
+/// | `cookie_secure` | `false` | `cookie_secure = true` | Marca la cookie `Secure` (solo HTTPS). Default `false` porque el panel local va por `http://127.0.0.1`; activalo si sirves el panel tras HTTPS. |
+/// | `csrf_protection` | `true` | `csrf_protection = false` | Exige cabecera `X-CSRF-Token` en peticiones mutantes autenticadas SOLO por cookie. El Origin se valida aparte y solo SI la peticion lo trae (presente y no permitido = 403; sin Origin pasa, no se exige). Apagarlo deja cookie+SameSite=Strict+guard de Origin. El bearer nunca lleva CSRF: no es ambiente. |
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelSessionConfig {
+    pub enabled: bool,
+    pub ttl_hours: u64,
+    pub cookie_secure: bool,
+    pub csrf_protection: bool,
+}
+
+impl Default for PanelSessionConfig {
+    fn default() -> Self {
+        Self { enabled: true, ttl_hours: 12, cookie_secure: false, csrf_protection: true }
+    }
+}
+
+impl PanelSessionConfig {
+    /// TTL acotado: un valor absurdo en config no crea sesiones eternas ni
+    /// de un minuto; se acota y el doctor/log lo puede nombrar.
+    pub fn ttl_hours_clamped(&self) -> u64 {
+        self.ttl_hours.clamp(1, 720)
+    }
+}
+
+/// Oleada 2 bloque 3 — guardian Cedar (segundo motor del guardian del
+/// doctor; el motor Rust de `security::guardian` sigue siendo la fuente
+/// de hallazgos detallados).
+///
+/// Interruptor del operador: `[security.guardian_cedar] mode = "..."`.
+///
+/// | `mode` | Default | Efecto |
+/// |---|---|---|
+/// | `"enforce"` | si | Si Cedar da error al evaluar una regla o discrepa del motor Rust, esa regla pasa a `not_evaluated` nombrada y el doctor deniega/degrada con hallazgo auditado. Nunca verde en silencio. |
+/// | `"observe"` | | Cedar evalua y los errores/discrepancias se auditan en log, pero no degradan el doctor. Las reglas no evaluadas se siguen nombrando. |
+/// | `"off"` | | Cedar no corre. El informe nombra el modo y las reglas no evaluadas; no se vende como evaluado. |
+///
+/// Un valor desconocido se trata como `"enforce"` (default seguro) y se
+/// nombra en el informe como modo efectivo, nunca se acepta en silencio.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuardianCedarConfig {
+    pub mode: String,
+}
+
+impl Default for GuardianCedarConfig {
+    fn default() -> Self {
+        Self { mode: "enforce".to_string() }
+    }
 }
 
 /// T-DSH-109: configuración del centinela local de write_gate L2.
@@ -2098,10 +2218,14 @@ fn default_intent_filter() -> bool { true }
 // operador en tylluan.toml, nunca el defecto silencioso.
 fn default_capabilities_enforce() -> bool { true }
 fn default_coherence_gate_hybrid_enabled() -> bool { false }
+fn default_reranker_model() -> String { "auto".to_string() }
+fn default_injection_classifier_mode() -> String { "off".to_string() }
+fn default_injection_classifier_threshold() -> f32 { 0.5 }
 fn default_coherence_semantic_scope() -> String { "off".to_string() }
 fn default_mark_uploads_untrusted() -> bool { false }
 fn default_judge_dedup_window_secs() -> u64 { 60 }
 fn default_judge_dedup_max_entries() -> usize { 256 }
+fn default_deterministic_judge_fallback() -> bool { true }
 
 impl Default for SecurityConfig {
     fn default() -> Self {
@@ -2122,6 +2246,11 @@ impl Default for SecurityConfig {
             judge_dedup_max_entries: default_judge_dedup_max_entries(),
             sentinel: SentinelConfig::default(),
             write_gate_judge: SentinelConfig::default(),
+            deterministic_judge_fallback: default_deterministic_judge_fallback(),
+            injection_classifier_mode: default_injection_classifier_mode(),
+            injection_classifier_threshold: default_injection_classifier_threshold(),
+            panel_session: PanelSessionConfig::default(),
+            guardian_cedar: GuardianCedarConfig::default(),
         }
     }
 }
@@ -4560,6 +4689,29 @@ port = 47004
 transport = [\"stdio\", \"http\"]
 ").unwrap();
         assert_eq!(explicit.nexus.transport, vec!["stdio".to_string(), "http".to_string()]);
+    }
+
+    /// Oleada 2: los interruptores de modelos/clasificador son del
+    /// operador, con defaults seguros y cambio por TOML sin recompilar.
+    #[test]
+    fn oleada2_interruptores_del_operador() {
+        let def = TylluanConfig::default();
+        assert_eq!(def.silva.reranker_model, "auto");
+        assert_eq!(def.security.injection_classifier_mode, "off");
+        assert_eq!(def.security.injection_classifier_threshold, 0.5);
+        assert!(!def.nexus.allow_hf_download, "sin descarga runtime por defecto");
+
+        let parsed: TylluanConfig = toml::from_str(
+            "[memory]\nembedding_model = \"multilingual-e5-small-int8\"\nvector_dimensions = 384\n\
+             [silva]\nreranker_model = \"none\"\n\
+             [security]\ninjection_classifier_mode = \"signal\"\ninjection_classifier_threshold = 0.9\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.memory.embedding_model, "multilingual-e5-small-int8");
+        assert_eq!(parsed.memory.vector_dimensions, 384);
+        assert_eq!(parsed.silva.reranker_model, "none");
+        assert_eq!(parsed.security.injection_classifier_mode, "signal");
+        assert_eq!(parsed.security.injection_classifier_threshold, 0.9);
     }
 
     /// Audit Finding #6: default_port() must be 47004 to uphold CONTRACT-01

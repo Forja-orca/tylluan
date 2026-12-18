@@ -13,6 +13,28 @@ All notable changes to Tylluan are documented here.
   or incomplete manifests (pinned by `tests/test_install_ps1_checksums.ps1` in CI).
 
 ### Security
+- Layer-2 write gate answers without a model: a deterministic local judge (rules, no network) covers the
+  optional llama.cpp judge being off by default, so d17 runs in CI and suspicious writes are quarantined
+  instead of counting `unavailable`. Measured 31/40 EN injections suspicious (layer 1 alone 13/40),
+  0/348 benign false positives. Operator switch: `[security] deterministic_judge_fallback` (default true;
+  false restores fail-open). promptfoo (MIT, pinned) measures the judge contract in CI with a local
+  provider, no cloud or keys. Normal text is never blocked by either setting.
+- Nebula circles (MIT sidecar, operator-installed): Tylluan emits per-member YAML with a minimal firewall
+  and a `nebula-cert` plan (`tylluan-cli nebula check|emit`). The kernel authorization contract
+  (`federation::nebula::authorize`; dangerous dispatch needs `allow_dangerous_dispatch`) is unit-tested
+  but NOT yet wired into the live federation route — declared limit, not closed as live protection.
+  Circle off by default. No real tunnel tested yet; VM checklist declared.
+- Community kit (`kit/comunidad/`, never a finished product): QEMU/Lima/Windows Sandbox/ESP32
+  (ESP-IDF/Embassy)/Tauri contracts, checklists and dry-run scripts with licenses declared and
+  read-only/no-network defaults. Operator switches, including computer use, in
+  `docs/produccion/interruptores-operador-oleada2-d.md`.
+- Panel session with HttpOnly cookie (oleada 2): the master token is presented once at login and never stored
+  in the browser (no more `sessionStorage`); sessions are revocable server-side, mutating cookie requests
+  require CSRF + Origin, and Bearer clients are unchanged. Operator switches in `[security.panel_session]`.
+  tower-sessions (MIT) with our own rusqlite session store.
+- Cedar guardian cross-check (oleada 2): guardian rules G-01/G-02/G-06/G-07/G-12 also run as Cedar
+  (Apache-2.0) `forbid` policies; an evaluation error becomes a named `not_evaluated` denial with audit,
+  never silently green. Operator switch `[security.guardian_cedar] mode` (enforce/observe/off).
 - `tylluan_ingest` confines file reads to the allowed roots (`59d02a1a`, U03a).
 - `POST /api/v1/config` only changes the keys marked editable, and the local `dev_mode` shortcut applies only to
   connections from this machine (`e5a0f179`, `ed3a3cad`).

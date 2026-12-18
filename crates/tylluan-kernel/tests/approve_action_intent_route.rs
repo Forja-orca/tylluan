@@ -47,7 +47,10 @@ async fn intent_call(
     intent: &str,
     agent_id: Option<&str>,
 ) -> (StatusCode, String) {
-    let mut arguments = serde_json::json!({ "intent": intent });
+    // 1.3: el hash del plan revisado viaja en arguments.
+    let plan_id = intent.rsplit(' ').next().unwrap_or("");
+    let hash = grants::get_plan(plan_id).await.map(|p| p.content_hash);
+    let mut arguments = serde_json::json!({ "intent": intent, "expected_hash": hash });
     if let Some(aid) = agent_id {
         arguments["agent_id"] = serde_json::json!(aid);
     }
@@ -160,10 +163,15 @@ async fn d16_intent_route_reuses_the_same_approval_gate() {
         Some(AUTHOR),
     )
     .await;
-    if !is_refused_with(st, &body, "self_approval") {
+    // 1.1 decide(): el JWT guest ni siquiera alcanza approve_action
+    // (AgentWrite); el rechazo llega antes que D-13 y es igual de valido:
+    // denegado, plan pendiente, sin audit.
+    if !is_refused_with(st, &body, "self_approval")
+        && !is_refused_with(st, &body, "ACCESS_DENIED")
+    {
         failures.push(format!(
             "CASO 1 (autor aprueba por intent sin operador): esperado rechazo \
-             `self_approval`, obtenido HTTP {st}: {}",
+             `self_approval`/`ACCESS_DENIED`, obtenido HTTP {st}: {}",
             body.chars().take(400).collect::<String>()
         ));
     }
@@ -193,10 +201,12 @@ async fn d16_intent_route_reuses_the_same_approval_gate() {
         None,
     )
     .await;
-    if !is_refused_with(st, &body, "self_approval") {
+    if !is_refused_with(st, &body, "self_approval")
+        && !is_refused_with(st, &body, "ACCESS_DENIED")
+    {
         failures.push(format!(
             "CASO 2 (anónimo aprueba su propio plan por intent): esperado rechazo \
-             `self_approval`, obtenido HTTP {st}: {}",
+             `self_approval`/`ACCESS_DENIED`, obtenido HTTP {st}: {}",
             body.chars().take(400).collect::<String>()
         ));
     }

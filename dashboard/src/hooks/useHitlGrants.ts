@@ -10,6 +10,7 @@ const GRANT_LEVEL_MAP = {
 
 interface GrantRequiredDetail {
   id: string
+  content_hash?: string
   guild?: string
   agent_id?: string
   tool_name?: string
@@ -51,6 +52,8 @@ export function useHitlGrants({ bridge, notify }: UseHitlGrantsOptions) {
             requestId: pendingGrant.requestId,
             approved: true,
             grant_level,
+            // 1.3: aprobación ligada al hash exacto del efecto visto.
+            expected_hash: pendingGrant.contentHash,
           },
         }),
       }) as ApprovalResult
@@ -110,6 +113,7 @@ export function useHitlGrants({ bridge, notify }: UseHitlGrantsOptions) {
         tool: detail.tool_name || 'unknown',
         blockedReason: detail.reason || 'Sandbox security requirement',
         options: ['once', 'session', 'always'],
+        contentHash: detail.content_hash,
       })
     }
 

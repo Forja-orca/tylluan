@@ -48,6 +48,11 @@ pub(crate) fn unify_approvals(
         }
         if let Some(obj) = item.as_object_mut() {
             obj.remove("author_principal");
+            // 1.3: valores del efecto solo para quien puede aprobar
+            // (el operador); el hash si viaja para ligar la aprobacion.
+            if !operator {
+                obj.remove("args_preview");
+            }
             obj.insert("kind".into(), serde_json::json!("grant"));
             obj.insert("state".into(), serde_json::json!("pending"));
             // K-01: un grant solo lo aprueba el operador.
@@ -105,7 +110,10 @@ pub struct ApproveRequest {
     /// Motivo para la auditoría (opcional al aprobar).
     #[serde(default)]
     pub reason: String,
-    /// K-03: hash de contenido que el aprobador vio en la lista.
+    /// 1.3/K-03: hash de contenido que el aprobador vio en la lista.
+    /// OBLIGATORIO al aprobar (plan o grant): sin el, 400 y nada se
+    /// resuelve. Sigue Option en el tipo para dar un error en llano
+    /// en vez de un 422 de deserializacion.
     #[serde(default)]
     pub expected_hash: Option<String>,
 }
@@ -128,6 +136,21 @@ pub async fn approve_handler(
         )
             .into_response();
     };
+    // 1.3: hash obligatorio en la puerta REST tambien (defensa en
+    // profundidad: approve_action lo exige igual por MCP/intent).
+    let Some(expected_hash) = req.expected_hash.as_deref()
+        .map(str::trim).filter(|h| !h.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "hash_required",
+                "id": id,
+                "hint": "revisa el efecto en GET /api/v1/approvals y aprueba con expected_hash = su content_hash",
+            })),
+        )
+            .into_response();
+    };
+    let expected_hash = expected_hash.to_string();
     let mut args = serde_json::Map::new();
     args.insert("requestId".to_string(), serde_json::json!(id));
     args.insert("approved".to_string(), serde_json::json!(true));
@@ -141,9 +164,7 @@ pub async fn approve_handler(
     if !req.reason.trim().is_empty() {
         args.insert("reason".to_string(), serde_json::json!(req.reason.trim()));
     }
-    if let Some(hash) = req.expected_hash.as_deref().filter(|h| !h.is_empty()) {
-        args.insert("expected_hash".to_string(), serde_json::json!(hash));
-    }
+    args.insert("expected_hash".to_string(), serde_json::json!(expected_hash));
 
     let server = server_arc.read().await;
     let result = server.handle_kernel_tool("approve_action", Some(args)).await;

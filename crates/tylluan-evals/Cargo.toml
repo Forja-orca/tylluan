@@ -7,6 +7,7 @@ description = "Honest SilvaDB benchmark — Recall@N, Precision@N, latency perce
 
 [dependencies]
 tylluan-kernel = { path = "../tylluan-kernel" }
+tylluan-common = { path = "../tylluan-common" }
 tokio = { workspace = true, features = ["full"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

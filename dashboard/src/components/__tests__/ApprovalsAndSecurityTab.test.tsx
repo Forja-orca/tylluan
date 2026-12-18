@@ -69,6 +69,7 @@ describe('ApprovalsAndSecurityTab', () => {
       approvals: [
         {
           id: 'g-1',
+          content_hash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
           kind: 'grant',
           guild: 'filesystem',
           tool_name: 'write_file',
@@ -209,6 +210,7 @@ describe('ApprovalsAndSecurityTab', () => {
           approvals: [
             {
               id: 'p-err-1',
+              content_hash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
               kind: 'plan',
               guild: 'bash',
               tool: 'run_cmd',
@@ -255,6 +257,7 @@ describe('ApprovalsAndSecurityTab', () => {
           approvals: [
             {
               id: 'p-fail-1',
+              content_hash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
               kind: 'plan',
               guild: 'bash',
               tool: 'run_cmd',
