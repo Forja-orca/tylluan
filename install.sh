@@ -238,6 +238,32 @@ else
   warn "AVISO: instalando SIN verificacion externa del tarball (TYLLUAN_ALLOW_UNVERIFIED_ARCHIVE=1)."
 fi
 
+# BEGIN verify_provenance_attestation (probada por tests/install_gh_attestation.sh)
+# Tres casos, ninguno en silencio:
+#   a) sin `gh`                      -> aviso, sigue solo con el SHA-256 externo.
+#   b) `gh` SIN sesion iniciada      -> aviso fuerte, sigue con el SHA-256 externo.
+#      (gh attestation verify exige sesion incluso en repos publicos y sale con
+#      codigo 4; eso es un estado local de la maquina, no una prueba de ataque.)
+#   c) `gh` CON sesion: si verify falla, ABORTA y muestra el motivo de gh.
+verify_provenance_attestation() {
+  _va_archive="$1"
+  if ! command -v gh >/dev/null 2>&1; then
+    warn "AVISO: sin 'gh' no se pudo verificar la atestacion de procedencia; solo el SHA-256 externo. Instala GitHub CLI para la verificacion completa."
+    return 0
+  fi
+  if ! gh auth status >/dev/null 2>&1; then
+    warn "AVISO: 'gh' esta instalado pero SIN sesion iniciada: no se verifica la atestacion de procedencia; solo el SHA-256 externo. Para la verificacion completa: gh auth login (o exporta GH_TOKEN) y repite."
+    return 0
+  fi
+  _va_out=$(gh attestation verify "$_va_archive" -R "$REPO" 2>&1) || {
+    rm -f "$_va_archive"
+    warn "$_va_out"
+    err "La atestacion de procedencia del tarball no verifica (gh attestation verify -R ${REPO}); no instalo."
+  }
+  say "Atestacion de procedencia verificada con gh."
+}
+# END verify_provenance_attestation
+
 # C-09 (D8): atestacion de procedencia. El checksum externo detecta
 # corrupcion/sustitucion parcial; la firma de procedencia (CI) detecta
 # una cuenta comprometida. Con `gh` presente se verifica y un fallo
@@ -245,15 +271,7 @@ fi
 case "$URL" in
   https://github.com/${REPO}/releases/*)
     if [ "${TYLLUAN_ALLOW_UNVERIFIED_ARCHIVE:-}" != "1" ]; then
-      if command -v gh >/dev/null 2>&1; then
-        if ! gh attestation verify "$TMP_ARCHIVE" -R "$REPO" >/dev/null 2>&1; then
-          rm -f "$TMP_ARCHIVE"
-          err "La atestacion de procedencia del tarball no verifica (gh attestation verify -R ${REPO}); no instalo."
-        fi
-        say "Atestacion de procedencia verificada con gh."
-      else
-        warn "AVISO: sin 'gh' no se pudo verificar la atestacion de procedencia; solo el SHA-256 externo. Instala GitHub CLI para la verificacion completa."
-      fi
+      verify_provenance_attestation "$TMP_ARCHIVE"
     fi
     ;;
 esac
