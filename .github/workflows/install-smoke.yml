@@ -31,6 +31,7 @@ on:
     paths:
       - 'install.sh'
       - 'install.ps1'
+      - 'tests/install_gh_attestation.sh'
       - 'crates/tylluan-cli/**'
       - '.github/workflows/release.yml'
       - '.github/workflows/install-smoke.yml'
@@ -39,6 +40,17 @@ permissions:
   contents: read
 
 jobs:
+  # U-INSTALL-GH-SINAUTH: prueba unitaria de verify_provenance_attestation con un `gh`
+  # simulado (sin gh / gh sin sesion / sesion+fallo / sesion+ok). Corre sobre el
+  # install.sh de ESTE commit; los jobs de abajo instalan el de main por curl.
+  install-attestation-unit:
+    name: install.sh - atestacion (gh simulado)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Test verify_provenance_attestation
+        run: bash tests/install_gh_attestation.sh
+
   install-smoke-linux:
     name: Install — Linux (x86_64)
     runs-on: ubuntu-24.04
