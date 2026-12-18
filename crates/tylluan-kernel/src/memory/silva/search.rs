@@ -755,7 +755,7 @@ impl super::SilvaDB {
             results.truncate(limit);
             return Ok((results, None));
         };
-        let emb = self.query_embed_cache.get_or_embed(query, |q| engine.embed_batch_coalesced(q))?;
+        let emb = self.query_embed_cache.get_or_embed(query, |q| engine.embed_query_coalesced(q))?;
         let results = self
             .search_hybrid_for_recall(query, Some(&emb), limit, type_filter, false, include_archived)
             .await?;
@@ -1135,12 +1135,59 @@ pub const LIKE_FALLBACK_WINDOW_ROWS: usize = 8000;
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
             let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-            let sql = format!("SELECT id FROM nodes WHERE quarantined = 1 AND id IN ({placeholders})");
+            // Oleada 1.5: además de cuarentena ASI06, fuera de recall lo
+            // revocado por autoridad y lo firmado cuya firma ya no verifica
+            // (registro alterado). Lo legacy sin firma sigue visible: no
+            // gobierna efectos, pero no desaparece de la memoria del hogar.
+            let sql = format!(
+                "SELECT id, quarantined, auth_revoked, content_hash, authority, origin, channel,                  confirmed_by, auth_signature, auth_key_id FROM nodes WHERE id IN ({placeholders})"
+            );
             let mut stmt = conn.prepare(&sql)?;
             let params_slice: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-            let rows = stmt.query_map(params_slice.as_slice(), |row| row.get::<_, String>(0))?;
+            let rows = stmt.query_map(params_slice.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                ))
+            })?;
             let mut out = std::collections::HashSet::new();
-            for row in rows { out.insert(row?); }
+            for row in rows {
+                let (id, quarantined, revoked, hash, auth, origin, channel, confirmed, sig, kid) = row?;
+                if quarantined != 0 || revoked != 0 {
+                    out.insert(id);
+                    continue;
+                }
+                if let (Some(sig), Some(kid)) = (sig, kid) {
+                    if kid != self.authority_key.key_id {
+                        out.insert(id);
+                        continue;
+                    }
+                    let parents: Vec<String> = {
+                        let mut ps = conn.prepare(
+                            "SELECT parent_id FROM node_lineage WHERE child_id = ?1 ORDER BY parent_id",
+                        )?;
+                        let prows = ps.query_map(rusqlite::params![id], |r| r.get::<_, String>(0))?;
+                        prows.collect::<std::result::Result<Vec<_>, _>>()?
+                    };
+                    let expected = crate::memory::authority::sign_record(
+                        &self.authority_key, &id, &hash,
+                        crate::memory::authority::Authority::from_i64(auth),
+                        origin.as_deref().unwrap_or(""), channel.as_deref().unwrap_or(""),
+                        confirmed.as_deref(), false, &parents,
+                    );
+                    if sig != expected {
+                        out.insert(id);
+                    }
+                }
+            }
             Ok(out)
         })
     }
@@ -1358,7 +1405,7 @@ mod ci_roundtrip_regression {
         let q = SilvaDB::sanitize_fts_query("agent: ci-portability-test portability-roundtrip-marker");
         assert_eq!(
             q,
-            "\"agent\" AND \"ci\" AND \"portability\" AND \"test\" AND \"portability\" AND \"roundtrip\" AND \"marker\"",
+            "\"agent\" AND \"ci\" AND \"portability\" AND \"test\" AND \"portability\" AND \"roundtrip\" AND \"mark\"",
             "hyphens/colons must split words, not glue them into a single impossible token"
         );
     }

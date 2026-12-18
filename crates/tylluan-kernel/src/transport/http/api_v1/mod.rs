@@ -421,12 +421,20 @@ async fn do_intent_handler(
         // Tool de guild por nombre directo: se resuelve en el kernel;
         // aquí solo se clasifica lo kernel/soverano. Una tool no
         // kernel sin guild conocida deniega a no operador.
+        let graph_write = tool == "tylluan_graph"
+            && matches!(
+                body_json
+                    .get("arguments")
+                    .and_then(|a| a.get("command").or_else(|| a.get("action")))
+                    .and_then(|v| v.as_str()),
+                Some("add_triple" | "retrograde_extract")
+            );
         if !crate::transport::server::logic::direct_tool_allowed(
+            &principal,
             &tool,
             is_kernel,
             None,
-            role,
-            principal.is_operator(),
+            graph_write,
             &acl,
         ) {
             return (
@@ -959,7 +967,7 @@ async fn silva_edge_search_handler(State(state): State<Arc<HttpState>>, Json(q):
         Some(e) => e,
         None => return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "embedding engine not available"}))).into_response(),
     };
-    let query_vec = match engine.embed(&q.query) {
+    let query_vec = match engine.embed_query(&q.query) {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     };
@@ -1077,7 +1085,11 @@ async fn silva_create_node_handler(State(state): State<Arc<HttpState>>, Json(p):
         metadata_out = meta_value.to_string();
     }
 
-    match state.silva.upsert_node(&node_id, &p.node_type, &p.content, &metadata_out).await {
+    // Oleada 1.5: esta es la vía guild/upload — credencial Guild si la
+    // credencial es de guild, Import en caso contrario (nunca Agent+).
+    let opts = crate::memory::silva::NodeWriteOptions::new("unverified")
+        .with_credential(principal.import_write_credential("silva-node"));
+    match state.silva.upsert_node_with_validity(&node_id, &p.node_type, &p.content, &metadata_out, opts).await {
         Ok(_) => {
             if let Some(w) = p.weight {
                 let _ = tokio::task::block_in_place(|| {
@@ -1299,14 +1311,17 @@ async fn silva_delete_node_handler(
             }))).into_response();
         }
     }
-    match state.silva.delete_node(&node_id).await {
+    // Oleada 1.6 (revisión F): DELETE REST = olvido efectivo con tumba
+    // y purga de historia (la propiedad ya se exigió arriba, A-04/A-11),
+    // no un delete_node que permitía resucitar el id/contenido.
+    match state.silva.forget_memory(&node_id, "rest delete").await {
         Ok(true) => (
             StatusCode::OK,
-            Json(serde_json::json!({"deleted": true, "node_id": node_id})),
+            Json(serde_json::json!({"deleted": true, "forgotten": true, "node_id": node_id})),
         ).into_response(),
         Ok(false) => (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "Node not found or is protected", "node_id": node_id})),
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "Node not found", "node_id": node_id})),
         ).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

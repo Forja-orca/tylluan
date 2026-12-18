@@ -888,7 +888,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  <div>
  <span className="text-slate-500">Token:</span>{' '}
  <span className="text-amber-400 font-bold">
- {bridge?.getToken() ? `${bridge.getToken().substring(0, 8)}...` : 'None (dev_mode=true)'}
+ {bridge?.hasPanelSession() ? 'Sesión HttpOnly activa' : 'Sin sesión (dev_mode o login pendiente)'}
  </span>
  </div>
  </div>
@@ -897,7 +897,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  {/* Content Tab Box */}
  {(() => {
  const activeBaseUrl = bridge?.getBaseUrl() || window.location.origin;
- const activeToken = bridge?.getToken() || '';
+ const activeToken = bridge?.hasPanelSession() ? 'panel-session' : '';
  const mcpUrl = `${activeBaseUrl}/mcp`;
  const authHeader = activeToken ? { Authorization: 'Bearer <token from .tylluan-token>' } : undefined;
 

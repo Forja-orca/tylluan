@@ -73,7 +73,7 @@ fn canonical_author_for(auth_kind: AclAuthKind) -> &'static str {
         // federado todavía, así que se trata como no identificado.
         AclAuthKind::PublicBypass => "anonymous",
         // Inalcanzables: son clase operador.
-        AclAuthKind::MasterToken | AclAuthKind::DevBypass => "operator",
+        AclAuthKind::MasterToken | AclAuthKind::PanelSession | AclAuthKind::DevBypass => "operator",
     }
 }
 

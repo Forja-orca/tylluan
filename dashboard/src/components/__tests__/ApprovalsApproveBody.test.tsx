@@ -15,7 +15,7 @@ vi.mock('../DecisionServicePanel', () => ({ DecisionServicePanel: () => <div /> 
 // as JSON: EOF" a POST /approvals/{id}/approve sin cuerpo (curl lo reproduce), asi que
 // el boton Aprobar no hacia nada. La UI debe mandar siempre un cuerpo JSON valido.
 describe('Aprobar manda un cuerpo JSON valido', () => {
-  it('POST /approvals/{id}/approve lleva body "{}" y no undefined', async () => {
+  it('POST /approvals/{id}/approve lleva expected_hash (1.3) y no undefined', async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchRaw = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
       calls.push({ url, init });
@@ -31,6 +31,7 @@ describe('Aprobar manda un cuerpo JSON valido', () => {
               agent_id: 'ronin-2',
               state: 'pending',
               can_approve: true,
+              content_hash: 'a'.repeat(64),
               can_hold: true,
               can_withdraw: false,
             },
@@ -52,6 +53,6 @@ describe('Aprobar manda un cuerpo JSON valido', () => {
     });
     const post = calls.find((c) => c.url === '/api/v1/approvals/ap-body-1/approve');
     expect(post?.init?.method).toBe('POST');
-    expect(post?.init?.body).toBe('{}');
+    expect(JSON.parse(String(post?.init?.body))).toEqual({ expected_hash: 'a'.repeat(64) });
   });
 });

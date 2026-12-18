@@ -6,6 +6,7 @@
 pub mod instance;
 pub mod auth;
 pub mod oauth;
+pub mod panel_session;
 pub mod oauth_consent;
 pub mod sse;
 pub mod api_v1;
@@ -263,6 +264,10 @@ pub struct HttpState {
     /// Used as a third-tier role resolution source after explicit token mappings
     /// and static ACL config — never overrides an already-resolved role.
     pub agents_contract: Arc<crate::security::agents_contract::AgentsContract>,
+    /// Oleada 2 bloque 1: sesiones del panel (cookie HttpOnly,
+    /// store rusqlite propio, revocables). Default en memoria en
+    /// tests; en produccion fichero en el directorio de datos.
+    pub panel_sessions: panel_session::SqliteSessionStore,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -894,6 +899,19 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
         std::env::var("TYLLUAN_DATA_DIR").unwrap_or_else(|_| "data".to_string()),
     );
 
+    // Oleada 2 bloque 1: store de sesiones del panel en el directorio
+    // de datos. Si el fichero no abre, se degrada a memoria con aviso:
+    // el login sigue en este proceso y el bearer nunca depende de ello.
+    let panel_sessions = match panel_session::SqliteSessionStore::open(
+        &crate::config::data_file("panel_sessions.db"),
+    ) {
+        Ok(store) => store,
+        Err(e) => {
+            warn!("panel session: no pude abrir panel_sessions.db ({e}); sesiones solo en memoria de este proceso");
+            panel_session::SqliteSessionStore::default()
+        }
+    };
+
     let state = Arc::new(HttpState {
         version: env!("CARGO_PKG_VERSION").to_string(),
         auth_token,
@@ -1009,6 +1027,7 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
             )
         )),
         agents_contract,
+        panel_sessions,
     });
 
     // T-DSH-152: enlazar el registro de sesiones de agente con SilvaDB y
@@ -1767,7 +1786,12 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
             CONTENT_TYPE,
             AUTHORIZATION,
             HeaderName::from_static("x-agent-id"),
-        ]);
+            // Oleada 2 bloque 1: CSRF de la sesion del panel (cookie).
+            HeaderName::from_static(panel_session::CSRF_HEADER),
+        ])
+        // Cookie de sesion del panel en dev cross-origin (5173 -> 47004);
+        // los origenes ya son lista explicita loopback, nunca comodin.
+        .allow_credentials(true);
 
     // 1. Public Routes
     let oauth_state = state.oauth.clone();
@@ -1786,6 +1810,8 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
         .with_state(oauth_state);
 
     let public_routes = Router::new()
+        // Oleada 2 bloque 1: login del panel (auth propia, clase Public).
+        .route("/api/v1/panel/session/login", post(panel_session::login_handler))
         .route("/health", get(health_handler))
         .route("/discovery", get(discovery_handler))
         .route("/api/v1/mcp/probe", get(api_v1::probe_handler))
@@ -1802,6 +1828,13 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
         .route("/mcp", any(api_v1::mcp_handler))
         .route("/api/v1/mcp", any(api_v1::mcp_handler))
         .route("/a2a", post(a2a::a2a_jsonrpc_handler))
+        // Oleada 2 bloque 1: sesion del panel (cookie HttpOnly o bearer).
+        .route("/api/v1/panel/session/me", get(panel_session::me_handler))
+        .route("/api/v1/panel/session/logout", post(panel_session::logout_handler))
+        .route(
+            "/api/v1/panel/session/revoke-all",
+            post(panel_session::revoke_all_handler),
+        )
         // ADR-019/OAuth Fase 1(b): the operator-class gate runs INSIDE bearer
         // auth (bearer installs ACL_AUTH_KIND first — the last layer added is
         // the outermost). It refuses OAuth-JWT/peer auth on management paths.
@@ -1943,6 +1976,33 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
         // en api_v1/routes.rs). Sin timeout global: mataria SSE, canvas WS y
         // llamadas largas a guilds; los timeouts viven en cada handler/guild.
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+        // Oleada 2 bloque 1: cookie de sesion del panel. HttpOnly (JS no
+        // la lee: un XSS no se lleva la credencial), SameSite=Strict,
+        // Path=/. Secure y TTL son interruptores del operador
+        // ([security.panel_session]); se leen al construir el router,
+        // cambiarlos pide reiniciar el kernel. enabled/csrf se leen en
+        // vivo en login/middleware.
+        .layer({
+            let (ttl_hours, cookie_secure) = state
+                .config
+                .try_read()
+                .map(|config| {
+                    (
+                        config.security.panel_session.ttl_hours_clamped(),
+                        config.security.panel_session.cookie_secure,
+                    )
+                })
+                .unwrap_or((12, false));
+            tower_sessions::SessionManagerLayer::new(state.panel_sessions.clone())
+                .with_name(panel_session::PANEL_SESSION_COOKIE)
+                .with_http_only(true)
+                .with_same_site(tower_sessions::cookie::SameSite::Strict)
+                .with_secure(cookie_secure)
+                .with_path("/")
+                .with_expiry(tower_sessions::Expiry::OnInactivity(
+                    time::Duration::hours(ttl_hours as i64),
+                ))
+        })
         .with_state(state)
 }
 
@@ -2661,7 +2721,15 @@ pub(crate) fn sanitize_500_body(body: &[u8]) -> Vec<u8> {
             touched = true;
         }
         if touched {
-            return serde_json::to_vec(&value)
+            // Salida determinista: cedar-policy activa
+            // serde_json/preserve_order en el workspace (unificacion de
+            // features) y el orden de claves dejaria de ser alfabetico.
+            let mut entries: Vec<(String, serde_json::Value)> =
+                obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let sorted: serde_json::Map<String, serde_json::Value> =
+                entries.into_iter().collect();
+            return serde_json::to_vec(&serde_json::Value::Object(sorted))
                 .unwrap_or_else(|_| br#"{"error":"internal error"}"#.to_vec());
         }
     }

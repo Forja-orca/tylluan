@@ -83,7 +83,9 @@ async fn approve_direct(
     plan_id: &str,
     approver: Option<&str>,
 ) -> (StatusCode, String) {
-    let mut args = serde_json::json!({ "requestId": plan_id, "approved": true });
+    // 1.3: el aprobador declara el hash del plan que reviso.
+    let hash = grants::get_plan(plan_id).await.map(|p| p.content_hash);
+    let mut args = serde_json::json!({ "requestId": plan_id, "approved": true, "expected_hash": hash });
     if let Some(a) = approver {
         args["agent_id"] = serde_json::json!(a);
     }
@@ -96,7 +98,8 @@ async fn approve_by_intent(
     plan_id: &str,
     approver: Option<&str>,
 ) -> (StatusCode, String) {
-    let mut args = serde_json::json!({ "intent": format!("approve action for plan {plan_id}") });
+    let hash = grants::get_plan(plan_id).await.map(|p| p.content_hash);
+    let mut args = serde_json::json!({ "intent": format!("approve action for plan {plan_id}"), "expected_hash": hash });
     if let Some(a) = approver {
         args["agent_id"] = serde_json::json!(a);
     }
@@ -367,12 +370,12 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
         }
     }
 
-    // (c) ¿Existe una ruta REST de aprobación de plan?
+    // (c) Rutas REST de aprobacion: solo existe la de approvals y
+    // 1.3 exige hash (sin el, 400 hash_required y nada se resuelve).
     let mut rest_found: Vec<String> = Vec::new();
     for path in [
         "/api/v1/plans/t21-rest/approve",
         "/api/v1/plan/t21-rest/approve",
-        "/api/v1/approvals/t21-rest/approve",
     ] {
         let req = Request::builder()
             .method("POST")
@@ -391,6 +394,25 @@ async fn approval_routes_leave_exactly_one_honest_audit_row() {
         results.failures.push(format!(
             "hay una ruta REST de aprobación de plan que la matriz no cubre: {rest_found:?}"
         ));
+    }
+    {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/approvals/t21-rest/approve")
+            .header(header::AUTHORIZATION, format!("Bearer {MASTER}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 << 20).await.unwrap_or_default();
+        let body = String::from_utf8_lossy(&bytes).to_string();
+        matrix.push(format!("| REST | approvals sin hash | 400 hash_required | HTTP {status} |"));
+        if status != StatusCode::BAD_REQUEST || !body.contains("hash_required") {
+            results.failures.push(format!(
+                "REST approvals sin hash: esperado 400 hash_required, HTTP {status}: {body}"
+            ));
+        }
     }
 
     println!("\n=== MATRIZ T-DSH-21 ===");

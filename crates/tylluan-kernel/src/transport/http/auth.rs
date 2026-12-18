@@ -58,7 +58,9 @@ task_local! {
     pub static ACL_PRINCIPAL: String;
 }
 
+pub mod decide;
 pub mod principal;
+pub use decide::{decide, CanonicalRequest, Decision, DenyReason, Surface};
 pub use principal::{current_principal_key, MinClass, Principal};
 
 /// How an HTTP request was authenticated (ADR-019/OAuth Fase 1).
@@ -87,6 +89,12 @@ pub enum AclAuthKind {
     /// **nunca** la clase operador (`operator_gate_allows`); el rol lo gobierna
     /// el mapeo del propio token, no un rol fijo de la clase.
     AgentToken,
+    /// Oleada 2 bloque 1: sesion del panel con cookie HttpOnly
+    /// (tower-sessions + store rusqlite propio, revocable en servidor).
+    /// Es clase operador: nace de presentar el token maestro en el
+    /// login. Las peticiones mutantes por cookie exigen CSRF; el
+    /// bearer por cabecera no se toca.
+    PanelSession,
     /// dev_mode=true local bypass.
     DevBypass,
     /// Endpoint with internal verification (federation peers, mcp probe…).
@@ -316,7 +324,10 @@ pub fn is_public_bypass_path(uri: &str) -> bool {
             // S01: asking to join and collecting an approved token. Both handlers refuse any
             // non-loopback peer, and neither grants anything without operator approval.
             || uri == "/api/v1/acl/enroll"
-            || uri == "/api/v1/acl/enroll/claim";
+            || uri == "/api/v1/acl/enroll/claim"
+            // Oleada 2 bloque 1: login del panel, auth propia (token
+            // maestro en el cuerpo + rate limit de superficie publica).
+            || uri == "/api/v1/panel/session/login";
     }
 
     uri == "/health"
@@ -448,6 +459,10 @@ fn operator_class_required_legacy(method: &str, path: &str) -> bool {
     // D-12: ASI06 quarantine. The GET exposes text the write gate judged
     // hostile and the POST undoes a security decision — both operator class.
     if path.starts_with("/api/v1/memory/quarantine") {
+        return true;
+    }
+    // Oleada 1.5/1.6: confirmar/revocar/revivir memoria es del operador.
+    if path.starts_with("/api/v1/memory/authority") {
         return true;
     }
     if m == "POST" && (path == "/api/v1/silva/edge" || path == "/api/v1/silva/consolidate") {
@@ -700,6 +715,10 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("POST", "/api/v1/mcp/external/{name}/tools/{tool}/approve", RouteClass::Operator),
     ("POST", "/api/v1/mcp/import", RouteClass::Operator),
     ("GET", "/api/v1/mcp/probe", RouteClass::Public),
+    ("GET", "/api/v1/memory/authority/node/{node_id}", RouteClass::Operator),
+    ("POST", "/api/v1/memory/authority/confirm", RouteClass::Operator),
+    ("POST", "/api/v1/memory/authority/revoke-source", RouteClass::Operator),
+    ("POST", "/api/v1/memory/authority/revive", RouteClass::Operator),
     ("GET", "/api/v1/memory/quarantine", RouteClass::Operator),
     ("POST", "/api/v1/memory/quarantine/{id}/release", RouteClass::Operator),
     ("GET", "/api/v1/memory/recall-feedback/stats", RouteClass::AgentRead),
@@ -723,6 +742,10 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("POST", "/api/v1/nodes/{agent_id}/unregister", RouteClass::AgentWrite),
     ("GET", "/api/v1/outputs", RouteClass::AgentRead),
     ("GET", "/api/v1/outputs/{run_id}/manifest", RouteClass::AgentRead),
+    ("POST", "/api/v1/panel/session/login", RouteClass::Public),
+    ("GET", "/api/v1/panel/session/me", RouteClass::Authenticated),
+    ("POST", "/api/v1/panel/session/logout", RouteClass::Operator),
+    ("POST", "/api/v1/panel/session/revoke-all", RouteClass::Operator),
     ("GET", "/api/v1/repo-import", RouteClass::AgentRead),
     ("POST", "/api/v1/repo-import", RouteClass::Operator),
     ("GET", "/api/v1/repo-import/{id}", RouteClass::AgentRead),
@@ -919,6 +942,7 @@ pub fn route_gate_allows(
             match kind {
                 Some(AclAuthKind::MasterToken)
                 | Some(AclAuthKind::MasterTokenQuery)
+                | Some(AclAuthKind::PanelSession)
                 | Some(AclAuthKind::DevBypass) => true,
                 // Pentest A-07: la credencial de guild NO satisface la
                 // clase agente en general. Solo alcanza la allowlist
@@ -1005,7 +1029,9 @@ mod d5032_acl_token_operator_tests {
 pub fn operator_gate_allows(kind: Option<AclAuthKind>) -> bool {
     matches!(
         kind,
-        Some(AclAuthKind::MasterToken) | Some(AclAuthKind::DevBypass)
+        Some(AclAuthKind::MasterToken)
+            | Some(AclAuthKind::PanelSession)
+            | Some(AclAuthKind::DevBypass)
     )
 }
 
@@ -1016,7 +1042,10 @@ pub fn operator_gate_allows(kind: Option<AclAuthKind>) -> bool {
 pub fn acl_role_for_auth_kind(kind: AclAuthKind) -> Option<&'static str> {
     matches!(
         kind,
-        AclAuthKind::MasterToken | AclAuthKind::MasterTokenQuery | AclAuthKind::DevBypass
+        AclAuthKind::MasterToken
+            | AclAuthKind::MasterTokenQuery
+            | AclAuthKind::PanelSession
+            | AclAuthKind::DevBypass
     )
     .then_some("admin")
 }
@@ -1173,10 +1202,11 @@ pub fn insufficient_scope_challenge(
     )
 }
 
-/// Layer applied INSIDE the bearer middleware (which installs ACL_AUTH_KIND
-/// and ACL_ROLE): enforces the H-02 route classification (`route_class`).
-/// Unclassified routes are denied; operator routes keep the historical
-/// 403/`insufficient_scope` responses.
+/// Layer applied INSIDE the bearer auth (which installs ACL_AUTH_KIND
+/// and ACL_ROLE): traduce la petición a la superficie canónica REST y
+/// la juzga la frontera única `decide()` (oleada 1.1), que incluye la
+/// clasificación H-02 y la allowlist de callback de guild (A-07).
+/// Las respuestas 403 históricas se conservan por motivo.
 pub async fn operator_gate_middleware(
     State(state): State<Arc<HttpState>>,
     request: Request,
@@ -1185,46 +1215,30 @@ pub async fn operator_gate_middleware(
     let method = request.method().to_string();
     let path = request.uri().path().to_string();
     let kind = current_auth_kind();
-    let guild_exception = matches!(kind, Some(AclAuthKind::GuildToken))
-        && guild_operator_exception(&method, &path);
     let class = route_class(&method, &path);
-    // Pentest A-07: la credencial de guild solo alcanza su allowlist
-    // mínima, sea cual sea la clase de la ruta (salvo la excepción
-    // auditada D-34, que ya está en la allowlist).
-    if matches!(kind, Some(AclAuthKind::GuildToken))
-        && class != Some(RouteClass::Public)
-    {
+    let acl = state.config.read().await.security.acl.clone();
+    let decision = decide(
+        &CanonicalRequest::new(Principal::capture(), Surface::rest(&method, &path), None),
+        &acl,
+    );
+    if decision.allowed() {
+        return next.run(request).await;
+    }
+    if decision == Decision::Deny(DenyReason::GuildScope) {
         let guild = current_bound_agent_id()
             .and_then(|b| b.strip_prefix("guild:").map(str::to_string))
             .unwrap_or_default();
-        let acl = state.config.read().await.security.acl.clone();
-        if !guild_route_allowed(&guild, &method, &path, &acl) {
-            warn!(
-                "🚫 GUILD_SCOPE: guild '{guild}' refused on {method} {path} (outside its minimal route scope)"
-            );
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "error": "guild_scope",
-                    "message": "This guild credential does not reach that route. Guild credentials are scoped to the routes their function needs; ask the operator to extend [security.acl.guild_route_scopes]."
-                })),
-            )
-                .into_response();
-        }
-        return next.run(request).await;
-    }
-    let allowed = match class {
-        // Deny-by-default: una ruta sin clasificar no se sirve a nadie.
-        None => false,
-        Some(RouteClass::Operator) if guild_exception => true,
-        Some(c @ (RouteClass::AgentRead | RouteClass::AgentWrite)) => {
-            let acl = state.config.read().await.security.acl.clone();
-            route_gate_allows(c, kind, current_acl_role().as_deref(), &acl)
-        }
-        Some(c) => route_gate_allows(c, kind, current_acl_role().as_deref(), &AclConfig::default()),
-    };
-    if allowed {
-        return next.run(request).await;
+        warn!(
+            "🚫 GUILD_SCOPE: guild '{guild}' refused on {method} {path} (outside its minimal route scope)"
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "guild_scope",
+                "message": "This guild credential does not reach that route. Guild credentials are scoped to the routes their function needs; ask the operator to extend [security.acl.guild_route_scopes]."
+            })),
+        )
+            .into_response();
     }
     warn!(
         "🚫 ROUTE_GATE: refusing {:?} auth (role {:?}) on {} {} (class {:?})",
@@ -1235,6 +1249,7 @@ pub async fn operator_gate_middleware(
         class
     );
     match class {
+
         None => (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -1393,7 +1408,51 @@ pub async fn bearer_auth_middleware(
         else if state.dev_mode.unwrap_or(false) && peer_is_loopback(&request) {
             (true, AclAuthKind::DevBypass)
         }
-        // 3. Token Authentication (Header or Query)
+        // 3. Oleada 2 bloque 1: sesion del panel por cookie HttpOnly.
+        // Solo si no viene Authorization: quien presenta bearer se juzga
+        // por su bearer (uso normal intacto, sin CSRF). La cookie es
+        // ambiente, asi que mutar por cookie exige X-CSRF-Token si el
+        // operador no apago csrf_protection; el Origin lo juzga el guard
+        // exterior para toda REST mutante. Interruptor enabled=false:
+        // la cookie deja de autenticar (revocacion por config).
+        else if headers.get("authorization").is_none()
+            && let Some(cookie) =
+                crate::transport::http::panel_session::panel_session_cookie(&headers)
+            && let Some(session_data) = state.panel_sessions.lookup_operator(&cookie)
+        {
+            let (enabled, csrf_protection) = {
+                let config = state.config.read().await;
+                (
+                    config.security.panel_session.enabled,
+                    config.security.panel_session.csrf_protection,
+                )
+            };
+            let mutating = !matches!(
+                request.method(),
+                &axum::http::Method::GET
+                    | &axum::http::Method::HEAD
+                    | &axum::http::Method::OPTIONS
+            );
+            if !enabled {
+                (false, AclAuthKind::PanelSession)
+            } else if mutating
+                && csrf_protection
+                && !crate::transport::http::panel_session::csrf_ok(&headers, &session_data)
+            {
+                warn!("🚫 CSRF: mutacion por cookie de panel sin X-CSRF-Token valido en {uri}");
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "csrf_required",
+                        "message": "Esta peticion cambia estado y viene autenticada por la cookie del panel: falta la cabecera X-CSRF-Token de tu sesion. Recarga el panel; si eres un agente, usa Authorization: Bearer (sin CSRF)."
+                    })),
+                )
+                    .into_response();
+            } else {
+                (true, AclAuthKind::PanelSession)
+            }
+        }
+        // 4. Token Authentication (Header or Query)
         else if let Some(expected) = &state.auth_token {
             // A. Check Bearer Token in Authorization Header
             let auth_header = headers
@@ -1631,6 +1690,7 @@ pub async fn bearer_auth_middleware(
     let principal_key = match auth_kind {
         AclAuthKind::MasterToken
         | AclAuthKind::MasterTokenQuery
+        | AclAuthKind::PanelSession
         | AclAuthKind::DevBypass => "operator".to_string(),
         AclAuthKind::GuildToken => acl_agent_id.clone(),
         AclAuthKind::PublicBypass => "public".to_string(),
@@ -1816,6 +1876,8 @@ fn public_rate_limit_class(path: &str) -> Option<(&'static str, u32)> {
         "/api/v1/federation/ping" => Some(("federation-ping", 120)),
         "/api/v1/acl/enroll" | "/api/v1/acl/enroll/claim" => Some(("enroll", 30)),
         "/oauth/token" | "/oauth/revoke" | "/oauth/authorize" => Some(("oauth", 60)),
+        // Login del panel: probar tokens maestros lleva freno por IP.
+        "/api/v1/panel/session/login" => Some(("panel-login", 30)),
         "/health" | "/discovery" | "/metrics" | "/api/v1/mcp/probe" => Some(("public", 600)),
         _ if path.starts_with("/.well-known/") => Some(("public", 600)),
         _ => None,
@@ -1837,6 +1899,7 @@ fn public_rate_limiter(bucket: &str) -> &'static crate::security::rate_limiter::
         "federation-ping" => limiter!(FED_PING, 120),
         "enroll" => limiter!(ENROLL, 30),
         "oauth" => limiter!(OAUTH, 60),
+        "panel-login" => limiter!(PANEL_LOGIN, 30),
         _ => limiter!(PUBLIC, 600),
     }
 }
@@ -2753,10 +2816,14 @@ mod fase1_operator_tests {
     /// en la tabla pone este test en rojo (y en runtime recibe 403).
     #[test]
     fn h02_toda_ruta_registrada_esta_clasificada() {
-        const SOURCES: [&str; 3] = [
+        // Oleada 0.3: también a2a.rs (sus rutas se fusionan en el
+        // router de producción desde mod.rs; sin esta fuente, una
+        // ruta A2A nueva escapaba al inventario).
+        const SOURCES: [&str; 4] = [
             include_str!("api_v1/routes.rs"),
             include_str!("mod.rs"),
             include_str!("sse.rs"),
+            include_str!("a2a.rs"),
         ];
         // Mutantes que legítimamente no exigen rol: auth propia del handler
         // (enroll loopback, federación, OAuth) o transporte MCP (ACL dentro).
@@ -2767,6 +2834,9 @@ mod fase1_operator_tests {
             ("POST", "/oauth/authorize"),
             ("POST", "/oauth/token"),
             ("POST", "/oauth/revoke"),
+            // Oleada 2 bloque 1: login del panel, auth propia (token
+            // maestro en el cuerpo, tiempo constante, rate limit IP).
+            ("POST", "/api/v1/panel/session/login"),
             ("*", "/mcp"),
             ("*", "/messages"),
             ("*", "/api/v1/mcp"),

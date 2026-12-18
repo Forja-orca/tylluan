@@ -14,6 +14,8 @@
 //! | `nomic-embed-text`                        | nomic-embed-text-v1.5            | 768  |
 //! | `snowflake-arctic-embed-l` (`arctic`)     | Snowflake Arctic Embed L         | 1024 |
 //! | `multilingual-e5-large` (`e5`)            | Multilingual-E5-Large            | 1024 |
+//! | `multilingual-e5-small-int8`              | multilingual-e5-small int8 local | 384  |
+//! | `paraphrase-multilingual-minilm-int8`     | paraphrase-multilingual-MiniLM   | 384  |
 //! | `none`                                    | no embeddings (BM25-only)        | 0    |
 //!
 //! The authoritative mapping is [`resolve_model`] and [`resolve_dimension`] below;
@@ -90,7 +92,7 @@ impl EmbedBatcher {
                     let texts: Vec<String> = pending.iter().flat_map(|it| it.texts.clone()).collect();
                     let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
                     let sizes: Vec<usize> = pending.iter().map(|it| it.texts.len()).collect();
-                    let result: Result<Vec<Vec<f32>>, String> = engine.embed_batch(&refs).map_err(|e| e.to_string());
+                    let result: Result<Vec<Vec<f32>>, String> = engine.embed_batch_raw(&refs).map_err(|e| e.to_string());
                     // Split failures (model returned the wrong number of
                     // vectors) take the SAME path as inference failures:
                     // every pending request gets the error and the batcher
@@ -186,9 +188,129 @@ fn split_batch_results(sizes: &[usize], merged: Vec<Vec<f32>>) -> Result<Vec<Vec
         .collect())
 }
 
+/// Motor denso: fastembed (modelos históricos) o sesión ort directa sobre
+/// fichero para los fijados int8. La vía directa evita copiar los 118 MB del
+/// ONNX a un Vec (fastembed user-defined exige bytes) y deja que ort mapee
+/// el fichero: RSS medido menor, misma inferencia (mean pooling + L2).
+enum DenseModel {
+    FastEmbed(Box<TextEmbedding>),
+    Pinned(Box<PinnedEmbedder>),
+}
+
+impl DenseModel {
+    fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        match self {
+            DenseModel::FastEmbed(m) => m
+                .embed(texts, None)
+                .map_err(|e| anyhow!("Batch inference failed: {e:?}")),
+            DenseModel::Pinned(m) => m.embed(texts),
+        }
+    }
+}
+
+/// Embedder de un modelo fijado: ort sobre fichero + tokenizer local.
+struct PinnedEmbedder {
+    session: ort::session::Session,
+    tokenizer: tokenizers::Tokenizer,
+    need_token_type_ids: bool,
+}
+
+impl PinnedEmbedder {
+    fn load(model: &PinnedLocalModel) -> Result<Self> {
+        // Probe antes de tocar ort (contrato T1116, ver load_with_device).
+        if !onnx_runtime_ort_compatible() {
+            return Err(anyhow!(
+                "ONNX Runtime dylib missing or incompatible with the pinned ort —                  continuing without this engine"
+            ));
+        }
+        let dir = verify_pinned_files(model)?;
+        let mut tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
+            .map_err(|e| anyhow!("tokenizer de {} ilegible: {e}", model.id))?;
+        tokenizer
+            .with_truncation(Some(tokenizers::TruncationParams {
+                max_length: 512,
+                ..Default::default()
+            }))
+            .map_err(|e| anyhow!("truncado de {}: {e}", model.id))?;
+        let session = ort::session::Session::builder()
+            .and_then(|mut b| {
+                b = b.with_intra_threads(2)?;
+                b = b.with_optimization_level(
+                    ort::session::builder::GraphOptimizationLevel::Level1,
+                )?;
+                b.commit_from_file(dir.join("model_int8.onnx"))
+            })
+            .map_err(|e| anyhow!("sesión ONNX de {}: {e}", model.id))?;
+        let need_token_type_ids = session
+            .inputs
+            .iter()
+            .any(|input| input.name == "token_type_ids");
+        Ok(Self { session, tokenizer, need_token_type_ids })
+    }
+
+    fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let encodings = self
+            .tokenizer
+            .encode_batch(texts.to_vec(), true)
+            .map_err(|e| anyhow!("tokenización: {e}"))?;
+        let max_len = encodings.iter().map(|e| e.get_ids().len()).max().unwrap_or(0);
+        let n = texts.len();
+        let mut ids = vec![0i64; n * max_len];
+        let mut mask = vec![0i64; n * max_len];
+        let mut types = vec![0i64; n * max_len];
+        for (i, enc) in encodings.iter().enumerate() {
+            for (j, id) in enc.get_ids().iter().enumerate() {
+                ids[i * max_len + j] = *id as i64;
+                mask[i * max_len + j] = 1;
+                types[i * max_len + j] = enc.get_type_ids()[j] as i64;
+            }
+        }
+        let ids_t = ort::value::Tensor::from_array(([n, max_len], ids))?;
+        let mask_t = ort::value::Tensor::from_array(([n, max_len], mask.clone()))?;
+        let outputs = if self.need_token_type_ids {
+            let types_t = ort::value::Tensor::from_array(([n, max_len], types))?;
+            self.session.run(ort::inputs![
+                "input_ids" => ids_t, "attention_mask" => mask_t, "token_type_ids" => types_t
+            ])?
+        } else {
+            self.session.run(ort::inputs![
+                "input_ids" => ids_t, "attention_mask" => mask_t
+            ])?
+        };
+        let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
+        // last_hidden_state [n, seq, dim] -> mean pooling con máscara.
+        if shape.len() != 3 || shape[0] as usize != n {
+            return Err(anyhow!("salida ONNX inesperada: {shape:?} para {n} textos"));
+        }
+        let (seq, dim) = (shape[1] as usize, shape[2] as usize);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut vec = vec![0f32; dim];
+            let mut count = 0f32;
+            for j in 0..seq {
+                if mask[i * max_len + j] == 0 {
+                    continue;
+                }
+                count += 1.0;
+                let base = (i * seq + j) * dim;
+                for d in 0..dim {
+                    vec[d] += data[base + d];
+                }
+            }
+            if count > 0.0 {
+                for v in &mut vec {
+                    *v /= count;
+                }
+            }
+            out.push(vec);
+        }
+        Ok(out)
+    }
+}
+
 /// Embedding engine for semantic search.
 pub struct EmbeddingEngine {
-    model: Mutex<TextEmbedding>,
+    model: Mutex<DenseModel>,
     model_type: String,
     dimension: u32,
     cache: Mutex<LruCache<String, Vec<f32>>>,
@@ -208,6 +330,148 @@ pub struct EmbeddingEngine {
     fingerprint: Option<String>,
 }
 
+
+// ── Oleada 2 bloque 2: modelos pequeños fijados por hash, solo locales ──────
+//
+// Decisión del operador, no jaula: `[memory] embedding_model` elige modelo y
+// `[silva] reranker_model` elige reranker (ver docs del operador). Estos tres
+// artefactos int8 se provisionan UNA vez con el instalador
+// (`scripts/provision_pinned_models.sh`, descarga solo ahí, revisión y
+// SHA-256 fijados abajo) y el kernel NUNCA los descarga en runtime: si faltan
+// o el hash no coincide, el motor no arranca y el recall sigue por BM25/RRF
+// con el motivo en lenguaje llano. Licencias verificadas en HF 2026-12-17:
+// e5-small MIT, paraphrase-multilingual-MiniLM-L12-v2 Apache-2.0,
+// mmarco-mMiniLMv2 Apache-2.0.
+pub struct PinnedLocalModel {
+    /// Nombre en config / carpeta bajo `<models>/pinned/`.
+    pub id: &'static str,
+    pub repo: &'static str,
+    pub revision: &'static str,
+    pub license: &'static str,
+    /// Fichero ONNX dentro del repo (el instalador lo baja tal cual).
+    pub onnx_repo_path: &'static str,
+    pub onnx_sha256: &'static str,
+    pub tokenizer_sha256: &'static str,
+    pub dim: u32,
+}
+
+pub const PINNED_E5_SMALL_INT8: PinnedLocalModel = PinnedLocalModel {
+    id: "multilingual-e5-small-int8",
+    repo: "intfloat/multilingual-e5-small",
+    revision: "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+    license: "MIT",
+    onnx_repo_path: "onnx/model_qint8_avx512_vnni.onnx",
+    onnx_sha256: "dd476dd0c2514e9b9be83aeb3853fac0763e0bdf4a71645407587d77c48a2d88",
+    tokenizer_sha256: "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+    dim: 384,
+};
+
+pub const PINNED_PARAPHRASE_MINILM_INT8: PinnedLocalModel = PinnedLocalModel {
+    id: "paraphrase-multilingual-minilm-int8",
+    repo: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+    revision: "e8f8c211226b894fcb81acc59f3b34ba3efd5f42",
+    license: "Apache-2.0",
+    onnx_repo_path: "onnx/model_quint8_avx2.onnx",
+    onnx_sha256: "98a01d88b7de996cdea58c32ca71208c09968d143798814b2ea09d3439dc334f",
+    tokenizer_sha256: "2c3387be76557bd40970cec13153b3bbf80407865484b209e655e5e4729076b8",
+    dim: 384,
+};
+
+pub const PINNED_MMARCO_RERANKER_INT8: PinnedLocalModel = PinnedLocalModel {
+    id: "mmarco-mminilmv2-int8",
+    repo: "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
+    revision: "1427fd652930e4ba29e8149678df786c240d8825",
+    license: "Apache-2.0",
+    onnx_repo_path: "onnx/model_quint8_avx2.onnx",
+    onnx_sha256: "6c2513767fb63d008a4377bef7a7a3555433d9436342bb53e35a3a72ffc52d4b",
+    tokenizer_sha256: "62c24cdc13d4c9952d63718d6c9fa4c287974249e16b7ade6d5a85e7bbb75626",
+    dim: 0,
+};
+
+/// Modelo fijado que corresponde a un nombre de config, si lo hay. Los
+/// alias cortos existen para que el operador no teclee el nombre largo.
+pub fn pinned_model_for(embedding_model: &str) -> Option<&'static PinnedLocalModel> {
+    let lower = embedding_model.to_lowercase();
+    if lower.contains("e5-small") {
+        Some(&PINNED_E5_SMALL_INT8)
+    } else if lower.contains("paraphrase") {
+        Some(&PINNED_PARAPHRASE_MINILM_INT8)
+    } else {
+        None
+    }
+}
+
+/// Carpeta local de un modelo fijado: `<models>/pinned/<id>/`.
+pub fn pinned_model_dir(model: &PinnedLocalModel) -> std::path::PathBuf {
+    crate::config::models_dir_absolute().join("pinned").join(model.id)
+}
+
+/// Verifica (SHA-256 en streaming, sin cargar el peso en RAM) los ficheros
+/// de un modelo fijado y devuelve su carpeta. Sin red, sin excepciones:
+/// hash distinto = no se carga, con el arreglo en el mensaje.
+pub fn verify_pinned_files(model: &PinnedLocalModel) -> Result<std::path::PathBuf> {
+    let dir = pinned_model_dir(model);
+    let onnx_name = if model.id.starts_with("protectai") { "model.onnx" } else { "model_int8.onnx" };
+    for (name, expected) in [
+        (onnx_name, Some(model.onnx_sha256)),
+        ("tokenizer.json", Some(model.tokenizer_sha256)),
+        ("config.json", None),
+        ("special_tokens_map.json", None),
+        ("tokenizer_config.json", None),
+    ] {
+        let path = dir.join(name);
+        if !path.is_file() {
+            return Err(anyhow!(
+                "modelo local {} no provisionado: falta {} . Arreglo: ejecuta \
+                 scripts/provision_pinned_models.sh (descarga solo en el instalador, \
+                 revisión {} fijada) o cambia [memory] embedding_model / \
+                 [silva] reranker_model en tylluan.toml. Sin él se sigue por BM25/RRF.",
+                model.id,
+                path.display(),
+                model.revision
+            ));
+        }
+        if let Some(expected) = expected {
+            let got = sha256_file(&path).unwrap_or_default();
+            if got != expected {
+                return Err(anyhow!(
+                    "modelo local {}: SHA-256 de {name} no coincide con el fijado \
+                     (esperado {expected}, en disco {got}). No se carga un peso no \
+                     verificado; reprovisiona con scripts/provision_pinned_models.sh.",
+                    model.id
+                ));
+            }
+        }
+    }
+    Ok(dir)
+}
+
+/// Rol del texto al embeber. La familia e5 se entrenó con prefijos
+/// `query:` / `passage:` y sin ellos el recall cruzado ES↔EN se desploma
+/// (medido oleada 2: R@1 cruzado 0,85 con prefijos asimétricos frente a
+/// 0,69–0,71 sin ellos o simétricos). El resto de modelos: identidad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddingRole {
+    Query,
+    Passage,
+}
+
+/// Prefijo e5 según rol; identidad para cualquier otro modelo. Idempotente:
+/// un texto que ya lleva prefijo no se prefija dos veces.
+pub fn apply_embedding_prefix(model_type: &str, role: EmbeddingRole, text: &str) -> String {
+    if !model_type.contains("e5") {
+        return text.to_string();
+    }
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("query:") || trimmed.starts_with("passage:") {
+        return text.to_string();
+    }
+    match role {
+        EmbeddingRole::Query => format!("query: {text}"),
+        EmbeddingRole::Passage => format!("passage: {text}"),
+    }
+}
+
 /// Resolve fastembed model enum from config string.
 ///
 /// Unknown names are an `Err`, NOT a silent fallback to the BGE-M3 baseline:
@@ -220,7 +484,13 @@ pub struct EmbeddingEngine {
 /// that used to fall through to the baseline are rejected.
 pub fn resolve_model(embedding_model: &str) -> Result<EmbeddingModel> {
     let lower = embedding_model.to_lowercase();
-    if lower.contains("mxbai-q") || lower.contains("mxbai-quantized") {
+    if lower.contains("e5-small") {
+        // Oleada 2: artefacto int8 local fijado; el enum solo se usa para
+        // metadatos (repo/dim), la carga real va por PinnedEmbedder.
+        Ok(EmbeddingModel::MultilingualE5Small)
+    } else if lower.contains("paraphrase") {
+        Ok(EmbeddingModel::ParaphraseMLMiniLML12V2Q)
+    } else if lower.contains("mxbai-q") || lower.contains("mxbai-quantized") {
         Ok(EmbeddingModel::MxbaiEmbedLargeV1Q)
     } else if lower.contains("mxbai") {
         Ok(EmbeddingModel::MxbaiEmbedLargeV1)
@@ -241,7 +511,8 @@ pub fn resolve_model(embedding_model: &str) -> Result<EmbeddingModel> {
         Err(anyhow!(
             "embedding_model '{embedding_model}' is not a recognized model — refusing to silently substitute BGE-M3. \
              Valid values: mxbai-embed-large, mxbai-q/quantized, nomic-embed-text, minilm, bge-m3, bge-small, \
-             snowflake-arctic-embed-l (arctic), multilingual-e5-large (e5) \
+             snowflake-arctic-embed-l (arctic), multilingual-e5-large (e5), \
+             multilingual-e5-small-int8, paraphrase-multilingual-minilm-int8 \
              (or 'none' to disable embeddings and run BM25-only)"
         ))
     }
@@ -257,7 +528,7 @@ pub fn resolve_dimension(embedding_model: &str) -> u32 {
         1024
     } else if lower.contains("nomic") {
         768
-    } else if lower.contains("minilm") || lower.contains("bge-small") {
+    } else if lower.contains("minilm") || lower.contains("bge-small") || lower.contains("e5-small") {
         384
     } else {
         // arctic-embed-l, e5-large and any future 1024-dim model.
@@ -268,7 +539,11 @@ pub fn resolve_dimension(embedding_model: &str) -> u32 {
 /// Human-readable model name for logs.
 fn model_display_name(embedding_model: &str) -> &'static str {
     let lower = embedding_model.to_lowercase();
-    if lower.contains("mxbai-q") || lower.contains("mxbai-quantized") {
+    if lower.contains("e5-small") {
+        "Multilingual-E5-Small-Int8"
+    } else if lower.contains("paraphrase") {
+        "Paraphrase-Multilingual-MiniLM-Int8"
+    } else if lower.contains("mxbai-q") || lower.contains("mxbai-quantized") {
         "Mxbai-Embed-Large-v1-Quantized"
     } else if lower.contains("mxbai") {
         "Mxbai-Embed-Large-v1"
@@ -294,7 +569,11 @@ fn model_display_name(embedding_model: &str) -> &'static str {
 /// Model type string for engine_id().
 fn resolve_model_type(embedding_model: &str) -> String {
     let lower = embedding_model.to_lowercase();
-    if lower.contains("mxbai-q") || lower.contains("mxbai-quantized") {
+    if lower.contains("e5-small") {
+        "multilingual-e5-small-int8"
+    } else if lower.contains("paraphrase") {
+        "paraphrase-multilingual-minilm-int8"
+    } else if lower.contains("mxbai-q") || lower.contains("mxbai-quantized") {
         "mxbai-embed-large-q"
     } else if lower.contains("mxbai") {
         "mxbai-embed-large"
@@ -370,7 +649,8 @@ fn hf_repo_for(model_type: &str) -> Option<String> {
         // "mxbai-embed-large-q" does not contain the "mxbai-q" spelling.
         "mxbai-embed-large-q" => "mxbai-q",
         "bge-m3" | "bge-small" | "mxbai-embed-large" | "nomic" | "minilm"
-        | "snowflake-arctic-embed-l" | "multilingual-e5-large" => model_type,
+        | "snowflake-arctic-embed-l" | "multilingual-e5-large"
+        | "multilingual-e5-small-int8" | "paraphrase-multilingual-minilm-int8" => model_type,
         _ => return None,
     };
     let model = resolve_model(name).ok()?;
@@ -385,6 +665,13 @@ pub fn dense_model_cached(embedding_model: &str) -> bool {
 }
 
 fn dense_model_cached_in(cache: &std::path::Path, embedding_model: &str) -> bool {
+    if let Some(pinned) = pinned_model_for(embedding_model) {
+        let dir = pinned_model_dir(pinned);
+        return ["model_int8.onnx", "tokenizer.json", "config.json",
+                "special_tokens_map.json", "tokenizer_config.json"]
+            .iter()
+            .all(|f| dir.join(f).is_file());
+    }
     let Ok(model) = resolve_model(embedding_model) else {
         return false;
     };
@@ -1352,6 +1639,30 @@ impl EmbeddingEngine {
         // sigue diciendo lo que falta de verdad (la dylib), y aquí se añade el
         // motivo de pesos sin bajar nada. Ambos caminos son `Err` antes de
         // tocar `ort`, así que la guarda anti-panic no se relaja.
+        let eps = build_execution_providers(device);
+        // Oleada 2: modelo fijado int8 = solo ficheros locales verificados
+        // por hash; jamás descarga en runtime, diga lo que diga
+        // allow_hf_download (la descarga es del instalador).
+        if let Some(pinned) = pinned_model_for(model_name) {
+            info!(
+                "🧠 Loading {} engine (int8 local fijado, {}, dim:{}) device:{:?}",
+                model_label, pinned.license, dimension, device
+            );
+            let embedder = PinnedEmbedder::load(pinned)?;
+            let model_type = resolve_model_type(model_name);
+            info!("🧠 {} engine ready (ONNX int8 local)", model_type.to_uppercase());
+            return Ok(Self {
+                model: Mutex::new(DenseModel::Pinned(Box::new(embedder))),
+                model_type,
+                dimension,
+                cache: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
+                batcher: Mutex::new(None),
+                routing_batcher: Mutex::new(None),
+                // La identidad de pesos ES el hash fijado y verificado.
+                fingerprint: Some(format!("pinned:{}:{}", pinned.id, pinned.onnx_sha256)),
+            });
+        }
+
         let hf_cache = fastembed_hf_cache_dir();
         let minfo = TextEmbedding::get_model_info(&model)?;
         hf_download_gate(
@@ -1365,7 +1676,6 @@ impl EmbeddingEngine {
 
         info!("🧠 Loading {} engine (FastEmbed v5) dim:{} device:{:?}", model_label, dimension, device);
 
-        let eps = build_execution_providers(device);
         // D-166 (b): cache absoluta compartida; sin esto es `.fastembed_cache`
         // relativo al cwd y cada arranque paga su propia copia.
         let options = TextInitOptions::new(model)
@@ -1392,7 +1702,7 @@ impl EmbeddingEngine {
         }
 
         Ok(Self {
-            model: Mutex::new(text_model),
+            model: Mutex::new(DenseModel::FastEmbed(Box::new(text_model))),
             model_type,
             dimension,
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
@@ -1430,7 +1740,20 @@ impl EmbeddingEngine {
     /// Embed a text string into a vector.
     /// Uses an LRU cache (512 slots) to avoid repeated ONNX inference on identical inputs.
     /// Cache hit: <5ms. Cache miss: 2-8s (CPU) / 200-500ms (GPU).
+    /// Contenido guardado (pasaje). Para consultas usa `embed_query`: en la
+    /// familia e5 el prefijo cambia el vector y mezclarlos hunde el recall
+    /// cruzado (medido, ver `apply_embedding_prefix`).
     pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        self.embed_role(EmbeddingRole::Passage, text)
+    }
+
+    /// Consulta de búsqueda (rol query de e5; identidad en otros modelos).
+    pub fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
+        self.embed_role(EmbeddingRole::Query, text)
+    }
+
+    fn embed_role(&self, role: EmbeddingRole, text: &str) -> Result<Vec<f32>> {
+        let text = &apply_embedding_prefix(&self.model_type, role, text);
         let cache_key = text.trim().to_lowercase();
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1438,7 +1761,7 @@ impl EmbeddingEngine {
                 return Ok(cached.clone());
             }
         }
-        let mut batch = self.embed_batch(&[text])?;
+        let mut batch = self.embed_batch_raw(&[text])?;
         let embedding = batch.pop().context("No embedding returned")?;
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1456,10 +1779,22 @@ impl EmbeddingEngine {
     /// overflow rejection stays in `InferenceBudget` (`Err(Saturated)` when
     /// `[inference.budget] max_queue_wait_secs > 0`).
     pub fn embed_batch_coalesced(self: &Arc<Self>, text: &str) -> Result<Vec<f32>> {
+        self.embed_coalesced_role(EmbeddingRole::Passage, text)
+    }
+
+    /// Coalescido para consultas (recall): prefijo query de e5.
+    pub fn embed_query_coalesced(self: &Arc<Self>, text: &str) -> Result<Vec<f32>> {
+        self.embed_coalesced_role(EmbeddingRole::Query, text)
+    }
+
+    fn embed_coalesced_role(self: &Arc<Self>, role: EmbeddingRole, text: &str) -> Result<Vec<f32>> {
         if !Self::batching_enabled() {
-            return self.embed(text);
+            return self.embed_role(role, text);
         }
-        self.shared_batcher()?.embed_one(text.to_string())
+        // El prefijo viaja con el texto: el batcher mezcla roles sin
+        // contaminarlos porque embed_batch_raw no vuelve a prefijar.
+        let prefixed = apply_embedding_prefix(&self.model_type, role, text);
+        self.shared_batcher()?.embed_one(prefixed)
     }
 
     /// Async-safe coalesced batch entry (reindexer contract, 2026-09-27):
@@ -1478,6 +1813,11 @@ impl EmbeddingEngine {
             return self.embed_batch_async(texts).await;
         }
         let batcher = self.shared_batcher()?;
+        let model_type = self.model_type.clone();
+        let texts: Vec<String> = texts
+            .iter()
+            .map(|t| apply_embedding_prefix(&model_type, EmbeddingRole::Passage, t))
+            .collect();
         tokio::task::block_in_place(move || batcher.embed_many(texts))
     }
 
@@ -1505,9 +1845,20 @@ impl EmbeddingEngine {
     /// devuelve sin tocar el batcher; un resultado del batcher se guarda en
     /// la LRU para el siguiente intent idéntico.
     pub fn embed_batch_coalesced_routing(self: &Arc<Self>, text: &str) -> Result<Vec<f32>> {
+        self.embed_routing_role(EmbeddingRole::Passage, text)
+    }
+
+    /// Routing para la intención/consulta del operador (prefijo query e5).
+    pub fn embed_query_coalesced_routing(self: &Arc<Self>, text: &str) -> Result<Vec<f32>> {
+        self.embed_routing_role(EmbeddingRole::Query, text)
+    }
+
+    fn embed_routing_role(self: &Arc<Self>, role: EmbeddingRole, text: &str) -> Result<Vec<f32>> {
         if !Self::routing_batching_enabled() {
-            return self.embed(text);
+            return self.embed_role(role, text);
         }
+        let prefixed = apply_embedding_prefix(&self.model_type, role, text);
+        let text = prefixed.as_str();
         let cache_key = text.trim().to_lowercase();
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1523,7 +1874,7 @@ impl EmbeddingEngine {
             }
             Err(e) => {
                 warn!("routing batcher fallback: {e} (embed directo, sin pérdida)");
-                self.embed(text)
+                self.embed_role(role, text)
             }
         }
     }
@@ -1592,14 +1943,36 @@ impl EmbeddingEngine {
     /// (legacy behavior preserved, zero rejections); with
     /// `[inference.budget] max_queue_wait_secs > 0` saturation returns an
     /// explicit fast error instead of an unobservable mutex pile-up.
+    /// Lote de contenido guardado (rol pasaje).
     pub fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let prefixed: Vec<String> = texts
+            .iter()
+            .map(|t| apply_embedding_prefix(&self.model_type, EmbeddingRole::Passage, t))
+            .collect();
+        let refs: Vec<&str> = prefixed.iter().map(|s| s.as_str()).collect();
+        self.embed_batch_raw(&refs)
+    }
+
+    /// Lote de consultas (rol query).
+    pub fn embed_batch_query(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let prefixed: Vec<String> = texts
+            .iter()
+            .map(|t| apply_embedding_prefix(&self.model_type, EmbeddingRole::Query, t))
+            .collect();
+        let refs: Vec<&str> = prefixed.iter().map(|s| s.as_str()).collect();
+        self.embed_batch_raw(&refs)
+    }
+
+    /// Chokepoint sin prefijo: el texto ya lleva el rol aplicado (o el
+    /// modelo no usa prefijos). Solo lo llaman las entradas por rol y el
+    /// batcher, que transporta textos ya prefijados.
+    fn embed_batch_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
         let _budget = crate::memory::inference_budget::InferenceBudget::global().acquire_sync()?;
         let mut model = self.model.lock().unwrap_or_else(|e| e.into_inner());
-        let mut embeddings = model.embed(texts, None)
-            .map_err(|e| anyhow!("Batch inference failed: {e:?}"))?;
+        let mut embeddings = model.embed(texts)?;
         // Enforce the 1:1 input/output invariant fastembed does not check
         // (its output length comes from the ONNX tensor rows): a short or
         // long batch returned Ok would silently misalign every caller that
@@ -2052,10 +2425,128 @@ impl RerankerSlot {
     }
 }
 
+/// Qué reranker quiere el operador (`[silva] reranker_model`). En llano:
+/// `auto` (default) usa mmarco int8 local si está provisionado y si no el
+/// Jina ya cacheado; `mmarco` exige el local fijado; `jina` el histórico;
+/// `none` apaga el reranker aunque `reranker_enabled` esté en true.
+/// Ningún valor descarga nada con `allow_hf_download=false`, y mmarco no
+/// descarga nunca en runtime (solo instalador, hash fijado).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RerankerChoice {
+    Auto,
+    Mmarco,
+    Jina,
+    None,
+}
+
+pub fn parse_reranker_choice(value: &str) -> RerankerChoice {
+    match value.trim().to_lowercase().as_str() {
+        "mmarco" | "mmarco-mminilmv2-int8" => RerankerChoice::Mmarco,
+        "jina" | "jina-turbo" => RerankerChoice::Jina,
+        "none" | "off" | "ninguno" => RerankerChoice::None,
+        // "auto" y cualquier valor desconocido: auto (nunca encerrar al
+        // operador por una errata; el log dice qué se cargó).
+        _ => RerankerChoice::Auto,
+    }
+}
+
+fn reranker_choice_from_config() -> RerankerChoice {
+    crate::config::TylluanConfig::load_cached()
+        .ok()
+        .and_then(|cfg| cfg.try_read().ok().map(|g| parse_reranker_choice(&g.silva.reranker_model)))
+        .unwrap_or(RerankerChoice::Auto)
+}
+
 /// Cross-encoder reranker. Takes (query, document) pairs and scores relevance directly.
-/// More accurate than bi-encoder similarity — use on top-N RRF candidates.
+/// More accurate than bi-encoder similarity — use on top-N RRF candidates
+/// (ventana top-50 por defecto, `RERANK_WINDOW`; bajo demanda: se carga al
+/// primer recall y se libera por TTL si el operador lo configura).
+enum RerankModel {
+    FastEmbed(Box<TextRerank>),
+    /// mmarco por ort directo sobre fichero: fastembed copiaba pesos y
+    /// tokenizer a RAM (RSS medido 558 MB); la vía directa mapea el fichero.
+    Pinned(Box<PinnedReranker>),
+}
+
+struct PinnedReranker {
+    session: ort::session::Session,
+    tokenizer: tokenizers::Tokenizer,
+    need_token_type_ids: bool,
+}
+
+impl PinnedReranker {
+    fn load(model: &PinnedLocalModel) -> Result<Self> {
+        if !onnx_runtime_ort_compatible() {
+            return Err(anyhow!("ONNX Runtime ausente o incompatible: reranker fuera, RRF puro"));
+        }
+        let dir = verify_pinned_files(model)?;
+        let mut tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
+            .map_err(|e| anyhow!("tokenizer de {} ilegible: {e}", model.id))?;
+        tokenizer
+            .with_truncation(Some(tokenizers::TruncationParams {
+                max_length: 512,
+                ..Default::default()
+            }))
+            .map_err(|e| anyhow!("truncado de {}: {e}", model.id))?;
+        let session = ort::session::Session::builder()
+            .and_then(|mut b| {
+                b = b.with_intra_threads(2)?;
+                b = b.with_optimization_level(
+                    ort::session::builder::GraphOptimizationLevel::Level1,
+                )?;
+                b.commit_from_file(dir.join("model_int8.onnx"))
+            })
+            .map_err(|e| anyhow!("sesión ONNX de {}: {e}", model.id))?;
+        let need_token_type_ids = session
+            .inputs
+            .iter()
+            .any(|input| input.name == "token_type_ids");
+        Ok(Self { session, tokenizer, need_token_type_ids })
+    }
+
+    fn scores(&mut self, query: &str, documents: &[&str]) -> Result<Vec<f32>> {
+        let pairs: Vec<(&str, &str)> = documents.iter().map(|d| (query, *d)).collect();
+        let encodings = self
+            .tokenizer
+            .encode_batch(pairs, true)
+            .map_err(|e| anyhow!("tokenización reranker: {e}"))?;
+        let max_len = encodings.iter().map(|e| e.get_ids().len()).max().unwrap_or(0);
+        let n = documents.len();
+        let mut ids = vec![0i64; n * max_len];
+        let mut mask = vec![0i64; n * max_len];
+        let mut types = vec![0i64; n * max_len];
+        for (i, enc) in encodings.iter().enumerate() {
+            for (j, id) in enc.get_ids().iter().enumerate() {
+                ids[i * max_len + j] = *id as i64;
+                mask[i * max_len + j] = 1;
+                types[i * max_len + j] = enc.get_type_ids()[j] as i64;
+            }
+        }
+        let ids_t = ort::value::Tensor::from_array(([n, max_len], ids))?;
+        let mask_t = ort::value::Tensor::from_array(([n, max_len], mask))?;
+        let outputs = if self.need_token_type_ids {
+            let types_t = ort::value::Tensor::from_array(([n, max_len], types))?;
+            self.session.run(ort::inputs![
+                "input_ids" => ids_t, "attention_mask" => mask_t, "token_type_ids" => types_t
+            ])?
+        } else {
+            self.session.run(ort::inputs![
+                "input_ids" => ids_t, "attention_mask" => mask_t
+            ])?
+        };
+        let (_shape, data) = outputs[0].try_extract_tensor::<f32>()?;
+        if data.len() != n {
+            return Err(anyhow!("reranker: salida inesperada ({} para {n} pares)", data.len()));
+        }
+        Ok(data.to_vec())
+    }
+}
+
 pub struct RerankEngine {
-    model: Mutex<TextRerank>,
+    model: Mutex<RerankModel>,
+    /// Qué modelo es en realidad (para log/health y para que el operador
+    /// vea el efecto de su interruptor).
+    pub model_id: &'static str,
 }
 
 impl RerankEngine {
@@ -2078,6 +2569,29 @@ impl RerankEngine {
             ));
         }
         apply_onnx_thread_cap(None);
+        let eps = build_execution_providers(device);
+        let choice = reranker_choice_from_config();
+        // Oleada 2: mmarco int8 local fijado (Apache-2.0, multilingüe con
+        // español) frente al Jina histórico (solo inglés, licencia no
+        // comercial según ECOSISTEMA-OSS). `auto` prefiere mmarco si el
+        // operador lo provisionó; si no, no rompe a quien ya tiene Jina.
+        let mmarco_provisioned = pinned_model_dir(&PINNED_MMARCO_RERANKER_INT8)
+            .join("model_int8.onnx")
+            .is_file();
+        if choice == RerankerChoice::None {
+            return Err(anyhow!(
+                "RerankEngine apagado por el operador ([silva] reranker_model = \"none\") -- fallback a RRF puro"
+            ));
+        }
+        if choice == RerankerChoice::Mmarco || (choice == RerankerChoice::Auto && mmarco_provisioned) {
+            info!("🔀 Loading mmarco-mMiniLMv2 reranker (ONNX int8 local, Apache-2.0) — device: {:?}", device);
+            let reranker = PinnedReranker::load(&PINNED_MMARCO_RERANKER_INT8)?;
+            info!("🔀 mmarco reranker ready");
+            return Ok(Self {
+                model: Mutex::new(RerankModel::Pinned(Box::new(reranker))),
+                model_id: PINNED_MMARCO_RERANKER_INT8.id,
+            });
+        }
         // R22-1: Jina Turbo replaces BGERerankerBase (~278M→~37M params)
         // D-166 (a)+(b): el reranker era la otra mitad del hueco — en la
         // reproduccion del 2026-11-09 se descargó SOLO (146,23 MB
@@ -2094,14 +2608,13 @@ impl RerankEngine {
         )
         .map_err(|e| anyhow!("RerankEngine deshabilitado (D-166): {e} -- fallback a RRF puro"))?;
         info!("🔀 Loading Jina Turbo reranker (ONNX) — device: {:?}", device);
-        let eps = build_execution_providers(device);
         let options = RerankInitOptions::new(RerankerModel::JINARerankerV1TurboEn)
             .with_cache_dir(hf_cache)
             .with_execution_providers(eps);
         let model = TextRerank::try_new(options)
             .map_err(|e| anyhow!("Reranker init failed: {e:?}"))?;
         info!("🔀 Jina Turbo reranker ready");
-        Ok(Self { model: Mutex::new(model) })
+        Ok(Self { model: Mutex::new(RerankModel::FastEmbed(Box::new(model))), model_id: "jina-reranker-v1-turbo-en" })
     }
 
     /// Rerank documents against query. Returns indices sorted by relevance descending.
@@ -2115,11 +2628,19 @@ impl RerankEngine {
         if documents.is_empty() { return Ok(vec![]); }
         let _budget = crate::memory::inference_budget::InferenceBudget::global().acquire_sync()?;
         let mut model = self.model.lock().map_err(|_| anyhow!("reranker mutex poisoned"))?;
-        let results = model.rerank(query, documents, false, None)
-            .map_err(|e| anyhow!("Rerank failed: {e:?}"))?;
-        let mut indexed: Vec<(usize, f32)> = results.iter()
-            .map(|r| (r.index, r.score))
-            .collect();
+        let mut indexed: Vec<(usize, f32)> = match &mut *model {
+            RerankModel::FastEmbed(m) => m
+                .rerank(query, documents, false, None)
+                .map_err(|e| anyhow!("Rerank failed: {e:?}"))?
+                .iter()
+                .map(|r| (r.index, r.score))
+                .collect(),
+            RerankModel::Pinned(m) => m
+                .scores(query, documents)?
+                .into_iter()
+                .enumerate()
+                .collect(),
+        };
         indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         Ok(indexed)
     }
@@ -2200,6 +2721,77 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn oleada2_modelos_pequenos_resuelven_sin_caer_en_el_grande() {
+        // e5-small NO debe caer en e5-large (substring "e5") ni paraphrase
+        // en all-MiniLM-L6 (substring "minilm"): era el riesgo real.
+        assert_eq!(resolve_dimension("multilingual-e5-small-int8"), 384);
+        assert_eq!(resolve_model_type("multilingual-e5-small-int8"), "multilingual-e5-small-int8");
+        assert_eq!(
+            pinned_model_for("multilingual-e5-small-int8").map(|m| m.license),
+            Some("MIT")
+        );
+        assert_eq!(resolve_dimension("paraphrase-multilingual-minilm-int8"), 384);
+        assert_eq!(
+            resolve_model_type("paraphrase-multilingual-minilm-int8"),
+            "paraphrase-multilingual-minilm-int8"
+        );
+        assert_eq!(
+            pinned_model_for("paraphrase-multilingual-minilm-int8").map(|m| m.license),
+            Some("Apache-2.0")
+        );
+        // Los de siempre no cambian.
+        assert_eq!(resolve_dimension("mxbai-embed-large"), 1024);
+        assert_eq!(resolve_model_type("multilingual-e5-large"), "multilingual-e5-large");
+        assert!(pinned_model_for("mxbai-embed-large").is_none());
+        assert!(resolve_model("modelo-inventado").is_err());
+    }
+
+    #[test]
+    fn oleada2_prefijos_e5_por_rol_idempotentes() {
+        assert_eq!(
+            apply_embedding_prefix("multilingual-e5-small-int8", EmbeddingRole::Query, "Marta color"),
+            "query: Marta color"
+        );
+        assert_eq!(
+            apply_embedding_prefix("multilingual-e5-small-int8", EmbeddingRole::Passage, "Marta es verde"),
+            "passage: Marta es verde"
+        );
+        // Idempotente y sin tocar otros modelos (cero cambio para mxbai/bge).
+        assert_eq!(
+            apply_embedding_prefix("multilingual-e5-small-int8", EmbeddingRole::Query, "passage: ya"),
+            "passage: ya"
+        );
+        assert_eq!(
+            apply_embedding_prefix("mxbai-embed-large", EmbeddingRole::Query, "Marta color"),
+            "Marta color"
+        );
+    }
+
+    #[test]
+    fn oleada2_reranker_interruptor_del_operador() {
+        assert_eq!(parse_reranker_choice("auto"), RerankerChoice::Auto);
+        assert_eq!(parse_reranker_choice("mmarco"), RerankerChoice::Mmarco);
+        assert_eq!(parse_reranker_choice("jina"), RerankerChoice::Jina);
+        assert_eq!(parse_reranker_choice("none"), RerankerChoice::None);
+        // Errata del operador: auto, nunca encerrar ni apagar en silencio.
+        assert_eq!(parse_reranker_choice("basura"), RerankerChoice::Auto);
+    }
+
+    #[test]
+    fn oleada2_pinned_sin_provisionar_falla_en_llano_sin_descargar() {
+        // TYLLUAN_MODELS_DIR puede apuntar a cualquier sitio en el runner;
+        // lo que se prueba es el contrato: o carga verificado o error que
+        // nombra el instalador. Nunca Ok con hash distinto.
+        match verify_pinned_files(&PINNED_E5_SMALL_INT8) {
+            Ok(dir) => assert_eq!(
+                sha256_file(&dir.join("model_int8.onnx")).as_deref(),
+                Some(PINNED_E5_SMALL_INT8.onnx_sha256)
+            ),
+            Err(e) => assert!(e.to_string().contains("provision_pinned_models"), "{e}"),
+        }
+    }
 
     #[test]
     fn test_model_path() {

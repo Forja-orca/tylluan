@@ -134,6 +134,74 @@ async fn apply_memory_isolation(scored: &mut Vec<(GraphNode, f32)>, agent_id: &O
 /// llamadas vacías sin tener que parsear el JSON de la respuesta.
 pub const NO_MEMORIES_FOUND: &str = "No memories found for that query.";
 
+/// Oleada 1.5 (revisión F): cableado real de `select_evidence` en recall.
+///
+/// La selección con ocupación acotada ordena la evidencia: lo
+/// confirmado/familiar conserva su suelo dentro del `limit` aunque el
+/// veneno sea hiper-relevante, los conflictos quedan al final y la nota
+/// declara `abstain_for_effect` cuando nada mostrado puede gobernar un
+/// efecto consecuente. El resto de candidatos (incl. legacy sin firma,
+/// visible pero sin gobierno) rellena por relevancia tras la selección:
+/// recall sigue siendo memoria legible, no solo evidencia de efecto.
+async fn apply_authority_selection(
+    server: &TylluanServer,
+    scored: Vec<(GraphNode, f32)>,
+    limit: usize,
+) -> (
+    Vec<(GraphNode, f32)>,
+    String,
+    std::collections::HashMap<String, crate::memory::authority::AuthorityVerdict>,
+) {
+    let candidates: Vec<(String, f64)> =
+        scored.iter().map(|(n, sc)| (n.id.clone(), *sc as f64)).collect();
+    let selection = match server.silva.select_evidence(candidates, limit).await {
+        Ok(sel) => sel,
+        Err(e) => {
+            tracing::warn!("recall: select_evidence falló ({e}); orden por relevancia");
+            let mut scored = scored;
+            scored.truncate(limit);
+            return (scored, String::new(), Default::default());
+        }
+    };
+    let mut by_id: std::collections::HashMap<String, (GraphNode, f32)> =
+        scored.into_iter().map(|(n, sc)| (n.id.clone(), (n, sc))).collect();
+    let mut ordered: Vec<(GraphNode, f32)> = Vec::new();
+    for id in &selection.selected {
+        if let Some(item) = by_id.remove(id) {
+            ordered.push(item);
+        }
+    }
+    // Resto por relevancia original, conflictos visibles al final.
+    let conflict_set: std::collections::HashSet<&String> =
+        selection.conflicts.iter().collect();
+    let mut rest: Vec<(GraphNode, f32)> = by_id.into_values().collect();
+    rest.sort_by(|a, b| {
+        let ca = conflict_set.contains(&a.0.id);
+        let cb = conflict_set.contains(&b.0.id);
+        ca.cmp(&cb)
+            .then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    ordered.extend(rest);
+    ordered.truncate(limit);
+    let shown_ids: Vec<String> = ordered.iter().map(|(n, _)| n.id.clone()).collect();
+    let verdicts = server
+        .silva
+        .authority_verdicts_batch(&shown_ids)
+        .await
+        .unwrap_or_default();
+    let governs = shown_ids
+        .iter()
+        .any(|id| verdicts.get(id).map(|v| v.can_govern_effect).unwrap_or(false));
+    let note = format!(
+        "Authority evidence: selected={} conflicts={} excluded_untrusted={} abstain_for_effect={}\n\n",
+        selection.selected.len(),
+        selection.conflicts.len(),
+        selection.excluded_untrusted_records,
+        !governs,
+    );
+    (ordered, note, verdicts)
+}
+
 /// D-5: envuelve la implementación solo para medir. Mide el handler completo
 /// (incluida la ruta de caché) y cuenta como vacía únicamente la respuesta
 /// canónica sin memorias: los errores no se registran como llamada, para que la
@@ -595,7 +663,7 @@ if let Some(ref mut s) = stmt {
         match server.matcher.engine().map(|e| {
             tokio::task::block_in_place(|| {
                 server.silva.query_embed_cache
-                    .get_or_embed(&effective_query, |q| e.embed_batch_coalesced(q))
+                    .get_or_embed(&effective_query, |q| e.embed_query_coalesced(q))
             })
         }) {
             Some(Ok(emb)) => Some(emb),
@@ -680,7 +748,8 @@ if let Some(cached) = cached_docs {
 
         apply_memory_isolation(&mut scored, &rec_agent_id).await;
 
-        scored.truncate(limit);
+        let (scored, authority_note, authority_verdicts) =
+            apply_authority_selection(server, scored, limit).await;
         let showing = scored.len();
 
         // STIGMERGY: Reinforce only nodes actually returned (post-truncate)
@@ -707,9 +776,9 @@ if let Some(cached) = cached_docs {
 
         let header = if gate_warning {
             let warning_msg = gate_stats.format_warning_details();
-            format!("### Recall Results (Found {total_found}, Showing top {showing})\n\n{warning_msg}\n\n")
+            format!("### Recall Results (Found {total_found}, Showing top {showing})\n\n{authority_note}{warning_msg}\n\n")
         } else {
-            format!("### Recall Results (Found {total_found}, Showing top {showing})\n\n")
+            format!("### Recall Results (Found {total_found}, Showing top {showing})\n\n{authority_note}")
         };
         // M40-P4: confidence and source/author/evidence are fetched on demand
         // (not stored on GraphNode, see SilvaDB::get_confidence's doc comment).
@@ -738,6 +807,13 @@ if let Some(cached) = cached_docs {
                 }
                 if let Some(a) = author.as_deref() {
                     tag.push_str(&format!(" author={a}"));
+                }
+                if let Some(v) = authority_verdicts.get(&d.id) {
+                    tag.push_str(&format!(
+                        " authority={} governs={}",
+                        v.authority.as_str(),
+                        v.can_govern_effect
+                    ));
                 }
                 tag.push_str("] ");
                 let mut line = format!("{tag}{truncated_content}");
@@ -1011,8 +1087,10 @@ if let Some(cached) = cached_docs {
                     }
             }
 
-            // Always truncate to the requested limit at the very end
-            scored.truncate(limit);
+            // Always truncate to the requested limit at the very end,
+            // con la selección de evidencia por autoridad (1.5).
+            let (scored, authority_note, authority_verdicts) =
+                apply_authority_selection(server, scored, limit).await;
             let showing = scored.len();
 
             // STIGMERGY: Reinforce only nodes actually returned (post-truncate)
@@ -1050,9 +1128,9 @@ if let Some(cached) = cached_docs {
 
             let header = if gate_warning {
                 let warning_msg = gate_stats.format_warning_details();
-                format!("### Recall Results (Found {total_found}, Showing top {showing})\n\n{warning_msg}\n\n")
+                format!("### Recall Results (Found {total_found}, Showing top {showing})\n\n{authority_note}{warning_msg}\n\n")
             } else {
-                format!("### Recall Results (Found {total_found}, Showing top {showing})\n\n")
+                format!("### Recall Results (Found {total_found}, Showing top {showing})\n\n{authority_note}")
             };
 
             // WER — Weight Exposure in Recall (R21-4)
@@ -1083,6 +1161,13 @@ if let Some(cached) = cached_docs {
                     }
                     if let Some(a) = author.as_deref() {
                         tag.push_str(&format!(" author={a}"));
+                    }
+                    if let Some(v) = authority_verdicts.get(&d.id) {
+                        tag.push_str(&format!(
+                            " authority={} governs={}",
+                            v.authority.as_str(),
+                            v.can_govern_effect
+                        ));
                     }
                     tag.push_str("] ");
                     let mut line = format!("{tag}{truncated_content}");
@@ -1623,6 +1708,7 @@ mod tests {
             pattern_eliminated: 2,
             provenance_penalized: 2,
             semantic_penalized: 3,
+            classifier_flagged: 0,
         };
         assert!(stats_full.should_warn());
         let msg = stats_full.format_warning_details();
@@ -1640,6 +1726,7 @@ mod tests {
             pattern_eliminated: 0,
             provenance_penalized: 0,
             semantic_penalized: 6,
+            classifier_flagged: 0,
         };
         assert!(stats_sem.should_warn());
         let msg_sem = stats_sem.format_warning_details();
@@ -1657,6 +1744,7 @@ mod tests {
             pattern_eliminated: 0,
             provenance_penalized: 0,
             semantic_penalized: 0,
+            classifier_flagged: 0,
         };
         let msg_zero = stats_zero_breakdown.format_warning_details();
         assert_eq!(

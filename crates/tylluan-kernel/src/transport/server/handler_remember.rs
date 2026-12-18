@@ -340,6 +340,11 @@ pub async fn handle_tylluan_remember(
         ));
     }
 
+    // Oleada 1.5 (revisión F): la autoridad sale de la credencial de la
+    // sesión autenticada, nunca del payload (`agent_id` declarado es
+    // atribución, no origen). Techo Agent en esta superficie.
+    let channel_credential =
+        crate::transport::http::auth::Principal::capture().agent_write_credential();
     let content = clean_operational_wrapper(&raw_content);
     let coloquio_post = if content.starts_with("@coloquio:") {
         let rest = content.strip_prefix("@coloquio:").unwrap_or("");
@@ -628,7 +633,9 @@ pub async fn handle_tylluan_remember(
             // exists with weight=1.0 instead of 1.1, or missing its creation
             // trace) -- not data corruption. Until this is silently swallowed,
             // log failures so a partial write is at least visible/debuggable.
-            if let Err(e) = server.silva.upsert_node_with_provenance(&task_id, "task", &content, &task_meta.to_string(), "agent_generated").await {
+            let task_opts = crate::memory::silva::NodeWriteOptions::new("agent_generated")
+                .with_credential(channel_credential.clone());
+            if let Err(e) = server.silva.upsert_node_with_validity(&task_id, "task", &content, &task_meta.to_string(), task_opts).await {
                 tracing::error!("Task node upsert failed for {}: {}", task_id, e);
             }
             if let Err(e) = server.silva.reinforce_node(&task_id, 1.1).await {
@@ -640,7 +647,8 @@ pub async fn handle_tylluan_remember(
             tracing::info!("🧠 Memory reinforced (task): node={} agent={}", task_id, aid);
             task_id
         } else {
-            let mgr = crate::memory::agent_memory::AgentMemoryManager::new(server.silva.clone(), 20);
+            let mgr = crate::memory::agent_memory::AgentMemoryManager::new(server.silva.clone(), 20)
+                .with_credential(channel_credential.clone());
             // MEM-6 (T3125): con `agent_id` se pasaba `record_memory`, que no recibe
             // metadata: el llamante perdia `kind`/`space`/`topic`, `topic_key` quedaba
             // NULL y MEM-3 no podia sustituir nada. Ahora se fusiona (con las claves
@@ -703,7 +711,10 @@ pub async fn handle_tylluan_remember(
         nid
     } else {
         let nid = format!("memory:{}", chrono::Utc::now().timestamp_millis());
-        if let Err(e) = server.silva.upsert_node_with_validity(&nid, "memory", &tagged_content, &metadata, crate::memory::silva::NodeWriteOptions::new("agent_generated").valid_until(valid_until)).await {
+        let opts = crate::memory::silva::NodeWriteOptions::new("agent_generated")
+            .valid_until(valid_until)
+            .with_credential(channel_credential.clone());
+        if let Err(e) = server.silva.upsert_node_with_validity(&nid, "memory", &tagged_content, &metadata, opts).await {
             tracing::warn!("⚠️ tylluan_remember: silva graph write failed: {}", e);
         }
         nid

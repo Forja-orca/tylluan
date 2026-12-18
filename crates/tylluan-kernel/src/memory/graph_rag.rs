@@ -195,9 +195,32 @@ impl GraphRagManager {
             let content_hash = format!("{:x}", sha2::Sha256::digest(summary.as_bytes()));
             let vf = chrono::Utc::now().timestamp();
 
+            // Oleada 1.5: el resumen nace firmado como Agent y nunca eleva
+            // un nodo existente (min con su autoridad; confirmación fuera).
+            let (prev_auth, prev_revoked): (i64, i64) = tx
+                .query_row(
+                    "SELECT authority, auth_revoked FROM nodes WHERE id = ?1",
+                    rusqlite::params![node_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((2, 0));
+            let final_authority =
+                crate::memory::authority::Authority::from_i64(prev_auth)
+                    .min(crate::memory::authority::Authority::Agent);
+            let parents: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT parent_id FROM node_lineage WHERE child_id = ?1 ORDER BY parent_id",
+                )?;
+                let rows = stmt.query_map(rusqlite::params![node_id], |r| r.get::<_, String>(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            let signature = crate::memory::authority::sign_record(
+                &self.silva.authority_key, &node_id, &content_hash, final_authority,
+                "graph_rag", "agent", None, prev_revoked != 0, &parents,
+            );
             tx.execute(
-                "INSERT INTO nodes (id, type, content, metadata, weight, protected, conflicted, topic_key, updated_at, valid_from, valid_until, shareable, federation_source, content_hash, provenance, owner_scope, source, author, evidence_url)
-                 VALUES (?1, 'summary', ?2, ?3, 1.0, 0, 0, NULL, CURRENT_TIMESTAMP, ?4, NULL, 0, NULL, ?5, 'agent_generated', NULL, NULL, NULL, NULL)
+                "INSERT INTO nodes (id, type, content, metadata, weight, protected, conflicted, topic_key, updated_at, valid_from, valid_until, shareable, federation_source, content_hash, provenance, owner_scope, source, author, evidence_url, authority, origin, channel, confirmed_by, auth_revoked, auth_signature, auth_key_id)
+                 VALUES (?1, 'summary', ?2, ?3, 1.0, 0, 0, NULL, CURRENT_TIMESTAMP, ?4, NULL, 0, NULL, ?5, 'agent_generated', NULL, NULL, NULL, NULL, ?6, 'graph_rag', 'agent', NULL, ?7, ?8, ?9)
                  ON CONFLICT(id) DO UPDATE SET
                     content = excluded.content,
                     metadata = excluded.metadata,
@@ -220,8 +243,16 @@ impl GraphRagManager {
                     lifecycle_state = COALESCE(excluded.lifecycle_state, nodes.lifecycle_state),
                     last_agent_access = COALESCE(excluded.last_agent_access, nodes.last_agent_access),
                     reactivation_count = COALESCE(excluded.reactivation_count, nodes.reactivation_count),
+                    authority = excluded.authority,
+                    origin = excluded.origin,
+                    channel = excluded.channel,
+                    confirmed_by = NULL,
+                    auth_revoked = excluded.auth_revoked,
+                    auth_signature = excluded.auth_signature,
+                    auth_key_id = excluded.auth_key_id,
                     updated_at = CURRENT_TIMESTAMP",
-                rusqlite::params![node_id, summary, metadata, vf, content_hash],
+                rusqlite::params![node_id, summary, metadata, vf, content_hash,
+                    final_authority.as_i64(), prev_revoked, signature, self.silva.authority_key.key_id],
             )?;
 
             // Sync FTS5 index within the same transaction

@@ -9,6 +9,7 @@ use crate::memory::mailbox::BlackboardMessage;
 use rmcp::model::CallToolRequestParams;
 use super::TylluanServer;
 
+#[allow(clippy::result_large_err)] // Err frio (denegacion en llano); boxear CallToolResult en 3 firmas internas no aporta (oleada2 clippy)
 pub(crate) async fn resolve_guild_name(
     server: &TylluanServer,
     intent: &str,
@@ -60,7 +61,7 @@ pub(crate) async fn resolve_guild_name(
         let is_coordinator_worker = agent_id.is_some_and(|a| a.starts_with("coordinator"));
 
         let query_embedding = server.matcher.engine()
-            .and_then(|engine| tokio::task::block_in_place(|| engine.embed_batch_coalesced_routing(&intent_for_matching)).ok());
+            .and_then(|engine| tokio::task::block_in_place(|| engine.embed_query_coalesced_routing(&intent_for_matching)).ok());
         let c_score = crate::router::complexity::score_complexity(&intent_for_matching);
         let mlp_features = crate::router::complexity::extract_mlp_features(&intent_for_matching);
         let mlp_feats_f32: Vec<f32> = mlp_features.iter().map(|&v| v as f32).collect();

@@ -21,6 +21,10 @@ pub struct DiagnosticReport {
     pub system: SystemHealth,
     pub config_valid: bool,
     pub suggestions: Vec<String>,
+    /// 1.2: informe del guardian determinista (G-01/G-02/G-06/G-07/G-12
+    /// evaluadas; el resto del catalogo se nombra no evaluado).
+    #[serde(default)]
+    pub guardian: Option<crate::security::guardian::GuardianReport>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -105,6 +109,16 @@ impl Doctor {
         self.silva.set_op_label("doctor");
         let config_valid = self.check_config_valid(&mut issues, &mut suggestions);
 
+        // 1.2: guardian determinista sobre inventario real + config.
+        // Observa y degrada con mensaje en llano; no borra ni se auto-cura.
+        let guardian = crate::security::guardian::kernel_report(
+            crate::config::TylluanConfig::load().ok().as_ref(),
+        );
+        for f in &guardian.findings {
+            issues.push(format!("[{} {}] {}", f.rule, f.severity, f.plain));
+            suggestions.push(format!("Guardian {}: {}", f.rule, f.auto_action));
+        }
+
         // 2. Check Guilds
         let guilds = self.check_guilds(&mut suggestions).await;
         
@@ -133,6 +147,7 @@ impl Doctor {
             system,
             config_valid,
             suggestions,
+            guardian: Some(guardian),
         }
     }
 

@@ -595,8 +595,14 @@ async fn execute_intent_and_store(
                     &format!("a2a external agent: {agent_id}"),
                 );
                 let meta = meta_value.to_string();
+                // Oleada 1.5: salida de agente externo/guild — techo
+                // Untrusted con origen a2a:<agente> para revocación.
                 let opts = crate::memory::silva::nodes::NodeWriteOptions::new("guild_output")
-                    .owner_scope(Some(&owner_scope));
+                    .owner_scope(Some(&owner_scope))
+                    .with_credential(crate::memory::authority::ChannelCredential::new(
+                        crate::memory::authority::Channel::Guild,
+                        format!("a2a:{agent_id}"),
+                    ));
                 let _ = silva.upsert_node_with_validity(&node_id, "a2a_result", &text, &meta, opts).await;
             }
             Ok(text)

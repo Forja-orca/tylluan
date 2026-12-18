@@ -31,24 +31,26 @@ pub(crate) async fn handle_skill_prefix(
     // Guardar/borrar es clase operador (igual que REST skills);
     // listar/leer exige reader+.
     {
-        use crate::transport::http::auth::principal::{load_acl, MinClass};
+        use crate::transport::http::auth::decide::{decide, CanonicalRequest, Decision, DenyReason, Surface};
+        use crate::transport::http::auth::principal::load_acl;
         let principal = crate::transport::http::auth::Principal::capture();
         let is_mutation = after_prefix.starts_with(":save:")
             || after_prefix.starts_with("save:")
             || after_prefix.starts_with(":delete:")
             || after_prefix.starts_with("delete:");
-        let min = if is_mutation {
-            MinClass::Operator
-        } else {
-            MinClass::AgentRead
-        };
         let acl = load_acl().await;
-        if !min.allows(&principal, &acl) {
+        let decision = decide(
+            &CanonicalRequest::new(principal, Surface::do_prefix("skill", is_mutation), None),
+            &acl,
+        );
+        if let Decision::Deny(DenyReason::InsufficientClass { min }) = decision {
             return Some(Ok(error_result(&format!(
                 "ACCESS_DENIED: @skill {} requires {} class",
                 if is_mutation { "save/delete" } else { "list/get" },
                 min.label()
             ))));
+        } else if !decision.allowed() {
+            return Some(Ok(error_result("ACCESS_DENIED: @skill denied by default")));
         }
     }
 

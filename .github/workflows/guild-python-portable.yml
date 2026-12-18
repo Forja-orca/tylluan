@@ -30,11 +30,13 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Install uv (pinned via pip)
+        # C-09 (lote 60) made build_guilds_python.sh refuse the curl|sh
+        # bootstrap and require uv already on PATH; this installs it the
+        # way the script's own error message prescribes.
+        run: pip install 'uv>=0.9,<1'
+
       - name: Build portable guilds-python (Linux x86_64)
-        # scripts/build_guilds_python.sh self-installs uv via
-        # https://astral.sh/uv/install.sh if it isn't already on PATH --
-        # no separate action needed, and avoids pinning a third SHA we'd
-        # have to keep in sync with the script's own bootstrap logic.
         run: bash scripts/build_guilds_python.sh
 
       - name: Locate the portable interpreter
