@@ -306,6 +306,8 @@ pub async fn enroll_claim_handler(
     // U-RT-ALTA: al completarse el claim, el kernel crea o reutiliza la card del
     // reclamante (arnes = client_name declarado, nombre = card_name o agent_id).
     // Un fallo aqui NO rompe el claim: el token ya se emitio; queda en el log.
+    // T3: y el fallo del ENLACE tampoco puede ser mudo (ver el Ok(out) abajo).
+    let mut attach_error = false;
     {
         let card_name = card_name
             .filter(|n| !n.trim().is_empty())
@@ -324,7 +326,23 @@ pub async fn enroll_claim_handler(
                 now_unix: now,
             }) {
             Ok(out) => {
-                let _ = state.agent_cards.attach_agent(&out.card_id, &agent_id, now);
+                // T3 (U-AUD-ADV-PARCHE v2, TL T7900): el fallo de attach_agent no
+                // puede ser MUDO (`let _ =`), pero tampoco se aborta: el token ya
+                // se emitio y el claim se consumio (abortar daria un fallo FALSO y
+                // el reintento del alta choca con identity_taken). Se registra
+                // (warn con contexto) Y se senala en la respuesta
+                // (attach_agent_error) para que el alta no parezca un exito
+                // completo. Sin reintento automatico: el modo de fallo es
+                // persistencia del store (el test T3 dropea agent_card_agents), un
+                // reintento immediato fallaria igual; el enlace es idempotente
+                // (ON CONFLICT DO UPDATE) y un re-enrol posterior lo repara.
+                if let Err(e) = state.agent_cards.attach_agent(&out.card_id, &agent_id, now) {
+                    tracing::warn!(
+                        "U-RT-ALTA: fallo el enlace agente->card (agent {agent_id}, card {}): {e:?}",
+                        out.card_id
+                    );
+                    attach_error = true;
+                }
             }
             Err(e) => {
                 tracing::warn!("U-RT-ALTA: no se pudo crear/reutilizar la card del enrolado: {e:?}");
@@ -332,7 +350,7 @@ pub async fn enroll_claim_handler(
         }
     }
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "ok": true,
         "status": "approved",
         "agent_id": agent_id,
@@ -340,6 +358,11 @@ pub async fn enroll_claim_handler(
         "fingerprint": fingerprint,
         "token": token,
     });
+    // T3: senal explicita del fallo de enlace. El alta sigue entregando el token
+    // (no es un fallo falso), pero deja de ser un exito completo silencioso.
+    if attach_error {
+        body["attach_agent_error"] = serde_json::json!(true);
+    }
     ([(header::CACHE_CONTROL, "no-store")], reply(StatusCode::OK, body)).into_response()
 }
 
