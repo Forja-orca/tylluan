@@ -639,7 +639,7 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("POST", "/api/v1/external-providers/{name}/test", RouteClass::Operator),
     ("GET", "/api/v1/federation/identity", RouteClass::AgentRead),
     ("GET", "/api/v1/federation/nodes", RouteClass::AgentRead),
-    ("GET", "/api/v1/federation/peers", RouteClass::AgentRead),
+    ("GET", "/api/v1/federation/peers", RouteClass::Operator),
     ("POST", "/api/v1/federation/peers", RouteClass::Operator),
     ("DELETE", "/api/v1/federation/peers/{name}", RouteClass::Operator),
     ("POST", "/api/v1/federation/peers/{name}/approve", RouteClass::Operator),
@@ -661,7 +661,7 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("POST", "/api/v1/guilds/dispatch/execute", RouteClass::Operator),
     ("POST", "/api/v1/guilds/dispatch/remote", RouteClass::Operator),
     ("GET", "/api/v1/guilds/health", RouteClass::AgentRead),
-    ("GET", "/api/v1/guilds/peers", RouteClass::AgentRead),
+    ("GET", "/api/v1/guilds/peers", RouteClass::Operator),
     ("POST", "/api/v1/guilds/register", RouteClass::Operator),
     ("POST", "/api/v1/guilds/request", RouteClass::Operator),
     ("GET", "/api/v1/guilds/utilization", RouteClass::AgentRead),
@@ -726,7 +726,7 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("GET", "/api/v1/memory/retention", RouteClass::AgentRead),
     ("*", "/api/v1/memory/search", RouteClass::AgentRead),
     ("POST", "/api/v1/memory/write", RouteClass::AgentWrite),
-    ("GET", "/api/v1/mesh/peers", RouteClass::AgentRead),
+    ("GET", "/api/v1/mesh/peers", RouteClass::Operator),
     ("POST", "/api/v1/mesh/refresh", RouteClass::Operator),
     ("GET", "/api/v1/metrics", RouteClass::AgentRead),
     ("GET", "/api/v1/metrics/history", RouteClass::AgentRead),
@@ -2567,6 +2567,11 @@ mod fase1_operator_tests {
         assert!(operator_class_required("PUT", "/api/v1/federation/peers/x/permissions"));
         assert!(operator_class_required("POST", "/api/v1/federation/peers/x/approve"));
         assert!(operator_class_required("DELETE", "/api/v1/federation/peers/x"));
+        // F4 (decision TL T7897, 2026-12-18): los 3 GET de topologia exponen
+        // node_id/addr/hardware/URLs; unico consumidor real = dashboard operador.
+        assert!(operator_class_required("GET", "/api/v1/federation/peers"));
+        assert!(operator_class_required("GET", "/api/v1/guilds/peers"));
+        assert!(operator_class_required("GET", "/api/v1/mesh/peers"));
         assert!(operator_class_required("POST", "/api/v1/federation/sharing/enable"));
         assert!(operator_class_required("POST", "/api/v1/bash"));
         assert!(operator_class_required("POST", "/api/v1/guilds/foo/start"));
@@ -2603,7 +2608,6 @@ mod fase1_operator_tests {
             "setup/status leaks local paths and cloud points: operator-class"
         );
         // NOT operator (agent-class surfaces):
-        assert!(!operator_class_required("GET", "/api/v1/federation/peers"));
         assert!(!operator_class_required("POST", "/api/v1/memory/write"));
         assert!(!operator_class_required("POST", "/api/v1/coloquio/channels/general/post"));
         assert!(!operator_class_required("POST", "/api/v1/guilds/foo/tools/git.status"));
