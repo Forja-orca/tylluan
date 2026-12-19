@@ -630,6 +630,7 @@ jobs:
             --test agent_cards \
             --test s01b_t3_attach_oauth \
             --test f4_topology_operator_gate \
+            --test f5_federation_nodes_operator_gate \
             --test u67b_startup_no_sse
 
   desktop-tauri-check:

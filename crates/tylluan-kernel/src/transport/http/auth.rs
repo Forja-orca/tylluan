@@ -638,7 +638,7 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("DELETE", "/api/v1/external-providers/{name}", RouteClass::Operator),
     ("POST", "/api/v1/external-providers/{name}/test", RouteClass::Operator),
     ("GET", "/api/v1/federation/identity", RouteClass::AgentRead),
-    ("GET", "/api/v1/federation/nodes", RouteClass::AgentRead),
+    ("GET", "/api/v1/federation/nodes", RouteClass::Operator),
     ("GET", "/api/v1/federation/peers", RouteClass::Operator),
     ("POST", "/api/v1/federation/peers", RouteClass::Operator),
     ("DELETE", "/api/v1/federation/peers/{name}", RouteClass::Operator),
