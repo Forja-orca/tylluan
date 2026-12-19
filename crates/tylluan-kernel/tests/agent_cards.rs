@@ -339,3 +339,132 @@ async fn limites_de_entrada_enroll_y_patch() {
     let (s6, _) = call(app, patch_as(MASTER, &card, "Deep-H2")).await;
     assert_eq!(s6, StatusCode::OK);
 }
+
+// ===========================================================================
+// U-AUD-ADVERSARIAL (codex, 16-dic-2026): adversarios con DOS identidades.
+// La entrega del 14-dic (bateria HTTP de 36 sondas, INFORME.md de este
+// directorio) NO cubrio estos dos criterios de la tarea:
+//   T1: el alta NO puede responder OK si attach_agent falla.
+//   T2: un agente NO lee las cards de otro agente (lectura cruzada).
+// ===========================================================================
+
+/// Localiza el fichero del store que contiene esta card. El harness usa
+/// `temp_dir/tylluan_agent_cards_test_<pid>_<n>.db`; varios stores pueden
+/// coexistir en el mismo proceso, asi que se identifica POR el card_id.
+fn store_db_containing(card_id: &str) -> Option<std::path::PathBuf> {
+    let tmp = std::env::temp_dir();
+    let prefix = format!("tylluan_agent_cards_test_{}_", std::process::id());
+    let mut hits: Vec<std::path::PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(&tmp).ok()? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            continue;
+        };
+        if !name.starts_with(&prefix) || !name.ends_with(".db") {
+            continue;
+        }
+        let Ok(conn) = tylluan_kernel::config::open_db(&path) else {
+            continue;
+        };
+        let tiene = conn
+            .query_row("SELECT 1 FROM agent_cards WHERE card_id = ?1", [card_id], |_| Ok(()))
+            .is_ok();
+        if tiene {
+            hits.push(path);
+        }
+    }
+    hits.into_iter().next()
+}
+
+/// T1: si `attach_agent` falla, el alta NO puede responder 200.
+/// Forzamos un fallo REAL de persistencia (no un mock): dropeamos la tabla de
+/// enlaces `agent_card_agents` en el store de este test.
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_agent_fallido_no_devuelve_ok() {
+    let (state, _guard) = state_enabled().await;
+    let app = build_app(state.clone());
+    let harness = format!("adv-attach-{}", std::process::id());
+
+    // Control: el alta normal SI engancha el agente a la card.
+    let (s0, a) = call(app.clone(), enroll_as(MASTER, &harness, "Attach-A", Some("adv-agent-1"))).await;
+    assert_eq!(s0, StatusCode::OK, "alta normal: 200");
+    let card = a["card_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        state.agent_cards.card_for_agent("adv-agent-1").unwrap().as_deref(),
+        Some(card.as_str()),
+        "alta normal: el agente queda enganchado a la card"
+    );
+
+    // Roto SOLO la persistencia del enlace (tabla agent_card_agents).
+    let db = store_db_containing(&card).expect("store con esta card");
+    {
+        let conn = tylluan_kernel::config::open_db(&db).expect("abrir agent_cards.db");
+        conn.execute_batch("DROP TABLE agent_card_agents")
+            .expect("dropear la tabla de enlaces");
+    }
+
+    // Alta con otro agent_id: attach_agent revienta en SQL.
+    let (s1, b) = call(app.clone(), enroll_as(MASTER, &harness, "Attach-B", Some("adv-agent-2"))).await;
+    assert_ne!(s1, StatusCode::OK, "attach fallido no puede responder OK (body: {b})");
+    assert!(s1.is_server_error(), "fallo de persistencia = 5xx, no 4xx (fue {s1})");
+}
+
+/// T2: un agente NO lee las cards de otro agente (fuga de identidad: card,
+/// sesiones y summary del otro). El operador conserva la vision de flota.
+#[tokio::test(flavor = "multi_thread")]
+async fn agente_no_lee_las_cards_de_otro_agente() {
+    let (state, _guard) = state_enabled().await;
+    let app = build_app(state);
+    let harness = format!("adv-lee-{}", std::process::id());
+
+    // Alice y Bob crean cards propias.
+    let (s0, a) = call(app.clone(), enroll_as(ALICE, &harness, "Lee-A", None)).await;
+    assert_eq!(s0, StatusCode::OK);
+    let card_alice = a["card_id"].as_str().unwrap().to_string();
+    let (s1, b) = call(app.clone(), enroll_as(BOB, &harness, "Lee-B", None)).await;
+    assert_eq!(s1, StatusCode::OK);
+    let card_bob = b["card_id"].as_str().unwrap().to_string();
+
+    // CONTROL: cada agente lee la suya.
+    let (s2, own) = call(app.clone(), get_as(ALICE, &format!("/api/v1/agent-cards/{card_alice}"))).await;
+    assert_eq!(s2, StatusCode::OK, "alice lee su card");
+    assert_eq!(own["owner_agent_id"], json!("alice"), "la card de alice es suya");
+
+    // NEGATIVO: alice NO lee la card de bob.
+    let (s3, leak) = call(app.clone(), get_as(ALICE, &format!("/api/v1/agent-cards/{card_bob}"))).await;
+    assert!(
+        s3 == StatusCode::FORBIDDEN || s3 == StatusCode::NOT_FOUND,
+        "alice no lee la card de bob (fue {s3}: {leak})"
+    );
+
+    // NEGATIVO: el listado de alice NO incluye la card de bob.
+    let (s4, list) = call(app.clone(), get_as(ALICE, "/api/v1/agent-cards")).await;
+    assert_eq!(s4, StatusCode::OK);
+    let cards = list.as_array().unwrap();
+    assert!(cards.iter().any(|c| c["card_id"] == json!(card_alice)), "alice ve su card");
+    assert!(
+        !cards.iter().any(|c| c["card_id"] == json!(card_bob)),
+        "la card de bob no aparece en el listado de alice"
+    );
+
+    // NEGATIVO: tampoco los nodos de la card de bob.
+    let (s5, _) = call(app.clone(), get_as(ALICE, &format!("/api/v1/agent-cards/{card_bob}/nodes"))).await;
+    assert!(
+        s5 == StatusCode::FORBIDDEN || s5 == StatusCode::NOT_FOUND,
+        "alice no lee los nodos de la card de bob (fue {s5})"
+    );
+
+    // CONTROL: el operador conserva la vision de flota (la usa el dashboard).
+    let (s6, oplist) = call(app.clone(), get_as(MASTER, "/api/v1/agent-cards")).await;
+    assert_eq!(s6, StatusCode::OK);
+    let ocards = oplist.as_array().unwrap();
+    assert!(ocards.iter().any(|c| c["card_id"] == json!(card_bob)), "el operador ve la card de bob");
+    let (s7, odetail) = call(app.clone(), get_as(MASTER, &format!("/api/v1/agent-cards/{card_bob}"))).await;
+    assert_eq!(s7, StatusCode::OK, "el operador lee el detalle de cualquier card");
+    assert_eq!(odetail["owner_agent_id"], json!("bob"));
+
+    // CONTROL: escribir la card de otro sigue prohibido (este patch no lo cambia).
+    let (s8, _) = call(app.clone(), patch_as(BOB, &card_alice, "Hack")).await;
+    assert_eq!(s8, StatusCode::FORBIDDEN, "bob no renombra la card de alice");
+}
