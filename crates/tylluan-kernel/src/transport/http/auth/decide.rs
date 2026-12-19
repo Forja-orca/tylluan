@@ -427,6 +427,18 @@ mod tests {
         principal("admin", AclAuthKind::MasterToken, None)
     }
 
+    /// Principal AUSENTE (is_present() == false): el hueco real que
+    /// cubre U-TEST-NOCONTEXT (T7811). Ni rol, ni kind, ni contexto.
+    fn ausente() -> Principal {
+        Principal {
+            role: None,
+            auth_kind: None,
+            bound_agent_id: None,
+            principal_key: None,
+            context: None,
+        }
+    }
+
     fn req(p: Principal, s: Surface) -> CanonicalRequest {
         CanonicalRequest::new(p, s, None)
     }
@@ -790,6 +802,84 @@ mod tests {
         assert_eq!(
             decide(&req(guild, Surface::rest("GET", "/api/v1/memory/search")), &acl),
             Decision::Deny(DenyReason::GuildScope)
+        );
+    }
+
+    /// U-TEST-NOCONTEXT (encargo TL T7811, hueco demostrado por deep
+    /// T7804/T7806): la rama NoContext de decide() (decide.rs:283-285) es
+    /// la frontera fail-closed y NO tenia test: con NoContext devolviendo
+    /// Allow, los 3 tests de deep siguieron VERDES. Este test la fija.
+    /// PREDICCION de mutacion: (a) NoContext devuelve Allow -> rojo aqui;
+    /// (b) eliminar la rama -> rojo tambien (la razon pasaria a ser otra).
+    /// La segunda cerradura HTTP (handlers.rs:42-46) se mantiene: este
+    /// test es de la frontera pura decide(), no del handler.
+    #[test]
+    fn no_context_deniega_con_razon_exacta_en_toda_superficie() {
+        let acl = acl();
+        for surface in [
+            Surface::kernel_tool("tylluan_remember", false),
+            Surface::kernel_tool("tylluan_recall", false),
+            Surface::kernel_tool("whoami", false),
+            Surface::rest("GET", "/api/v1/coloquio/channels"),
+            Surface::rest("POST", "/api/v1/decide"),
+            Surface::rest("POST", "/api/v1/bash"),
+            Surface::do_prefix("coloquio", true),
+            Surface::guild_tool("coloquio", "post_to_channel", false),
+            Surface::McpMethod { method: "tools/list".into() },
+            Surface::A2aMethod { method: "message/send".into() },
+        ] {
+            let d = decide(&req(ausente(), surface.clone()), &acl);
+            assert_eq!(
+                d,
+                Decision::Deny(DenyReason::NoContext),
+                "superficie {surface:?} sin principal: debe denegar por NoContext, no servir"
+            );
+        }
+    }
+
+    /// U-TEST-NOCONTEXT-2 (encargo TL T7843, punto 2): inventario de rutas
+    /// REST. Toda ruta registrada en routes.rs debe estar clasificada en
+    /// ROUTE_CLASSES para ALGUN metodo (comodin "*" incluido); si no,
+    /// decide() la denegaria con Unclassified para todos. Medido sobre
+    /// d5e7af6a: 280 rutas registradas, 0 sin clase. Registrar una ruta
+    /// sin clase pone este test en rojo.
+    #[test]
+    fn inventario_rutas_rest_todas_clasificadas() {
+        let routes = include_str!("../api_v1/routes.rs");
+        let mut sin_clase: Vec<String> = Vec::new();
+        for line in routes.lines() {
+            let Some(rest) = line.trim().strip_prefix(".route(") else { continue };
+            let Some(q1) = rest.find(34 as char) else { continue };
+            let Some(q2) = rest[q1 + 1..].find(34 as char) else { continue };
+            let path = &rest[q1 + 1..q1 + 1 + q2];
+            let after = &rest[q1 + q2 + 2..];
+            let verb = ["get", "post", "put", "delete", "patch", "any"]
+                .iter()
+                .find(|v| after.trim_start().starts_with(*v))
+                .copied()
+                .unwrap_or("any");
+            let mut probe = String::new();
+            let mut restp = path;
+            while let Some(i) = restp.find(123 as char) {
+                probe.push_str(&restp[..i]);
+                if let Some(j) = restp[i..].find(125 as char) { probe.push(120 as char); restp = &restp[i + j + 1..]; }
+                else { restp = &restp[i + 1..]; }
+            }
+            probe.push_str(restp);
+            let methods: Vec<&str> = if verb == "any" {
+                vec!["GET", "POST", "PUT", "DELETE", "PATCH"]
+            } else {
+                vec![match verb { "post" => "POST", "put" => "PUT", "delete" => "DELETE", "patch" => "PATCH", _ => "GET" }]
+            };
+            let alguna = methods.iter().any(|m| route_class(m, &probe).is_some());
+            if !alguna {
+                sin_clase.push(path.to_string());
+            }
+        }
+        assert!(
+            sin_clase.is_empty(),
+            "rutas sin clase en ROUTE_CLASSES: {}",
+            sin_clase.join("\n")
         );
     }
 }

@@ -69,6 +69,17 @@ fn not_found() -> axum::response::Response {
     (StatusCode::NOT_FOUND, Json(json!({"error": "card not found"}))).into_response()
 }
 
+/// T2 (U-AUD-ADVERSARIAL): la LECTURA tambien es por dueño. Un agente solo ve
+/// SUS cards; el operador (master/dev/interno) conserva la vision de flota que
+/// usa el dashboard (dashboard/src/components/runtime/RuntimeTab.tsx:94).
+/// Sin identidad ACL (token de agente sin binding) no hay cards: nada.
+fn card_visible_to(owner_agent_id: &str, caller: &CallerIdentity) -> bool {
+    if caller.is_operator {
+        return true;
+    }
+    !caller.bound_agent_id.is_empty() && owner_agent_id == caller.bound_agent_id
+}
+
 #[derive(Deserialize)]
 pub struct EnrollRequest {
     pub harness: String,
@@ -140,7 +151,13 @@ pub async fn enroll_handler(
             if let Some(agent_id) = attach
                 && !agent_id.trim().is_empty()
             {
-                let _ = state.agent_cards.attach_agent(&out.card_id, &agent_id, now_unix());
+                // T1 (U-AUD-ADVERSARIAL): si el enlace agente->card NO se puede
+                // persistir, el alta NO puede responder 200. Antes el error se
+                // descartaba con `let _ =` y la card quedaba sin agente con un
+                // "ok" falso: el agente perderia sus sesiones para siempre.
+                if let Err(e) = state.agent_cards.attach_agent(&out.card_id, &agent_id, now_unix()) {
+                    return internal(anyhow::anyhow!("attach_agent failed for card {}: {e}", out.card_id));
+                }
             }
             (StatusCode::OK, Json(json!({
                 "card_id": out.card_id,
@@ -156,8 +173,16 @@ pub async fn enroll_handler(
 /// GET /api/v1/agent-cards -> [{card_id, harness, name, born_at, last_seen,
 /// sessions_count, post_id|null, birth_node_id|null}]
 pub async fn list_handler(State(state): State<Arc<HttpState>>) -> axum::response::Response {
+    let caller = caller_identity();
     match state.agent_cards.list() {
-        Ok(cards) => (StatusCode::OK, Json(cards)).into_response(),
+        // T2: el listado de un agente se filtra por dueño (el operador ve todo).
+        Ok(cards) => {
+            let cards: Vec<crate::agent_cards::CardSummary> = cards
+                .into_iter()
+                .filter(|c| card_visible_to(&c.owner_agent_id, &caller))
+                .collect();
+            (StatusCode::OK, Json(cards)).into_response()
+        }
         Err(e) => internal(e),
     }
 }
@@ -190,6 +215,11 @@ pub async fn get_handler(
     let Some(d) = detail else {
         return not_found();
     };
+    // T2: card de otro dueño = 404 (no se confirma ni la existencia).
+    let caller = caller_identity();
+    if !card_visible_to(&d.summary.owner_agent_id, &caller) {
+        return not_found();
+    }
     let nodes_count = nodes_count_for_card(&state, &card_id).await.unwrap_or(0);
     let mut body = match serde_json::to_value(&d) {
         Ok(v) => v,
@@ -255,8 +285,14 @@ pub async fn card_nodes_handler(
     let limit = q.limit.unwrap_or(50).clamp(1, 500) as u32;
     let offset = q.offset.unwrap_or(0).max(0) as u32;
     // 404 si la card no existe (decision de deep2, alineada): array si existe.
+    // T2: y 404 tambien si la card es de otro dueño (no se filtran nodos ajenos).
+    let caller = caller_identity();
     match state.agent_cards.get(&card_id) {
-        Ok(Some(_)) => {}
+        Ok(Some(d)) => {
+            if !card_visible_to(&d.summary.owner_agent_id, &caller) {
+                return not_found();
+            }
+        }
         Ok(None) => return not_found(),
         Err(e) => return internal(e),
     }
