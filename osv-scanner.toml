@@ -59,3 +59,43 @@ ignoreUntil = 2027-01-31
 id = "RUSTSEC-2024-0429"
 reason = "glib 0.18 VariantStrIter no usado en desktop; desktop deny.toml C-07"
 ignoreUntil = 2027-06-16
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0387"
+reason = "crypto-bigint timing real; upgrade bloqueado por vsss-rs 7.x solo RC; deny.toml raiz (lote 67, revisar 2027-01-31)"
+ignoreUntil = 2027-01-31
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0374"
+reason = "basic-toml sin mantenimiento (cadena age/i18n-embed); deny.toml raiz (lote 67)"
+ignoreUntil = 2027-01-31
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0173"
+reason = "proc-macro-error2 sin mantenimiento (cadena age/i18n-embed); deny.toml raiz (lote 67)"
+ignoreUntil = 2027-01-31
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+reason = "zbus_names sin mantenimiento (fusionado en zbus 6); transitivo de Tauri en desktop/src-tauri; TL 19-dic"
+ignoreUntil = 2027-01-31
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+reason = "zvariant sin mantenimiento (fusionado en zbus 6); transitivo de Tauri en desktop/src-tauri; TL 19-dic"
+ignoreUntil = 2027-01-31
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+reason = "zvariant_derive sin mantenimiento (fusionado en zbus 6); transitivo de Tauri en desktop/src-tauri; TL 19-dic"
+ignoreUntil = 2027-01-31
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0370"
+reason = "proc-macro-error sin mantenimiento; transitivo de Tauri en desktop/src-tauri; TL 19-dic"
+ignoreUntil = 2027-01-31
+
+[[IgnoredVulns]]
+id = "GHSA-wrw7-89jp-8q8g"
+reason = "alias OSV de RUSTSEC-2024-0429 (glib VariantStrIter, no usado en desktop); mismo triaje que la entrada anterior"
+ignoreUntil = 2027-06-16
