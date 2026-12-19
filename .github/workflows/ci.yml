@@ -629,6 +629,7 @@ jobs:
             --test s02_config_write_atomic \
             --test agent_cards \
             --test s01b_t3_attach_oauth \
+            --test f4_topology_operator_gate \
             --test u67b_startup_no_sse
 
   desktop-tauri-check:
