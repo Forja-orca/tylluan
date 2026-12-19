@@ -44,6 +44,37 @@ if "%REBUILD_KERNEL%"=="1" (
     echo [Tylluan] Codigo del kernel cambiado o binario ausente - compilando release...
     cargo build --release -p tylluan-kernel
 )
+REM BEGIN U-BAT-UICORE
+REM ---- UI-core staleness check: the dashboard build needs
+REM      @tylluan/ui-core/dist (dashboard/package.json uses file:...). Same
+REM      pattern as the kernel above; ci.yml:189-191 builds it before the
+REM      dashboard. Without it the dashboard build fails (TS2305, exit 2).
+set "UICORE_PRESENT=0"
+if exist "packages\\tylluan-ui-core\\package.json" set "UICORE_PRESENT=1"
+set "REBUILD_UICORE=0"
+if "%UICORE_PRESENT%"=="1" if not exist "packages\\tylluan-ui-core\\dist\\index.js" set "REBUILD_UICORE=1"
+if "%UICORE_PRESENT%"=="1" if "%REBUILD_UICORE%"=="0" if exist "packages\\tylluan-ui-core\\dist\\index.js" (
+    for /f %%i in ('powershell -NoProfile -Command "$out=(Get-Item 'packages\\tylluan-ui-core\\dist\\index.js').LastWriteTime; $src=(Get-ChildItem -Path 'packages\\tylluan-ui-core\\src','packages\\tylluan-ui-core\\package.json' -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime; if($src -gt $out){'1'}else{'0'}"') do set "REBUILD_UICORE=%%i"
+)
+if "%REBUILD_UICORE%"=="1" (
+    echo [Tylluan] @tylluan/ui-core ausente o desactualizado - compilando, lo necesita el dashboard...
+    pushd packages\\tylluan-ui-core
+    call npm ci --ignore-scripts
+    if errorlevel 1 (
+        echo [Tylluan] ERROR: npm ci de @tylluan/ui-core fallo - no arranco el kernel.
+        popd
+        exit /b 1
+    )
+    call npm run build
+    if errorlevel 1 (
+        echo [Tylluan] ERROR: build de @tylluan/ui-core fallo - no arranco el kernel.
+        popd
+        exit /b 1
+    )
+    popd
+)
+REM END U-BAT-UICORE
+
 
 REM ---- Dashboard staleness check: same pattern as the kernel above, flat
 REM      (no nested if-blocks -- those are fragile under cmd.exe).
