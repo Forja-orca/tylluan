@@ -1585,9 +1585,11 @@ impl super::SilvaDB {
     ///
     /// Follows the same satellite-table contract as `delete_node()` — edges,
     /// node_traces, node_embeddings, node_sparse_embeddings, nodes, and
-    /// nodes_fts are all cleaned up (foreign keys have no `ON DELETE CASCADE`
-    /// enforcement here since `PRAGMA foreign_keys` is never enabled on this
-    /// connection), plus the GraphRAG-specific cluster_summaries table.
+    /// nodes_fts are all cleaned up (node_embeddings has an `ON DELETE
+    /// CASCADE` FK that IS enforced under the vendored SQLite build —
+    /// SQLITE_DEFAULT_FOREIGN_KEYS=1, libsqlite3-sys build.rs:201, documented
+    /// in tests.rs:1320-1324 — while node_sparse_embeddings has no FK at all,
+    /// schema v24), plus the GraphRAG-specific cluster_summaries table.
     /// Everything except nodes_fts (which is keyed by rowid, not id) happens
     /// inside one transaction.
     /// Returns (nodes_deleted, edges_deleted, cluster_summaries_deleted).
