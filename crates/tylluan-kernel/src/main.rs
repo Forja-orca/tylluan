@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, error, warn};
+use tracing::{info, error, warn, debug};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 use std::time::Duration;
@@ -2408,7 +2408,22 @@ async fn main() -> anyhow::Result<()> {
                                         // shutdown/tick and left nodes stale
                                         // forever (the stuck 98/196 counter).
                                         if let Err(e) = silva_inner.save_embedding(&nid, &vector, &mid, mhash_ref).await {
-                                            warn!("Re-index save failed for {}: {:?}", nid, e);
+                                            // T8029: el vendored SQLite compila con
+                                            // SQLITE_DEFAULT_FOREIGN_KEYS=1
+                                            // (libsqlite3-sys build.rs:201), asi que el
+                                            // FK de node_embeddings (schema.rs:584-592) SI
+                                            // hace ON DELETE CASCADE. Si el nodo se borro
+                                            // a proposito (poda prune_dead_nodes cada 300 s
+                                            // / merge del dream cycle) entre get_node y este
+                                            // save, el INSERT falla con FK: carrera benigna,
+                                            // el resumen se reintenta en el siguiente tick.
+                                            // No es ruido que deba despertar al operador.
+                                            let gone = silva_inner.get_node(&nid).await.ok().flatten().is_none();
+                                            if gone {
+                                                debug!("Re-index save skipped for {} (node deleted mid-batch; FK cascade, benign race)", nid);
+                                            } else {
+                                                warn!("Re-index save failed for {}: {:?}", nid, e);
+                                            }
                                         }
                                     }
                                 }

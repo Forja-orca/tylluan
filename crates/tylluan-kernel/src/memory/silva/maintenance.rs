@@ -606,9 +606,11 @@ impl super::SilvaDB {
     /// nodos clasificados como `coloquio_memory` sin `turn`/`channel_id` en
     /// metadata (legacy de hybrid_migration) no se ven afectados: no hay forma
     /// honesta de acotarlos por turno. Cascada manual de
-    /// edges/node_embeddings/node_sparse_embeddings: `PRAGMA foreign_keys`
-    /// nunca esta ON en esta conexion (nodes.rs:1106), el cascade del esquema
-    /// esta muerto, mismo patron que `prune_dead_nodes`.
+    /// edges/node_embeddings/node_sparse_embeddings: el FK de node_embeddings
+    /// SI hace cascade bajo el build vendored (SQLITE_DEFAULT_FOREIGN_KEYS=1,
+    /// libsqlite3-sys build.rs:201; ver tests.rs:1320-1324), pero edge y sparse
+    /// no tienen FK utilizable, asi que la cascada manual sigue siendo
+    /// necesaria, mismo patron que `prune_dead_nodes`.
     pub async fn prune_coloquio_retention(&self, keep_turns: u64) -> Result<usize> {
         if keep_turns == 0 {
             return Ok(0);

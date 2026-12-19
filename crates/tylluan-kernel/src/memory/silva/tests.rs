@@ -2478,3 +2478,50 @@ async fn h51_coloquio_retention_por_canal_sin_huerfanos() {
         .unwrap();
     assert_eq!(legacy, 1, "coloquio_memory legacy (sin turno en metadata) no se borra");
 }
+/// T8029: el vendored SQLite compila con SQLITE_DEFAULT_FOREIGN_KEYS=1
+/// (libsqlite3-sys build.rs:201), asi que el FK de node_embeddings
+/// (schema.rs:584-592) hace ON DELETE CASCADE de verdad. Este test fija ese
+/// contrato: (a) un embedding insertado para un nodo inexistente falla con FK,
+/// y (b) borrar el nodo arrastra su embedding por cascade. Es la garantia de
+/// fondo de la carrera benigna del reindexer (main.rs:2410-2424): un
+/// save_embedding sobre un nodo borrado a mitad de lote NO deja fila huerfana.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_embedding_fk_cascade_contract() {
+    let db = test_silva().await;
+    let blob: Vec<u8> = (0..64u32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+
+    // (a) padre ausente -> el INSERT debe fallar con FK (enforcement ON por
+    // default en el build vendored; si un toolchain futuro lo apagara, este
+    // test avisa en vez de degradar en silencio a huerfanos).
+    {
+        let conn = db.conn.lock().await;
+        let err = conn.execute(
+            "INSERT INTO node_embeddings(node_id, embedding) VALUES('ghost', ?1)",
+            rusqlite::params![blob],
+        ).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FOREIGN KEY") || msg.contains("foreign key"),
+            "esperado error de FK, obtenido: {msg}"
+        );
+    }
+
+    // (b) ciclo de vida: nodo + embedding; borrar el nodo arrastra el embedding.
+    db.upsert_node("fk-victim", "concept", "Doomed", "{}").await.unwrap();
+    db.save_embedding("fk-victim", &[0.0; 16], "test-model", None).await.unwrap();
+    {
+        let conn = db.conn.lock().await;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM node_embeddings WHERE node_id = 'fk-victim'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(n, 1);
+    }
+    db.delete_node("fk-victim").await.unwrap();
+    {
+        let conn = db.conn.lock().await;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM node_embeddings WHERE node_id = 'fk-victim'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(n, 0, "ON DELETE CASCADE debe arrastrar el embedding al borrar el nodo");
+    }
+}
