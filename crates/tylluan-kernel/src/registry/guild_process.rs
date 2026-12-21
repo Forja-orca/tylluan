@@ -3177,6 +3177,27 @@ mod tests {
         assert!(!s.contains("C:\\") && !s.contains("/home"), "sin rutas en /health down: {s}");
     }
 
+    /// U-TEST-ENV-OPTIN: los opt-in del operador que leen los guilds bash,
+    /// database y filesystem deben pasar el filtro de herencia que se aplica
+    /// tras `command.env_clear()` (guild_process.rs:1015-1020). Si una se
+    /// quita de `EXACT`, el guild nunca ve el opt-in y el interruptor queda
+    /// inoperante sin que falle nada (el test D-34 solo mira el contrato).
+    #[test]
+    fn u_test_env_optin_vars_survive_env_clear_filter() {
+        for key in [
+            "TYLLUAN_BASH_ALLOW_INTERPRETERS",
+            "TYLLUAN_DB_ROOT",
+            "TYLLUAN_FS_ALLOW_CODE_WRITE",
+        ] {
+            assert!(
+                guild_inherited_env(key),
+                "{key} debe heredarse bajo env_clear: sin ella el opt-in del operador es inoperante"
+            );
+        }
+        // Control negativo: un secreto cualquiera NO se hereda.
+        assert!(!guild_inherited_env("TYLLUAN_MASTER_TOKEN_TEST_ZZZ"));
+    }
+
     /// U55b: helpers SÍNCRONOS que fijan/limpian el intérprete falso. Toman
     /// `serial()` dentro (gate D4984: «delegar en un wrapper que la toma»), así
     /// el test async no sostiene un MutexGuard a través de un await
