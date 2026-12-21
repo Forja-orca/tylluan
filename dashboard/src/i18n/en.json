@@ -376,5 +376,13 @@
   "settings.permissions.xagent_title": "X-Agent-Id header trust (toml only)",
   "settings.permissions.xagent_help": "acl.trust_agent_id_header starts off and is blocked by the API (S03 allow-list): for the internal fleet with a shared credential, edit tylluan.toml and restart. Even when enabled, it never grants admin or wildcards via that route (H-01).",
   "settings.permissions.sandbox_title": "Sandbox and grant permanence (informational)",
-  "settings.permissions.sandbox_help": "The sandbox profile (strict/balanced/permissive) has its own dedicated endpoints (POST /api/v1/config/sandbox-profile and guild/session variants); operator grants already have permanence this_time/this_session/always_for_guild. This panel does not reinvent them."
+  "settings.permissions.sandbox_help": "The sandbox profile (strict/balanced/permissive) has its own dedicated endpoints (POST /api/v1/config/sandbox-profile and guild/session variants); operator grants already have permanence this_time/this_session/always_for_guild. This panel does not reinvent them.",
+  "settings.permissions.trust_agent_id_title": "Trust X-Agent-Id header (operator editable)",
+  "settings.permissions.trust_agent_id_help": "When enabled, the kernel trusts the X-Agent-Id header to resolve roles for credentials without token-agent binding (internal OAuth fleet). Never grants admin or wildcard roles via this route (H-01). Hot-reload, no restart required.",
+  "settings.permissions.trust_agent_id_label": "Trust X-Agent-Id header",
+  "settings.permissions.trust_agent_id_warning": "Enables trusting client-controlled header for role resolution. Only for internal fleet with shared credential. Does not grant admin/* roles.",
+  "settings.permissions.bash_interpreters_title": "Bash guild: allow interactive interpreters (operator editable)",
+  "settings.permissions.bash_interpreters_help": "Injects TYLLUAN_BASH_ALLOW_INTERPRETERS=1 into bash guild environment, enabling python/node/etc. Logical OR with existing env var. Requires restarting the bash guild: the environment is fixed when the guild process spawns.",
+  "settings.permissions.bash_interpreters_label": "Allow interpreters in bash guild",
+  "settings.permissions.bash_interpreters_warning": "Enables interactive interpreters (python, node, etc.) in bash guild. Use only when you need them; adds attack surface."
 }

@@ -17,7 +17,11 @@ export interface TylluanConfig {
   memory?: Record<string, unknown>;
   embedding?: Record<string, unknown>;
   embeddings?: Record<string, unknown>;
-  security?: Record<string, unknown>;
+  security?: {
+    acl?: { trust_agent_id_header?: boolean };
+    bash?: { allow_interpreters?: boolean };
+    [key: string]: unknown;
+  };
   guilds?: Record<string, unknown>;
   federation?: Record<string, unknown>;
   silva?: Record<string, unknown>;
@@ -172,6 +176,13 @@ export async function saveConfig(client: Fetcher, content: string): Promise<void
   await client.fetch('/api/v1/config', {
     method: 'POST',
     body: JSON.stringify({ content })
+  });
+}
+
+export async function setConfig(client: Fetcher, key: string, value: unknown): Promise<{ ok: boolean; applied?: string[]; diff?: unknown[] }> {
+  return await client.fetch('/api/v1/config/edit', {
+    method: 'POST',
+    body: JSON.stringify({ edits: [{ key, value }], etag: undefined })
   });
 }
 

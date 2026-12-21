@@ -1961,6 +1961,12 @@ pub struct SecurityConfig {
     pub sandbox: SandboxConfig,
     #[serde(default)]
     pub acl: AclConfig,
+    /// `security.bash.allow_interpreters` — habilita intérpretes interactivos
+    /// (python, node, etc.) en el guild bash. Inyecta `TYLLUAN_BASH_ALLOW_INTERPRETERS=1`
+    /// en el entorno del guild. Compatible con variable de entorno existente (OR lógico).
+    /// Default: false (intérpretes desactivados por seguridad).
+    #[serde(default)]
+    pub bash: BashConfig,
     /// U67f: accept credentials from the query string (`?token=` /
     /// `?Authorization=`) outside the documented SSE fallback. Off by default:
     /// a token in the URL ends up in reverse-proxy access logs and browser
@@ -2234,6 +2240,7 @@ impl Default for SecurityConfig {
             capabilities_enforce: default_capabilities_enforce(),
             sandbox: SandboxConfig::default(),
             acl: AclConfig::default(),
+            bash: BashConfig::default(),
             allow_query_token: false,
             external_acl: ExternalAclConfig::default(),
             encrypt_at_rest: default_encrypt_at_rest(),
@@ -3009,6 +3016,18 @@ impl Default for AclConfig {
     }
 }
 
+/// `security.bash` — configuración del guild bash.
+/// Permite al operador habilitar intérpretes interactivos en el entorno del guild.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BashConfig {
+    /// Habilita intérpretes interactivos (python, node, etc.) en el guild bash.
+    /// Inyecta `TYLLUAN_BASH_ALLOW_INTERPRETERS=1` en el entorno del guild.
+    /// Compatible con variable de entorno existente (OR lógico).
+    /// Default: false (intérpretes desactivados por seguridad).
+    pub allow_interpreters: bool,
+}
+
 /// M31-P1: Per-agent permission rules.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentPermission {
@@ -3032,6 +3051,33 @@ pub fn sandbox_enabled() -> bool {
         .ok()
         .and_then(|c| c.try_read().ok().map(|cfg| cfg.security.sandbox.enabled))
         .unwrap_or(false)
+}
+
+/// U-PANEL-PERMISOS-OPE: true when `[security.bash] allow_interpreters = true`
+/// in the cached config. Used by guild_process.rs to inject
+/// TYLLUAN_BASH_ALLOW_INTERPRETERS=1 into the bash guild environment.
+pub fn security_bash_allow_interpreters_enabled() -> bool {
+    TylluanConfig::load_cached()
+        .ok()
+        .and_then(|c| c.try_read().ok().map(|cfg| cfg.security.bash.allow_interpreters))
+        .unwrap_or(false)
+}
+
+/// Pure function: returns the env var to inject for bash interpreters.
+///
+/// Returns `Some((key, value))` when:
+/// - guild == "bash" AND allow == true (injects TYLLUAN_BASH_ALLOW_INTERPRETERS=1)
+///
+/// Returns `None` otherwise (other guilds, or interpreters disabled).
+///
+/// This enables testable mutation: removing the condition should cause the test
+/// to fail (bash+true must return Some).
+pub fn bash_interpreters_env(guild: &str, allow: bool) -> Option<(String, String)> {
+    if guild == "bash" && allow {
+        Some(("TYLLUAN_BASH_ALLOW_INTERPRETERS".to_string(), "1".to_string()))
+    } else {
+        None
+    }
 }
 
 /// Load sandbox config from global cache if enabled.
@@ -6394,5 +6440,57 @@ timeout_secs = 30
     #[test]
     fn sandbox_docker_plano_valida() {
         assert!(validate_docker_command(&["docker".to_string()]).is_ok());
+    }
+}
+
+// ─── Tests for U-PANEL-PERMISOS-OPE: bash_interpreters_env ─────────────────────
+
+#[cfg(test)]
+mod bash_interpreters_tests {
+    use super::*;
+
+    /// Test that bash_interpreters_env returns the env var for bash+allow=true.
+    /// This is the POSITIVE case: mutation will remove the condition and this fails.
+    #[test]
+    fn test_bash_interpreters_env_bash_plus_true() {
+        let result = bash_interpreters_env("bash", true);
+        assert_eq!(
+            result,
+            Some(("TYLLUAN_BASH_ALLOW_INTERPRETERS".to_string(), "1".to_string())),
+            "bash+guild+allow=true must return the env var tuple"
+        );
+    }
+
+    /// Test that bash_interpreters_env returns None for bash+allow=false.
+    /// The gate still allows the function to be called, but no var is injected.
+    #[test]
+    fn test_bash_interpreters_env_bash_plus_false() {
+        let result = bash_interpreters_env("bash", false);
+        assert!(
+            result.is_none(),
+            "bash+guild+allow=false must return None (interpreters not enabled)"
+        );
+    }
+
+    /// Test that bash_interpreters_env returns None for non-bash guilds.
+    /// Even with allow=true, only the bash guild gets the interpreters env var.
+    #[test]
+    fn test_bash_interpreters_env_other_guild_plus_true() {
+        for guild in ["memory", "filesystem", "git", "python", "vision", "code"] {
+            let result = bash_interpreters_env(guild, true);
+            assert!(
+                result.is_none(),
+                "guild '{guild}' with allow=true must return None (only bash gets interp)"
+            );
+        }
+    }
+
+    /// Test that bash_interpreters_env returns None for empty guild name.
+    #[test]
+    fn test_bash_interpreters_env_empty_guild() {
+        assert!(
+            bash_interpreters_env("", true).is_none(),
+            "empty guild name must return None"
+        );
     }
 }

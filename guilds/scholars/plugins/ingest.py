@@ -16,13 +16,16 @@ from guilds.core.silva_utils import add_node
 
 mcp = FastMCP("tylluan-ingest")
 
-MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB per file
+MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB per file (text/code)
+MAX_MEDIA_SIZE = 100 * 1024 * 1024  # 100 MB for audio/video (metadata only)
+MEDIA_EXTENSIONS = {".mp4", ".mov", ".webm", ".ogg", ".avi"}
 ALLOWED_EXTENSIONS = {
     ".md", ".txt", ".py", ".js", ".ts", ".tsx", ".jsx",
     ".rs", ".go", ".java", ".c", ".cpp", ".h",
     ".json", ".yaml", ".yml", ".toml", ".xml",
     ".html", ".css", ".sh", ".bat", ".ps1",
     ".sql", ".csv", ".log", ".pdf",
+    ".mp4", ".mov", ".webm", ".ogg", ".avi",
 }
 IGNORE_DIRS = {".venv", "node_modules", "target", ".git", "__pycache__", ".pytest_cache"}
 
@@ -72,6 +75,58 @@ def _is_allowed(file_path: Path) -> bool:
     return file_path.suffix.lower() in ALLOWED_EXTENSIONS
 
 
+def _is_media(file_path: Path) -> bool:
+    return file_path.suffix.lower() in MEDIA_EXTENSIONS
+
+
+def _extract_media_meta(file_path: Path) -> tuple[str, Dict[str, Any]]:
+    """Metadata-only node for audio/video: no transcode, no transcript."""
+    size = file_path.stat().st_size
+    meta: Dict[str, Any] = {
+        "filename": file_path.name,
+        "extension": file_path.suffix.lower(),
+        "size_bytes": size,
+        "parent_dir": file_path.parent.name,
+        "media": True,
+    }
+    # ffprobe is optional: if absent or slow, metadata stays complete enough.
+    try:
+        import shutil
+        import subprocess
+
+        if shutil.which("ffprobe"):
+            proc = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries",
+                 "format=duration,size:stream=codec_name,width,height",
+                 "-of", "json", str(file_path)],
+                capture_output=True, text=True, timeout=5,
+            )
+            if proc.returncode == 0:
+                info = json.loads(proc.stdout or "{}")
+                fmt = info.get("format") or {}
+                if fmt.get("duration"):
+                    meta["duration_seconds"] = float(fmt["duration"])
+                for stream in info.get("streams") or []:
+                    if stream.get("codec_type") == "video":
+                        meta["width"] = stream.get("width")
+                        meta["height"] = stream.get("height")
+                        meta["codec"] = stream.get("codec_name")
+                        break
+    except Exception:
+        pass
+    content = (
+        f"[Media] {file_path.name} ({size} bytes). "
+        "Metadata only; no transcode or transcript."
+    )
+    return content, meta
+
+
+def _extract_for_ingest(file_path: Path) -> tuple[str, Dict[str, Any]]:
+    if _is_media(file_path):
+        return _extract_media_meta(file_path)
+    return _extract_text(file_path)
+
+
 def _should_ignore(file_path: Path) -> bool:
     return any(part in IGNORE_DIRS for part in file_path.parts)
 
@@ -95,12 +150,13 @@ async def ingest_file(path: str, create_node: bool = True) -> str:
         return json.dumps({"status": "error", "error": f"Not a file: {path}"})
     if not _is_allowed(file_path):
         return json.dumps({"status": "error", "error": f"Type not supported: {file_path.suffix}"})
-    if file_path.stat().st_size > MAX_FILE_SIZE:
-        return json.dumps({"status": "error", "error": f"File too large ({file_path.stat().st_size} bytes, max {MAX_FILE_SIZE})"})
+    limit = MAX_MEDIA_SIZE if _is_media(file_path) else MAX_FILE_SIZE
+    if file_path.stat().st_size > limit:
+        return json.dumps({"status": "error", "error": f"File too large ({file_path.stat().st_size} bytes, max {limit})"})
     if _should_ignore(file_path):
         return json.dumps({"status": "skipped", "reason": "Path is in ignore list"})
 
-    content, meta = _extract_text(file_path)
+    content, meta = _extract_for_ingest(file_path)
     meta["preview"] = content[:500]
     meta["line_count"] = content.count("\n") + 1
 
@@ -108,7 +164,7 @@ async def ingest_file(path: str, create_node: bool = True) -> str:
     if create_node:
         node_id = add_node(
             content=content,
-            node_type="document",
+            node_type="media" if _is_media(file_path) else "document",
             tags=[file_path.suffix[1:], file_path.parent.name],
             metadata=meta,
         )
@@ -153,13 +209,21 @@ async def ingest_directory(
     results = []
     for file_path in candidates:
         try:
-            content, meta = _extract_text(file_path)
+            limit = MAX_MEDIA_SIZE if _is_media(file_path) else MAX_FILE_SIZE
+            if file_path.stat().st_size > limit:
+                results.append({
+                    "status": "error",
+                    "path": str(file_path.relative_to(dir_path)),
+                    "error": f"File too large ({file_path.stat().st_size} bytes, max {limit})",
+                })
+                continue
+            content, meta = _extract_for_ingest(file_path)
             meta["preview"] = content[:300]
             node_id: Optional[str] = None
             if create_nodes:
                 node_id = add_node(
                     content=content,
-                    node_type="document",
+                    node_type="media" if _is_media(file_path) else "document",
                     tags=[file_path.suffix[1:], file_path.parent.name],
                     metadata=meta,
                 )
@@ -196,6 +260,7 @@ async def list_allowed_types() -> str:
         "allowed_extensions": sorted(ALLOWED_EXTENSIONS),
         "ignore_directories": sorted(IGNORE_DIRS),
         "max_file_size_mb": MAX_FILE_SIZE // (1024 * 1024),
+        "max_media_size_mb": MAX_MEDIA_SIZE // (1024 * 1024),
     })
 
 

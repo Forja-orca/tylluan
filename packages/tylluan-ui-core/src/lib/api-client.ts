@@ -739,6 +739,7 @@ export class NexusBridge {
   async getDeviceStatus() { return security.getDeviceStatus(this); }
   async getConfig() { return system.getConfig(this); }
   async saveConfig(content: string) { return system.saveConfig(this, content); }
+  async setConfig(key: string, value: unknown) { return system.setConfig(this, key, value); }
   async setSandboxProfile(profile: 'strict' | 'balanced' | 'permissive') { return system.setSandboxProfile(this, profile); }
   async setGuildSandboxOverride(guild: string, profile: 'strict' | 'balanced' | 'permissive') { return system.setGuildSandboxOverride(this, guild, profile); }
   async clearGuildSandboxOverride(guild: string) { return system.clearGuildSandboxOverride(this, guild); }

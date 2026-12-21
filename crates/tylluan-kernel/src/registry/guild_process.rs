@@ -957,6 +957,8 @@ GuildLauncher::Python { module_path } => {
                         "TYLLUAN_ROOT".to_string(),
                         workspace_root.to_string_lossy().to_string(),
                     ));
+                    // U-PANEL-PERMISOS-OPE: inyeccion de interpretes en el guild bash.
+                    apply_bash_optin(&mut launcher_env, &self.name, crate::config::security_bash_allow_interpreters_enabled());
                     cmd
                 }
             }
@@ -2998,6 +3000,18 @@ async fn guild_deps_preflight(python: &str) -> Option<String> {
     result
 }
 
+/// U-PANEL-PERMISOS-OPE: aplica el opt-in de interpretes al entorno del guild bash.
+///
+/// launcher_env se muta solo cuando guild == "bash" y allow == true:
+/// se inyecta TYLLUAN_BASH_ALLOW_INTERPRETERS=1. Cualquier otro guild o
+/// allow == false deja el entorno intacto. Extraida de spawn() para que
+/// el cableado sea testeable de forma aislada (TL T8392).
+fn apply_bash_optin(launcher_env: &mut Vec<(String, String)>, guild: &str, allow: bool) {
+    if let Some((key, value)) = crate::config::bash_interpreters_env(guild, allow) {
+        launcher_env.push((key, value));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4957,6 +4971,47 @@ mod tests {
         assert_eq!(starts, vec![cwd.clone()]);
         assert_eq!(first_venv_in_chains(&starts, 3), Some(cwd_venv));
     }
+
+    /// U-PANEL-PERMISOS-OPE (TL T8392): el cableado apply_bash_optin inyecta
+    /// la clave solo en el guild bash y solo cuando allow es true.
+    #[test]
+    fn t8392_apply_bash_optin_bash_true_inyecta_clave() {
+        let mut env: Vec<(String, String)> = Vec::new();
+        apply_bash_optin(&mut env, "bash", true);
+        assert_eq!(env, vec![("TYLLUAN_BASH_ALLOW_INTERPRETERS".to_string(), "1".to_string())]);
+    }
+
+    /// allow == false no inyecta aunque sea el guild bash.
+    #[test]
+    fn t8392_apply_bash_optin_bash_false_no_inyecta() {
+        let mut env: Vec<(String, String)> = Vec::new();
+        apply_bash_optin(&mut env, "bash", false);
+        assert!(env.is_empty(), "bash+false debe dejar el entorno intacto");
+    }
+
+    /// guild != bash no inyecta aunque allow sea true.
+    #[test]
+    fn t8392_apply_bash_optin_otro_guild_true_no_inyecta() {
+        for guild in ["memory", "filesystem", "git"] {
+            let mut env: Vec<(String, String)> = Vec::new();
+            apply_bash_optin(&mut env, guild, true);
+            assert!(env.is_empty(), "{guild} no debe recibir la clave de interpretes");
+        }
+    }
+}
+
+/// U-PANEL-PERMISOS-OPE (TL T8407): verifica por fuente que spawn llama al helper.
+/// La mutacion de borrar la linea apply_bash_optin de spawn hace fallar este test.
+#[test]
+fn t8392_spawn_llama_a_apply_bash_optin() {
+    let src = include_str!("guild_process.rs");
+    assert!(
+        src.contains(concat!(
+            "apply_bash_optin(&mut ",
+            "launcher_env, &self.name",
+        )),
+        "spawn debe llamar a apply_bash_optin"
+    );
 }
 
 impl GuildRegistry {
