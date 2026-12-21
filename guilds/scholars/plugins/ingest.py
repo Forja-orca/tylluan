@@ -112,7 +112,7 @@ def _extract_media_meta(file_path: Path) -> tuple[str, Dict[str, Any]]:
                         meta["height"] = stream.get("height")
                         meta["codec"] = stream.get("codec_name")
                         break
-    except Exception:
+    except Exception:  # silent-ok: ffprobe es opcional; sin metadatos el nodo media se ingesta igual con nombre y tamano
         pass
     content = (
         f"[Media] {file_path.name} ({size} bytes). "

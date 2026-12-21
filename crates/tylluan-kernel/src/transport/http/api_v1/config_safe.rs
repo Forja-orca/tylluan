@@ -1673,11 +1673,13 @@ token_agent_bindings = { "TOKEN_SECRETO_123" = "a1" }
         }
     }
 
-    /// Tamano y unicidad: 40-52 campos (T4771 pide ~40-50) y sin repetidas.
+    /// Tamano y unicidad: 40-56 campos (T4771 pedia ~40-50; el tope sube a 56 al anadir las
+    /// claves de operador `security.acl.trust_agent_id_header` y `security.bash.allow_interpreters`,
+    /// U-PANEL-PERMISOS-OPE) y sin repetidas.
     #[test]
     fn d227_esquema_en_rango_y_sin_claves_repetidas() {
         assert!(
-            (40..=52).contains(&SCHEMA.len()),
+            (40..=56).contains(&SCHEMA.len()),
             "SCHEMA tiene {} campos; el contrato pide ~40-50",
             SCHEMA.len()
         );
