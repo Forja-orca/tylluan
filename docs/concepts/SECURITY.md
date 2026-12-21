@@ -126,6 +126,26 @@ with hard gates only on dangerous/irreversible effects inside that
 permission. These two blocks only change how the panel authenticates
 and how the doctor cross-checks its guardian rules.
 
+### Operator-editable security config (U-PANEL-PERMISOS-OPE)
+
+Two new config keys are editable by the operator via the dashboard
+`/api/v1/config/edit`, both default to `false`. `trust_agent_id_header` is
+hot-reload (read per request from the cached config); `allow_interpreters`
+is NOT: the bash guild environment is fixed when the guild process spawns,
+so changing it requires restarting the bash guild (`requires_restart: true`
+in the schema):
+
+| Key | Default | Effect |
+|-----|---------|--------|
+| `security.acl.trust_agent_id_header` | `false` | When `true`, the kernel trusts the `X-Agent-Id` header to resolve roles for credentials without token-agent binding (internal OAuth fleet). **Never grants `admin` or `*` roles** (H-01). Only for controlled internal fleet with shared credential. Hot-reload.
+| `security.bash.allow_interpreters` | `false` | When `true`, injects `TYLLUAN_BASH_ALLOW_INTERPRETERS=1` into the bash guild environment, enabling interactive interpreters (python, node, etc.). Logical OR with existing env var. Only for operator roles when needed; adds attack surface. Requires restarting the bash guild: the env var is set at spawn, so an already-running bash guild keeps its old environment (`requires_restart: true`).
+
+Both keys are **not sensitive** (do not contain secrets), appear in
+`GET /api/v1/config/schema` as editable boolean fields, and are listed
+in `EDITABLES_NUEVOS_PERMITIDOS` so the `/config/edit` endpoint accepts
+them. The dashboard shows toggles for both under **Settings → Operator
+Permissions** when operator mode is enabled.
+
 ### Federation Security
 
 Federation adds peer-to-peer attack surface beyond the local threat model. See [SECURITY_FEDERATION.md](SECURITY_FEDERATION.md) for the dedicated threat model covering:

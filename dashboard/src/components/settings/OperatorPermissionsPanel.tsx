@@ -61,6 +61,16 @@ function isDangerous(entry: string): boolean {
 export function OperatorPermissionsPanel({ bridge, notify }: OperatorPermissionsPanelProps) {
   const { t } = useT();
   const [peers, setPeers] = useState<PeerPermRow[] | null>(null);
+  // U-PANEL-PERMISOS-OPE: forma tipada de las claves de seguridad que el panel
+  // lee (SCHEMA de config_safe.rs: security.acl.trust_agent_id_header y
+  // security.bash.allow_interpreters); el resto via index signature.
+  const [config, setConfig] = useState<{
+    security?: {
+      acl?: { trust_agent_id_header?: boolean };
+      bash?: { allow_interpreters?: boolean };
+      [k: string]: unknown;
+    };
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Nada activo por defecto: los controles de edicion solo existen con el
   // modo operador encendido a mano (interruptor reversible, con aviso).
@@ -71,14 +81,17 @@ export function OperatorPermissionsPanel({ bridge, notify }: OperatorPermissions
   const load = useCallback(async () => {
     if (!bridge) return;
     try {
-      const data = (await bridge.fetchRaw('/api/v1/federation/peers')) as
-        | { peers?: PeerPermRow[] }
-        | PeerPermRow[];
-      setPeers(Array.isArray(data) ? data : (data?.peers ?? []));
+      const [peersData, configData] = await Promise.all([
+        bridge.fetchRaw('/api/v1/federation/peers'),
+        bridge.getConfig(),
+      ]);
+      setPeers(Array.isArray(peersData) ? peersData : (peersData?.peers ?? []));
+      setConfig(configData);
       setError(null);
     } catch (e) {
       setError(String(e));
       setPeers([]);
+      setConfig(null);
     }
   }, [bridge]);
 
@@ -234,6 +247,72 @@ export function OperatorPermissionsPanel({ bridge, notify }: OperatorPermissions
         <h2 className="text-lg font-semibold">{t('settings.permissions.sandbox_title')}</h2>
         <p className="text-sm text-muted-foreground">{t('settings.permissions.sandbox_help')}</p>
       </section>
+
+      {operatorMode && (
+        <>)
+          <section>
+            <h2 className="text-lg font-semibold">{t('settings.permissions.trust_agent_id_title')}</h2>
+            <p className="text-sm text-muted-foreground">{t('settings.permissions.trust_agent_id_help')}</p>
+            <div className="mt-2 rounded border border-amber-300 bg-amber-50 p-3 dark:border-amber-700 dark:bg-amber-950">
+              <label className="flex items-center gap-2 text-sm font-medium">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  aria-label={t('settings.permissions.trust_agent_id_label')}
+                  checked={config?.security?.acl?.trust_agent_id_header === true}
+                  onChange={async (ev) => {
+                    if (!bridge) return;
+                    try {
+                      await bridge.setConfig('security.acl.trust_agent_id_header', ev.target.checked);
+                      notify(t('settings.permissions.saved'), 'info');
+                      load();
+                    } catch (e) {
+                      notify(String(e), 'error');
+                    }
+                  }}
+                  data-testid="trust-agent-id-toggle"
+                  disabled={!bridge}
+                />
+                {t('settings.permissions.trust_agent_id_label')}
+              </label>
+              <p className="mt-1 text-xs text-amber-800 dark:text-amber-200" role="alert">
+                {t('settings.permissions.trust_agent_id_warning')}
+              </p>
+            </div>
+          </section>
+
+          <section>
+            <h2 className="text-lg font-semibold">{t('settings.permissions.bash_interpreters_title')}</h2>
+            <p className="text-sm text-muted-foreground">{t('settings.permissions.bash_interpreters_help')}</p>
+            <div className="mt-2 rounded border border-amber-300 bg-amber-50 p-3 dark:border-amber-700 dark:bg-amber-950">
+              <label className="flex items-center gap-2 text-sm font-medium">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  aria-label={t('settings.permissions.bash_interpreters_label')}
+                  checked={config?.security?.bash?.allow_interpreters === true}
+                  onChange={async (ev) => {
+                    if (!bridge) return;
+                    try {
+                      await bridge.setConfig('security.bash.allow_interpreters', ev.target.checked);
+                      notify(t('settings.permissions.saved'), 'info');
+                      load();
+                    } catch (e) {
+                      notify(String(e), 'error');
+                    }
+                  }}
+                  data-testid="bash-interpreters-toggle"
+                  disabled={!bridge}
+                />
+                {t('settings.permissions.bash_interpreters_label')}
+              </label>
+              <p className="mt-1 text-xs text-amber-800 dark:text-amber-200" role="alert">
+                {t('settings.permissions.bash_interpreters_warning')}
+              </p>
+            </div>
+          </section>
+        </>
+      )}
     </div>
   );
 }

@@ -376,5 +376,13 @@
   "settings.permissions.xagent_title": "Confianza de cabecera X-Agent-Id (solo toml)",
   "settings.permissions.xagent_help": "acl.trust_agent_id_header nace apagado y esta bloqueado por API (allow-list S03): para la flota interna con credencial compartida, edita tylluan.toml y reinicia. Incluso activado, jamas concede admin ni comodines por esa via (H-01).",
   "settings.permissions.sandbox_title": "Sandbox y permanencia de grants (informativo)",
-  "settings.permissions.sandbox_help": "El perfil sandbox (strict/balanced/permissive) tiene endpoints dirigidos propios (POST /api/v1/config/sandbox-profile y variantes guild/session); los grants del operador ya tienen permanencia this_time/this_session/always_for_guild. Este panel no los reinventa."
+  "settings.permissions.sandbox_help": "El perfil sandbox (strict/balanced/permissive) tiene endpoints dirigidos propios (POST /api/v1/config/sandbox-profile y variantes guild/session); los grants del operador ya tienen permanencia this_time/this_session/always_for_guild. Este panel no los reinventa.",
+  "settings.permissions.trust_agent_id_title": "Confiar en cabecera X-Agent-Id (editable por operador)",
+  "settings.permissions.trust_agent_id_help": "Cuando se activa, el kernel confia en la cabecera X-Agent-Id para resolver roles de credenciales sin binding token-agente (flota OAuth interna). Nunca concede admin ni comodines por esa via (H-01). Hot-reload, sin reinicio.",
+  "settings.permissions.trust_agent_id_label": "Confiar en cabecera X-Agent-Id",
+  "settings.permissions.trust_agent_id_warning": "Habilita confiar en cabecera controlada por el cliente para resolver roles. Solo para flota interna con credencial compartida. No concede roles admin/*.",
+  "settings.permissions.bash_interpreters_title": "Guild bash: permitir intérpretes interactivos (editable por operador)",
+  "settings.permissions.bash_interpreters_help": "Inyecta TYLLUAN_BASH_ALLOW_INTERPRETERS=1 en el entorno del guild bash, habilitando python/node/etc. OR logico con variable de entorno existente. Requiere reiniciar el guild bash: el entorno se fija cuando el proceso del guild arranca.",
+  "settings.permissions.bash_interpreters_label": "Permitir intérpretes en guild bash",
+  "settings.permissions.bash_interpreters_warning": "Habilita intérpretes interactivos (python, node, etc.) en el guild bash. Úsalo solo cuando los necesites; añade superficie de ataque."
 }

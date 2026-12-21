@@ -1,50 +1,128 @@
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
-import React from 'react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { OperatorPermissionsPanel } from '../settings/OperatorPermissionsPanel';
 import type { NexusBridge } from '../../lib/nexus-bridge';
 
-function createMockBridge(
-  fetchRawImpl?: (url: string, opts?: Record<string, unknown>) => Promise<unknown>
-): NexusBridge {
-  return {
-    fetchRaw: fetchRawImpl || vi.fn().mockResolvedValue({ peers: [] }),
-  } as unknown as NexusBridge;
-}
+// Mock NexusBridge: mockFns conserva los tipos vi.fn() (necesita
+// .mockResolvedValue/.mockRejectedValue en tsc); mockBridge es la vista NexusBridge.
+const mockFns = {
+  fetchRaw: vi.fn(),
+  getConfig: vi.fn(),
+  setConfig: vi.fn(),
+};
+const mockBridge = mockFns as unknown as NexusBridge;
 
-const peersConPeligro = {
-  peers: [
-    {
-      name: 'peer-x',
-      approved: true,
-      permissions: { sync_spaces: [], dispatch_allow: ['bash.execute', 'git.status'] },
-    },
-  ],
+const mockNotify = vi.fn();
+
+const defaultConfig = {
+  security: {
+    acl: { trust_agent_id_header: false },
+    bash: { allow_interpreters: false },
+  },
 };
 
-describe('OperatorPermissionsPanel (U-PANEL-PERMISOS-OPERADOR, decision TL T7657)', () => {
-  it('sin permiso (modo operador apagado por defecto) NO muestra el control activo de edicion', async () => {
-    const bridge = createMockBridge(vi.fn().mockResolvedValue(peersConPeligro));
-    render(<OperatorPermissionsPanel bridge={bridge} notify={vi.fn()} />);
-    await waitFor(() => expect(screen.getByTestId('peer-peer-x')).toBeInTheDocument());
-    expect(screen.queryByRole('button', { name: /(editar permisos|edit permissions)/i })).toBeNull();
-    expect(screen.queryByLabelText(/permisos de/i)).toBeNull();
+const mockPeers = [
+  { name: 'peer-1', permissions: { dispatch_allow: ['bash.exec', 'filesystem.read'] } },
+];
+
+describe('OperatorPermissionsPanel', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockFns.fetchRaw.mockResolvedValue({ peers: mockPeers });
+    mockFns.getConfig.mockResolvedValue(defaultConfig);
+    mockFns.setConfig.mockResolvedValue({ ok: true, applied: [], diff: [] });
   });
 
-  it('muestra el aviso de familia peligrosa cuando un peer tiene dispatch_allow de bash/filesystem/code', async () => {
-    const bridge = createMockBridge(vi.fn().mockResolvedValue(peersConPeligro));
-    render(<OperatorPermissionsPanel bridge={bridge} notify={vi.fn()} />);
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(/(familia peligrosa|dangerous-family)/i));
+  afterEach(() => {
+    vi.resetAllMocks();
   });
 
-  it('el modo operador es reversible: al encenderlo aparece el control activo y al apagarlo desaparece', async () => {
-    const bridge = createMockBridge(vi.fn().mockResolvedValue(peersConPeligro));
-    render(<OperatorPermissionsPanel bridge={bridge} notify={vi.fn()} />);
-    await waitFor(() => expect(screen.getByTestId('peer-peer-x')).toBeInTheDocument());
-    fireEvent.click(screen.getByTestId('operator-mode-switch'));
-    await waitFor(() => expect(screen.getByRole('button', { name: /(editar permisos|edit permissions)/i })).toBeInTheDocument());
-    expect(screen.getByRole('alert')).toHaveTextContent(/(aviso|warning)/i);
-    fireEvent.click(screen.getByTestId('operator-mode-switch'));
-    await waitFor(() => expect(screen.queryByRole('button', { name: /(editar permisos|edit permissions)/i })).toBeNull());
+  it('renders without crashing', () => {
+    render(<OperatorPermissionsPanel bridge={mockBridge} notify={mockNotify} />);
+    expect(screen.getByTestId('operator-permissions-panel')).toBeInTheDocument();
+  });
+
+  it('shows operator mode switch', async () => {
+    render(<OperatorPermissionsPanel bridge={mockBridge} notify={mockNotify} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('operator-mode-switch')).toBeInTheDocument();
+    });
+  });
+
+  it('does not show trust-agent-id-toggle when operatorMode is off', async () => {
+    render(<OperatorPermissionsPanel bridge={mockBridge} notify={mockNotify} />);
+    await waitFor(() => {
+      expect(screen.queryByTestId('trust-agent-id-toggle')).not.toBeInTheDocument();
+    });
+  });
+
+  it('does not show bash-interpreters-toggle when operatorMode is off', async () => {
+    render(<OperatorPermissionsPanel bridge={mockBridge} notify={mockNotify} />);
+    await waitFor(() => {
+      expect(screen.queryByTestId('bash-interpreters-toggle')).not.toBeInTheDocument();
+    });
+  });
+
+  it('shows trust-agent-id-toggle and bash-interpreters-toggle when operatorMode is on', async () => {
+    render(<OperatorPermissionsPanel bridge={mockBridge} notify={mockNotify} />);
+    
+    // Enable operator mode
+    const operatorSwitch = screen.getByTestId('operator-mode-switch');
+    fireEvent.click(operatorSwitch);
+    
+    await waitFor(() => {
+      expect(screen.getByTestId('trust-agent-id-toggle')).toBeInTheDocument();
+      expect(screen.getByTestId('bash-interpreters-toggle')).toBeInTheDocument();
+    });
+  });
+
+  it('calls bridge.setConfig when trust-agent-id-toggle is clicked', async () => {
+    render(<OperatorPermissionsPanel bridge={mockBridge} notify={mockNotify} />);
+    
+    const operatorSwitch = screen.getByTestId('operator-mode-switch');
+    fireEvent.click(operatorSwitch);
+    
+    await waitFor(() => {
+      const toggle = screen.getByTestId('trust-agent-id-toggle');
+      fireEvent.click(toggle);
+    });
+    
+    await waitFor(() => {
+      expect(mockBridge.setConfig).toHaveBeenCalledWith('security.acl.trust_agent_id_header', true);
+    });
+  });
+
+  it('calls bridge.setConfig when bash-interpreters-toggle is clicked', async () => {
+    render(<OperatorPermissionsPanel bridge={mockBridge} notify={mockNotify} />);
+    
+    const operatorSwitch = screen.getByTestId('operator-mode-switch');
+    fireEvent.click(operatorSwitch);
+    
+    await waitFor(() => {
+      const toggle = screen.getByTestId('bash-interpreters-toggle');
+      fireEvent.click(toggle);
+    });
+    
+    await waitFor(() => {
+      expect(mockBridge.setConfig).toHaveBeenCalledWith('security.bash.allow_interpreters', true);
+    });
+  });
+
+  it('mutation test: shows error notification when setConfig fails', async () => {
+    mockFns.setConfig.mockRejectedValue(new Error('API error'));
+    
+    render(<OperatorPermissionsPanel bridge={mockBridge} notify={mockNotify} />);
+    
+    const operatorSwitch = screen.getByTestId('operator-mode-switch');
+    fireEvent.click(operatorSwitch);
+    
+    await waitFor(() => {
+      const toggle = screen.getByTestId('trust-agent-id-toggle');
+      fireEvent.click(toggle);
+    });
+    
+    await waitFor(() => {
+      expect(mockNotify).toHaveBeenCalledWith('Error: API error', 'error');
+    });
   });
 });

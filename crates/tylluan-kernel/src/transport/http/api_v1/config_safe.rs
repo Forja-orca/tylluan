@@ -116,6 +116,9 @@ pub const SCHEMA: &[SchemaField] = &[
     SchemaField { key: "security.external_acl.enabled", section: "security", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"false"#, reason: "B1/D-96: solo el operador en tylluan.toml" },
     SchemaField { key: "security.capabilities_enforce", section: "security", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "advanced", default: r#"true"#, reason: "sensible: solo lectura" },
     SchemaField { key: "nexus.expose_guild_tools", section: "security", kind: "boolean", editable: false, requires_restart: true, sensitive: true, min: None, max: None, options: &[], level: "advanced", default: r#"false"#, reason: "excepcion opt-in de AUD-07: amplia las tools del contrato" },
+    // U-PANEL-PERMISOS-OPE: operator-editable security config keys
+    SchemaField { key: "security.acl.trust_agent_id_header", section: "security", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"false"#, reason: "confia en cabecera X-Agent-Id para flota OAuth interna; nunca concede admin ni *" },
+    SchemaField { key: "security.bash.allow_interpreters", section: "security", kind: "boolean", editable: true, requires_restart: true, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"false"#, reason: "inyecta TYLLUAN_BASH_ALLOW_INTERPRETERS=1 en guild bash; OR logico con var env; el entorno se fija al arrancar el guild: requiere reinicio del guild bash" },
     // connectors
     SchemaField { key: "guilds.core.always_on", section: "connectors", kind: "array", editable: false, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "essential", default: r#"["bash","memory","filesystem"]"#, reason: "se activan por guild desde /api/v1/guilds, no reescribiendo la lista" },
     SchemaField { key: "guilds.core.warm_pool", section: "connectors", kind: "array", editable: false, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "essential", default: r#"[]"#, reason: "se activan por guild desde /api/v1/guilds" },
@@ -182,6 +185,9 @@ pub const EDITABLES_NUEVOS_PERMITIDOS: &[&str] = &[
     "inference.llama.threads",
     "inference.llama.temperature",
     "guilds.guild_max_concurrent_calls",
+    // U-PANEL-PERMISOS-OPE
+    "security.acl.trust_agent_id_header",
+    "security.bash.allow_interpreters",
 ];
 
 /// D227 v2: privacidad y red que la API **no** puede tocar (orden del TL en T4775).

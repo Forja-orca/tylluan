@@ -86,6 +86,12 @@ always_on = []            # guilds perezosos: reposo minimo (medido: 33,5 MB PSS
 [security.acl]
 default_role = "guest"    # fail-closed: sin guilds
 # trust_agent_id_header = false   # default; la identidad viene de la credencial
+# U-PANEL-PERMISOS-OPE (operator editable):
+# trust_agent_id_header = false   # confia en X-Agent-Id para flota OAuth interna; nunca concede admin ni * (hot-reload)
+
+[security.bash]
+# allow_interpreters = false     # default; inyecta TYLLUAN_BASH_ALLOW_INTERPRETERS=1 en guild bash;
+                                 # requiere reinicio del guild bash (el entorno se fija al arrancarlo)
 
 [security.acl.roles]
 guest = []
