@@ -195,9 +195,21 @@ pub async fn sentinel_status_handler() -> impl axum::response::IntoResponse {
 /// Funcion aparte para poder probarla sin montar el handler.
 pub fn write_gate_stats_json() -> serde_json::Value {
     use crate::security::write_gate::{
-        judge_answered_count, judge_deterministic_count, judge_skipped_sentinel_count,
-        judge_spawn_count,
-        judge_unavailable_count, LAYER2_POLICY,
+        judge_answered_count, judge_deterministic_count, judge_last_answered_unix,
+        judge_marked_review_count, judge_quarantined_count, judge_skipped_sentinel_count,
+        judge_spawn_count, judge_unavailable_count, LAYER2_POLICY,
+    };
+    // SEG-ASI06-G1 (T8691): resultado aplicado; solo suman los UPDATE con filas > 0.
+    // G3: last_answered_unix = 0 significa "el juez nunca respondió desde el arranque".
+    let last_answered_unix = judge_last_answered_unix();
+    let last_answered_age_s = if last_answered_unix == 0 {
+        serde_json::Value::Null
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        serde_json::json!(now.saturating_sub(last_answered_unix))
     };
     serde_json::json!({
         "layer2_spawned": judge_spawn_count(),
@@ -211,13 +223,23 @@ pub fn write_gate_stats_json() -> serde_json::Value {
         "layer2_in_flight": judge_spawn_count().saturating_sub(
             judge_answered_count() + judge_unavailable_count() + judge_skipped_sentinel_count()
         ),
+        // SEG-ASI06-G1 (T8691): contadores de RESULTADO. Antes solo se veia que el
+        // juez respondia, no que sus veredictos llegaran a marcar algun nodo.
+        "layer2_quarantined": judge_quarantined_count(),
+        "layer2_marked_review": judge_marked_review_count(),
+        // SEG-ASI06-G2 (T8691): si hay juez de gramatica configurado en disco
+        // (modelo presente + enabled/mode). Distingue "no configurado" de "fallo".
+        "layer2_configured": crate::security::grammar_judge::is_configured(),
+        // SEG-ASI06-G3/G4 (T8691): cuando respondio el juez por ultima vez y edad.
+        "layer2_last_answered_unix": last_answered_unix,
+        "layer2_last_answered_age_s": last_answered_age_s,
         "invariant": "layer2_spawned == layer2_answered + layer2_unavailable + layer2_skipped_sentinel + en_vuelo",
         // V-06 (T4849): constante de diseno, no medida. Quien quiera saber si la capa 2
         // guarda mire `layer2_unavailable` y `layer2_policy`.
         // SEG-ASI06: la política declarada viene de la constante nombrada, no de un literal.
         "layer2_fails_open": LAYER2_POLICY == "fail_open",
         "layer2_policy": LAYER2_POLICY,
-        "note": "layer 2 is fail-open BY DESIGN: when no judge is available (llama.cpp judge off and [security] deterministic_judge_fallback=false) the node is written anyway and only layer 1 applied; layer2_deterministic counts answers from the local deterministic judge (subset of layer2_answered). In mode=observe layer 2 does not guard by design and /health shows it; layer2_unavailable > 0 means it was ASKED and could not answer; layer2_skipped_sentinel counts the times the local sentinel answered first, so spawned - answered - unavailable is NOT a hung judge.",
+        "note": "layer 2 is fail-open BY DESIGN: when no judge is available (llama.cpp judge off and [security] deterministic_judge_fallback=false) the node is written anyway and only layer 1 applied; layer2_deterministic counts answers from the local deterministic judge (subset of layer2_answered). In mode=observe layer 2 does not guard by design and /health shows it; layer2_unavailable > 0 means it was ASKED and could not answer; layer2_skipped_sentinel counts the times the local sentinel answered first, so spawned - answered - unavailable is NOT a hung judge. SEG-ASI06-G1G4: layer2_quarantined and layer2_marked_review count UPDATEs that actually changed rows (rows > 0) from the grammar judge or the sentinel in enforce mode; layer2_configured reports whether a grammar judge is configured on disk; layer2_last_answered_unix (0 = never) and layer2_last_answered_age_s (null = never) show the last grammar-judge answer and its age, all counters are process-lifetime and reset on restart.",
     })
 }
 
@@ -284,6 +306,44 @@ mod tests_write_gate_stats {
         let nota = v.get("note").and_then(|n| n.as_str()).unwrap_or_default();
         assert!(nota.contains("fail-open"), "{nota}");
         assert!(nota.contains("layer 1"), "{nota}");
+    }
+
+    /// SEG-ASI06-G1G4 (T8691): el JSON expone resultado (quarantined/marked_review),
+    /// configured, last_answered y edad, sin cambiar la politica fail-open.
+    /// Sin las claves nuevas este test falla.
+    #[test]
+    fn seg_asi06_g1g4_el_json_expone_resultado_configured_y_edad() {
+        let v = write_gate_stats_json();
+        assert_eq!(
+            v.get("layer2_quarantined").and_then(|x| x.as_u64()),
+            Some(crate::security::write_gate::judge_quarantined_count()),
+            "falta layer2_quarantined o no refleja el contador: {v}"
+        );
+        assert_eq!(
+            v.get("layer2_marked_review").and_then(|x| x.as_u64()),
+            Some(crate::security::write_gate::judge_marked_review_count()),
+            "falta layer2_marked_review o no refleja el contador: {v}"
+        );
+        assert!(
+            v.get("layer2_configured").is_some_and(|x| x.is_boolean()),
+            "falta layer2_configured booleano: {v}"
+        );
+        let last = v.get("layer2_last_answered_unix").and_then(|x| x.as_u64());
+        assert!(last.is_some(), "falta layer2_last_answered_unix numerico: {v}");
+        let age = v.get("layer2_last_answered_age_s");
+        assert!(age.is_some(), "falta layer2_last_answered_age_s: {v}");
+        if last == Some(0) {
+            assert!(age.is_some_and(|a| a.is_null()), "sin respuesta la edad debe ser null: {v}");
+        } else {
+            assert!(age.is_some_and(|a| a.is_u64()), "con respuesta la edad debe ser numerica: {v}");
+        }
+        // La politica no se toca (fail-open por diseno).
+        assert_eq!(v.get("layer2_policy"), Some(&serde_json::json!("fail_open")));
+        assert_eq!(v.get("layer2_fails_open"), Some(&serde_json::json!(true)));
+        let nota = v.get("note").and_then(|n| n.as_str()).unwrap_or("");
+        for clave in ["layer2_quarantined", "layer2_marked_review", "layer2_configured", "layer2_last_answered"] {
+            assert!(nota.contains(clave), "la nota debe explicar {clave}: {nota}");
+        }
     }
 
     /// H1 de Hermes (D215): borrar las DOS llamadas de producción dejaba el test del JSON

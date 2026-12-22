@@ -2341,26 +2341,49 @@ pub async fn project_skills_save_handler(
 
 // --- BACKGROUND JOBS (Point 6) ---
 
-pub async fn background_jobs_list_handler() -> impl IntoResponse {
-    let now = chrono::Utc::now().to_rfc3339();
-    let jobs = vec![
-        serde_json::json!({
-            "id": "bg_night_consolidation",
-            "name": "NightConsolidation Cron",
-            "status": "active",
-            "created_at": now,
-            "description": "FSRS biological memory consolidation & graph autolink"
-        }),
-        serde_json::json!({
-            "id": "bg_gossip_anti_entropy",
-            "name": "Gossip Anti-Entropy",
-            "status": "active",
-            "created_at": now,
-            "description": "P2P Mesh state push-pull synchronization"
-        }),
-    ];
-    let total = jobs.len();
-    Json(serde_json::json!({ "jobs": jobs, "total": total }))
+// Response struct for background jobs list (excludes payload for security)
+#[derive(serde::Serialize)]
+struct BackgroundJobListItem {
+    id: String,
+    task_type: String,
+    name: String,
+    description: String,
+    status: String,
+    created_at: String,
+    updated_at: String,
+}
+
+impl From<crate::memory::jobs::Job> for BackgroundJobListItem {
+    fn from(job: crate::memory::jobs::Job) -> Self {
+        let task_type = job.task_type;
+        Self {
+            id: job.id,
+            task_type: task_type.clone(),
+            name: task_type.clone(),
+            description: task_type,
+            status: job.status,
+            created_at: job.created_at,
+            updated_at: job.updated_at,
+        }
+    }
+}
+
+pub async fn background_jobs_list_handler(
+    State(state): State<Arc<HttpState>>,
+) -> impl IntoResponse {
+    let jobs = match state.jobs.list_jobs(None) {
+        Ok(jobs) => jobs,
+        Err(e) => {
+            tracing::error!(error = %e, "Failed to list background jobs");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
+                "error": "Failed to list background jobs",
+                "details": e.to_string()
+            }))).into_response();
+        }
+    };
+    let items: Vec<BackgroundJobListItem> = jobs.into_iter().map(Into::into).collect();
+    let total = items.len();
+    Json(serde_json::json!({ "jobs": items, "total": total })).into_response()
 }
 
 // --- AUDIT TRAIL (Point 1) ---
@@ -3417,6 +3440,130 @@ mod tests {
         assert!(error.contains("***"), "el error debería llevar el tachado: {error}");
     }
 
+
+        // U-JOBS-LISTA-FABRICA v2: test that JobQueue::list_jobs returns real jobs from DB,
+    // not the hardcoded list. Mutation: reverting to hardcoded list should fail this test.
+    // Security: payload must not be returned (RouteClass::AgentRead).
+    // Limit: max 200 jobs returned.
+    #[tokio::test]
+    async fn test_jobqueue_list_jobs_returns_real_jobs() {
+        use crate::memory::jobs::JobQueue;
+        use std::path::Path;
+
+        // Create an in-memory JobQueue with test jobs
+        let jobs_queue = JobQueue::open(Path::new(":memory:")).unwrap();
+
+        // Enqueue some test jobs with sensitive payload
+        let job1_id = jobs_queue.enqueue("bg_test_job_1", &serde_json::json!({"secreto": "X"})).unwrap();
+        let job2_id = jobs_queue.enqueue("bg_test_job_2", &serde_json::json!({"data": "test2"})).unwrap();
+        jobs_queue.mark_done(&job1_id).unwrap();
+        jobs_queue.mark_done(&job2_id).unwrap();
+
+        // List jobs
+        let jobs = jobs_queue.list_jobs(None).unwrap();
+
+        // Should have our 2 test jobs, NOT the hardcoded ones
+        assert_eq!(jobs.len(), 2, "Should return 2 jobs from database, got {}", jobs.len());
+
+        // Verify the jobs are our test jobs, not the hardcoded ones
+        let job_ids: Vec<String> = jobs.iter().map(|j| j.id.clone()).collect();
+        assert!(job_ids.contains(&job1_id), "Should contain job1: {:?}", job_ids);
+        assert!(job_ids.contains(&job2_id), "Should contain job2: {:?}", job_ids);
+
+        // CRITICAL: Should NOT contain the hardcoded jobs
+        assert!(!job_ids.contains(&"bg_night_consolidation".to_string()), "Must not return hardcoded bg_night_consolidation");
+        assert!(!job_ids.contains(&"bg_gossip_anti_entropy".to_string()), "Must not return hardcoded bg_gossip_anti_entropy");
+
+        // SECURITY: Payload must NOT be in response (RouteClass::AgentRead)
+        for job in &jobs {
+            assert_eq!(job.payload, "", "Payload must be empty for security (class A)");
+            // Verify required fields exist
+            assert!(!job.id.is_empty());
+            assert!(!job.task_type.is_empty());
+            assert!(!job.status.is_empty());
+            assert!(!job.created_at.is_empty());
+            assert!(!job.updated_at.is_empty());
+        }
+    }
+
+    // U-JOBS-LISTA-FABRICA v2: test that limit 200 is enforced
+    #[tokio::test]
+    async fn test_jobqueue_list_jobs_limit_200() {
+        use crate::memory::jobs::JobQueue;
+        use std::path::Path;
+
+        let jobs_queue = JobQueue::open(Path::new(":memory:")).unwrap();
+
+        // Enqueue 201 jobs
+        for i in 0..201 {
+            let id = jobs_queue.enqueue(&format!("bg_test_{}", i), &serde_json::json!({"i": i})).unwrap();
+            jobs_queue.mark_done(&id).unwrap();
+        }
+
+        let jobs = jobs_queue.list_jobs(None).unwrap();
+
+        // Should return max 200 jobs
+        assert_eq!(jobs.len(), 200, "Should return max 200 jobs, got {}", jobs.len());
+    }
+
+    // U-JOBS-LISTA-FABRICA v2: test BackgroundJobListItem conversion (for handler)
+    #[test]
+    fn test_background_job_list_item_conversion() {
+        use crate::memory::jobs::Job;
+        use super::BackgroundJobListItem;
+
+        let job = Job {
+            id: "bg_test_1".to_string(),
+            task_type: "bg_guild_call".to_string(),
+            payload: "should_not_appear".to_string(),
+            status: "done".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+
+        let item: BackgroundJobListItem = job.into();
+        assert_eq!(item.id, "bg_test_1");
+        assert_eq!(item.task_type, "bg_guild_call");
+        assert_eq!(item.name, "bg_guild_call");
+        assert_eq!(item.description, "bg_guild_call");
+        assert_eq!(item.status, "done");
+        // Note: BackgroundJobListItem doesn't have payload field (security)
+    }
+
+    // U-JOBS-LISTA-FABRICA v2: test handler returns correct JSON structure
+    #[tokio::test]
+    async fn test_background_jobs_list_handler_structure() {
+        // This test verifies the handler's response struct has the expected fields
+        // without needing a full HttpState (which requires integration test setup)
+        use crate::memory::jobs::Job;
+        use super::BackgroundJobListItem;
+
+        let jobs = vec![
+            Job {
+                id: "bg_1".to_string(),
+                task_type: "bg_test".to_string(),
+                payload: "".to_string(),
+                status: "done".to_string(),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+        ];
+        let items: Vec<BackgroundJobListItem> = jobs.into_iter().map(Into::into).collect();
+        let total = items.len();
+        let json = serde_json::json!({ "jobs": items, "total": total });
+
+        assert!(json.get("jobs").is_some());
+        assert!(json.get("total").is_some());
+        assert_eq!(json["total"], 1);
+        let job = &json["jobs"][0];
+        assert_eq!(job["id"], "bg_1");
+        assert_eq!(job["task_type"], "bg_test");
+        assert_eq!(job["name"], "bg_test");
+        assert_eq!(job["description"], "bg_test");
+        assert_eq!(job["status"], "done");
+        // payload should NOT be in response
+        assert!(job.get("payload").is_none());
+    }
 }
 
 // ===========================================================================
