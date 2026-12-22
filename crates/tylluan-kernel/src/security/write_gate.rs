@@ -58,6 +58,57 @@ pub(crate) fn note_deterministic_verdict() {
     JUDGE_DETERMINISTIC.fetch_add(1, Ordering::Relaxed);
 }
 
+/// SEG-ASI06-G1 (T8691): cuántos nodos quedaron `quarantined = 1` por la capa 2
+/// (juez de gramática o centinela en modo Enforce). Solo cuenta UPDATE con
+/// filas > 0: un veredicto que no llega a marcar nada no maquilla el contador.
+static JUDGE_QUARANTINED: AtomicU64 = AtomicU64::new(0);
+
+pub fn judge_quarantined_count() -> u64 {
+    JUDGE_QUARANTINED.load(Ordering::Relaxed)
+}
+
+/// SEG-ASI06-G1 (T8691): cuántos nodos quedaron marcados para revisión SIN
+/// cuarentena (centinela `Controversial`). Mismo criterio: filas > 0.
+static JUDGE_MARKED_REVIEW: AtomicU64 = AtomicU64::new(0);
+
+pub fn judge_marked_review_count() -> u64 {
+    JUDGE_MARKED_REVIEW.load(Ordering::Relaxed)
+}
+
+/// SEG-ASI06-G3 (T8691): epoch en segundos de la última respuesta del juez de
+/// gramática; 0 = nunca respondió. Distingue «respondió hace un minuto» de
+/// «respondió hace días y murió» sin depender solo del acumulado.
+static JUDGE_LAST_ANSWERED_UNIX: AtomicU64 = AtomicU64::new(0);
+
+pub fn judge_last_answered_unix() -> u64 {
+    JUDGE_LAST_ANSWERED_UNIX.load(Ordering::Relaxed)
+}
+
+/// SEG-ASI06-G1: punto único del resultado aplicado. Solo lo llaman las ramas
+/// cuyo UPDATE devolvió filas > 0. Mutación: quitar `note_outcome` de
+/// `update_node` o de la rama del juez deja el test G1 en rojo.
+pub(crate) fn note_outcome(quarantine: bool) {
+    if quarantine {
+        JUDGE_QUARANTINED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        JUDGE_MARKED_REVIEW.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// SEG-ASI06-G3: punto único de «el juez respondió»: suma `answered`, fija
+/// `last_answered_unix` y, si fue determinista, suma `deterministic`.
+pub(crate) fn note_answered(deterministic: bool) {
+    JUDGE_ANSWERED.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    JUDGE_LAST_ANSWERED_UNIX.store(now, Ordering::Relaxed);
+    if deterministic {
+        note_deterministic_verdict();
+    }
+}
+
 /// D215: cuántas veces **no se llamó** al juez de gramática porque el centinela local (T-DSH-113)
 /// ya había dado veredicto. Sin este contador, `spawned - answered - unavailable` era un agujero
 /// que en producción se leía como «el juez está colgado» (93/0/0) cuando no se le llamó.
@@ -201,6 +252,7 @@ async fn update_node(silva: &Arc<SilvaDB>, node_id: &str, quarantine: bool, reas
     .await;
     match result {
         Ok(Ok(rows)) if rows > 0 => {
+            note_outcome(quarantine);
             if quarantine {
                 tracing::warn!("🛡️ write_gate: node {node_for_log} quarantined ({reason})");
             } else {
@@ -264,10 +316,7 @@ pub fn spawn_write_gate_judge(silva: Arc<SilvaDB>, node_id: String, content: Str
         // capa 1 determinista ya corrio antes de escribir).
         let verdict = match crate::security::grammar_judge::judge_grammar(&content).await {
             Ok(v) => {
-                JUDGE_ANSWERED.fetch_add(1, Ordering::Relaxed);
-                if v.deterministic {
-                    note_deterministic_verdict();
-                }
+                note_answered(v.deterministic);
                 v.verdict
             }
             Err(e) => {
@@ -294,6 +343,7 @@ pub fn spawn_write_gate_judge(silva: Arc<SilvaDB>, node_id: String, content: Str
 
         match result {
             Ok(Ok(rows)) if rows > 0 => {
+                note_outcome(true);
                 tracing::warn!("🛡️ write_gate: node {node_id_for_log} quarantined (Layer 2, post-write judge)");
             }
             Ok(Ok(_)) => {
@@ -355,5 +405,82 @@ mod tests {
         note_skipped_sentinel();
         note_skipped_sentinel();
         assert!(judge_skipped_sentinel_count() >= antes + 2);
+    }
+
+    /// SEG-ASI06-G1G4 (T8691): un solo test mutador de los contadores G1/G3
+    /// (los estáticos son globales del proceso; concentrar aquí los incrementos
+    /// evita carreras entre tests). Ejercita las ramas REALES:
+    /// - `update_node` (cuarentena y marca de revisión del centinela),
+    /// - `apply_sentinel_verdict` (Unsafe → cuarentena; Controversial → revisión),
+    /// - `note_answered` (answered + deterministic + last_answered).
+    /// Mutaciones que lo ponen rojo: quitar `note_outcome` de `update_node`,
+    /// quitar el `store` de `note_answered`, o no exponer las claves en el JSON.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seg_asi06_g1g4_cuentan_resultado_y_ultima_respuesta() {
+        use crate::security::sentinel::SentinelVerdict;
+        let silva = Arc::new(SilvaDB::in_memory().await.unwrap());
+        for id in ["n-g1-q", "n-g1-r", "n-g1-u", "n-g1-c"] {
+            silva.upsert_node(id, "fact", "contenido de prueba", "{}").await.unwrap();
+        }
+
+        // G1: update_node con filas > 0 suma; con nodo inexistente (filas = 0) no.
+        let q0 = judge_quarantined_count();
+        let r0 = judge_marked_review_count();
+        update_node(&silva, "n-g1-q", true, "test cuarentena").await;
+        update_node(&silva, "n-g1-r", false, "test revision").await;
+        assert_eq!(judge_quarantined_count(), q0 + 1, "update_node cuarentena debe sumar layer2_quarantined");
+        assert_eq!(judge_marked_review_count(), r0 + 1, "update_node revision debe sumar layer2_marked_review");
+        let q1 = judge_quarantined_count();
+        let r1 = judge_marked_review_count();
+        update_node(&silva, "n-g1-inexistente", true, "test ausente").await;
+        update_node(&silva, "n-g1-inexistente", false, "test ausente").await;
+        assert_eq!(judge_quarantined_count(), q1, "filas = 0 no suma quarantined");
+        assert_eq!(judge_marked_review_count(), r1, "filas = 0 no suma marked_review");
+
+        // El nodo quedó realmente marcado en la DB.
+        {
+            let conn = silva.conn.lock().await;
+            let (q, reason): (i64, Option<String>) = conn
+                .query_row(
+                    "SELECT quarantined, quarantine_reason FROM nodes WHERE id = 'n-g1-q'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(q, 1);
+            assert_eq!(reason.as_deref(), Some("test cuarentena"));
+        }
+
+        // G1: el camino del centinela Enforce (Unsafe / Controversial) suma igual.
+        assert!(apply_sentinel_verdict(&silva, "n-g1-u", SentinelVerdict::Unsafe).await);
+        assert!(apply_sentinel_verdict(&silva, "n-g1-c", SentinelVerdict::Controversial).await);
+        assert_eq!(judge_quarantined_count(), q1 + 1, "Unsafe del centinela suma layer2_quarantined");
+        assert_eq!(judge_marked_review_count(), r1 + 1, "Controversial del centinela suma layer2_marked_review");
+
+        // G3: note_answered suma answered, fija last_answered y cuenta deterministic.
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let a0 = judge_answered_count();
+        let d0 = judge_deterministic_count();
+        note_answered(true);
+        assert!(judge_answered_count() > a0, "note_answered suma layer2_answered");
+        assert!(judge_deterministic_count() > d0, "determinista suma layer2_deterministic");
+        let ts = judge_last_answered_unix();
+        assert!(ts >= started, "last_answered ({ts}) debe actualizarse al responder (>= {started})");
+        assert!(ts > 0, "last_answered no puede quedar en 0 tras responder");
+
+        // El JSON del endpoint Operator refleja los contadores y la edad.
+        let v = crate::transport::http::api_v1::api_security::write_gate_stats_json();
+        assert_eq!(v.get("layer2_quarantined").and_then(|x| x.as_u64()), Some(judge_quarantined_count()));
+        assert_eq!(v.get("layer2_marked_review").and_then(|x| x.as_u64()), Some(judge_marked_review_count()));
+        assert!(
+            v.get("layer2_last_answered_unix").and_then(|x| x.as_u64()).is_some_and(|x| x >= ts),
+            "layer2_last_answered_unix del JSON debe ser >= ts: {v}"
+        );
+        assert!(v.get("layer2_configured").is_some_and(|x| x.is_boolean()), "layer2_configured debe ser booleano: {v}");
+        let age = v.get("layer2_last_answered_age_s").and_then(|x| x.as_u64());
+        assert!(age.is_some(), "tras responder debe haber layer2_last_answered_age_s numerico: {v}");
     }
 }

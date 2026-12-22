@@ -163,6 +163,54 @@ impl JobQueue {
         Ok(count as usize)
     }
 
+/// Retrieve all jobs from the queue, optionally filtered by status.
+    /// Returns jobs ordered by created_at descending (newest first).
+        /// Retrieve all jobs from the queue, optionally filtered by status.
+    /// Returns jobs ordered by created_at descending (newest first), limited to 200.
+    /// Does NOT include payload for security (RouteClass::AgentRead).
+        /// Retrieve all jobs from the queue, optionally filtered by status.
+    /// Returns jobs ordered by created_at descending (newest first), limited to 200.
+    /// Does NOT include payload for security (RouteClass::AgentRead).
+            /// Retrieve all jobs from the queue, optionally filtered by status.
+    /// Returns jobs ordered by created_at descending (newest first), limited to 200.
+    /// Does NOT include payload for security (RouteClass::AgentRead).
+    pub fn list_jobs(&self, status_filter: Option<&str>) -> Result<Vec<Job>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("JobQueue mutex poisoned, recovering");
+            e.into_inner()
+        });
+        let (sql, params) = if let Some(s) = status_filter {
+            (
+                "SELECT id, task_type, status, created_at, updated_at FROM tylluan_jobs WHERE status = ?1 ORDER BY created_at DESC LIMIT 200",
+                vec![s.to_string()],
+            )
+        } else {
+            (
+                "SELECT id, task_type, status, created_at, updated_at FROM tylluan_jobs ORDER BY created_at DESC LIMIT 200",
+                Vec::<String>::new(),
+            )
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let params_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let jobs = stmt.query_map(rusqlite::params_from_iter(params_refs), |row| {
+            Ok(Job {
+                id: row.get(0)?,
+                task_type: row.get(1)?,
+                // payload intentionally omitted for security (RouteClass::AgentRead)
+                payload: String::new(),
+                status: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?;
+        let mut result = Vec::new();
+        for job in jobs {
+            result.push(job?);
+        }
+        Ok(result)
+    }
+
+
     /// Retrieve a job by its unique ID.
     pub fn get_by_id(&self, job_id: &str) -> Result<Option<Job>> {
         let conn = self.conn.lock().unwrap_or_else(|e| {
