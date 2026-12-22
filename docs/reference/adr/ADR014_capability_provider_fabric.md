@@ -134,3 +134,5 @@ Consistente con el patrón Layer 4/WS3 — ninguna fase cambia comportamiento an
 3. **`ProviderTrust` fase 1:** ¿binario (trusted/untrusted) o heredado del ACL role del caller (ADR-009)? La segunda es más barata y reusa el ACL fail-closed (`09b9668`).
 4. **Coste de F3 en el hot path:** la confusion de selección añade una escritura SQLite por dispatch (patrón audit/confusion ya probado, pero es la tercera escritura por request). ¿Muestreo (1/N) o budget de escritura vía `background_budget`?
 5. **HITL como provider:** `ExecutionClass::HumanAuthorizationRequired` ya existe (`types.rs:58`) — ¿el fabric lo modela como `ProviderKind::HumanHitl` de primera clase o lo deja fuera del selector v1?
+
+> Nota 2026-12-21 (ronin-2): hoy son 6 (tylluan_decide). El cuerpo se conserva como registro de decisión de su fecha; `sovereign_tool_names()` en `tools.rs:49-57` es la fuente actual.

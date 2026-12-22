@@ -84,3 +84,5 @@ Resuelta por delegacion expresa de José (2026-11-01: "todas esas decisiones aho
 | P-6 `discover` de servidores y herramientas aprobados, con prefijo `servidor_tool` | **Aprobada** | 6.º |
 
 Cada pieza que cambie el contrato de herramientas requiere la enmienda formal de CONTRACT-01 (AUD-07).
+
+> Nota 2026-12-21 (ronin-2): hoy son 6 (tylluan_decide); la cita de `tools.rs:48` «Exactamente 6 (ADR-021). No añadir sin enmienda formal de CONTRACT-01.» sigue exacta (git grep sobre tl/oleada5-integracion).

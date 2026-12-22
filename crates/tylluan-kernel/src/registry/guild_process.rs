@@ -243,6 +243,66 @@ pub fn cpu_inference_guilds() -> &'static [&'static str] {
 /// arrancar el guild.
 const REDACTED_VALUE: &str = "***";
 
+/// U02 (muro MCP): verifica que el host de una URL este en la lista de salida.
+/// Lista vacia = sin restriccion (comportamiento actual, compatible).
+/// Fail-closed en URL malformada cuando hay lista: una URL que no se puede
+/// parsear no puede probarse contra la lista, y con lista activa no se abre.
+pub fn url_host_allowed(url: &str, allowed_hosts: &[String]) -> Result<(), String> {
+    if allowed_hosts.is_empty() {
+        return Ok(());
+    }
+    // U02 v2 (TL T8445): parseo con reqwest::Url, NO corte a mano. El corte
+    // a mano se evade con user-info ('http://allowed.example@evil.example')
+    // y rompe con IPv6 ('[::1]').
+    let parsed = reqwest::Url::parse(url).map_err(|e| {
+        format!("mcp-wall: url malformada {url:?} ({e}) y hay lista de salida activa")
+    })?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("mcp-wall: url sin host {url:?} y hay lista de salida activa"))?
+        // IPv6 serializa con corchetes; la lista se escribe sin ellos
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_lowercase();
+    let ok = allowed_hosts
+        .iter()
+        .map(|h| h.trim().trim_end_matches('.').to_lowercase())
+        .any(|h| h == host);
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "mcp-wall: host {host:?} fuera de la lista de salida del servidor (permitidos: {allowed_hosts:?})"
+        ))
+    }
+}
+
+/// U02 (muro MCP): verifica el pin SHA-256 del ejecutable resuelto para un
+/// servidor MCP externo. Sin pin (None) no bloquea: el primer arranque deja
+/// constancia del hash detectado en el log de auditoria (audit_mcp_change).
+/// Con pin y fichero ilegible o hash distinto: Err (cuarentena, no spawn).
+pub fn verify_executable_pin(
+    program: &std::path::Path,
+    pin: Option<&str>,
+) -> Result<(), String> {
+    let Some(pin) = pin.map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(program).map_err(|e| {
+        format!("mcp-quarantine: no puedo leer el ejecutable {program:?} para verificar su pin: {e}")
+    })?;
+    let digest = Sha256::digest(&bytes);
+    let hex = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if hex != pin {
+        return Err(format!(
+            "mcp-quarantine: hash del ejecutable {program:?} = {hex} NO coincide con el pin del operador ({pin}); spawn abortado hasta actualizar el pin"
+        ));
+    }
+    Ok(())
+}
+
 /// Possible ways to launch a guild.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum GuildLauncher {
@@ -254,6 +314,14 @@ pub enum GuildLauncher {
         args: Vec<String>,
         cwd: Option<PathBuf>,
         env: Option<HashMap<String, String>>,
+        /// U02 (muro MCP): pin SHA-256 (hex) del ejecutable resuelto. Si difiere
+        /// del hash real, el spawn NO arranca (cuarentena). None = sin pin.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_sha256: Option<String>,
+        /// U02: require_external_mcp_pin capturado al registrar (config).
+        /// A true, un launcher sin pin NO arranca (fail-closed global).
+        #[serde(default)]
+        pin_required: bool,
     },
     /// Remote MCP server accessed via HTTP Streamable MCP (POST /messages)
     Http {
@@ -261,6 +329,9 @@ pub enum GuildLauncher {
         #[serde(default)]
         headers: HashMap<String, String>,
         timeout_ms: Option<u64>,
+        /// U02 (muro MCP): hosts permitidos para esta URL (vacio = sin restriccion)
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_hosts: Vec<String>,
     },
     /// Remote MCP server accessed via Classic SSE MCP
     /// (GET {sse_url} persistent stream + POST {post_url}?sessionId=XXX)
@@ -270,6 +341,9 @@ pub enum GuildLauncher {
         #[serde(default)]
         headers: HashMap<String, String>,
         timeout_ms: Option<u64>,
+        /// U02 (muro MCP): hosts permitidos para estas URLs (vacio = sin restriccion)
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_hosts: Vec<String>,
     },
 }
 
@@ -304,22 +378,26 @@ impl GuildLauncher {
             GuildLauncher::Python { module_path } => GuildLauncher::Python {
                 module_path: module_path.clone(),
             },
-            GuildLauncher::External { command, args, cwd, env } => GuildLauncher::External {
+            GuildLauncher::External { command, args, cwd, env, command_sha256, pin_required } => GuildLauncher::External {
                 command: command.clone(),
                 args: args.clone(),
                 cwd: cwd.clone(),
                 env: env.as_ref().map(mask),
+                command_sha256: command_sha256.clone(),
+                pin_required: *pin_required,
             },
-            GuildLauncher::Http { url, headers, timeout_ms } => GuildLauncher::Http {
+            GuildLauncher::Http { url, headers, timeout_ms, allowed_hosts } => GuildLauncher::Http {
                 url: url.clone(),
                 headers: mask(headers),
                 timeout_ms: *timeout_ms,
+                allowed_hosts: allowed_hosts.clone(),
             },
-            GuildLauncher::Sse { sse_url, post_url, headers, timeout_ms } => GuildLauncher::Sse {
+            GuildLauncher::Sse { sse_url, post_url, headers, timeout_ms, allowed_hosts } => GuildLauncher::Sse {
                 sse_url: sse_url.clone(),
                 post_url: post_url.clone(),
                 headers: mask(headers),
                 timeout_ms: *timeout_ms,
+                allowed_hosts: allowed_hosts.clone(),
             },
         }
     }
@@ -796,7 +874,11 @@ impl GuildProcess {
 
         // HTTP Streamable MCP: no subprocess — connect via POST /messages
         let http_info = match &self.launcher {
-            GuildLauncher::Http { url, headers, timeout_ms } => {
+            GuildLauncher::Http { url, headers, timeout_ms, allowed_hosts } => {
+                if let Err(e) = url_host_allowed(url, allowed_hosts) {
+                    self.registrar_fallo_spawn(&anyhow::Error::msg(e.clone()));
+                    return Err(anyhow::Error::msg(e));
+                }
                 Some((url.clone(), headers.clone(), *timeout_ms))
             }
             _ => None,
@@ -820,7 +902,15 @@ impl GuildProcess {
 
         // Classic SSE MCP: persistent GET stream + POST for requests
         let sse_info = match &self.launcher {
-            GuildLauncher::Sse { sse_url, post_url, headers, timeout_ms } => {
+            GuildLauncher::Sse { sse_url, post_url, headers, timeout_ms, allowed_hosts } => {
+                if let Err(e) = url_host_allowed(sse_url, allowed_hosts) {
+                    self.registrar_fallo_spawn(&anyhow::Error::msg(e.clone()));
+                    return Err(anyhow::Error::msg(e));
+                }
+                if let Err(e) = url_host_allowed(post_url, allowed_hosts) {
+                    self.registrar_fallo_spawn(&anyhow::Error::msg(e.clone()));
+                    return Err(anyhow::Error::msg(e));
+                }
                 Some((sse_url.clone(), post_url.clone(), headers.clone(), *timeout_ms))
             }
             _ => None,
@@ -962,7 +1052,14 @@ GuildLauncher::Python { module_path } => {
                     cmd
                 }
             }
-            GuildLauncher::External { command, args, cwd, env } => {
+            GuildLauncher::External { command, args, cwd, env, command_sha256, pin_required } => {
+                // U02 (muro MCP): fail-closed global opt-in. Con pin_required y
+                // sin pin: NO arranca (ni siquiera el arranque auditado).
+                if *pin_required && command_sha256.is_none() {
+                    let e = anyhow::Error::msg("mcp-quarantine: require_external_mcp_pin activo y este servidor MCP externo no tiene command_sha256 (pin); spawn abortado");
+                    self.registrar_fallo_spawn(&e);
+                    return Err(e);
+                }
                 info!("🛠️ Pre-Spawn: Preparing external guild '{}' using command: '{}'", self.name, command);
                 // A1: absolute verified executables spawn directly; only
                 // .cmd/.bat (and bare legacy commands) use the cmd wrapper.
@@ -975,6 +1072,17 @@ GuildLauncher::Python { module_path } => {
                 };
                 let mut cmd = match launch {
                     ExternalLaunch::Direct { program, args } => {
+                        // U02 (muro MCP): pin por hash del ejecutable resuelto.
+                        // Sin pin no bloquea (el primer arranque audita el hash
+                        // detectado); con pin y hash distinto NO arranca.
+                        if let Err(e) = verify_executable_pin(
+                            std::path::Path::new(&program),
+                            command_sha256.as_deref(),
+                        ) {
+                            let e = anyhow::Error::msg(e);
+                            self.registrar_fallo_spawn(&e);
+                            return Err(e);
+                        }
                         let mut c = Command::new(program);
                         c.args(args);
                         c
@@ -1932,17 +2040,20 @@ impl GuildRegistry {
     }
 
     /// Register a remote HTTP/SSE MCP server (no subprocess — connects via HTTP).
+    /// U02 (muro MCP): allowed_hosts vacio = sin restriccion de salida.
     pub fn register_http_mcp(
         &mut self,
         name: &str,
         url: &str,
         headers: HashMap<String, String>,
         timeout_ms: Option<u64>,
+        allowed_hosts: Vec<String>,
     ) {
         let launcher = GuildLauncher::Http {
             url: url.to_string(),
             headers,
             timeout_ms,
+            allowed_hosts,
         };
         match self.reregistration_action(name, &launcher) {
             ReregistrationAction::IgnoreIdentical => {
@@ -1970,6 +2081,7 @@ impl GuildRegistry {
     }
 
     /// Register a Classic SSE MCP server (persistent GET stream + POST requests).
+    /// U02 (muro MCP): allowed_hosts vacio = sin restriccion de salida.
     pub fn register_sse_mcp(
         &mut self,
         name: &str,
@@ -1977,12 +2089,14 @@ impl GuildRegistry {
         post_url: &str,
         headers: HashMap<String, String>,
         timeout_ms: Option<u64>,
+        allowed_hosts: Vec<String>,
     ) {
         let launcher = GuildLauncher::Sse {
             sse_url: sse_url.to_string(),
             post_url: post_url.to_string(),
             headers,
             timeout_ms,
+            allowed_hosts,
         };
         match self.reregistration_action(name, &launcher) {
             ReregistrationAction::IgnoreIdentical => {
@@ -2010,12 +2124,27 @@ impl GuildRegistry {
     }
 
     /// Register an external MCP server descriptor.
-    pub fn register_external(&mut self, name: &str, command: &str, args: Vec<String>, cwd: Option<PathBuf>, env: Option<HashMap<String, String>>, timeout_ms: Option<u64>) {
+    /// U02 (muro MCP): command_sha256 es el pin del ejecutable (None = sin pin).
+    /// pin_required = require_external_mcp_pin capturado del config al registrar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_external(
+        &mut self,
+        name: &str,
+        command: &str,
+        args: Vec<String>,
+        cwd: Option<PathBuf>,
+        env: Option<HashMap<String, String>>,
+        timeout_ms: Option<u64>,
+        command_sha256: Option<String>,
+        pin_required: bool,
+    ) {
         let launcher = GuildLauncher::External {
             command: command.to_string(),
             args,
             cwd,
             env,
+            command_sha256,
+            pin_required,
         };
         match self.reregistration_action(name, &launcher) {
             ReregistrationAction::IgnoreIdentical => {
@@ -2446,6 +2575,8 @@ impl GuildRegistry {
                     Some(cwd),
                     None,
                     None,
+                    None,
+                    false,
                 );
                 info!("📦 [Ingest] Registered Node MCP guild '{}' → node {}", safe_name, ep);
 
@@ -3016,6 +3147,191 @@ fn apply_bash_optin(launcher_env: &mut Vec<(String, String)>, guild: &str, allow
 mod tests {
     use super::*;
 
+    // ── U02 (muro MCP): pin de ejecutable + lista de salida ─────────────
+
+    #[test]
+    fn u02_pin_sin_pin_no_bloquea() {
+        // Sin pin fijado (None): el arranque deja constancia del hash detectado
+        // y no bloquea (decision pendiente del TL: fail-open propuesto).
+        assert!(verify_executable_pin(std::path::Path::new("no-importa.exe"), None).is_ok());
+    }
+
+    #[test]
+    fn u02_pin_hash_correcto_abre() {
+        let dir = std::env::temp_dir().join("u02_pin_ok");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("exe_ok.bin");
+        std::fs::write(&f, b"contenido-real").unwrap();
+        use sha2::{Digest, Sha256};
+        let hex: String = Sha256::digest(b"contenido-real")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(verify_executable_pin(&f, Some(&hex)).is_ok());
+    }
+
+    #[test]
+    fn u02_pin_hash_distinto_bloquea() {
+        let dir = std::env::temp_dir().join("u02_pin_bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("exe_bad.bin");
+        std::fs::write(&f, b"contenido-POISONED").unwrap();
+        let err = verify_executable_pin(&f, Some(&"0".repeat(64)))
+            .expect_err("hash distinto al pin debe bloquear");
+        assert!(err.contains("mcp-quarantine"), "{err}");
+    }
+
+    #[test]
+    fn u02_egress_lista_vacia_abre_todo() {
+        assert!(url_host_allowed("https://cualquiera.example/x", &[]).is_ok());
+    }
+
+    #[test]
+    fn u02_egress_fuera_de_lista_bloquea_y_dentro_abre() {
+        let lista = vec!["mcp.example".to_string()];
+        assert!(url_host_allowed("https://mcp.example/x", &lista).is_ok());
+        let err = url_host_allowed("https://otro.example/x", &lista)
+            .expect_err("host fuera de la lista debe bloquear");
+        assert!(err.contains("mcp-wall"), "{err}");
+    }
+
+    #[test]
+    fn u02_egress_url_malformada_con_lista_bloquea() {
+        let lista = vec!["mcp.example".to_string()];
+        // Con lista activa, una URL que no se puede parsear no se abre (fail-closed)
+        assert!(url_host_allowed("no-es-una-url", &lista).is_err());
+    }
+
+    /// U02: cableado por fuente (patron t8392 del TL): el spawn de servidores
+    /// externos DEBE llamar a verify_executable_pin (si se borra la llamada,
+    /// este test FALLA). Normalizo espacios: la llamada real esta partida en
+    /// varias lineas. El concat! evita que el test se encuentre a si mismo.
+    #[test]
+    fn u02_spawn_llama_a_verify_executable_pin_con_el_arguemento() {
+        // La llamada real esta partida en varias lineas: normalizo espacios.
+        // MB (TL T8554): si el spawn pasa None en vez de el pin real,
+        // este test FALLA (el argumento desaparece de la llamada).
+        let src = include_str!("guild_process.rs");
+        let norm = src.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            norm.contains(concat!("verify_executable_pin( ", "std::path::Path::new(&program)")),
+            "el spawn de GuildLauncher::External debe verificar el pin del ejecutable (Path::new del programa resuelto)"
+        );
+        assert!(
+            norm.contains(concat!("command_sha256.", "as_deref()")),
+            "el spawn debe pasar el pin real al pin check (no None)"
+        );
+    }
+
+    /// U02 (TL T8445 hallazgo ME): test de redireccion. El listener A responde
+    /// 302 con Location hacia B; B CUENTA las conexiones que recibe. Con
+    /// redirect(Policy::none()) en los clientes Http/Sse (proxy.rs), reqwest NO
+    /// sigue el 302: B recibe 0 hits. MUTACION (quitar los Policy::none de
+    /// proxy.rs): reqwest sigue el 302 -> B recibe >=1 hit -> este test FALLA.
+    #[tokio::test]
+    async fn u02_sse_client_no_sigue_redirects_302() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b_port = b.local_addr().unwrap().port();
+        let b_hits = Arc::clone(&hits);
+        let b_handle = std::thread::spawn(move || {
+            for stream in b.incoming().take(4) {
+                b_hits.fetch_add(1, Ordering::SeqCst);
+                let mut s = stream.unwrap();
+                let _ = s.write_all(b"HTTP/1.1 200 OK
+Content-Length: 2
+
+ok");
+                let _ = s.flush();
+            }
+        });
+        let a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a_port = a.local_addr().unwrap().port();
+        let a_handle = std::thread::spawn(move || {
+            for stream in a.incoming().take(2) {
+                let mut s = stream.unwrap();
+                let _ = s.read(&mut [0u8; 1024]);
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{b_port}/sse\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                let _ = s.flush();
+            }
+        });
+        let t = 2_000u64;
+        let sse_url_a = format!("http://127.0.0.1:{a_port}/sse");
+        let post_url_b = format!("http://127.0.0.1:{b_port}/post");
+        let headers_v: HashMap<String, String> = Default::default();
+        // connect es async: hay que ESPERARLO, si no el test no ejercita nada
+        // (hits seria 0 siempre). Falla en ambos casos (302 no es un stream
+        // SSE): lo que importa es si B recibio la conexion redirigida.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            SseMcpProxy::connect("u02-redir", &sse_url_a, &post_url_b, &headers_v, t),
+        )
+        .await;
+        assert!(
+            result.map(|r| r.is_err()).unwrap_or(true),
+            "un 302 no es un stream SSE: el connect no debe tener exito"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "con redirect(Policy::none()) el 302 NO se sigue: el listener B no debe recibir hits"
+        );
+        drop(a_handle);
+        drop(b_handle);
+    }
+
+    // ---- U02 v2 (TL T8445): evasion por user-info, IPv6, query/fragment ----
+
+    #[test]
+    fn u02_egress_userinfo_evasion_bloquea() {
+        // http://allowed.example:80@evil.example -> el host REAL es evil.example
+        let lista = vec!["allowed.example".to_string()];
+        let err = url_host_allowed("http://allowed.example:80@evil.example/x", &lista)
+            .expect_err("la evasion por user-info debe bloquear");
+        assert!(err.contains("evil.example"), "{err}");
+    }
+
+    #[test]
+    fn u02_egress_ok_sin_userinfo() {
+        let lista = vec!["allowed.example".to_string()];
+        assert!(url_host_allowed("http://allowed.example/ok", &lista).is_ok());
+    }
+
+    #[test]
+    fn u02_egress_userinfo_host_real_pasa() {
+        let lista = vec!["allowed.example".to_string()];
+        assert!(url_host_allowed("http://user:pw@allowed.example/", &lista).is_ok());
+    }
+
+    #[test]
+    fn u02_egress_ipv6_pasa() {
+        let lista = vec!["::1".to_string()];
+        assert!(url_host_allowed("http://[::1]:8080/", &lista).is_ok());
+    }
+
+    #[test]
+    fn u02_egress_query_y_fragment_no_enganan() {
+        let lista = vec!["allowed.example".to_string()];
+        assert!(url_host_allowed("http://evil.example?x=allowed.example", &lista).is_err());
+        assert!(url_host_allowed("http://evil.example#allowed.example", &lista).is_err());
+    }
+
+    #[test]
+    fn u02_egress_mayusculas_normaliza() {
+        let lista = vec!["Allowed.Example".to_string()];
+        assert!(url_host_allowed("http://ALLOWED.EXAMPLE/x", &lista).is_ok());
+    }
+
     // ── U55 (T6646): por qué está caído un guild + piso de Python ───────
 
     #[test]
@@ -3465,6 +3781,7 @@ mod tests {
                     url: "https://example.invalid/mcp".to_string(),
                     headers,
                     timeout_ms: None,
+                    allowed_hosts: Vec::new(),
                 },
                 false,
                 None,
@@ -3514,6 +3831,7 @@ mod tests {
                     url: "https://example.invalid/mcp".to_string(),
                     headers: HashMap::new(),
                     timeout_ms: None,
+                    allowed_hosts: Vec::new(),
                 },
                 false,
                 None,
@@ -3554,6 +3872,7 @@ mod tests {
                     url: "https://example.invalid/mcp".to_string(),
                     headers: HashMap::new(),
                     timeout_ms: None,
+                    allowed_hosts: Vec::new(),
                 },
                 true,
                 None,
@@ -3591,6 +3910,7 @@ mod tests {
                     url: "https://example.invalid/mcp".to_string(),
                     headers,
                     timeout_ms: None,
+                    allowed_hosts: Vec::new(),
                 },
                 false,
                 None,
@@ -3924,6 +4244,7 @@ mod tests {
             url: "http://127.0.0.1:9".to_string(),
             headers: HashMap::new(),
             timeout_ms: Some(1000),
+            allowed_hosts: Vec::new(),
         };
         let mut guild = GuildProcess::new("u110-lazy", launcher, false, None, 3);
         let dead_generation = Arc::new(ProxyKind::Http(HttpMcpProxy::for_test("u110-lazy")));
@@ -4011,6 +4332,7 @@ mod tests {
             url: "http://127.0.0.1:9".to_string(),
             headers: HashMap::new(),
             timeout_ms: Some(1000),
+            allowed_hosts: Vec::new(),
         };
         let mut guild = GuildProcess::new("gen-test", launcher, false, None, 3);
         let live_generation = Arc::new(ProxyKind::Http(HttpMcpProxy::for_test("gen-test")));
@@ -4096,15 +4418,16 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         registry.attach_integrity_store(Arc::new(tokio::sync::Mutex::new(conn)));
 
-        registry.register_http_mcp("api", "https://example.test/mcp", HashMap::new(), None);
+        registry.register_http_mcp("api", "https://example.test/mcp", HashMap::new(), None, Vec::new());
         registry.register_sse_mcp(
             "sse",
             "https://example.test/sse",
             "https://example.test/post",
             HashMap::new(),
             None,
+            Vec::new(),
         );
-        registry.register_external("ext", "node", Vec::new(), None, None, None);
+        registry.register_external("ext", "node", Vec::new(), None, None, None, None, false);
 
         for name in ["api", "sse", "ext"] {
             assert!(
@@ -4381,6 +4704,7 @@ mod tests {
             "https://mcp.example.com",
             HashMap::new(),
             Some(30_000),
+            Vec::new(),
         );
         let guild = registry.guilds.get("remote-mcp").unwrap();
         assert!(!guild.is_running());
@@ -4392,9 +4716,9 @@ mod tests {
     fn test_http_mcp_vs_stdio_registration() {
         let mut registry = GuildRegistry::new(PathBuf::from("."), 300, TimeoutsConfig::default(), 3);
         // HTTP MCP (url only)
-        registry.register_http_mcp("api-mcp", "https://api.test.com/mcp", HashMap::new(), None);
+        registry.register_http_mcp("api-mcp", "https://api.test.com/mcp", HashMap::new(), None, Vec::new());
         // Stdio external MCP (command)
-        registry.register_external("npx-mcp", "npx", vec!["-y".into(), "@test/mcp".into()], None, None, None);
+        registry.register_external("npx-mcp", "npx", vec!["-y".into(), "@test/mcp".into()], None, None, None, None, false);
 
         assert_eq!(registry.guilds.len(), 2);
         assert!(matches!(registry.guilds["api-mcp"].launcher, GuildLauncher::Http { .. }));
@@ -4785,8 +5109,8 @@ mod tests {
     #[test]
     fn p6_external_snapshot_lists_external_servers_and_marks_collisions() {
         let mut registry = GuildRegistry::new(PathBuf::from("."), 300, TimeoutsConfig::default(), 3);
-        registry.register_http_mcp("ext_alfa", "https://alfa.example/mcp", HashMap::new(), None);
-        registry.register_http_mcp("ext_zeta", "https://zeta.example/mcp", HashMap::new(), None);
+        registry.register_http_mcp("ext_alfa", "https://alfa.example/mcp", HashMap::new(), None, Vec::new());
+        registry.register_http_mcp("ext_zeta", "https://zeta.example/mcp", HashMap::new(), None, Vec::new());
         registry.register("python_guild", "guilds.catalog.python_guild", false, None);
 
         registry.guilds.get_mut("ext_alfa").unwrap().tools =
@@ -4833,7 +5157,7 @@ mod tests {
     #[tokio::test]
     async fn p6_external_snapshot_hides_quarantined_tools() {
         let mut registry = GuildRegistry::new(PathBuf::from("."), 300, TimeoutsConfig::default(), 3);
-        registry.register_http_mcp("ext_uno", "https://uno.example/mcp", HashMap::new(), None);
+        registry.register_http_mcp("ext_uno", "https://uno.example/mcp", HashMap::new(), None, Vec::new());
         {
             let guild = registry.guilds.get_mut("ext_uno").unwrap();
             let candidate = vec![

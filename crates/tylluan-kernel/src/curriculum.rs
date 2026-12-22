@@ -366,3 +366,30 @@ impl CurriculumLearner {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curriculum_recommend_returns_some_after_successes() {
+        // Tras registrar un exito, recommend debe devolver el guild (Thompson sampling con datos).
+        let mut learner = CurriculumLearner::new_in_memory(1).unwrap();
+        learner.record_outcome("bash_intent", "bash", true, 10);
+        let r = learner.recommend("bash_intent", &["bash".to_string()]);
+        assert!(r.is_some(), "deberia recomendar un guild con exitos registrados");
+        assert_eq!(r.unwrap().0, "bash");
+    }
+
+    #[test]
+    fn curriculum_recommend_returns_none_with_insufficient_samples() {
+        // Con 1 exito pero min_samples=5, recommend debe devolver None (muestra insuficiente).
+        // Asi el test cae si se rompe el guard de min_samples (p.ej. mutacion < -> >).
+        let mut learner = CurriculumLearner::new_in_memory(5).unwrap();
+        learner.record_outcome("bash_intent", "bash", true, 10);
+        assert!(
+            learner.recommend("bash_intent", &["bash".to_string()]).is_none(),
+            "con 1 muestra y min_samples=5 debe devolver None"
+        );
+    }
+}

@@ -509,6 +509,9 @@ impl HttpMcpProxy {
         let client = reqwest::Client::builder()
             .default_headers(header_map)
             .timeout(tool_timeout * 3)
+            // U02 (muro MCP): sin redirects — un 30x de un host de la lista
+            // a otro host evadira el muro (TL T8445 hallazgo 2).
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("Failed to build HTTP client for external MCP")?;
 
@@ -832,6 +835,8 @@ impl SseMcpProxy {
         let client = reqwest::Client::builder()
             .default_headers(header_map.clone())
             .timeout(Duration::from_secs(300)) // long timeout for persistent stream
+            // U02 (muro MCP): sin redirects (evision 30x del muro de salida)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("Failed to build SSE HTTP client")?;
 
@@ -916,6 +921,8 @@ impl SseMcpProxy {
         let post_client = reqwest::Client::builder()
             .default_headers(post_header_map)
             .timeout(tool_timeout * 3)
+            // U02 (muro MCP): sin redirects
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("Failed to build POST client for SSE MCP")?;
 
@@ -1010,6 +1017,8 @@ impl SseMcpProxy {
             let client = match reqwest::Client::builder()
                 .default_headers(hdr_map)
                 .timeout(Duration::from_secs(300))
+                // U02 (muro MCP): sin redirects
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
             {
                 Ok(c) => c,

@@ -41,6 +41,7 @@ jobs:
       - run: cargo test -p tylluan-kernel --test contracts_test
       - run: cargo test -p tylluan-kernel --test workspace_overlap_guard
       - run: cargo test -p tylluan-kernel --test ingest_path_confinement
+      - run: cargo test -p tylluan-kernel --test ingest_handler_confinement
       - run: cargo test -p tylluan-kernel --test query_token_reject
       - run: cargo test -p tylluan-kernel --test device_status
       - run: cargo test -p tylluan-kernel --test silva_graph_summary_route
