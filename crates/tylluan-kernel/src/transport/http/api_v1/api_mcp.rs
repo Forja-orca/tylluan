@@ -133,6 +133,11 @@ pub async fn add_mcp_server_handler(State(state): State<Arc<HttpState>>, Json(re
     {
         let reg_arc = state.registry.arc();
         let mut reg = reg_arc.write().await;
+        // U02 (muro MCP): require_external_mcp_pin se captura al registrar
+        let pin_required = {
+            let config = state.config.read().await;
+            config.security.require_external_mcp_pin
+        };
         if has_sse {
             let sse_url = entry.sse_url.as_deref().unwrap_or("");
             let post_url = entry.post_url.as_deref().unwrap_or("");
@@ -144,19 +149,19 @@ pub async fn add_mcp_server_handler(State(state): State<Arc<HttpState>>, Json(re
                 Ok(h) => h,
                 Err(e) => return vault_unresolved_response(e),
             };
-            reg.register_sse_mcp(&entry.name, sse_url, post_url, headers, entry.timeout_ms);
+            reg.register_sse_mcp(&entry.name, sse_url, post_url, headers, entry.timeout_ms, Vec::new());
         } else if let Some(url) = &entry.url {
             let headers = match resolve_vault_or_400(&entry.headers) {
                 Ok(v) => v,
                 Err(e) => return vault_unresolved_response(e),
             };
-            reg.register_http_mcp(&entry.name, url, headers, entry.timeout_ms);
+            reg.register_http_mcp(&entry.name, url, headers, entry.timeout_ms, Vec::new());
         } else if let Some(command) = &entry.command {
             let env = match resolve_vault_or_400(&entry.env) {
                 Ok(v) => v,
                 Err(e) => return vault_unresolved_response(e),
             };
-            reg.register_external(&entry.name, command, entry.args.clone().unwrap_or_default(), entry.cwd.clone().map(std::path::PathBuf::from), Some(env), entry.timeout_ms);
+            reg.register_external(&entry.name, command, entry.args.clone().unwrap_or_default(), entry.cwd.clone().map(std::path::PathBuf::from), Some(env), entry.timeout_ms, entry.command_sha256.clone(), pin_required);
         }
     }
 
@@ -379,6 +384,8 @@ fn add_entry_unchecked(req: &AddMcpServerRequest) -> crate::config::ExternalMcpC
         env: req.env.clone(),
         headers: req.headers.clone(),
         timeout_ms: req.timeout_ms,
+        command_sha256: None,
+        allowed_hosts: Vec::new(),
         active: true,
     }
 }
@@ -603,15 +610,15 @@ pub async fn update_mcp_server_handler(
                     Err(e) => return vault_unresolved_response(e),
                 };
                 if let (Some(sse_url), Some(post_url)) = (&ext.sse_url, &ext.post_url) {
-                    reg.register_sse_mcp(&name, sse_url, post_url, headers, ext.timeout_ms);
+                    reg.register_sse_mcp(&name, sse_url, post_url, headers, ext.timeout_ms, ext.allowed_hosts.clone());
                 } else if let Some(url) = &ext.url {
-                    reg.register_http_mcp(&name, url, headers, ext.timeout_ms);
+                    reg.register_http_mcp(&name, url, headers, ext.timeout_ms, ext.allowed_hosts.clone());
                 } else if let Some(command) = &ext.command {
                     let env = match resolve_vault_or_400(&ext.env) {
                         Ok(v) => v,
                         Err(e) => return vault_unresolved_response(e),
                     };
-                    reg.register_external(&name, command, ext.args.clone().unwrap_or_default(), ext.cwd.clone().map(std::path::PathBuf::from), Some(env), ext.timeout_ms);
+                    reg.register_external(&name, command, ext.args.clone().unwrap_or_default(), ext.cwd.clone().map(std::path::PathBuf::from), Some(env), ext.timeout_ms, ext.command_sha256.clone(), config.security.require_external_mcp_pin);
                 }
             }
         }
@@ -965,6 +972,8 @@ pub fn plan_mcp_import(
             env,
             headers,
             timeout_ms: def.get("timeout_ms").and_then(|v| v.as_u64()),
+            command_sha256: None,
+            allowed_hosts: Vec::new(),
             // D-91 criterion 1: imported servers are dormant until an operator
             // activates them with the D-86 one-time code on /api/v1/mcp/external/{name}.
             active: false,
@@ -1197,6 +1206,8 @@ pub async fn discover_mcp_servers_handler(State(state): State<Arc<HttpState>>) -
                     env,
                     headers: None,
                     timeout_ms: None,
+                    command_sha256: None,
+                    allowed_hosts: Vec::new(),
                     active: false,
                 };
                 discovered.push(name.clone());
@@ -1254,6 +1265,8 @@ mod tests {
             env: None,
             headers: None,
             timeout_ms: None,
+            command_sha256: None,
+            allowed_hosts: Vec::new(),
             active: false,
         }
     }
@@ -1366,6 +1379,8 @@ mod tests {
                 args: vec![],
                 cwd: None,
                 env: None,
+                command_sha256: None,
+                pin_required: false,
             },
             false,
             None,
@@ -1429,6 +1444,8 @@ mod tests {
                 args: vec![],
                 cwd: None,
                 env: None,
+                command_sha256: None,
+                pin_required: false,
             },
             false,
             None,
@@ -1618,6 +1635,8 @@ mod tests {
             env: None,
             headers: None,
             timeout_ms: None,
+            command_sha256: None,
+            allowed_hosts: Vec::new(),
             active: true,
         }
     }

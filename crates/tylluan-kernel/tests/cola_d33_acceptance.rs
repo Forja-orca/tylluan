@@ -236,6 +236,8 @@ async fn spawn_llama_backend(fake: &FakeServer, tag: &str, python: &str) -> Guil
             args: vec!["-m".to_string(), "guilds.core.llama_backend".to_string()],
             cwd: Some(repo.clone()),
             env: Some(env),
+            command_sha256: None,
+            pin_required: false,
         },
         false,
         Some(120_000),

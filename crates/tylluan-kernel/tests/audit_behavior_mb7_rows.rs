@@ -213,6 +213,8 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
             headers: None,
             timeout_ms: Some(5000),
             active: true,
+            allowed_hosts: Vec::new(),
+            command_sha256: None,
         });
     }
 
@@ -224,7 +226,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
             .registry
             .write()
             .await
-            .register_http_mcp(SERVER, &url, Default::default(), Some(5000));
+            .register_http_mcp(SERVER, &url, Default::default(), Some(5000), Vec::new());
         tylluan_server
             .registry
             .write()
@@ -349,6 +351,8 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
                 headers: None,
                 timeout_ms: Some(5000),
                 active: true,
+                allowed_hosts: Vec::new(),
+                command_sha256: None,
             });
     }
     {
@@ -358,7 +362,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
             .registry
             .write()
             .await
-            .register_http_mcp(NOSCHEMA_SERVER, &url2, Default::default(), Some(5000));
+            .register_http_mcp(NOSCHEMA_SERVER, &url2, Default::default(), Some(5000), Vec::new());
         tylluan_server
             .registry
             .write()
