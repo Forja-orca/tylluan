@@ -766,7 +766,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  {/* Conditional Inputs */}
  {serverType === 'url' ? (
  <div className="space-y-1.5 animate-in slide-in-from-top-2 duration-150">
- <label className="block text-[11px] font-bold text-slate-500 uppercase font-mono">SSE Server Endpoint URL</label>
+ <label className="block text-[11px] font-bold text-slate-500 uppercase font-mono">HTTP Server Endpoint URL</label>
  <input
  type="url"
  required={serverType === 'url'}
@@ -1005,7 +1005,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  </div>
  <div>
  <span className="text-slate-500 block font-mono text-[11px]">TYPE</span>
- <span className="text-slate-200 font-mono font-bold">SSE</span>
+ <span className="text-slate-200 font-mono font-bold">HTTP</span>
  </div>
  <div className="relative group pr-8">
  <span className="text-slate-500 block font-mono text-[11px]">URL</span>
@@ -1067,7 +1067,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
 
  <div>
  <div className="text-xs text-slate-400 leading-relaxed mb-1.5">
- For <span className="text-slate-50 font-bold">LM Studio (SSE)</span> client setup:
+ For <span className="text-slate-50 font-bold">LM Studio</span> client setup:
  </div>
  <div className="p-3 bg-slate-950 border border-slate-850 rounded font-mono text-[11px] text-slate-300 break-all relative pr-10">
  <span className="text-slate-500 block text-[11px] uppercase font-mono mb-0.5">LM Studio Endpoint</span>

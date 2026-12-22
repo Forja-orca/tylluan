@@ -40,17 +40,30 @@ interface TimelineEvent {
 
 const AGENT_COLORS = ['#60a5fa','#34d399','#fbbf24','#f87171','#a78bfa','#fb923c','#22d3ee','#e879f9'];
 
+function normalizeMcpUrl(raw: string | undefined, fallback: string): string {
+  if (!raw) return fallback;
+  try {
+    const u = new URL(raw);
+    u.pathname = '/mcp';
+    u.search = '';
+    u.hash = '';
+    return u.toString().replace(/\/$/, '');
+  } catch {
+    return fallback;
+  }
+}
+
 // --- Sub-component: RealtimeAgentsTab ---
 function RealtimeAgentsTab({ notify }: { notify: (msg: string, type?: 'info' | 'error') => void }) {
  const { sessions, events, bridge } = useNexus();
 
- const [sseUrl, setSseUrl] = useState<string>(`${window.location.origin}/sse`);
+ const [mcpUrl, setMcpUrl] = useState<string>(`${window.location.origin}/mcp`);
 
  useEffect(() => {
  if (!bridge) return;
  bridge.fetchRaw('/api/v1/setup-hint', {}).then((hint: { mcp_clients?: { claude_desktop?: { config?: { mcpServers?: { tylluan?: { url?: string } } } } } }) => {
  const url = hint?.mcp_clients?.claude_desktop?.config?.mcpServers?.tylluan?.url;
- if (url) setSseUrl(url);
+ if (url) setMcpUrl(normalizeMcpUrl(url, `${window.location.origin}/mcp`));
  }).catch(() => {});
  }, [bridge]);
 
@@ -318,7 +331,7 @@ function RealtimeAgentsTab({ notify }: { notify: (msg: string, type?: 'info' | '
  <h4 className="text-sm font-bold text-slate-400">No Active Connections</h4>
  <p className="text-xs text-slate-600 max-w-xs mt-2">Connect a MCP client to see it appear here in real-time.</p>
  <div className="mt-4 font-mono text-[11px] text-slate-700 bg-slate-900 border border-slate-800 rounded px-4 py-2">
- claude mcp add tylluan --transport sse --url {sseUrl}
+ npx mcp-remote@latest ${mcpUrl} --allow-http
  </div>
  </div>
  )}
@@ -428,7 +441,7 @@ export function CollectiveTab() {
  const [heatmap, setHeatmap] = useState<{ date: string; count: number }[]>([]);
  const [reputation, setReputation] = useState<Array<{ guild: string; tier: string; total_calls: number; score: number; agent_id: string }>>([]);
  const [error, setError] = useState<string | null>(null);
- const [_sseUrl, setSseUrl] = useState<string>(`${window.location.origin}/sse`);
+ const [_sseUrl, setSseUrl] = useState<string>(`${window.location.origin}/mcp`);
  const [suggestDomain, setSuggestDomain] = useState('');
  const [suggestResult, setSuggestResult] = useState<CollectiveSuggestResult | null>(null);
  const [suggestLoading, setSuggestLoading] = useState(false);
@@ -468,7 +481,7 @@ export function CollectiveTab() {
 
  const hint = results[4].status === 'fulfilled' ? results[4].value : null;
  const hintUrl = hint?.mcp_clients?.claude_desktop?.config?.mcpServers?.tylluan?.url;
- if (hintUrl) setSseUrl(hintUrl);
+ if (hintUrl) setSseUrl(normalizeMcpUrl(hintUrl, `${window.location.origin}/mcp`));
 
  const anySuccess = results.some(res => res.status === 'fulfilled');
  if (anySuccess) {

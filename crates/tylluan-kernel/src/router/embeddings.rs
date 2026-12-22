@@ -3813,4 +3813,117 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&raiz);
     }
+
+    /// U-K01-TESTS-FUERTES: snapshot incompleto (falta 1 required file).
+    /// Mut1 (.all->.any en L792) lo hace pasar (DEBIL), base lo rechaza (FUERTE).
+    #[test]
+    fn k01_strong_incomplete_snapshot_rejected() {
+        let cache = tempfile::tempdir().unwrap();
+        let model = super::resolve_model("bge-m3").unwrap();
+        let info = fastembed::TextEmbedding::get_model_info(&model).unwrap();
+        let files = super::fastembed_required_files(&info.model_file, &info.additional_files);
+        // Write all EXCEPT one tokenizer file
+        let hub = cache.path().join(format!("models--{}", info.model_code.replace('/', "--")));
+        let snapshot = hub.join("snapshots").join("abc123");
+        for file in &files {
+            if file == "special_tokens_map.json" {
+                continue; // skip one required file
+            }
+            let path = snapshot.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        std::fs::create_dir_all(hub.join("refs")).unwrap();
+        std::fs::write(hub.join("refs").join("main"), "abc123").unwrap();
+        assert!(!super::dense_model_cached_in(cache.path(), "bge-m3"), "incomplete snapshot must be rejected");
+    }
+
+    /// U-K01-TESTS-FUERTES: refs/main ausente o roto.
+    /// Mut2 (.all->.any en L806) no cambia nada sin refs/main, pero mut3 (return None->Some) lo hace pasar (DEBIL).
+    /// Base: sin refs/main -> None (correcto).
+    #[test]
+    fn k01_strong_refs_main_missing_rejected() {
+        let cache = tempfile::tempdir().unwrap();
+        let model = super::resolve_model("bge-m3").unwrap();
+        let info = fastembed::TextEmbedding::get_model_info(&model).unwrap();
+        let files = super::fastembed_required_files(&info.model_file, &info.additional_files);
+        let hub = cache.path().join(format!("models--{}", info.model_code.replace('/', "--")));
+        let snapshot = hub.join("snapshots").join("abc123");
+        for file in &files {
+            let path = snapshot.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        // NO refs/main created
+        assert!(!super::dense_model_cached_in(cache.path(), "bge-m3"), "missing refs/main must be rejected");
+    }
+
+    /// U-K01-TESTS-FUERTES: refs/main apunta a snapshot incompleto.
+    /// Mut2 (.all->.any en L806) lo hace pasar (DEBIL), base lo rechaza (FUERTE).
+    #[test]
+    fn k01_strong_refs_main_points_to_incomplete_rejected() {
+        let cache = tempfile::tempdir().unwrap();
+        let model = super::resolve_model("bge-m3").unwrap();
+        let info = fastembed::TextEmbedding::get_model_info(&model).unwrap();
+        let files = super::fastembed_required_files(&info.model_file, &info.additional_files);
+        let hub = cache.path().join(format!("models--{}", info.model_code.replace('/', "--")));
+        // Complete snapshot at abc123
+        let snapshot = hub.join("snapshots").join("abc123");
+        for file in &files {
+            let path = snapshot.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        // INCOMPLETE snapshot at def456 (missing one file)
+        let bad_snapshot = hub.join("snapshots").join("def456");
+        for file in &files {
+            if file == "special_tokens_map.json" {
+                continue;
+            }
+            let path = bad_snapshot.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        // refs/main points to bad snapshot
+        std::fs::create_dir_all(hub.join("refs")).unwrap();
+        std::fs::write(hub.join("refs").join("main"), "def456").unwrap();
+        assert!(!super::dense_model_cached_in(cache.path(), "bge-m3"), "refs/main pointing to incomplete must be rejected");
+    }
+
+    /// U-K01-TESTS-FUERTES: snapshot completo mezclado con otro modelo en mismo cache.
+    /// Ninguna mutacion debe afectar esto (aislamiento por repo).
+    #[test]
+    fn k01_strong_complete_snapshot_mixed_with_other_model() {
+        let cache = tempfile::tempdir().unwrap();
+        // Model A: bge-m3 complete
+        let model_a = super::resolve_model("bge-m3").unwrap();
+        let info_a = fastembed::TextEmbedding::get_model_info(&model_a).unwrap();
+        let files_a = super::fastembed_required_files(&info_a.model_file, &info_a.additional_files);
+        let hub_a = cache.path().join(format!("models--{}", info_a.model_code.replace('/', "--")));
+        let snapshot_a = hub_a.join("snapshots").join("abc123");
+        for file in &files_a {
+            let path = snapshot_a.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        std::fs::create_dir_all(hub_a.join("refs")).unwrap();
+        std::fs::write(hub_a.join("refs").join("main"), "abc123").unwrap();
+
+        // Model B: mxbai complete (different repo)
+        let model_b = super::resolve_model("mxbai-embed-large").unwrap();
+        let info_b = fastembed::TextEmbedding::get_model_info(&model_b).unwrap();
+        let files_b = super::fastembed_required_files(&info_b.model_file, &info_b.additional_files);
+        let hub_b = cache.path().join(format!("models--{}", info_b.model_code.replace('/', "--")));
+        let snapshot_b = hub_b.join("snapshots").join("xyz789");
+        for file in &files_b {
+            let path = snapshot_b.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        std::fs::create_dir_all(hub_b.join("refs")).unwrap();
+        std::fs::write(hub_b.join("refs").join("main"), "xyz789").unwrap();
+
+        assert!(super::dense_model_cached_in(cache.path(), "bge-m3"), "bge-m3 complete must be found");
+        assert!(super::dense_model_cached_in(cache.path(), "mxbai-embed-large"), "mxbai complete must be found");
+    }
 }
