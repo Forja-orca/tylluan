@@ -1,0 +1,7 @@
+# 22-dic-2026 (TL): OSV-Scanner busca osv-scanner.toml junto a cada lockfile; el de la raiz
+# solo cubre Cargo.lock. Caduca: re-triar, no prorrogar en silencio.
+
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+reason = "Pillow ImageMath INT32_MIN/-1 (DoS). ImageMath no se usa en ningun .py del repo (grep ImageMath = 0 coincidencias); sin version corregida publicada. Revisar al salir la correccion"
+ignoreUntil = 2027-01-15

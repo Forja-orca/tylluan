@@ -1,0 +1,7 @@
+# 22-dic-2026 (TL): OSV-Scanner busca osv-scanner.toml junto a cada lockfile; el de la raiz
+# solo cubre Cargo.lock. Caduca: re-triar, no prorrogar en silencio.
+
+[[IgnoredVulns]]
+id = "GHSA-wp8c-jm64-5g84"
+reason = "parse5 7.3.0 (DoS por sustitutos bajos) solo llega por jsdom@24.1.3, dependencia de pruebas (vitest) del dashboard; no se distribuye ni procesa entrada remota. Subir jsdom/parse5 a 8.1.1 en el siguiente lote del dashboard"
+ignoreUntil = 2027-01-15
