@@ -72,6 +72,32 @@ pub(super) async fn resolve_and_prepare_tool_call(
     agent_id: &Option<String>,
     arguments: &Option<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<ResolvedToolCall, CallToolResult> {
+    // U-HUB-PRUEBA: nombrar un servidor MCP externo activo en el intent es
+    // una decisión del operador y tiene precedencia sobre el guild interno.
+    // Antes el dispatch externo solo corría si el matcher interno fallaba,
+    // así que «sintetico-hub generate image workflow» lo robaba el guild
+    // `comfy_ui` (medido en vivo contra kernel 4a321424).
+    // Ronda2: esa precedencia es interruptor del operador
+    // ([security.external_mcp] explicit_precedence, defecto true); con
+    // false este pre-check devuelve None y manda el guild interno primero,
+    // con el externo nombrado solo en el fallback de abajo.
+    if guild_hint.is_none()
+        && let Some(config) =
+            external_mcp::ExternalMcpDispatchConfig::from_cached_config().await
+        && let Some(result) = external_mcp::try_external_mcp_dispatch(
+            server,
+            intent,
+            agent_id.as_deref(),
+            external_mcp::explicit_args_from(arguments),
+            true,
+            config,
+        )
+        .await
+    {
+        info!("tylluan_do: dispatched to explicitly named external MCP server");
+        return Err(result);
+    }
+
     let (guild_name, routing_trace) = match resolve_guild_name(server, routing_intent, guild_hint.clone(), agent_id.as_deref()).await {
         Ok((name, trace)) => (name, trace),
         Err(initial_err) => {
@@ -81,11 +107,15 @@ pub(super) async fn resolve_and_prepare_tool_call(
                 return Err(error_result(&format!("{}{msg}", error_prefixes::MISSING_ARGS)));
             }
             if guild_hint.is_none()
+                && let Some(config) =
+                    external_mcp::ExternalMcpDispatchConfig::from_cached_config().await
                 && let Some(result) = external_mcp::try_external_mcp_dispatch(
                     server,
                     intent,
                     agent_id.as_deref(),
                     external_mcp::explicit_args_from(arguments),
+                    false,
+                    config,
                 ).await {
                     info!("tylluan_do: dispatched to external MCP server");
                     return Err(result);
