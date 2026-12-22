@@ -260,7 +260,7 @@ Si el `ComputeBudget` local está agotado (ej. CPU al 100% o contención de memo
 **Estado:** Decisión tomada tras revisión cruzada Buffy ↔ José (T276).
 
 ### Problema
-El diseño original asumía que el riesgo se derivaba de `guild.toml` (un manifiesto por guild que no existe). La auditoría descubrió que **ya existe una fuente de riesgo en producción**: `TOOL_METADATA` en `registry/tools.rs` (25 tools con `RiskLevel::Low/Medium/High`), consumida por `check_tool_risk()` en `logic.rs` con una cadena de resolución de 3 niveles:
+El diseño original asumía que el riesgo se derivaba de `guild.toml` (un manifiesto por guild que no existe). La auditoría descubrió que **ya existe una fuente de riesgo en producción**: `TOOL_METADATA` en `registry/tools.rs` (151 herramientas con `RiskLevel::Low/Medium/High`), consumida por `check_tool_risk()` en `logic.rs` con una cadena de resolución de 3 niveles:
 
 ```text
 1. kernel_tools() → risk field explícito

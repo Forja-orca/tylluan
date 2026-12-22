@@ -117,6 +117,8 @@ async fn spawn_probe_guild(tag: &str) -> (HashMap<String, String>, GuildProcess)
             ],
             cwd: Some(dir.clone()),
             env: None,
+            command_sha256: None,
+            pin_required: false,
         },
         false,
         Some(20_000),

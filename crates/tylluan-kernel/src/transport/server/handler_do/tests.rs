@@ -1235,6 +1235,7 @@ async fn md3_http_guild_spawn_failure_is_start_failed() {
         "http://127.0.0.1:1/mcp",
         Default::default(),
         Some(500),
+        Vec::new(),
     );
     let hint = Some("md3_dead_guild".to_string());
     let agent_id: Option<String> = None;

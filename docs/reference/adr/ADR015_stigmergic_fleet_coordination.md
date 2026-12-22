@@ -206,3 +206,5 @@ El ciclo de mantenimiento de huellas estigmérgicas se acopla a las rutinas de c
    - Suite de pruebas unitarias y benchmarks de latencia SQL en `decay.rs` / `tests.rs`.
 4. **Fase 4 (Observabilidad y Dashboard — Asignado a `@antigravity`)**:
    - Visualización de zonas calientes en el visualizador técnico y dashboard.
+
+> Nota 2026-12-21 (ronin-2): hoy son 6 (tylluan_decide). El cuerpo se conserva como registro de decisión de su fecha; `sovereign_tool_names()` en `tools.rs:49-57` es la fuente actual.

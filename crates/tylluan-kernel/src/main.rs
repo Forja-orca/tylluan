@@ -1487,6 +1487,7 @@ async fn main() -> anyhow::Result<()> {
                     url,
                     headers.clone().unwrap_or_default(),
                     ext.timeout_ms,
+                    ext.allowed_hosts.clone(),
                 );
                 continue;
             }
@@ -1498,6 +1499,8 @@ async fn main() -> anyhow::Result<()> {
             ext.cwd.clone().map(PathBuf::from),
             env.clone(),
             ext.timeout_ms,
+            ext.command_sha256.clone(),
+            config.security.require_external_mcp_pin,
         );
     }
 

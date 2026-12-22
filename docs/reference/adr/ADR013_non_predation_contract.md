@@ -81,3 +81,5 @@ Regla de oro: **el gate reporta, no bloquea el commit local** (el agente lo ejec
 ## Decision
 
 **Adoptar** el Non-Predation Contract como ADR-013, con implementación del gate mecánico tras la validación del Tech Lead. Si el Tech Lead rechaza el gate, el contrato queda igualmente como principio documentado en este ADR — la ética no depende del mecanismo, el mecanismo solo la hace verificable.
+
+> Nota 2026-12-21 (ronin-2): hoy son 6 (tylluan_decide). El cuerpo se conserva como registro de decisión de su fecha; `sovereign_tool_names()` en `tools.rs:49-57` es la fuente actual.

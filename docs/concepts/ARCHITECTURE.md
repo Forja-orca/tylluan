@@ -51,7 +51,7 @@ SQLite WAL database with:
 - **Hybrid search pipeline:** FTS5 BM25 → IVF ANN (1024d by default) → LinearRAG graph traversal (Personalized PageRank + degree penalty) → RRF fusion (k=60) → entity boost ×1.25
 - **HNSW fast path:** `instant-distance` index for datasets ≥12k nodes; falls back to IVF, then linear
 - **Salience decay:** FSRS-based retrievability `2^(-elapsed_days / fsrs_stability)` mapped to weight — replaced the old exponential half-life formula; see ADR-012 for the `active/quiet/consolidated/archived` lifecycle states this feeds into. (Corrected 2026-08-22, was describing the pre-FSRS formula — found stale during the full-project audit, Coloquio T197.)
-- **Schema:** v27 (`SCHEMA_VERSION` in `schema.rs`; FTS5 at v11, HNSW BLOB at v12, memory lifecycle columns at v23 — see ADR-012)
+- **Schema:** v33 (`SCHEMA_VERSION` in `schema.rs`; FTS5 at v11, HNSW BLOB at v12, memory lifecycle columns at v23 — see ADR-012)
 
 ### Core Memory
 `AgentProfile` stores `persona: String` + `preferences: serde_json::Value` — always loaded, never retrieved on demand. Accessible via `tylluan_recall` and `tylluan_remember` subtool routing without adding new sovereign tools.

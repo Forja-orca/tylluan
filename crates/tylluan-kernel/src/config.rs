@@ -1090,6 +1090,17 @@ pub struct ExternalMcpConfig {
     pub env: Option<HashMap<String, String>>,
     pub headers: Option<HashMap<String, String>>,
     pub timeout_ms: Option<u64>,
+    /// U02 (muro MCP): pin SHA-256 (hex) del ejecutable que este command
+    /// resuelve. Si se fija, el spawn verifica el hash real y NO arranca si
+    /// difiere (cuarentena). None = sin pin; el primer arranque deja constancia
+    /// del hash detectado en el log de auditoria.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_sha256: Option<String>,
+    /// U02 (muro MCP): lista de salida (egress) para url/sse_url/post_url. Si NO
+    /// esta vacia, el host de la URL debe estar en la lista o el connect se
+    /// rechaza. Vacio = sin restriccion (comportamiento actual).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
     /// Whether this server is active (spawned). False = registered but dormant (e.g. auto-discovered).
     #[serde(default = "default_true")]
     pub active: bool,
@@ -1957,6 +1968,12 @@ pub struct SecurityConfig {
     /// Guilds without capabilities (null) are never affected.
     #[serde(default = "default_capabilities_enforce")]
     pub capabilities_enforce: bool,
+    /// U02 (muro MCP): opt-in. A true, un servidor MCP externo SIN
+    /// command_sha256 NO arranca (fail-closed global); a false (defecto)
+    /// el sin-pin arranca y deja constancia del hash detectado (fail-open,
+    /// decision TL T8433; la politica definitiva la confirma Jose).
+    #[serde(default)]
+    pub require_external_mcp_pin: bool,
     #[serde(default)]
     pub sandbox: SandboxConfig,
     #[serde(default)]
@@ -2238,6 +2255,7 @@ impl Default for SecurityConfig {
         Self {
             intent_filter: default_intent_filter(),
             capabilities_enforce: default_capabilities_enforce(),
+            require_external_mcp_pin: false,
             sandbox: SandboxConfig::default(),
             acl: AclConfig::default(),
             bash: BashConfig::default(),

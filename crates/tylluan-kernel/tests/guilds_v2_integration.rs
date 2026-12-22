@@ -565,7 +565,7 @@ async fn test_guilds_v2_external_mcp_registration_and_toggle() {
     // Register Http/SSE remote MCP server
     let name = "test_remote_mcp";
     let url = "http://127.0.0.1:9090/sse";
-    registry.register_http_mcp(name, url, std::collections::HashMap::new(), None);
+    registry.register_http_mcp(name, url, std::collections::HashMap::new(), None, Vec::new());
     
     assert!(registry.guilds.contains_key(name), "Guild must be registered");
     let guild = registry.guilds.get(name).unwrap();

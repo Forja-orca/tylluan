@@ -727,3 +727,29 @@ mod tests {
         assert_eq!(stored_meta, meta);
     }
 }
+
+#[cfg(test)]
+mod tests_produccion {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hybrid_memory_open_persists_and_returns_document() {
+        // Integracion memoria-produccion: open() sobre archivo real (no in_memory),
+        // guarda un documento y verifica que search lo devuelve (roundtrip).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memoria_produccion.db").to_str().unwrap().to_string();
+        let mem = HybridMemory::open(&path).unwrap();
+        mem.init().await.unwrap();
+        let id = mem
+            .add_document("curriculum learner routing guide para bash y git", "{}", None)
+            .await
+            .unwrap();
+        assert!(id > 0, "add_document debe devolver un id positivo");
+        let results = mem.search("curriculum learner", None, 5).await.unwrap();
+        assert!(!results.is_empty(), "debe encontrar el documento guardado");
+        assert!(
+            results.iter().any(|d| d.content.contains("curriculum learner")),
+            "el contenido debe coincidir con la consulta"
+        );
+    }
+}
