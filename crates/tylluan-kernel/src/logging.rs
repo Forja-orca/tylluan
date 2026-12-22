@@ -1364,3 +1364,31 @@ mod tests_h36 {
     }
 
 }
+
+#[cfg(test)]
+mod tests_panic_hook_wiring {
+    /// U-PANIC-HOOK-TEST: verifica que el cableado del hook de panics existe en
+    /// `crates/tylluan-kernel/src/main.rs` (alrededor de la linea 579):
+    ///   tylluan_kernel::logging::install_panic_hook(std::path::Path::new("./logs"));
+    ///
+    /// Si se QUITA la linea o se COMENTA con `//`, el test debe CAER: solo busca en
+    /// lineas que no empiecen por `//` tras trim, asi un comentario no lo satisface.
+    #[test]
+    fn panic_hook_wiring_detecta_comentado_en_main_rs() {
+        let main_src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/main.rs"
+        ))
+        .expect("debe poder leer src/main.rs desde CARGO_MANIFEST_DIR");
+
+        let pattern = "install_panic_hook(std::path::Path::new";
+        let found = main_src
+            .lines()
+            .any(|l| !l.trim().starts_with("//") && l.contains(pattern));
+
+        assert!(
+            found,
+            "cableado del panic hook ausente o comentado en main.rs: falta install_panic_hook(std::path::Path::new(\"./logs\"))"
+        );
+    }
+}

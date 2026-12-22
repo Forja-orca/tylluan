@@ -266,8 +266,10 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
   // custom port). Never hardcode the port.
   const originUrl = typeof window !== 'undefined' ? window.location.origin : '';
   const baseUrl = typeof bridge?.getBaseUrl === 'function' ? bridge.getBaseUrl() : originUrl;
-  const sseUrl = hint?.mcp_clients?.claude_desktop?.config?.mcpServers?.tylluan?.url
-    ?? `${baseUrl}/sse`;
+  // El panel no consume el hint SSE para los fragmentos: el endpoint estandar
+  // es /mcp (Streamable HTTP). El hint del kernel sigue anunciando el transporte
+  // heredado hasta que se parchee el kernel (fuera de alcance de esta tarea).
+  const mcpUrl = `${baseUrl}/mcp`;
 
   // Bridge is mcp-remote (real, published on npm) — NOT '@modelcontextprotocol/client-cli',
   // which does not exist on the npm registry (verified via `npm view`, 404). That fake
@@ -278,7 +280,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
   "mcpServers": {
     "tylluan-nexus": {
       "command": "npx",
-      "args": ["mcp-remote@latest", "${sseUrl}", "--allow-http"]
+      "args": ["mcp-remote@latest", "${mcpUrl}", "--allow-http"]
     }
   }
 }`;
@@ -289,7 +291,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
   "mcpServers": {
     "tylluan-nexus": {
       "command": "npx",
-      "args": ["mcp-remote@latest", "${sseUrl}", "--allow-http"],
+      "args": ["mcp-remote@latest", "${mcpUrl}", "--allow-http"],
       "disabled": false,
       "alwaysOn": true
     }
@@ -300,7 +302,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
   "mcpServers": {
     "tylluan-nexus": {
       "command": "npx",
-      "args": ["mcp-remote@latest", "${sseUrl}", "--allow-http"]
+      "args": ["mcp-remote@latest", "${mcpUrl}", "--allow-http"]
     }
   }
 }`;
