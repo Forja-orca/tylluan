@@ -172,6 +172,9 @@ pub struct GuildMatcher {
     /// `main` con la ruta y el device reales; `None` = no recargable (perfil
     /// sin modelo denso, tests).
     engine_loader: std::sync::Mutex<Option<EngineLoader>>,
+    /// U-HEALTH-F1: la última carga del motor falló. Sin esto, /health
+    /// declaraba «activo» solo porque existía un loader (falso-verde).
+    last_engine_load_failed: std::sync::atomic::AtomicBool,
     /// D-160: epoch (s) del último uso del motor, para el TTL de inactividad.
     last_engine_use: std::sync::atomic::AtomicU64,
     /// D-160B (b): serializa las cargas. Dos recalls en frío a la vez cargaban
@@ -208,6 +211,7 @@ impl GuildMatcher {
             catalog,
             engine: std::sync::Mutex::new(None),
             engine_loader: std::sync::Mutex::new(None),
+            last_engine_load_failed: std::sync::atomic::AtomicBool::new(false),
             last_engine_use: std::sync::atomic::AtomicU64::new(now_secs()),
             load_gate: std::sync::Mutex::new(()),
             reload_tx: std::sync::Mutex::new(None),
@@ -229,10 +233,13 @@ impl GuildMatcher {
     pub fn hot_swap_engine(&self, model_name: &str, device: &InferenceDevice) -> anyhow::Result<()> {
         use anyhow::Context;
         let model_path = EmbeddingEngine::model_path_from_config(model_name)
-            .context("No ONNX model found for hot-swap")?;
-        let engine = EmbeddingEngine::load_with_device(&model_path, device)?;
+            .context("No ONNX model found for hot-swap")
+            .inspect_err(|_| self.note_engine_load_failed())?;
+        let engine = EmbeddingEngine::load_with_device(&model_path, device)
+            .inspect_err(|_| self.note_engine_load_failed())?;
         let engine_arc = Arc::new(engine);
         *self.engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(engine_arc);
+        self.clear_engine_load_failed();
         info!("✅ [HotSwap] Embedding engine '{}' loaded, guilds will embed lazily.", model_name);
         Ok(())
     }
@@ -287,6 +294,26 @@ impl GuildMatcher {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_some()
+    }
+
+    /// U-HEALTH-F1: ¿falló la última carga del motor denso? /health lo usa
+    /// para no declarar «activo» un motor que nunca llegó a cargar solo
+    /// porque existe un loader capaz de reintentarlo.
+    pub fn engine_load_failed(&self) -> bool {
+        self.last_engine_load_failed
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// U-HEALTH-F1: registra un fallo de carga ocurrido fuera del matcher
+    /// (la carga inicial de `main`, antes de instalar el loader).
+    pub fn note_engine_load_failed(&self) {
+        self.last_engine_load_failed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn clear_engine_load_failed(&self) {
+        self.last_engine_load_failed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// D-160: suelta el motor si lleva `ttl_secs` sin usarse.
@@ -406,6 +433,7 @@ impl GuildMatcher {
             Ok(engine) => {
                 let arc = Arc::new(engine);
                 *self.engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(arc);
+                self.clear_engine_load_failed();
                 self.touch_engine();
                 tracing::info!(
                     elapsed_ms = started.elapsed().as_millis() as u64,
@@ -414,6 +442,7 @@ impl GuildMatcher {
                 true
             }
             Err(err) => {
+                self.note_engine_load_failed();
                 tracing::warn!(error = %err, "D-160: no se pudo recargar el motor de embeddings");
                 false
             }
@@ -437,9 +466,11 @@ impl GuildMatcher {
         use anyhow::Context;
 
         let model_path = EmbeddingEngine::model_path_from_config(model_name)
-            .context("No ONNX model found. FastEmbed will auto-download on first use")?;
+            .context("No ONNX model found. FastEmbed will auto-download on first use")
+            .inspect_err(|_| self.note_engine_load_failed())?;
 
-        let engine = EmbeddingEngine::load_with_device(&model_path, device)?;
+        let engine = EmbeddingEngine::load_with_device(&model_path, device)
+            .inspect_err(|_| self.note_engine_load_failed())?;
         self.install_engine(engine, allowed_guilds)
     }
 
@@ -468,6 +499,7 @@ impl GuildMatcher {
         }
 
         self.set_embeddings(embeddings);
+        self.clear_engine_load_failed();
         Ok(())
     }
 
@@ -1730,6 +1762,18 @@ mod tests {
             "un loader que falla no deja el matcher con motor a medias"
         );
         assert!(!matcher.has_engine());
+        // U-HEALTH-F1: recargable pero con la última carga fallida: /health
+        // debe poder distinguirlo de un motor dormido por TTL.
+        assert!(matcher.engine_reloadable());
+        assert!(matcher.engine_load_failed(), "el fallo de carga queda registrado");
+    }
+
+    #[test]
+    fn u_health_f1_sin_fallo_no_marca_carga_fallida() {
+        let matcher = GuildMatcher::new(vec![]);
+        assert!(!matcher.engine_load_failed(), "recién creado: ninguna carga ha fallado");
+        matcher.note_engine_load_failed();
+        assert!(matcher.engine_load_failed());
     }
 
 }

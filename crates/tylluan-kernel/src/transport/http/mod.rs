@@ -2283,7 +2283,9 @@ pub fn readiness_of(
 /// vivía en el log: el operador creía tener búsqueda por significado sin
 /// tenerla (paráfrasis 0,00 con health en verde).
 ///
-/// - `activo`: motor cargado, o soltado por TTL pero recargable al usarse.
+/// - `activo`: motor cargado, o soltado por TTL pero recargable al usarse
+///   (U-HEALTH-F1: solo si la última carga no falló; que exista un loader
+///   no basta para declarar activo un motor que nunca cargó).
 /// - `apagado`: apagado a propósito por configuración (perfil portable,
 ///   `embedding_model = "none"` o `vector_dimensions = 0`): no degrada.
 /// - `degradado`: configurado pero sin motor (modelo incompleto, sin ONNX,
@@ -2301,11 +2303,18 @@ pub fn embeddings_estado(
     configurado: Option<bool>,
     motor_cargado: bool,
     motor_recargable: bool,
+    ultima_carga_fallo: bool,
 ) -> EmbeddingsEstado {
     if motor_cargado {
         return EmbeddingsEstado {
             estado: "activo",
             aviso: "La búsqueda por significado está activa.",
+        };
+    }
+    if ultima_carga_fallo {
+        return EmbeddingsEstado {
+            estado: "degradado",
+            aviso: "AVISO: la búsqueda por significado NO está funcionando; la última carga del modelo de embeddings falló y solo se busca por palabras exactas. Revisa que el modelo esté descargado e instalado.",
         };
     }
     if motor_recargable {
@@ -2353,6 +2362,7 @@ fn embeddings_estado_actual(state: &HttpState) -> EmbeddingsEstado {
         embeddings_configurados(state),
         state.matcher.peek_engine().is_some(),
         state.matcher.engine_reloadable(),
+        state.matcher.engine_load_failed(),
     )
 }
 
@@ -2893,31 +2903,41 @@ mod tests {
     #[test]
     fn d1_embeddings_tres_estados() {
         // Modelo incompleto / sin ONNX: configurado pero sin motor.
-        let degradado = embeddings_estado(Some(true), false, false);
+        let degradado = embeddings_estado(Some(true), false, false, false);
         assert_eq!(degradado.estado, "degradado");
         assert!(degradado.aviso.contains("NO está funcionando"), "{}", degradado.aviso);
         assert!(degradado.aviso.contains("palabras exactas"), "{}", degradado.aviso);
         // Portable: apagado a propósito, no es un fallo.
-        let apagado = embeddings_estado(Some(false), false, false);
+        let apagado = embeddings_estado(Some(false), false, false, false);
         assert_eq!(apagado.estado, "apagado");
         assert!(apagado.aviso.contains("apagada por configuración"), "{}", apagado.aviso);
         // Motor cargado.
-        assert_eq!(embeddings_estado(Some(true), true, false).estado, "activo");
+        assert_eq!(embeddings_estado(Some(true), true, false, false).estado, "activo");
         // Motor soltado por TTL pero recargable: activo, no degradado.
-        let dormido = embeddings_estado(Some(true), false, true);
+        let dormido = embeddings_estado(Some(true), false, true, false);
         assert_eq!(dormido.estado, "activo");
         assert!(dormido.aviso.contains("recargará solo"), "{}", dormido.aviso);
+        // U-HEALTH-F1: recargable pero la última carga falló: degradado,
+        // nunca «activo» por el mero hecho de existir un loader.
+        let fallo = embeddings_estado(Some(true), false, true, true);
+        assert_eq!(fallo.estado, "degradado");
+        assert!(fallo.aviso.contains("última carga"), "{}", fallo.aviso);
+        assert_eq!(
+            readiness_con_embeddings(Readiness::Ok, fallo),
+            Readiness::Degraded,
+            "carga fallida degrada readiness"
+        );
         // Config ilegible y sin motor: degradado, nunca inventar apagado.
-        assert_eq!(embeddings_estado(None, false, false).estado, "degradado");
+        assert_eq!(embeddings_estado(None, false, false, false).estado, "degradado");
     }
 
     /// D1: degradado degrada readiness sin tumbarla a failed (BM25 sigue);
     /// apagado/activo no degradan; failed manda sobre degradado.
     #[test]
     fn d1_embeddings_degradado_degrada_readiness() {
-        let degradado = embeddings_estado(Some(true), false, false);
-        let apagado = embeddings_estado(Some(false), false, false);
-        let activo = embeddings_estado(Some(true), true, false);
+        let degradado = embeddings_estado(Some(true), false, false, false);
+        let apagado = embeddings_estado(Some(false), false, false, false);
+        let activo = embeddings_estado(Some(true), true, false, false);
         assert_eq!(readiness_con_embeddings(Readiness::Ok, degradado), Readiness::Degraded);
         assert_eq!(readiness_con_embeddings(Readiness::Ok, apagado), Readiness::Ok);
         assert_eq!(readiness_con_embeddings(Readiness::Ok, activo), Readiness::Ok);

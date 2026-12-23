@@ -45,8 +45,8 @@ pub fn clamp_limit(raw: Option<&str>) -> usize {
 /// Redacciona secretos de una linea antes de devolverla: el token maestro en
 /// claro, Bearer de >=16 chars y — U-DEBUG-FUGAS-RUTAS (deep2 T6840) — cualquier
 /// token con barra invertida (ruta Windows C:\Users\X\..., UNC \\server\share,
-/// MAQUINA\\usuario).
-/// claro y cualquier `Bearer <token de >=16 chars>`. Funcion pura, testeable.
+/// MAQUINA\\usuario) y las rutas Unix de usuario (/home/<user>/...,
+/// /Users/<user>/...). Funcion pura, testeable.
 pub fn redact_secrets(line: &str, master_token: Option<&str>) -> String {
     let mut out = line.to_string();
     if let Some(t) = master_token.filter(|t| !t.is_empty()) {
@@ -54,6 +54,14 @@ pub fn redact_secrets(line: &str, master_token: Option<&str>) -> String {
     }
     let re = regex::Regex::new(r"Bearer\s+[A-Za-z0-9_.\-]{16,}").expect("regex valida");
     out = re.replace_all(&out, "Bearer ***").to_string();
+    // U-DEBUG-FUGAS-RUTAS resto Unix: /home/<user>/... y /Users/<user>/...
+    // (Linux/macOS) filtran el nombre de usuario igual que C:\Users\X.
+    // El prefijo capturado exige delimitador (inicio, espacio, comilla,
+    // parentesis, corchete, '=' ':' o '/' de file://) para no tapar el
+    // segmento /home/ de una URL http://host/home/pagina.
+    let re_unix = regex::Regex::new(r#"(^|[\s"'(\[=:/])/(?:home|Users)/[^\s"']+"#)
+        .expect("regex valida");
+    out = re_unix.replace_all(&out, "${1}***").to_string();
     // U-DEBUG-FUGAS-RUTAS: token sin espacios que contenga '\' -> '***'
     // (cubre C:\Users\X\..., \\server\share y MAQUINA\\usuario).
     let re_paths = regex::Regex::new(r#"[^\s"']*\\[^\s"']*"#).expect("regex valida");
@@ -600,6 +608,35 @@ mod udebug_tests {
         assert!(!out2.contains(r"PC\X"), "maquina\\usuario filtrada: {out2}");
         let out3 = redact_secrets("2026-12-12 ERROR kernel: fallo al abrir la base", None);
         assert!(out3.contains("fallo al abrir la base"), "texto sin rutas intacto: {out3}");
+    }
+
+    /// U-DEBUG-FUGAS-RUTAS resto Unix (ronda6-3): /home/<user>/ y
+    /// /Users/<user>/ se tapan en log y en doctor (redact_json_strings);
+    /// una URL con segmento /home/ no es una ruta de usuario y se respeta.
+    /// Mutacion: quitar la regex Unix pone este test rojo.
+    #[test]
+    fn redact_secrets_tapa_rutas_unix_home_y_users() {
+        let out = redact_secrets(
+            "ERROR fallo al abrir /home/alice/.tylluan/silva.db y /Users/bob/proyectos/secreto.txt",
+            None,
+        );
+        assert!(!out.contains("alice"), "usuario Linux filtrado: {out}");
+        assert!(!out.contains("bob"), "usuario macOS filtrado: {out}");
+        assert!(!out.contains("/home/"), "ruta /home filtrada: {out}");
+        assert!(out.contains("***"), "debe quedar marca: {out}");
+        assert!(out.contains("fallo al abrir"), "resto legible: {out}");
+        // Al inicio de linea y como valor doctor (hoja JSON).
+        let mut v = serde_json::json!({
+            "issues": [{"msg": "/home/carol/.tylluan/kernel.log no existe"}],
+            "suggestions": ["revisar file:///home/dave/repo/tylluan.toml"]
+        });
+        redact_json_strings(&mut v, None);
+        let s = v.to_string();
+        assert!(!s.contains("carol"), "doctor filtra /home/<user>: {s}");
+        assert!(!s.contains("dave"), "doctor filtra file:///home/<user>: {s}");
+        // No es ruta de usuario: segmento /home/ de una URL.
+        let url = redact_secrets("ver http://example.com/home/pagina para ayuda", None);
+        assert!(url.contains("http://example.com/home/pagina"), "URL intacta: {url}");
     }
 
     /// U-DEBUG-FUGAS-RUTAS: el helper recursivo redacta cada string hoja de un

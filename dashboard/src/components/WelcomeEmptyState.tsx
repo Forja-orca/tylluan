@@ -6,6 +6,22 @@ import { TylluanLogo } from './TylluanLogo';
 import type { NexusBridge } from '../lib/nexus-bridge';
 import { FirstBootConsentSection } from './first-boot/FirstBootConsentSection';
 
+// U67d (clase A): el panel nunca muestra ni copia una URL SSE con el token
+// en claro, aunque un kernel viejo la devuelva en el setup-hint. Se conserva
+// solo el origen del hint y se fuerza el endpoint estandar /mcp sin query.
+function normalizeMcpUrl(raw: string | undefined, fallback: string): string {
+  if (!raw) return fallback;
+  try {
+    const u = new URL(raw);
+    u.pathname = '/mcp';
+    u.search = '';
+    u.hash = '';
+    return u.toString().replace(/\/$/, '');
+  } catch {
+    return fallback;
+  }
+}
+
 interface WelcomeEmptyStateProps {
   bridge: NexusBridge | null;
   sysStatus: { embeddings_loaded?: boolean; silva_healthy?: boolean; [key: string]: unknown } | null;
@@ -29,7 +45,7 @@ export function WelcomeEmptyState({
   const [copied, setCopied] = useState(false);
   const [addingNote, setAddingNote] = useState(false);
   const [querying, setQuerying] = useState(false);
-  const [sseUrl, setSseUrl] = useState<string | null>(null);
+  const [mcpUrl, setMcpUrl] = useState<string | null>(null);
 
   // Kernel is the source of truth for its own address (setup-hint derives the URL
   // from the request Host header). Never hardcode the port here.
@@ -41,8 +57,9 @@ export function WelcomeEmptyState({
       if (res && typeof (res as Promise<unknown>).then === 'function') {
         (res as Promise<{ mcp_clients?: { claude_desktop?: { config?: { mcpServers?: { tylluan?: { url?: string } } } } } }>)
           .then((hint) => {
-            if (hint?.mcp_clients?.claude_desktop?.config?.mcpServers?.tylluan?.url) {
-              setSseUrl(hint.mcp_clients.claude_desktop.config.mcpServers.tylluan.url);
+            const hintUrl = hint?.mcp_clients?.claude_desktop?.config?.mcpServers?.tylluan?.url;
+            if (hintUrl) {
+              setMcpUrl(normalizeMcpUrl(hintUrl, `${window.location.origin}/mcp`));
             }
           })
           .catch(() => {});
@@ -91,8 +108,8 @@ export function WelcomeEmptyState({
     const config = {
       mcpServers: {
         tylluan: {
-          type: "sse",
-          url: sseUrl || `${bridge?.getBaseUrl?.() ?? window.location.origin}/sse`
+          type: "http",
+          url: mcpUrl || `${bridge?.getBaseUrl?.() ?? window.location.origin}/mcp`
         }
       }
     };
@@ -151,8 +168,8 @@ export function WelcomeEmptyState({
   const mcpConfigJson = `{
   "mcpServers": {
     "tylluan": {
-      "type": "sse",
-      "url": "${sseUrl || `${bridge?.getBaseUrl?.() ?? window.location.origin}/sse`}"
+      "type": "http",
+      "url": "${mcpUrl || `${bridge?.getBaseUrl?.() ?? window.location.origin}/mcp`}"
     }
   }
 }`;

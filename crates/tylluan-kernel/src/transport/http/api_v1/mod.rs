@@ -1512,13 +1512,66 @@ async fn embed_handler(
     }
 }
 
+/// U67d (clase A): fragmentos de cliente del setup-hint. El endpoint
+/// estandar es `/mcp` (Streamable HTTP) y la URL NUNCA lleva el token:
+/// un `?token=` en claro se copia al panel, a configs y a logs de proxy.
+/// Si auth es obligatoria, el token viaja en la cabecera Authorization
+/// que el operador rellena fuera de banda; aqui solo va el marcador.
+/// Funcion pura para testear el fragmento sin levantar el kernel.
+fn setup_hint_mcp_clients(base_url: &str, auth_required: bool) -> serde_json::Value {
+    let mcp_url = format!("{base_url}/mcp");
+    let auth_note = if auth_required {
+        "Auth is required: add header 'Authorization: Bearer <your token>' in the client; the token is never embedded in the URL."
+    } else {
+        "Auth is not required (dev_mode)."
+    };
+    serde_json::json!({
+        "claude_desktop": {
+            "config": {
+                "mcpServers": {
+                    "tylluan": {
+                        "type": "http",
+                        "url": mcp_url
+                    }
+                }
+            },
+            "location": "~/.claude/claude_desktop_config.json",
+            "auth_note": auth_note
+        },
+        "claude_code": {
+            "command": format!("claude mcp add --transport http tylluan {mcp_url}"),
+            "auth_note": auth_note
+        },
+        "cursor": {
+            "command": format!("Add MCP server: {mcp_url}"),
+            "auth_note": auth_note
+        },
+        "codex": {
+            "command": format!("npx -y mcp-remote {mcp_url} --allow-http"),
+            "note": "Connects Codex as a native stdio bridge to Tylluan's /mcp endpoint",
+            "auth_note": auth_note
+        },
+        "qwen_desktop": {
+            "config": {
+                "mcpServers": {
+                    "tylluan": {
+                        "type": "http",
+                        "url": mcp_url
+                    }
+                }
+            },
+            "location": "~/.qwen/qwen_desktop_config.json",
+            "auth_note": auth_note
+        }
+    })
+}
+
 /// Returns MCP client config snippets built from the kernel's actual
 /// runtime state -- never hardcoded. The URL is derived from the request's
 /// own `Host` header (the address the client just used to reach this
 /// endpoint, so it's correct even behind a fallback port or a non-default
-/// config), and the token is only included when auth is actually required
-/// (dev_mode=false and a real token is configured) -- embedding a token
-/// placeholder when dev_mode=true would suggest auth is needed when it isn't.
+/// config). U67d: the token is NEVER embedded in the snippet URL, even
+/// when auth is required (dev_mode=false); see setup_hint_mcp_clients.
 async fn setup_hint_handler(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
@@ -1528,12 +1581,6 @@ async fn setup_hint_handler(
         .unwrap_or("127.0.0.1:47004");
     let base_url = format!("http://{host}");
     let dev_mode = state.dev_mode.unwrap_or(false);
-    let token_query = if !dev_mode {
-        state.auth_token.as_deref().map(|t| format!("?token={t}")).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let sse_url = format!("{base_url}/sse{token_query}");
     let embedding_model = state.config.read().await.memory.embedding_model.clone();
     let mode = if embedding_model == "none" { "BM25-only" } else { "hybrid (BM25 + vector)" };
 
@@ -1544,40 +1591,7 @@ async fn setup_hint_handler(
         "embedding_model": embedding_model,
         "mode": mode,
         "note": "Run 'tylluan download-models' if embedding_model requires a model that isn't cached yet",
-        "mcp_clients": {
-            "claude_desktop": {
-                "config": {
-                    "mcpServers": {
-                        "tylluan": {
-                            "type": "sse",
-                            "url": sse_url
-                        }
-                    }
-                },
-                "location": "~/.claude/claude_desktop_config.json"
-            },
-            "claude_code": {
-                "command": format!("/mcp add tylluan sse {sse_url}")
-            },
-            "cursor": {
-                "command": format!("Add MCP server: {sse_url}")
-            },
-            "codex": {
-                "command": format!("npx -y mcp-remote {sse_url}"),
-                "note": "Connects Codex as a native stdio bridge to Tylluan's SSE endpoint (7f12879)"
-            },
-            "qwen_desktop": {
-                "config": {
-                    "mcpServers": {
-                        "tylluan": {
-                            "type": "sse",
-                            "url": sse_url
-                        }
-                    }
-                },
-                "location": "~/.qwen/qwen_desktop_config.json"
-            }
-        },
+        "mcp_clients": setup_hint_mcp_clients(&base_url, !dev_mode),
         "verify": {
             "curl": format!("curl {base_url}/health"),
             "dashboard": base_url
@@ -2468,21 +2482,32 @@ mod protocol_negotiation_tests {
         assert!(!LEGACY_PROTOCOL_VERSIONS.contains(&STATELESS_PROTOCOL_VERSION));
     }
 
+    /// U67d (clase A): con auth obligatoria el fragmento sale /mcp sin
+    /// token y sin SSE; el token no aparece ni como query ni en claro.
+    /// Mutacion: volver a `{base_url}/sse?token=...` pone este test rojo.
     #[test]
-    fn test_setup_hint_includes_codex_and_qwen_desktop_in_mcp_clients() {
-        let json = serde_json::json!({
-            "mcp_clients": {
-                "claude_desktop": { "location": "~/.claude/claude_desktop_config.json" },
-                "claude_code": { "command": "/mcp add tylluan sse http://127.0.0.1:47004/sse" },
-                "cursor": { "command": "Add MCP server: http://127.0.0.1:47004/sse" },
-                "codex": { "command": "npx -y mcp-remote http://127.0.0.1:47004/sse" },
-                "qwen_desktop": { "location": "~/.qwen/qwen_desktop_config.json" }
-            }
-        });
-        let clients = &json["mcp_clients"];
-        assert!(clients.get("codex").is_some(), "setup_hint must surface codex config");
-        assert!(clients.get("qwen_desktop").is_some(), "setup_hint must surface qwen_desktop config");
-        assert!(clients.get("claude_desktop").is_some(), "setup_hint must preserve claude_desktop");
+    fn test_u67d_setup_hint_mcp_sin_token_ni_sse() {
+        for auth_required in [true, false] {
+            let clients = setup_hint_mcp_clients("http://127.0.0.1:47004", auth_required);
+            assert!(clients.get("codex").is_some(), "setup_hint must surface codex config");
+            assert!(clients.get("qwen_desktop").is_some(), "setup_hint must surface qwen_desktop config");
+            assert!(clients.get("claude_desktop").is_some(), "setup_hint must preserve claude_desktop");
+            let url = clients["claude_desktop"]["config"]["mcpServers"]["tylluan"]["url"]
+                .as_str()
+                .unwrap();
+            assert_eq!(url, "http://127.0.0.1:47004/mcp");
+            assert_eq!(
+                clients["claude_desktop"]["config"]["mcpServers"]["tylluan"]["type"],
+                "http"
+            );
+            let whole = clients.to_string();
+            assert!(!whole.contains("/sse"), "fragmento con SSE heredado: {whole}");
+            assert!(!whole.contains("token="), "token en query en el fragmento: {whole}");
+            assert!(
+                !whole.contains("--transport sse"),
+                "transporte sse en el fragmento: {whole}"
+            );
+        }
     }
 
     #[test]
