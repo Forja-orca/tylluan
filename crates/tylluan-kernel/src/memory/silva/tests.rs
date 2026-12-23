@@ -2525,3 +2525,54 @@ async fn test_embedding_fk_cascade_contract() {
         assert_eq!(n, 0, "ON DELETE CASCADE debe arrastrar el embedding al borrar el nodo");
     }
 }
+
+/// U-REINDEX-FK: nodo borrado entre la lectura del lote y el guardado no
+/// es error ruidoso ni rompe el reindex: skip Ok(false), sin huérfano.
+/// Un error que no es FK (trigger que aborta) sigue siendo Err, y la
+/// variante estricta save_embedding sigue devolviendo Err sin nodo.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_save_embedding_skip_si_nodo_borrado_u_reindex_fk() {
+    let db = test_silva().await;
+
+    // Borrado a mitad de lote: skip, no Err, sin fila huérfana.
+    db.upsert_node("reindex-borrado", "concept", "Doomed", "{}").await.unwrap();
+    db.delete_node("reindex-borrado").await.unwrap();
+    let guardado = db
+        .save_embedding_o_skip_si_borrado("reindex-borrado", &[0.0; 16], "test-model", None)
+        .await
+        .expect("nodo borrado debe ser skip benigno, no error");
+    assert!(!guardado, "borrado = skip (false), no guardado");
+    assert!(db.get_node_embedding("reindex-borrado").await.unwrap().is_none());
+
+    // La variante estricta conserva su semántica: sin nodo, Err.
+    assert!(
+        db.save_embedding("reindex-borrado", &[0.0; 16], "test-model", None).await.is_err(),
+        "save_embedding estricto debe seguir fallando sin nodo"
+    );
+
+    // Nodo vivo: guarda de verdad.
+    db.upsert_node("reindex-vivo", "concept", "Alive", "{}").await.unwrap();
+    let guardado = db
+        .save_embedding_o_skip_si_borrado("reindex-vivo", &[0.0; 16], "test-model", None)
+        .await
+        .unwrap();
+    assert!(guardado);
+    assert!(db.get_node_embedding("reindex-vivo").await.unwrap().is_some());
+
+    // Error no-FK con el nodo presente: sigue Err, nunca skip silencioso.
+    db.upsert_node("reindex-boom", "concept", "Boom", "{}").await.unwrap();
+    {
+        let conn = db.conn.lock().await;
+        conn.execute_batch(
+            "CREATE TRIGGER reindex_boom BEFORE INSERT ON node_embeddings
+             WHEN NEW.node_id = 'reindex-boom'
+             BEGIN SELECT RAISE(ABORT, 'boom-test'); END;",
+        )
+        .unwrap();
+    }
+    let err = db
+        .save_embedding_o_skip_si_borrado("reindex-boom", &[0.0; 16], "test-model", None)
+        .await
+        .expect_err("un error no-FK debe seguir siendo Err");
+    assert!(err.to_string().contains("boom-test"), "error inesperado: {err}");
+}

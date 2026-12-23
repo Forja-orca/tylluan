@@ -152,6 +152,10 @@ pub(crate) fn dcr_is_state_note(metadata: &str) -> bool {
 ///
 /// Se copian a `metadata` **solo si no están ya** ahí: la metadata explícita
 /// manda. Devuelve cuántos campos se han inyectado (0 = nada que hacer).
+///
+/// MEM-8: lo mismo para `importance` numérica de primer nivel, que se
+/// ignoraba y caía al defecto 0.7. Misma validación que en metadata: solo
+/// cuenta si es un número (finito); sin clamp nuevo.
 pub(crate) fn merge_state_fields_into_metadata(
     arguments: &serde_json::Map<String, serde_json::Value>,
     metadata: &mut serde_json::Value,
@@ -175,7 +179,35 @@ pub(crate) fn merge_state_fields_into_metadata(
         );
         inyectados += 1;
     }
+    if !obj.contains_key("importance")
+        && let Some(valor) = arguments.get("importance").and_then(|v| v.as_f64())
+        && valor.is_finite()
+    {
+        obj.insert("importance".to_string(), serde_json::json!(valor));
+        inyectados += 1;
+    }
     inyectados
+}
+
+/// MEM-8: importancia efectiva de un `tylluan_remember`. La metadata
+/// explícita manda (coherencia MEM-7); si no la trae, vale la de primer
+/// nivel; si ninguna, el defecto histórico 0.7. Antes el primer nivel se
+/// ignoraba en silencio.
+pub(crate) fn resolve_importance(
+    arguments: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> f64 {
+    arguments
+        .and_then(|a| a.get("metadata"))
+        .and_then(|m| m.get("importance"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .or_else(|| {
+            arguments
+                .and_then(|a| a.get("importance"))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+        })
+        .unwrap_or(0.7)
 }
 
 /// MEM-4: ¿el candidato del DCR sigue existiendo?
@@ -597,9 +629,7 @@ pub async fn handle_tylluan_remember(
         None => content.clone(),
     };
     let node_id = if let Some(ref aid) = rem_agent_id {
-        let importance = arguments.as_ref()
-            .and_then(|a| a.get("metadata")).and_then(|m| m.get("importance"))
-            .and_then(|v| v.as_f64()).unwrap_or(0.7);
+        let importance = resolve_importance(arguments.as_ref());
 
         let nid = if is_pending_task {
             let task_id = format!("task:{}", chrono::Utc::now().timestamp_millis());
@@ -859,9 +889,7 @@ pub async fn handle_tylluan_remember(
     }
     server.silva.query_embed_cache.invalidate();
 
-    let importance = arguments.as_ref()
-        .and_then(|a| a.get("metadata")).and_then(|m| m.get("importance"))
-        .and_then(|v| v.as_f64()).unwrap_or(0.7);
+    let importance = resolve_importance(arguments.as_ref());
     if content.len() > 200 {
         let server_clone = server.clone();
         let aid_clone = rem_agent_id.clone();
@@ -1930,6 +1958,32 @@ mod embedding_failure_tests {
         let mut metadata = serde_json::json!({});
         assert_eq!(merge_state_fields_into_metadata(&args, &mut metadata), 0);
         assert_eq!(metadata, serde_json::json!({}));
+    }
+
+    /// MEM-8: `importance` de primer nivel se acepta (antes caía a 0.7);
+    /// la de metadata manda si vienen ambas; sin ninguna, 0.7.
+    #[test]
+    fn mem8_importance_de_primer_nivel_se_acepta_y_metadata_manda() {
+        let mut args = serde_json::Map::new();
+        args.insert("importance".into(), serde_json::json!(0.95));
+        assert_eq!(resolve_importance(Some(&args)), 0.95);
+        // Y llega a la metadata guardada (ruta anónima).
+        let mut metadata = serde_json::json!({});
+        assert_eq!(merge_state_fields_into_metadata(&args, &mut metadata), 1);
+        assert_eq!(metadata["importance"], serde_json::json!(0.95));
+
+        // Ambas: manda la metadata explícita (coherencia MEM-7).
+        args.insert("metadata".into(), serde_json::json!({"importance": 0.3}));
+        assert_eq!(resolve_importance(Some(&args)), 0.3);
+        let mut metadata = serde_json::json!({"importance": 0.3});
+        assert_eq!(merge_state_fields_into_metadata(&args, &mut metadata), 0);
+        assert_eq!(metadata["importance"], serde_json::json!(0.3));
+
+        // Sin ninguna / no numérica: defecto histórico.
+        assert_eq!(resolve_importance(None), 0.7);
+        let mut args = serde_json::Map::new();
+        args.insert("importance".into(), serde_json::json!("alta"));
+        assert_eq!(resolve_importance(Some(&args)), 0.7);
     }
 
 }

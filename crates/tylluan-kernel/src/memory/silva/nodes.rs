@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use chrono::Utc;
 use std::collections::HashMap;
 use crate::memory::louvain::WeightedGraph;
@@ -32,6 +32,16 @@ pub struct QuarantinedNodeRow {
     pub provenance: String,
     pub agent_id: Option<String>,
     pub created_at: i64,
+}
+
+/// U-REINDEX-FK: ¿es un fallo de FOREIGN KEY de SQLite?
+/// Extended code 787 = SQLITE_CONSTRAINT_FOREIGNKEY (19 | 3<<8); el
+/// mensaje es respaldo por si un build futuro no trae el extended code.
+/// El skip además exige que el nodo no exista, así que un falso positivo
+/// aquí nunca traga un error con el nodo presente.
+fn es_error_fk(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.extended_code.get() == 787)
+        || e.to_string().contains("FOREIGN KEY")
 }
 
 fn read_timestamp(row: &rusqlite::Row, idx: usize) -> rusqlite::Result<Option<String>> {
@@ -843,12 +853,27 @@ impl super::SilvaDB {
     }
 
     /// Save an embedding for a node with model metadata.
+    /// Estricto: un nodo inexistente es error (FK), como hasta ahora.
     pub async fn save_embedding(&self, node_id: &str, embedding: &[f32], model_name: &str, model_hash: Option<&str>) -> Result<()> {
-        tokio::task::block_in_place(|| {
+        if !self.save_embedding_o_skip_si_borrado(node_id, embedding, model_name, model_hash).await? {
+            anyhow::bail!("FOREIGN KEY constraint failed: nodo inexistente {node_id}");
+        }
+        Ok(())
+    }
+
+    /// U-REINDEX-FK: variante para reindex/re-embed. Si el nodo se borró
+    /// entre la lectura del lote y este guardado (poda/merge), el INSERT
+    /// falla con FK: carrera benigna, no error ruidoso ni fallo del lote.
+    /// Devuelve `Ok(false)` (skip, log a debug, sin fila huérfana) solo si
+    /// el error es de FK Y el nodo ya no existe en la misma conexión;
+    /// cualquier otro error —o FK con el nodo presente— sigue siendo `Err`.
+    /// `Ok(true)` = embedding guardado.
+    pub async fn save_embedding_o_skip_si_borrado(&self, node_id: &str, embedding: &[f32], model_name: &str, model_hash: Option<&str>) -> Result<bool> {
+        let guardado = tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
             let bytes: Vec<u8> = embedding.iter().flat_map(|f| f.to_le_bytes().to_vec()).collect();
             let dimensions = embedding.len() as i32;
-            conn.execute(
+            match conn.execute(
                 "INSERT INTO node_embeddings (node_id, embedding, model_name, model_hash, dimensions)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(node_id) DO UPDATE SET
@@ -857,9 +882,30 @@ impl super::SilvaDB {
                     model_hash = excluded.model_hash,
                     dimensions = excluded.dimensions",
                 params![node_id, bytes, model_name, model_hash, dimensions],
-            )?;
-            Ok::<(), anyhow::Error>(())
+            ) {
+                Ok(_) => Ok::<bool, anyhow::Error>(true),
+                Err(e) if es_error_fk(&e) => {
+                    // Misma conexión que el INSERT: sin la carrera de un
+                    // get_node posterior (nodo recreado o error de lectura
+                    // disfrazado de "borrado").
+                    let existe: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ?1)",
+                        params![node_id],
+                        |r| r.get(0),
+                    )?;
+                    if existe {
+                        Err(e.into())
+                    } else {
+                        debug!(node_id, "save_embedding skip: nodo borrado a mitad de lote (FK, carrera benigna)");
+                        Ok(false)
+                    }
+                }
+                Err(e) => Err(e.into()),
+            }
         })?;
+        if !guardado {
+            return Ok(false);
+        }
         // Learned-sparse sidecar (opt-in): single choke point so every dense
         // write also refreshes the sparse signature. Best-effort — a sparse
         // failure must never fail the dense write.
@@ -876,7 +922,7 @@ impl super::SilvaDB {
                 "sparse embedding: no se pudo persistir la firma dispersa"
             );
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Overwrite a node's metadata JSON without touching any other column

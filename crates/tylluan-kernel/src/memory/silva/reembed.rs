@@ -261,10 +261,15 @@ where
                 );
             }
             for (id, vector) in ids.iter().zip(vectores.iter()) {
-                match silva.save_embedding(id, vector, modelo, modelo_hash).await {
-                    Ok(()) => {
+                // U-REINDEX-FK: nodo borrado a mitad de lote = skip a
+                // debug, ni warn ni fallido (el cursor avanza igual).
+                match silva.save_embedding_o_skip_si_borrado(id, vector, modelo, modelo_hash).await {
+                    Ok(true) => {
                         guardados += 1;
                         checkpoint.guardados += 1;
+                    }
+                    Ok(false) => {
+                        tracing::debug!("re-embed sin vector: {id} borrado a mitad de lote, skip");
                     }
                     Err(e) => {
                         tracing::warn!("re-embed sin vector: guardar {id} falló: {e}");
