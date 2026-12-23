@@ -456,6 +456,20 @@ admin = ["*"]
 # mode = "enforce"     # enforce: discrepancia o error = hallazgo
 #                      # observe: solo audita | off: no corre (nombrado)
 
+# [security.external_mcp]
+# Palanca tuya, operador, sobre los servidores MCP externos que declares
+# arriba en [[external_mcp]] (esto no es otro servidor: es solo el orden
+# de enrutado cuando una peticion nombra uno).
+# explicit_precedence = true
+#   true (defecto, tambien si no escribes la clave): si la peticion nombra
+#     un servidor externo activo («craft busca notas»), va a ese servidor
+#     antes de probar los guilds internos. Nombrarlo es la decision de
+#     quien pide, y se respeta.
+#   false: los guilds internos se prueban primero, como antes; el servidor
+#     externo nombrado solo corre si ningun guild interno casa con la
+#     peticion. Util si un guild interno debe mandar sobre el externo
+#     aunque lo nombren.
+
 [runtime]
 # T-DSH-130 (ADR-025 R4): apagado ordenado con deadline de join.
 # shutdown_timeout_ms = maximo de espera de las tareas de fondo registradas

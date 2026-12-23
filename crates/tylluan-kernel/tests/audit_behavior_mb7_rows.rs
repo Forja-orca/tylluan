@@ -273,7 +273,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     // y la fase 1 de try_external_mcp_dispatch debe ver el nombre del servidor
     // en el intent (intent_lower.contains(nombre)).
     let unique = format!(
-        "{SERVER} zqxwjv flim {} {}",
+        "{SERVER} mb7 probe zqxwjv flim {} {}",
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
     );
@@ -374,7 +374,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
     approve_baseline(&state, NOSCHEMA_SERVER, NOSCHEMA_TOOL).await;
 
     let unique_rejected = format!(
-        "{NOSCHEMA_SERVER} rechazado {} {}",
+        "{NOSCHEMA_SERVER} mb7 noschema probe rechazado {} {}",
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
     );
@@ -533,7 +533,7 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
 
     // Y el agente declarado sigue pasando con la ACL activada.
     let intent_allowed = format!(
-        "{SERVER} aclok {} {}",
+        "{SERVER} mb7 probe aclok {} {}",
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
     );

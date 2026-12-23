@@ -859,8 +859,12 @@ fn test_guild_rate_limiter_small_window() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_external_mcp_no_servers_returns_none() {
     let server = test_server().await;
+    let Some(config) = external_mcp::ExternalMcpDispatchConfig::from_cached_config().await
+    else {
+        return;
+    };
     let result = external_mcp::try_external_mcp_dispatch(
-        &server, "search the web", None, None
+        &server, "search the web", None, None, false, config
     ).await;
     // Real config likely has no external MCP servers → None
     // If it does, result will be Some, which is also fine
@@ -876,8 +880,12 @@ async fn test_external_mcp_no_servers_returns_none() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_external_mcp_server_name_in_intent_no_config() {
     let server = test_server().await;
+    let Some(config) = external_mcp::ExternalMcpDispatchConfig::from_cached_config().await
+    else {
+        return;
+    };
     let result = external_mcp::try_external_mcp_dispatch(
-        &server, "use external-mcp to search", None, None
+        &server, "use external-mcp to search", None, None, false, config
     ).await;
     // With no external MCPs in the running registry, dispatch returns None.
     // This tests the guard against non-registered servers.
