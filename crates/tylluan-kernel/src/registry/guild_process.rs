@@ -811,6 +811,24 @@ impl GuildProcess {
         self.proxy.is_some()
     }
 
+    /// U-HUB-PRUEBA (ronda2): guild externo sintetico «corriendo» para
+    /// tests de dispatch. El proxy es el `for_test` sin conectar (loopback
+    /// puerto 9, timeout 10 ms): `is_running` es true y una llamada real
+    /// falla al instante sin salir de la maquina. Solo `cfg(test)`.
+    #[cfg(test)]
+    pub(crate) fn for_test_running(name: &str, tools: Vec<Tool>) -> Self {
+        let launcher = GuildLauncher::Http {
+            url: "http://127.0.0.1:9".to_string(),
+            headers: HashMap::new(),
+            timeout_ms: Some(10),
+            allowed_hosts: Vec::new(),
+        };
+        let mut guild = Self::new(name, launcher, false, None, 3);
+        guild.tools = tools;
+        guild.proxy = Some(Arc::new(ProxyKind::Http(HttpMcpProxy::for_test(name))));
+        guild
+    }
+
     /// Get a human-readable description of the guild.
     pub fn description(&self) -> String {
         match &self.launcher {
