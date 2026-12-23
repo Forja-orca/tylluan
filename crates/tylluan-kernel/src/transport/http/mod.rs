@@ -6,6 +6,7 @@
 pub mod instance;
 pub mod auth;
 pub mod oauth;
+pub mod pairing;
 pub mod panel_session;
 pub mod oauth_consent;
 pub mod sse;
@@ -268,6 +269,9 @@ pub struct HttpState {
     /// store rusqlite propio, revocables). Default en memoria en
     /// tests; en produccion fichero en el directorio de datos.
     pub panel_sessions: panel_session::SqliteSessionStore,
+    /// Emparejamiento del panel por codigo de un solo uso (clase A).
+    /// Inactivo hasta `pairing::arm_if_applicable`; `Default` en tests.
+    pub pairing: pairing::PairingState,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -716,6 +720,7 @@ pub async fn start_http_server(
     let shutdown_token = state.cancel_token.clone();
     // H-17: credencial para el shutdown del kernel anterior (clase Operador).
     let master_token = state.auth_token.clone();
+    let pairing_state = state.clone();
     let app = build_router(state);
     
     // D-94: `active_port.json` belongs to the instance DATA_DIR (same root as
@@ -772,6 +777,11 @@ pub async fn start_http_server(
     if let Some(tx) = bound_tx {
         let _ = tx.send(());
     }
+
+    // Emparejamiento del panel: con el kernel cerrado (dev_mode=false + token
+    // maestro + panel_session) imprime el codigo en la consola visible. El
+    // puerto ya esta abierto, asi que el panel puede canjearlo ya.
+    pairing::arm_if_applicable(&pairing_state, bound_port, shutdown_token.clone()).await;
 
     // T-DSH-125 (AUD-02): parada ordenada del HTTP — deja de aceptar conexiones
     // en cuanto se cancela el token de apagado, en vez de seguir aceptando hasta
@@ -1028,6 +1038,7 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
         )),
         agents_contract,
         panel_sessions,
+        pairing: Default::default(),
     });
 
     // T-DSH-152: enlazar el registro de sesiones de agente con SilvaDB y
@@ -1812,6 +1823,8 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
     let public_routes = Router::new()
         // Oleada 2 bloque 1: login del panel (auth propia, clase Public).
         .route("/api/v1/panel/session/login", post(panel_session::login_handler))
+        .route("/api/v1/panel/session/pair", post(pairing::pair_handler))
+        .route("/api/v1/panel/session/pair/status", get(pairing::status_handler))
         .route("/health", get(health_handler))
         .route("/discovery", get(discovery_handler))
         .route("/api/v1/mcp/probe", get(api_v1::probe_handler))

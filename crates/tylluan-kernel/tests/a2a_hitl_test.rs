@@ -311,6 +311,7 @@ async fn build_minimal_state() -> Arc<HttpState> {
         ),
         agents_contract: Arc::new(tylluan_kernel::security::agents_contract::AgentsContract::empty()),
         panel_sessions: Default::default(),
+        pairing: Default::default(),
         cancel_token: tokio_util::sync::CancellationToken::new(),
         node_router,
         health_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),

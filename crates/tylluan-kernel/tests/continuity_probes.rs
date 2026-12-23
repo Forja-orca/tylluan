@@ -165,6 +165,7 @@ async fn try_build_state(dir: &Path, tag: &str) -> anyhow::Result<Arc<HttpState>
         a2a_client: Arc::new(tylluan_kernel::transport::http::a2a_client::A2aClient::new()?),
         agents_contract: Arc::new(tylluan_kernel::security::agents_contract::AgentsContract::empty()),
         panel_sessions: Default::default(),
+        pairing: Default::default(),
     }))
 }
 
