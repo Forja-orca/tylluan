@@ -305,6 +305,9 @@ pub(super) enum ExplicitOutcome {
 /// Elige la tool de mayor score y decide: primero ACL contra la tool REAL
 /// (A1: fail-closed si la mejor esta denegada, no se cae a la segunda,
 /// que podria ser la misma accion con otro nombre) y despues umbral (A3).
+/// Excepcion tarea C ronda6: con UNA sola tool, nombrar el servidor es
+/// inequivoco y se despacha aunque el score sea 0; el umbral solo frena
+/// servidores con varias tools. La ACL manda antes que el atajo.
 pub(super) fn explicit_outcome(
     tools: &[(&str, &str)],
     tokens: &[String],
@@ -322,7 +325,7 @@ pub(super) fn explicit_outcome(
         Some((tool_name, score)) => {
             if !allowed(tool_name) {
                 ExplicitOutcome::Denied(tool_name.to_string())
-            } else if score < MIN_EXPLICIT_TOOL_SCORE {
+            } else if tools.len() > 1 && score < MIN_EXPLICIT_TOOL_SCORE {
                 ExplicitOutcome::NoMatch(score)
             } else {
                 ExplicitOutcome::Call(tool_name.to_string())

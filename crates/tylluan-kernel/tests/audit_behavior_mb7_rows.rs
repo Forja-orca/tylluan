@@ -326,6 +326,68 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
         }
     }
 
+    // ── U-HUB-PRUEBA (ronda6, clase A): servidor externo con UNA sola tool
+    // e intent que SOLO nombra el servidor (sin verbo ni accion: el score
+    // de keyword contra la tool es 0). Nombrar el servidor es inequivoco
+    // cuando solo hay una tool a la que despachar, asi que el comportamiento
+    // fijado es despachar a esa unica tool (con la ACL ya comprobada en la
+    // fase 1) y dejar su fila de audit, no un NoMatch por umbral de score.
+    // Un umbral minimo de score en la via explicita (p. ej. 0,30) sin
+    // excepcion para servidor de una sola tool pone este bloque en rojo:
+    // esa es la regresion que cazo la CI del TL con los intents de este
+    // fichero que solo nombraban el servidor.
+    let intent_only_server = SERVER.to_string();
+    let (st_only, body_only) = mcp_call(
+        &app,
+        MASTER,
+        "tylluan_do",
+        json!({ "intent": intent_only_server, "agent_id": AGENT }),
+    )
+    .await;
+    if st_only != StatusCode::OK || mcp_error(&body_only) || !body_only.contains("mb7 fake ok") {
+        failures.push(format!(
+            "U-HUB-PRUEBA: intent que solo nombra el servidor de una sola tool \
+             ('{SERVER}') deberia despachar a '{FAKE_TOOL}' (status={st_only}, body={})",
+            body_only.chars().take(400).collect::<String>()
+        ));
+    }
+    match wait_row(
+        &db,
+        "SELECT intent, guild, tool_name, agent_id, status FROM guild_audit_log \
+         WHERE intent = ?1 LIMIT 1",
+        &intent_only_server,
+    )
+    .await
+    {
+        None => failures.push(format!(
+            "U-HUB-PRUEBA: el despacho al servidor de una sola tool no dejo \
+             fila de audit (intent '{intent_only_server}')"
+        )),
+        Some((intent, guild, tool, agent, status)) => {
+            if guild != format!("external_mcp:{SERVER}") {
+                failures.push(format!(
+                    "U-HUB-PRUEBA: guild en la fila ({guild:?}) != 'external_mcp:{SERVER}'"
+                ));
+            }
+            if tool != FAKE_TOOL {
+                failures.push(format!(
+                    "U-HUB-PRUEBA: tool en la fila ({tool:?}) != la unica tool ({FAKE_TOOL:?})"
+                ));
+            }
+            if agent != AGENT {
+                failures.push(format!(
+                    "U-HUB-PRUEBA: agent en la fila ({agent:?}) != esperado ({AGENT:?})"
+                ));
+            }
+            if status != "ok" {
+                failures.push(format!(
+                    "U-HUB-PRUEBA: status en la fila ({status:?}) != 'ok'"
+                ));
+            }
+            println!("U-HUB-PRUEBA solo-servidor OK: intent={intent:?} guild={guild:?} tool={tool:?} agent={agent:?} status={status:?}");
+        }
+    }
+
     // ── D-93-fix: esquema AUSENTE + solo-intent → error Y fila de audit con
     // status != ok. Un despacho rechazado también es un hecho auditable.
     const NOSCHEMA_SERVER: &str = "mb7nosrv";
@@ -474,6 +536,59 @@ async fn mb7_rows_2_and_4_write_audit_rows() {
                 failures.push("D-96: una denegacion quedo auditada con status='ok'".to_string());
             }
             println!("D-96 denegacion OK: guild={guild:?} agent={agent:?} status={status:?}");
+        }
+    }
+
+    // ── U-HUB-PRUEBA (ronda6, tarea C, rama denegada): el mismo intent que
+    // SOLO nombra el servidor de una sola tool, pero con la ACL externa
+    // denegando a este agente. El atajo de una sola tool NO puentea la ACL:
+    // denegacion explicita (ACCESS_DENIED) y fila de audit con status de
+    // error, sin llamar a la tool. Si la comprobacion de ACL de
+    // explicit_outcome se desactiva, esta rama despacha y pone el test rojo.
+    let (_st_only_denied, body_only_denied) = mcp_call(
+        &app,
+        &jwt_outside,
+        "tylluan_do",
+        json!({ "intent": SERVER, "agent_id": "mb7-outside" }),
+    )
+    .await;
+    if !mcp_error(&body_only_denied) || !body_only_denied.contains("ACCESS_DENIED") {
+        failures.push(format!(
+            "U-HUB-PRUEBA denegada: intent solo-servidor con ACL denegada deberia \
+             devolver ACCESS_DENIED sin despachar (body={})",
+            body_only_denied.chars().take(400).collect::<String>()
+        ));
+    }
+    match wait_row(
+        &db,
+        "SELECT intent, guild, tool_name, agent_id, status FROM guild_audit_log \
+         WHERE intent = ?1 AND agent_id = 'mb7-outside' LIMIT 1",
+        SERVER,
+    )
+    .await
+    {
+        None => failures.push(
+            "U-HUB-PRUEBA denegada: la denegacion solo-servidor no dejo fila de audit"
+                .to_string(),
+        ),
+        Some((intent, guild, tool, agent, status)) => {
+            if guild != format!("external_mcp:{SERVER}") {
+                failures.push(format!(
+                    "U-HUB-PRUEBA denegada: guild en la fila ({guild:?}) inesperado"
+                ));
+            }
+            if tool != FAKE_TOOL {
+                failures.push(format!(
+                    "U-HUB-PRUEBA denegada: tool en la fila ({tool:?}) != la unica tool ({FAKE_TOOL:?})"
+                ));
+            }
+            if status == "ok" {
+                failures.push(
+                    "U-HUB-PRUEBA denegada: una denegacion quedo auditada con status='ok'"
+                        .to_string(),
+                );
+            }
+            println!("U-HUB-PRUEBA solo-servidor denegado OK: intent={intent:?} guild={guild:?} tool={tool:?} agent={agent:?} status={status:?}");
         }
     }
 
