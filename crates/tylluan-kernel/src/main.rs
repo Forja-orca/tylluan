@@ -1062,10 +1062,15 @@ async fn main() -> anyhow::Result<()> {
         match await_engine_load(handle).await {
             EngineLoadOutcome::Loaded(engine) => {
                 if let Err(e) = matcher.install_engine(engine, None) {
+                    // U-HEALTH-F1: /health no debe decir «activo» tras este fallo.
+                    matcher.note_engine_load_failed();
                     error!("❌ Embedding model '{}' failed to load: {e:#} — continuing BM25-only (semantic search disabled)", dense_model_name);
                 }
             }
             EngineLoadOutcome::Failed(e) => {
+                // U-HEALTH-F1: aunque luego se instale el loader de recarga,
+                // la última carga falló y /health debe declararlo degradado.
+                matcher.note_engine_load_failed();
                 error!("❌ Embedding model '{}' failed to load: {e} — continuing BM25-only (semantic search disabled)", dense_model_name);
             }
         }

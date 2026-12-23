@@ -308,6 +308,9 @@ pub(super) enum ExplicitOutcome {
 /// Excepcion tarea C ronda6: con UNA sola tool, nombrar el servidor es
 /// inequivoco y se despacha aunque el score sea 0; el umbral solo frena
 /// servidores con varias tools. La ACL manda antes que el atajo.
+/// Residual fail-closed (extra TL ronda6-3): el atajo cuenta tools
+/// REGISTRADAS, no visibles tras ACL; con 2 registradas y 1 visible,
+/// nombrar solo el servidor NO despacha a la visible.
 pub(super) fn explicit_outcome(
     tools: &[(&str, &str)],
     tokens: &[String],
@@ -1320,6 +1323,39 @@ mod tests {
             outcome,
             ExplicitOutcome::Call("search_notes".to_string()),
             "servidor nombrado + verbo de la tool supera el umbral"
+        );
+    }
+
+    /// U-HUB-PRUEBA extra TL (ronda6-3): 2 tools registradas, 1 visible
+    /// tras ACL, intent que solo nombra el servidor (score 0): NO se
+    /// despacha a la visible. El atajo de una sola tool cuenta registradas,
+    /// no visibles (fail-closed). Mutacion: contar visibles
+    /// (`tools.iter().filter(|(n, _)| allowed(n)).count() > 1`) despacharia
+    /// a la visible y pone este test rojo.
+    #[test]
+    fn u_hub_prueba_dos_registradas_una_visible_no_despacha() {
+        let tokens = expand_es_synonyms(tokenize("mb7srv"));
+        // Visible primero: la mejor (empate a 0) esta permitida, pero hay
+        // otra registrada denegada -> umbral, sin despacho.
+        let tools: &[(&str, &str)] = &[
+            ("mb7_visible", "Visible probe tool"),
+            ("mb7_oculta", "Hidden probe tool"),
+        ];
+        let outcome = explicit_outcome(tools, &tokens, &|tool| tool == "mb7_visible");
+        assert!(
+            matches!(outcome, ExplicitOutcome::NoMatch(s) if s < MIN_EXPLICIT_TOOL_SCORE),
+            "2 registradas/1 visible sin accion no debe despachar: {outcome:?}"
+        );
+        // Denegada primero: fail-closed Denied, sin caer a la visible.
+        let tools_rev: &[(&str, &str)] = &[
+            ("mb7_oculta", "Hidden probe tool"),
+            ("mb7_visible", "Visible probe tool"),
+        ];
+        let outcome = explicit_outcome(tools_rev, &tokens, &|tool| tool == "mb7_visible");
+        assert_eq!(
+            outcome,
+            ExplicitOutcome::Denied("mb7_oculta".to_string()),
+            "la denegada manda y no se cae a la visible"
         );
     }
 
