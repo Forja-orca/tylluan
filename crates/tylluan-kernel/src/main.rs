@@ -2436,23 +2436,16 @@ async fn main() -> anyhow::Result<()> {
                                         // tokio::spawn lost races against
                                         // shutdown/tick and left nodes stale
                                         // forever (the stuck 98/196 counter).
-                                        if let Err(e) = silva_inner.save_embedding(&nid, &vector, &mid, mhash_ref).await {
-                                            // T8029: el vendored SQLite compila con
-                                            // SQLITE_DEFAULT_FOREIGN_KEYS=1
-                                            // (libsqlite3-sys build.rs:201), asi que el
-                                            // FK de node_embeddings (schema.rs:584-592) SI
-                                            // hace ON DELETE CASCADE. Si el nodo se borro
-                                            // a proposito (poda prune_dead_nodes cada 300 s
-                                            // / merge del dream cycle) entre get_node y este
-                                            // save, el INSERT falla con FK: carrera benigna,
-                                            // el resumen se reintenta en el siguiente tick.
-                                            // No es ruido que deba despertar al operador.
-                                            let gone = silva_inner.get_node(&nid).await.ok().flatten().is_none();
-                                            if gone {
-                                                debug!("Re-index save skipped for {} (node deleted mid-batch; FK cascade, benign race)", nid);
-                                            } else {
-                                                warn!("Re-index save failed for {}: {:?}", nid, e);
-                                            }
+                                        // U-REINDEX-FK: si el nodo se borro a proposito
+                                        // (poda/merge) entre get_node y este save, el FK
+                                        // de node_embeddings lo convierte en skip a debug
+                                        // dentro de save_embedding_o_skip_si_borrado, sin
+                                        // la carrera del antiguo get_node posterior.
+                                        // Otros errores siguen warn.
+                                        match silva_inner.save_embedding_o_skip_si_borrado(&nid, &vector, &mid, mhash_ref).await {
+                                            Ok(true) => {}
+                                            Ok(false) => debug!("Re-index save skipped for {} (node deleted mid-batch; FK, benign race)", nid),
+                                            Err(e) => warn!("Re-index save failed for {}: {:?}", nid, e),
                                         }
                                     }
                                 }

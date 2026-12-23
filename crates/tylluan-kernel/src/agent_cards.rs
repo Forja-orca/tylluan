@@ -412,7 +412,10 @@ impl AgentCardStore {
         Ok(())
     }
 
-    /// Puestos del flujo: seed idempotente de los 5 base (kind configurable en codigo).
+    /// Puestos del flujo: seed idempotente de los 5 base genericos (TL incluido).
+    /// Instalacion limpia: sin asignaciones de flota (card_id NULL en todos);
+    /// quien ocupa cada puesto lo elige el operador. ON CONFLICT DO NOTHING:
+    /// re-sembrar no crea duplicados ni pisa una asignacion ya hecha.
     pub fn seed_posts_if_empty(&self, now_unix: u64) -> Result<usize> {
         let conn = self.lock()?;
         let base: [(&str, &str, &str); 5] = [
@@ -588,6 +591,73 @@ mod tests {
         assert!(st.assign_post("tl", Some("card-inexistente")).is_err(), "card desconocida rechazada");
         st.assign_post("tl", None).unwrap(); // vaciar puesto es valido
         assert!(st.list_posts().unwrap().iter().find(|p| p.0 == "tl").unwrap().3.is_none());
+    }
+
+    // U-RT-SEED-LIMPIA (decision Jose/TL): instalacion limpia trae los 5
+    // puestos base genericos, TL incluido, SIN asignaciones de flota
+    // (card_id NULL); el operador elige quien ocupa cada uno.
+    // MUTACION-TARGET: quitar el puesto tl del seed (o asignar una card por
+    // defecto) pone este test en rojo.
+    #[test]
+    fn seed_limpio_cinco_puestos_base_sin_flota_idempotente() {
+        // Store limpio de verdad: directorio nuevo, borrado si existiera.
+        let dir = std::env::temp_dir().join(format!(
+            "u-cards-test-seed-limpia-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = AgentCardStore::new(dir.join("agent_cards.db").to_str().unwrap()).unwrap();
+        assert!(st.list_posts().unwrap().is_empty(), "store limpio: sin puestos");
+        assert!(st.list().unwrap().is_empty(), "store limpio: sin cards de flota");
+
+        assert_eq!(st.seed_posts_if_empty(100).unwrap(), 5, "seed crea los 5 base");
+        // list_posts ordena por post_id. Igualdad exacta: ni un puesto mas,
+        // labels genericos y card_id None en todos (sin flota preasignada).
+        let esperado: Vec<RuntimePost> = [
+            ("barredor", "barredor", "Puesto del barredor"),
+            ("operario", "operario", "Puesto de operario"),
+            ("revisor", "revisor", "Puesto de revision"),
+            ("tl", "TL", "Mesa del TL"),
+            ("worker", "worker", "Puesto de worker"),
+        ]
+        .iter()
+        .map(|(id, kind, label)| (id.to_string(), kind.to_string(), label.to_string(), None))
+        .collect();
+        let posts = st.list_posts().unwrap();
+        assert_eq!(posts, esperado, "exactamente los 5 base, todos card_id None");
+        for (post_id, kind, label, _) in &posts {
+            let texto = format!("{post_id} {kind} {label}").to_lowercase();
+            for nombre_flota in ["deep", "mimo", "buffy", "hermes", "antigravity", "claude", "qwen"] {
+                assert!(!texto.contains(nombre_flota), "sin nombres de flota en el seed: {texto}");
+            }
+        }
+
+        // El operador elige: asigna su card al puesto tl entre medias.
+        let card = st
+            .enroll(ep("harness-operador", "agente-operador", "", "", "test-owner", true, 100))
+            .unwrap()
+            .card_id;
+        st.assign_post("tl", Some(&card)).unwrap();
+
+        // Segunda llamada: 0 nuevos y no pisa la asignacion del operador.
+        assert_eq!(st.seed_posts_if_empty(200).unwrap(), 0, "idempotente: 0 nuevos");
+        let posts = st.list_posts().unwrap();
+        assert_eq!(posts.len(), 5);
+        assert_eq!(
+            posts.iter().find(|p| p.0 == "tl").unwrap().3.as_deref(),
+            Some(card.as_str()),
+            "el re-seed no pisa la asignacion del operador"
+        );
+        assert!(
+            posts.iter().filter(|p| p.0 != "tl").all(|p| p.3.is_none()),
+            "el resto sigue sin asignar: lo elige el operador"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
