@@ -477,10 +477,16 @@ fn data_dbs_inventory_is_complete_or_the_drill_fails() {
 
 /// U56: el backup sin argumentos debe copiar TODAS las .db del DATA_DIR,
 /// incluidas las que el kernel o los guilds crean fuera de DATA_DBS (forja,
-/// scheduler, scheduler_confusion, coloquio_digest, summarizer...). Antes se
-/// omitian en silencio: `resolve_sources` solo recorria la lista fija DATA_DBS.
-/// Este test FALLA en codigo sin arreglar (las 6 extra no se copian) y PASA con
-/// el arreglo que enumera las .db del DATA_DIR.
+/// scheduler, scheduler_confusion, coloquio_digest y las dos del summarizer:
+/// summarizer_checkpoints/summarizer_hashes, nombres reales de
+/// scripts/coloquio_summarizer.py). Antes se omitian en silencio:
+/// `resolve_sources` solo recorria la lista fija DATA_DBS.
+/// `base_futura_u56.db` no existe en ninguna lista: mata la mutacion de
+/// "arreglarlo" anadiendo las conocidas a una lista fija incompleta, porque
+/// solo pasa si el backup enumera el directorio. La igualdad de conjuntos se
+/// calcula enumerando el DATA_DIR, asi que cualquier .db presente y no copiada
+/// pone el test rojo; y la restauracion sobre copia sintetica se comprueba
+/// marcador a marcador.
 #[test]
 fn backup_covers_every_db_file_in_data_dir() {
     let setup = Setup::new();
@@ -490,12 +496,22 @@ fn backup_covers_every_db_file_in_data_dir() {
         "scheduler.db",
         "scheduler_confusion.db",
         "coloquio_digest.db",
-        "summarizer.db",
-        "summarizer_worker.db",
+        "summarizer_checkpoints.db",
+        "summarizer_hashes.db",
+        "base_futura_u56.db",
     ];
     for name in &extras {
-        make_db(&setup.data().join(name), "extra");
+        make_db(&setup.data().join(name), &format!("extra-{name}"));
     }
+    // Conjunto esperado: TODAS las .db del DATA_DIR, enumeradas del disco.
+    let mut expected: Vec<String> = std::fs::read_dir(setup.data())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.to_ascii_lowercase().ends_with(".db"))
+        .collect();
+    expected.sort();
+
     let backup = setup.root.path().join("backup");
     let out = setup.run(&["backup", backup.to_str().unwrap()]);
     assert!(
@@ -504,18 +520,52 @@ fn backup_covers_every_db_file_in_data_dir() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let names = names_of(&manifest_of(&backup));
-    let missing: Vec<&str> = extras
-        .iter()
-        .copied()
-        .filter(|db| !names.iter().any(|n| n == db))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "U56: bases .db del DATA_DIR no copiadas por el backup ({}/{} extra copiadas): {missing:?}",
-        extras.len() - missing.len(),
-        extras.len()
+    let mut names = names_of(&manifest_of(&backup));
+    names.sort();
+    assert_eq!(
+        names, expected,
+        "U56: el manifiesto debe listar exactamente las .db del DATA_DIR"
     );
+    for name in &expected {
+        assert!(backup.join(name).is_file(), "U56: falta el fichero copiado {name}");
+    }
+
+    // Restauracion comprobada sobre copia sintetica: cada extra vuelve con
+    // su marcador, y el destino contiene exactamente las mismas .db.
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let target = setup.root.path().join("restored-u56");
+    let out = setup.run(&[
+        "restore",
+        backup.to_str().unwrap(),
+        "--target-dir",
+        target.to_str().unwrap(),
+        "--port",
+        &port.to_string(),
+    ]);
+    assert!(
+        out.status.success(),
+        "restore U56 fallo: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for name in &extras {
+        assert_eq!(
+            read_marker(&target.join(name)),
+            format!("extra-{name}"),
+            "U56: contenido restaurado incorrecto en {name}"
+        );
+    }
+    let mut restored: Vec<String> = std::fs::read_dir(&target)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.to_ascii_lowercase().ends_with(".db"))
+        .collect();
+    restored.sort();
+    assert_eq!(restored, expected, "U56: el restore debe devolver todas las .db");
 }
 
 /// D6: manifiesto v2 con SHA-256 de las 15 bases y drill verificable:

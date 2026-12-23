@@ -2720,6 +2720,76 @@ mod tests {
             assert_eq!(repo.as_deref(), Some(info.model_code.as_str()), "{name}");
         }
     }
+
+    // K02, verificación independiente del perfil `clinic`: la config escribe
+    // `embedding_model = "bge-small"` (384d) y `main.rs` comprueba la caché
+    // con ese nombre y carga con la ruta `models/bge-small`. Lo que se
+    // comprueba tiene que ser el mismo repositorio que se carga
+    // (Xenova/bge-small-en-v1.5), no BAAI/bge-m3: con una carpeta que solo
+    // contiene Xenova y `allow_hf_download=false` la puerta previa a
+    // `try_new` (el paso anterior a «engine ready») debe dejar pasar, y con
+    // solo BAAI debe negarse. El «engine ready» real exige los pesos ONNX
+    // de verdad y una dylib de ONNX Runtime, que este test no finge.
+    #[test]
+    fn k02_clinic_bge_small_gate_accepts_only_xenova() {
+        // La misma derivación que `load_with_device("models/bge-small")`.
+        let model = super::resolve_model("models/bge-small").unwrap();
+        let info = fastembed::TextEmbedding::get_model_info(&model).unwrap();
+        assert_eq!(info.model_code, "Xenova/bge-small-en-v1.5");
+        assert_eq!(super::resolve_dimension("bge-small"), 384);
+        assert_eq!(super::resolve_model_type("bge-small"), "bge-small");
+        let files = super::fastembed_required_files(&info.model_file, &info.additional_files);
+
+        // Solo Xenova en disco, sin red (allow_hf_download=false): pasa.
+        let cache = tempfile::tempdir().unwrap();
+        assert!(!super::dense_model_cached_in(cache.path(), "bge-small"), "empty cache");
+        k01_put_model(cache.path(), "Xenova/bge-small-en-v1.5", &files);
+        assert!(
+            super::dense_model_cached_in(cache.path(), "bge-small"),
+            "clinic must find its Xenova snapshot"
+        );
+        super::hf_download_gate(
+            cache.path(),
+            &info.model_code,
+            &info.model_file,
+            &info.additional_files,
+            false,
+        )
+        .expect("gate must accept a complete Xenova-only cache offline");
+
+        // Control legítimo: solo BAAI/bge-m3 NO sirve para clinic, y el
+        // error nombra el repositorio que falta (Xenova), no el presente.
+        let cache = tempfile::tempdir().unwrap();
+        let m3 = super::resolve_model("bge-m3").unwrap();
+        let m3_info = fastembed::TextEmbedding::get_model_info(&m3).unwrap();
+        assert_eq!(m3_info.model_code, "BAAI/bge-m3");
+        let m3_files =
+            super::fastembed_required_files(&m3_info.model_file, &m3_info.additional_files);
+        k01_put_model(cache.path(), "BAAI/bge-m3", &m3_files);
+        assert!(
+            !super::dense_model_cached_in(cache.path(), "bge-small"),
+            "BAAI files must not count as clinic's model"
+        );
+        let err = super::hf_download_gate(
+            cache.path(),
+            &info.model_code,
+            &info.model_file,
+            &info.additional_files,
+            false,
+        )
+        .expect_err("gate must refuse clinic when only BAAI is on disk");
+        assert!(err.contains("Xenova/bge-small-en-v1.5"), "error: {err}");
+        // Esa misma carpeta sí es válida para su propio modelo (bge-m3).
+        assert!(super::dense_model_cached_in(cache.path(), "bge-m3"));
+        super::hf_download_gate(
+            cache.path(),
+            &m3_info.model_code,
+            &m3_info.model_file,
+            &m3_info.additional_files,
+            false,
+        )
+        .expect("gate must accept BAAI for bge-m3 itself");
+    }
     use super::*;
 
     #[test]

@@ -39,7 +39,7 @@ pub async fn coherence_gate_stats() -> impl axum::response::IntoResponse {
         "total_semantic_penalized": stats.total_semantic_penalized,
         "semantic_scope": cfg_scope,
         "semantic_scope_known": known,
-        "semantic_scope_note": "valor de [security] coherence_semantic_scope en la config actual; el proceso fija el suyo al arrancar (main.rs), un cambio posterior en el fichero no se aplica sin reinicio. Un valor desconocido se comporta como 'all' (semantic_scope_penalizes: match _ => true).",
+        "semantic_scope_note": "valor de [security] coherence_semantic_scope en la config actual; el proceso fija el suyo al arrancar (main.rs), un cambio posterior en el fichero no se aplica sin reinicio. Un valor desconocido (typo) se comporta como 'off': no penaliza por parecido (U98); semantic_scope_known=false lo hace visible.",
         "note": "counters since last kernel start, not a persisted historical log",
     }))
 }

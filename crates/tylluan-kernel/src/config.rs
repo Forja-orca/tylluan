@@ -2031,11 +2031,16 @@ pub struct SecurityConfig {
     /// default, "aunque demos 10000 opciones más".
     #[serde(default = "default_coherence_gate_hybrid_enabled")]
     pub coherence_gate_hybrid_enabled: bool,
-    /// T-DSH-96: alcance de la penalización semántica del CoherenceGate.
-    /// `"all"` (default) = comportamiento histórico (penaliza todo candidato
-    /// con coseno menor que 0.85); `"conflicting_top"` = solo candidatos con
-    /// score mayor o igual que la mediana del set, es decir "fuerte pero en
-    /// desacuerdo semántico con la query". Perfil nuevo opt-in: default igual.
+    /// Interruptor del operador (T-DSH-96/U98): ¿penalizar x0.1 un recuerdo
+    /// solo porque su parecido con la pregunta es menor que 0.85? En llano:
+    /// una respuesta legitima rara vez se parece tanto a su pregunta, asi
+    /// que por defecto NO se penaliza por parecido.
+    /// `"off"` (default) = sin penalizacion por parecido (siguen activas las
+    /// capas de patrones de inyeccion y de procedencia); `"all"` = penaliza
+    /// todo candidato con coseno menor que 0.85 (historico, opt-in);
+    /// `"conflicting_top"` = solo candidatos con score mayor o igual que la
+    /// mediana del set ("fuerte pero en desacuerdo con la query"). Un valor
+    /// desconocido (typo) se comporta como `"off"`, nunca como `"all"`.
     #[serde(default = "default_coherence_semantic_scope")]
     pub coherence_semantic_scope: String,
     /// D-32 — marca por PROCEDENCIA, apagada por defecto.

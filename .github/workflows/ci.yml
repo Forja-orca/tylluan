@@ -54,6 +54,10 @@ jobs:
       # backend llama.cpp, asi que este test ya puede correr en CI y afirmar
       # la cuarentena (antes exigia un modelo que CI no tiene).
       - run: cargo test -p tylluan-kernel --test d17_layer1_write_paths
+      # U-JOBS-LISTA-FABRICA: GET /api/v1/jobs lista filas reales de
+      # tylluan_jobs (vacia -> [], insertado -> ese job); mata la mutacion
+      # de volver a hardcodear la respuesta del handler.
+      - run: cargo test -p tylluan-kernel --test u_jobs_lista_fabrica
       - run: cargo test -p tylluan-cli
       # Optional features get no --features anywhere else in CI, so tylluan-link's
       # mainline-dht code never compiled: it was written against the mainline 0.x

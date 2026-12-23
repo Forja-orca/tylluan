@@ -83,9 +83,9 @@ pub struct TylluanServer {
     /// agent. Contributed to a 4-day Unsloth training run being killed
     /// (Jose, 2026-08-28).
     pub coherence_gate_hybrid_enabled: bool,
-    /// T-DSH-96: alcance de la penalización semántica del CoherenceGate
-    /// ([security] coherence_semantic_scope). Default `"all"` = comportamiento
-    /// histórico; `"conflicting_top"` es opt-in (solo fuertes en desacuerdo).
+    /// T-DSH-96/U98: alcance de la penalización semántica del CoherenceGate
+    /// ([security] coherence_semantic_scope). Default `"off"` = no penalizar
+    /// por parecido; `"all"`/`"conflicting_top"` son opt-in del operador.
     pub coherence_gate_semantic_scope: String,
     /// T-DSH-154: política del DCR ([silva] dcr_policy). Default `"legacy"`;
     /// `"strict"` exige mismo agente, mismo tipo y similitud >= 0.95 para
