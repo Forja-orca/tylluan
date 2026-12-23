@@ -2297,6 +2297,7 @@ async fn main() -> anyhow::Result<()> {
     // Coloquio→SilvaDB flywheel: background ingestion of coloquio turns into long-term memory
     let coloquio_fly = coloquio_for_fly.clone();
     let silva_fly = silva.clone();
+    let matcher_fly = matcher.clone();
     bg_spawn!(background_tasks, "flywheel", "Memoria", tylluan_kernel::runtime::shutdown::WaitPolicy::Skip, async move {
         let mut fly_interval = tokio::time::interval(Duration::from_secs(60));
         loop {
@@ -2305,7 +2306,27 @@ async fn main() -> anyhow::Result<()> {
         tylluan_kernel::runtime::tasks::global().beat("flywheel");
             // T-DSH-166: marca de agua persistente en silva_kv (por canal),
             // consulta `turn >` y relectura que no resucita el peso decaido.
-            match tylluan_kernel::memory::coloquio_flywheel::ingest_all(&coloquio_fly, &silva_fly).await {
+            // U-VECTORES: vectorizar al escribir si el motor ya esta listo,
+            // para que el recuerdo nuevo se encuentre por significado en
+            // este mismo tick (60 s) y no tras el reindexador (600 s).
+            // Sin motor todavia, ingesta normal y lo recoge el reindexador.
+            let resultado = match matcher_fly.engine_arc() {
+                Some(engine) => {
+                    let mut embedder = tylluan_kernel::memory::coloquio_flywheel::FlywheelEmbedder {
+                        modelo: engine.engine_id(),
+                        modelo_hash: engine.engine_hash(),
+                        embed_batch: move |textos: Vec<String>| {
+                            let engine = engine.clone();
+                            async move { engine.embed_batch_coalesced_async(textos).await }
+                        },
+                    };
+                    tylluan_kernel::memory::coloquio_flywheel::ingest_all_with_embedder(
+                        &coloquio_fly, &silva_fly, &mut embedder,
+                    ).await
+                }
+                None => tylluan_kernel::memory::coloquio_flywheel::ingest_all(&coloquio_fly, &silva_fly).await,
+            };
+            match resultado {
                 Ok(0) => {}
                 Ok(n) => tracing::debug!("Coloquio flywheel: {} turnos nuevos ingeridos", n),
                 Err(e) => tracing::warn!("Coloquio flywheel: {}", e),

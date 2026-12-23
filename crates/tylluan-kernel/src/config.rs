@@ -1997,6 +1997,13 @@ pub struct SecurityConfig {
     /// D-96: agent × external-MCP-server allow-list (disabled by default).
     #[serde(default)]
     pub external_acl: ExternalAclConfig,
+    /// U-HUB-PRUEBA (ronda2): interruptor del operador para la
+    /// precedencia del MCP externo nombrado (`[security.external_mcp]`,
+    /// ver [`ExternalMcpSecurityConfig`]). No confundir con la lista
+    /// top-level `[[external_mcp]]` de servidores: esta es solo la
+    /// palanca de enrutado.
+    #[serde(default)]
+    pub external_mcp: ExternalMcpSecurityConfig,
     /// Enable SQLCipher encryption at rest. Defaults to true ONLY when the binary
     /// was compiled with the `encryption` feature — that feature is not in the
     /// default feature set (bundles SQLCipher+OpenSSL from source; Windows
@@ -2261,6 +2268,7 @@ impl Default for SecurityConfig {
             bash: BashConfig::default(),
             allow_query_token: false,
             external_acl: ExternalAclConfig::default(),
+            external_mcp: ExternalMcpSecurityConfig::default(),
             encrypt_at_rest: default_encrypt_at_rest(),
             coherence_gate_hybrid_enabled: default_coherence_gate_hybrid_enabled(),
             coherence_semantic_scope: default_coherence_semantic_scope(),
@@ -2926,6 +2934,30 @@ impl Default for SandboxConfig {
             cpus: default_sandbox_cpus(),
             pids_limit: default_sandbox_pids_limit(),
         }
+    }
+}
+
+/// U-HUB-PRUEBA (ronda2) — `[security.external_mcp]`: palanca del
+/// operador sobre el enrutado a servidores MCP externos. Anti-jaula:
+/// la precedencia no es una imposicion del kernel, es decision del
+/// operador con su interruptor en lenguaje llano.
+///
+/// | `explicit_precedence` | Default | Efecto |
+/// |---|---|---|
+/// | `true` | si | Si el intent nombra un servidor MCP externo activo («craft busca notas»), va a ese servidor antes de probar el guild interno: nombrar el servidor es la decision de quien pide. |
+/// | `false` | | El guild interno se prueba primero, como antes de la ronda1; el servidor externo nombrado solo corre si el matcher interno no encuentra guild. |
+///
+/// Sin la clave (configs existentes) vale `true`: el comportamiento
+/// de la ronda1 no cambia para quien no toque nada.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalMcpSecurityConfig {
+    pub explicit_precedence: bool,
+}
+
+impl Default for ExternalMcpSecurityConfig {
+    fn default() -> Self {
+        Self { explicit_precedence: true }
     }
 }
 
@@ -5781,6 +5813,35 @@ mod t138_reindex_config_tests {
         assert_eq!(cfg.memory.reindex_nodes_per_tick, 7);
         assert_eq!(cfg.memory.reindex_tick_secs, 30);
         assert_eq!(cfg.memory.reindex_skip_types, vec!["session_digest".to_string(), "routing_anchor".to_string()]);
+    }
+
+    /// U-HUB-PRUEBA (ronda2): `[security.external_mcp]
+    /// explicit_precedence` — sin clave vale true (configs existentes
+    /// intactas), con false vale false, y convive con la lista
+    /// top-level `[[external_mcp]]` sin pisarla.
+    #[test]
+    fn external_mcp_explicit_precedence_parseo() {
+        let sin_clave: TylluanConfig =
+            toml::from_str("[security]\n").expect("config existente sin la clave");
+        assert!(
+            sin_clave.security.external_mcp.explicit_precedence,
+            "sin clave, el defecto es true"
+        );
+
+        let apagado: TylluanConfig = toml::from_str(
+            "[security.external_mcp]\nexplicit_precedence = false\n",
+        )
+        .expect("interruptor apagado por el operador");
+        assert!(!apagado.security.external_mcp.explicit_precedence);
+
+        let con_servidores: TylluanConfig = toml::from_str(
+            "[[external_mcp]]\nname = \"craft\"\n\n\
+             [security.external_mcp]\nexplicit_precedence = false\n",
+        )
+        .expect("la lista de servidores y la palanca conviven");
+        assert_eq!(con_servidores.external_mcp.len(), 1);
+        assert_eq!(con_servidores.external_mcp[0].name, "craft");
+        assert!(!con_servidores.security.external_mcp.explicit_precedence);
     }
 
     /// D-96: the matrix is disabled by default, so existing installs keep their
