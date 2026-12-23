@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pairing | Tylluan Access</title>
+  <style>
+    /* === Color Tokens (Claude Orange System, no CDN, sin URLs externas) === */
+    :root {
+      --claude-orange-500: hsl(17, 100%, 53%);
+      --claude-orange-600: hsl(17, 100%, 47%);
+      --claude-orange-700: hsl(17, 100%, 39%);
+      --owl-amber: hsl(46, 100%, 50%);
+      --owl-charcoal: hsl(220, 12%, 7%);
+      --owl-ink: hsl(0, 0%, 98%);
+      --owl-muted: hsl(210, 10%, 72%);
+      --radius: 12px;
+      --transition: 180ms ease-in-out;
+    }
+
+    /* === Motion Preferences === */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 40ms !important; animation-duration: 40ms !important; }
+      .owl-ring { animation: none !important; }
+    }
+
+    /* === Base Reset === */
+    * { box-sizing: border-box; }
+    html { font-size: 16px; scroll-behavior: smooth; }
+    @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+      background: linear-gradient(135deg, #0a0f17 0%, #171f2e 48%, #0a0f17 100%);
+      color: var(--owl-ink);
+      line-height: 1.6;
+      overflow-x: hidden;
+      overflow-y: auto; /* pantallas bajas: el mensaje de estado siempre alcanzable */
+    }
+
+    /* === Focus Visible (teclado) === */
+    :focus-visible {
+      outline: 3px solid var(--claude-orange-500);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+
+    /* === Container === */
+    .pair-container {
+      position: relative;
+      width: 100%;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+
+    /* === Logo (buho local, SVG embebido, cero URLs) === */
+    .owl-logo {
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 32px;
+    }
+    .owl-ring {
+      width: 56px;
+      height: 56px;
+      border-radius: 50%;
+      background: hsl(220, 12%, 12%);
+      border: 2px solid var(--owl-amber);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      animation: owl-breathe 5s ease-in-out infinite;
+    }
+    @media (prefers-reduced-motion: reduce) { .owl-ring { animation: none; } }
+    @keyframes owl-breathe {
+      0%, 100% { transform: scale(1); box-shadow: 0 0 14px hsl(46, 100%, 50% / 0.18); }
+      50% { transform: scale(1.04); box-shadow: 0 0 24px hsl(46, 100%, 50% / 0.35); }
+    }
+    .owl-svg { width: 30px; height: 30px; display: block; }
+    .owl-text {
+      font-weight: 700;
+      font-size: 1.75rem;
+      letter-spacing: -0.025em;
+      color: var(--owl-ink);
+    }
+
+    /* === Card === */
+    .pair-card {
+      background: rgba(255, 255, 255, 0.06);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: var(--radius);
+      padding: 32px;
+      max-width: 420px;
+      width: 100%;
+      text-align: center;
+    }
+    .pair-card h1 {
+      font-size: 1.5rem;
+      font-weight: 600;
+      margin: 0 0 8px;
+      letter-spacing: -0.01em;
+    }
+    .pair-card p {
+      margin: 0 0 24px;
+      color: var(--owl-muted);
+      font-size: 0.95rem;
+    }
+
+    /* === Language selector === */
+    .lang-bar {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 8px;
+      justify-content: flex-end;
+    }
+    .lang-btn {
+      padding: 4px 10px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--owl-muted);
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .lang-btn.active {
+      color: var(--owl-ink);
+      background: rgba(255, 255, 255, 0.16);
+      border-color: var(--claude-orange-500);
+    }
+    .lang-btn:hover, .lang-btn:focus-visible {
+      border-color: var(--claude-orange-500);
+      color: var(--owl-ink);
+    }
+
+    /* === Input === */
+    .code-input-wrapper {
+      position: relative;
+      margin-bottom: 24px;
+    }
+    .code-input {
+      width: 100%;
+      padding: 14px 16px;
+      font-size: 1.25rem;
+      font-weight: 500;
+      text-align: center;
+      font-family: 'Inter', monospace, sans-serif;
+      letter-spacing: 0.1em;
+      color: var(--owl-ink);
+      background: rgba(255, 255, 255, 0.12);
+      border: 2px solid rgba(255, 255, 255, 0.2);
+      border-radius: 8px;
+      transition: border-color var(--transition), box-shadow var(--transition);
+      text-transform: uppercase;
+    }
+    .code-input:focus-visible { outline: 3px solid var(--claude-orange-500); outline-offset: 2px; }
+    .code-input:focus {
+      border-color: var(--claude-orange-500);
+      box-shadow: 0 0 0 3px hsl(17, 100%, 53% / 0.3);
+    }
+    .code-input::placeholder { color: hsl(210, 10%, 78%); } /* 5,59:1 sobre el campo (AA) */
+    .code-input:disabled { opacity: 0.5; cursor: not-allowed; background: rgba(255, 255, 255, 0.06); }
+
+    /* === Button === */
+    .pair-btn {
+      width: 100%;
+      padding: 14px 24px;
+      font-size: 1rem;
+      font-weight: 600;
+      letter-spacing: 0.025em;
+      color: var(--owl-charcoal);
+      background: linear-gradient(180deg, var(--claude-orange-500), hsl(17, 100%, 50%));
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: transform var(--transition), box-shadow var(--transition);
+    }
+    .pair-btn:hover, .pair-btn:focus-visible {
+      transform: translateY(-1px);
+      box-shadow: 0 6px 16px hsl(17, 100%, 53% / 0.35);
+    }
+    .pair-btn:active { transform: translateY(0); }
+    .pair-btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+      transform: none;
+      box-shadow: none;
+    }
+
+    /* === Status Toasts === */
+
+    /* === Dev-mode banner === */
+  
+    .status-line { min-height: 1.4em; margin: .75rem 0 0; font-size: .9rem; color: var(--owl-muted, #b8b2a7); text-align: center; }
+    .status-line.ok { color: hsl(142, 60%, 70%); }
+    .status-line.bad { color: hsl(17, 100%, 80%); }
+    .owl-svg { width: 44px; height: 44px; border-radius: 10px; object-fit: cover; }
+    .lang-btn { min-height: 44px; min-width: 44px; }
+    .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
+    .code-input { text-transform: uppercase; letter-spacing: .25em; }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+  </style>
+</head>
+<body>
+  <main class="pair-container">
+    <div class="owl-logo">
+      <div class="owl-ring">
+        <img class="owl-svg" src="data:image/jpeg;base64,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" alt="Tylluan" width="44" height="44" decoding="async">
+      </div>
+      <span class="owl-text" id="owlText">TYLLUAN</span>
+    </div>
+
+    <section class="pair-card" aria-labelledby="cardTitle">
+      <div class="lang-bar" id="langBar" role="group" aria-label="Language / Idioma">
+        <button type="button" class="lang-btn active" id="langEn" data-lang="en" aria-pressed="true">EN</button>
+        <button type="button" class="lang-btn" id="langEs" data-lang="es" aria-pressed="false">ES</button>
+      </div>
+
+      <h1 class="card-title" id="cardTitle"></h1>
+      <p class="card-desc" id="cardDesc"></p>
+
+      <form id="pairForm" autocomplete="off" novalidate>
+        <label class="sr-only" for="codeInput" id="codeLabel"></label>
+        <div class="code-input-wrapper">
+          <input type="text" id="codeInput" class="code-input" inputmode="text" maxlength="9"
+                 autocapitalize="characters" autocorrect="off" spellcheck="false"
+                 autocomplete="off" placeholder="ABCD-EFGH" aria-describedby="statusLine">
+        </div>
+        <button type="submit" id="pairBtn" class="pair-btn" disabled></button>
+      </form>
+
+      <p class="status-line" id="statusLine" role="status" aria-live="polite"></p>
+    </section>
+  </main>
+
+  <script>
+  (function () {
+    'use strict';
+    // 1) LO PRIMERO: leer el codigo del fragmento y borrarlo de la URL/historial.
+    var fromHash = '';
+    var m = /(?:^|[#&])empareja=([A-Za-z0-9-]{4,12})/.exec(window.location.hash || '');
+    if (m) { fromHash = m[1]; }
+    if (window.location.hash) {
+      try { window.history.replaceState(null, '', window.location.pathname + window.location.search); } catch (e) {}
+    }
+
+    // El token anti-falsificacion de la sesion lo recoge el panel de /api/v1/panel/session/me; esta pagina no lo necesita.
+    var API = '/api/v1/panel/session/pair';
+    var ALPHABET = /[^ABCDEFGHJKLMNPQRSTUVWXYZ23456789]/g; // sin 0/O/1/I
+    var lang = /^es/i.test(navigator.language || '') ? 'es' : 'en';
+    var T = {
+      en: { title:'Pair this panel', desc:'Type the code shown in the Tylluan console to open the panel on this device.',
+            label:'Pairing code', btn:'Pair', pairing:'Checking…',
+            pending:'Waiting for the code. Expires in {s}.', ok:'Paired. Opening the panel…',
+            invalid:'Wrong, used or expired code. Check the console for the current one.',
+            locked:'Too many attempts. A new code will appear in the console. You can retry in {s}.',
+            expired:'The code expired. A new one is shown in the console.',
+            used:'This code was already used. Restart pairing from the console if you need another device.',
+            disabled:'Pairing is not available on this server (panel sessions are off or there is no master token).',
+            dev:'Development mode: no pairing needed. Opening the panel…',
+            net:'Could not reach the server. Check the connection.', rate:'Too many requests. Wait a moment and retry.' },
+      es: { title:'Emparejar este panel', desc:'Escribe el código que muestra la consola de Tylluan para abrir el panel en este dispositivo.',
+            label:'Código de emparejamiento', btn:'Emparejar', pairing:'Comprobando…',
+            pending:'Esperando el código. Caduca en {s}.', ok:'Emparejado. Abriendo el panel…',
+            invalid:'Código incorrecto, usado o caducado. Mira el vigente en la consola.',
+            locked:'Demasiados intentos. Saldrá un código nuevo en la consola. Puedes reintentar en {s}.',
+            expired:'El código caducó. En la consola hay uno nuevo.',
+            used:'Este código ya se usó. Reinicia el emparejamiento desde la consola si necesitas otro dispositivo.',
+            disabled:'El emparejamiento no está disponible en este servidor (sesiones de panel apagadas o sin token maestro).',
+            dev:'Modo desarrollo: no hace falta emparejar. Abriendo el panel…',
+            net:'No se pudo conectar con el servidor. Revisa la conexión.', rate:'Demasiadas peticiones. Espera un momento y reintenta.' }
+    };
+    var $ = function (id) { return document.getElementById(id); };
+    var input = $('codeInput'), btn = $('pairBtn'), line = $('statusLine'), form = $('pairForm');
+    var lastKey = 'pending', lastVars = {}, lockUntil = 0, busy = false, done = false;
+
+    function fmt(s) { var m = Math.floor(s / 60), r = s % 60; return m ? m + 'm ' + r + 's' : r + 's'; }
+    function say(key, cls, vars) {
+      lastKey = key; lastVars = vars || {};
+      var text = T[lang][key] || key;
+      Object.keys(lastVars).forEach(function (k) { text = text.replace('{' + k + '}', lastVars[k]); });
+      line.textContent = text; line.className = 'status-line' + (cls ? ' ' + cls : '');
+    }
+    function paint() {
+      document.documentElement.lang = lang;
+      $('cardTitle').textContent = T[lang].title; $('cardDesc').textContent = T[lang].desc;
+      $('codeLabel').textContent = T[lang].label; btn.textContent = busy ? T[lang].pairing : T[lang].btn;
+      $('langEn').classList.toggle('active', lang === 'en'); $('langEs').classList.toggle('active', lang === 'es');
+      $('langEn').setAttribute('aria-pressed', String(lang === 'en')); $('langEs').setAttribute('aria-pressed', String(lang === 'es'));
+      say(lastKey, line.className.replace('status-line', '').trim(), lastVars);
+    }
+    function clean(raw) { return String(raw).toUpperCase().replace(ALPHABET, '').slice(0, 8); }
+    function show(code) { return code.length > 4 ? code.slice(0, 4) + '-' + code.slice(4) : code; }
+    function refreshBtn() { btn.disabled = busy || done || clean(input.value).length !== 8 || Date.now() < lockUntil; }
+
+    input.addEventListener('input', function () { input.value = show(clean(input.value)); refreshBtn(); });
+    $('langEn').addEventListener('click', function () { lang = 'en'; paint(); });
+    $('langEs').addEventListener('click', function () { lang = 'es'; paint(); });
+
+    function goPanel() { done = true; refreshBtn(); setTimeout(function () { window.location.replace('/'); }, 900); }
+
+    var remaining = null, ticker = null;
+    function tick() {
+      if (done) return;
+      if (lockUntil > Date.now()) {
+        say('locked', 'bad', { s: fmt(Math.ceil((lockUntil - Date.now()) / 1000)) });
+      } else if (lastKey === 'locked') { lockUntil = 0; poll(); }
+      else if (remaining !== null && lastKey === 'pending') {
+        remaining = Math.max(0, remaining - 1);
+        say('pending', '', { s: fmt(remaining) });
+        if (remaining === 0) poll();
+      }
+      refreshBtn();
+    }
+    function poll() {
+      fetch(API + '/status', { credentials: 'same-origin', cache: 'no-store' })
+        .then(function (r) { return r.json(); })
+        .then(function (s) {
+          if (done) return;
+          if (s.state === 'dev_mode') { say('dev', 'ok'); goPanel(); }
+          else if (s.state === 'pending') { remaining = s.expires_in_secs || 0; say('pending', '', { s: fmt(remaining) }); }
+          else if (s.state === 'expired') { say('expired', 'bad'); setTimeout(poll, 3000); }
+          else if (s.state === 'locked') { say('locked', 'bad', { s: fmt(5) }); setTimeout(poll, 3000); }
+          else if (s.state === 'used') { say('used', 'bad'); }
+          else { say('disabled', 'bad'); }
+          refreshBtn();
+        })
+        .catch(function () { say('net', 'bad'); });
+    }
+
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var code = clean(input.value);
+      if (code.length !== 8 || busy || done) return;
+      busy = true; btn.textContent = T[lang].pairing; refreshBtn();
+      fetch(API, {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: code })
+      }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (b) { return { status: r.status, body: b }; });
+      }).then(function (res) {
+        busy = false; btn.textContent = T[lang].btn;
+        if (res.status === 200) { say('ok', 'ok'); input.value = ''; goPanel(); return; }
+        input.value = ''; 
+        if (res.status === 401) { say('invalid', 'bad'); }
+        else if (res.status === 429 && res.body && res.body.error === 'rate_limit') { say('rate', 'bad'); }
+        else if (res.status === 429) { lockUntil = Date.now() + 1000 * ((res.body && res.body.retry_after_secs) || 5); tick(); }
+        else if (res.status === 409 && res.body && res.body.error === 'dev_mode') { say('dev', 'ok'); goPanel(); }
+        else { say('disabled', 'bad'); }
+        refreshBtn(); input.focus();
+      }).catch(function () { busy = false; btn.textContent = T[lang].btn; say('net', 'bad'); refreshBtn(); });
+    });
+
+    paint();
+    if (fromHash) { input.value = show(clean(fromHash)); }
+    refreshBtn(); poll(); ticker = setInterval(tick, 1000);
+    if (!/Mobi|Android/i.test(navigator.userAgent)) { input.focus(); }
+  })();
+  </script>
+</body>
+</html>

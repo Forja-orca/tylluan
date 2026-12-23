@@ -336,6 +336,14 @@ pub async fn login_handler(
             .into_response();
     }
 
+    start_operator_session(&session, ttl_hours).await
+}
+
+/// Emite la sesion de operador: cookie HttpOnly + token CSRF. Es la UNICA
+/// emision de sesion: la usan el login con token maestro y el
+/// emparejamiento por codigo (`pairing.rs`), asi ninguno puede divergir
+/// del otro (id nuevo, CSRF, TTL).
+pub(crate) async fn start_operator_session(session: &Session, ttl_hours: u64) -> Response {
     // Id nuevo antes de guardar identidad: una sesion fijada por un
     // tercero no se convierte en sesion de operador.
     if let Err(e) = session.cycle_id().await {
@@ -361,7 +369,7 @@ pub async fn login_handler(
         )
             .into_response();
     }
-    tracing::info!("panel session: login de operador (cookie HttpOnly emitida)");
+    tracing::info!("panel session: sesion de operador (cookie HttpOnly emitida)");
     Json(serde_json::json!({
         "ok": true,
         "auth_kind": "panel_session",

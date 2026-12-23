@@ -327,7 +327,11 @@ pub fn is_public_bypass_path(uri: &str) -> bool {
             || uri == "/api/v1/acl/enroll/claim"
             // Oleada 2 bloque 1: login del panel, auth propia (token
             // maestro en el cuerpo + rate limit de superficie publica).
-            || uri == "/api/v1/panel/session/login";
+            || uri == "/api/v1/panel/session/login"
+            // Emparejamiento por codigo: auth propia (codigo de un solo uso
+            // en el cuerpo, 5 fallos lo invalidan, rate limit por IP).
+            || uri == "/api/v1/panel/session/pair"
+            || uri == "/api/v1/panel/session/pair/status";
     }
 
     uri == "/health"
@@ -743,6 +747,8 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("GET", "/api/v1/outputs", RouteClass::AgentRead),
     ("GET", "/api/v1/outputs/{run_id}/manifest", RouteClass::AgentRead),
     ("POST", "/api/v1/panel/session/login", RouteClass::Public),
+    ("POST", "/api/v1/panel/session/pair", RouteClass::Public),
+    ("GET", "/api/v1/panel/session/pair/status", RouteClass::Public),
     ("GET", "/api/v1/panel/session/me", RouteClass::Authenticated),
     ("POST", "/api/v1/panel/session/logout", RouteClass::Operator),
     ("POST", "/api/v1/panel/session/revoke-all", RouteClass::Operator),
@@ -1878,6 +1884,8 @@ fn public_rate_limit_class(path: &str) -> Option<(&'static str, u32)> {
         "/oauth/token" | "/oauth/revoke" | "/oauth/authorize" => Some(("oauth", 60)),
         // Login del panel: probar tokens maestros lleva freno por IP.
         "/api/v1/panel/session/login" => Some(("panel-login", 30)),
+        // Canje del codigo de emparejamiento: mismo freno por IP que el login.
+        "/api/v1/panel/session/pair" => Some(("panel-pair", 30)),
         "/health" | "/discovery" | "/metrics" | "/api/v1/mcp/probe" => Some(("public", 600)),
         _ if path.starts_with("/.well-known/") => Some(("public", 600)),
         _ => None,
@@ -1900,6 +1908,7 @@ fn public_rate_limiter(bucket: &str) -> &'static crate::security::rate_limiter::
         "enroll" => limiter!(ENROLL, 30),
         "oauth" => limiter!(OAUTH, 60),
         "panel-login" => limiter!(PANEL_LOGIN, 30),
+        "panel-pair" => limiter!(PANEL_PAIR, 30),
         _ => limiter!(PUBLIC, 600),
     }
 }
@@ -2841,6 +2850,9 @@ mod fase1_operator_tests {
             // Oleada 2 bloque 1: login del panel, auth propia (token
             // maestro en el cuerpo, tiempo constante, rate limit IP).
             ("POST", "/api/v1/panel/session/login"),
+            // Emparejamiento por codigo: auth propia (codigo en el cuerpo).
+            ("POST", "/api/v1/panel/session/pair"),
+            ("GET", "/api/v1/panel/session/pair/status"),
             ("*", "/mcp"),
             ("*", "/messages"),
             ("*", "/api/v1/mcp"),

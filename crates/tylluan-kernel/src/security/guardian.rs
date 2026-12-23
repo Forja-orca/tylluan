@@ -393,6 +393,8 @@ pub fn kernel_snapshot(config: Option<&crate::config::TylluanConfig>) -> Guardia
             ("POST", "/oauth/token") => "code de un uso + PKCE S256",
             ("POST", "/oauth/revoke") => "revocacion RFC 7009 del propio token",
             ("POST", "/api/v1/panel/session/login") => "token maestro en el cuerpo (tiempo constante) + rate limit por IP; emite cookie HttpOnly",
+            ("POST", "/api/v1/panel/session/pair") => "codigo de un solo uso (hash en memoria, 5 min, 5 fallos lo invalidan) + rate limit por IP; emite cookie HttpOnly",
+            ("GET", "/api/v1/panel/session/pair/status") => "solo estado del emparejamiento (sin datos del codigo)",
             _ => return None,
         })
     }
