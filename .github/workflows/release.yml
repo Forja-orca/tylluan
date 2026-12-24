@@ -208,6 +208,14 @@ jobs:
           name: release-archives
           path: tylluan-*.tar.gz
 
+      # U10: SBOM CycloneDX adjunto a la release, generado desde Cargo.lock
+      # del checkout (sin red ni dependencias nuevas). Falla la release si
+      # sale vacio: un SBOM ausente en silencio es el hueco que cierra U10.
+      - name: Generate SBOM (CycloneDX from Cargo.lock)
+        run: |
+          python3 scripts/generate_sbom.py Cargo.lock sbom.cdx.json
+          python3 -c "import json; d=json.load(open('sbom.cdx.json')); assert d['bomFormat']=='CycloneDX' and len(d['components'])>50, d.keys(); print('SBOM components:', len(d['components']))"
+
       - name: Build release checksums manifest
         # AUD-01 (2026-10-28): `tylluan update` downloads this as its own release
         # asset; the checksums.txt inside each tarball is only for install.sh/.ps1.
@@ -223,6 +231,7 @@ jobs:
           subject-path: |
             tylluan-*.tar.gz
             checksums.txt
+            sbom.cdx.json
 
       - name: Create Draft Release
         id: create_draft
@@ -232,6 +241,7 @@ jobs:
           files: |
             tylluan-*.tar.gz
             checksums.txt
+            sbom.cdx.json
           generate_release_notes: true
 
   version-gate:

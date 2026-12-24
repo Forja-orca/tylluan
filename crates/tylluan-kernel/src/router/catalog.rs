@@ -914,6 +914,46 @@ fn pick_guilds_root(candidates: &[PathBuf], fallback: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    // U11: objetivos de propiedad (fuzzing ligero en CI via proptest, ya
+    // dev-dependency y ya corre en el job lib). El parser de CAPABILITIES
+    // consume ficheros Python de guilds: entrada arbitraria nunca debe
+    // panicar, y un dict generado debe sobrevivir ida y vuelta.
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+
+        #[test]
+        fn u11_extract_capabilities_arbitrario_no_panica(
+            s in proptest::string::string_regex(".{0,400}").unwrap()
+        ) {
+            let _ = extract_capabilities_checked(&s);
+            let _ = extract_capabilities(&s);
+        }
+
+        #[test]
+        fn u11_extract_capabilities_ida_y_vuelta(
+            exec in proptest::bool::ANY,
+            hosts in proptest::collection::vec("[a-z]{1,12}\\.example:[0-9]{2,5}", 0..4),
+            scope in proptest::collection::vec("[a-z/]{1,16}", 0..3),
+        ) {
+            let hosts_py = hosts.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(", ");
+            let scope_py = scope.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(", ");
+            let src = format!(
+                "CAPABILITIES = {{\n    \"process_execution\": {},\n    \"network_hosts\": [{}],\n    \"filesystem_scope\": [{}],\n}}\n",
+                if exec { "True" } else { "False" }, hosts_py, scope_py
+            );
+            let parsed = extract_capabilities(&src).expect("dict generado debe parsear");
+            proptest::prop_assert_eq!(parsed["process_execution"].as_bool(), Some(exec));
+            proptest::prop_assert_eq!(
+                parsed["network_hosts"].as_array().map(|a| a.len()),
+                Some(hosts.len())
+            );
+            proptest::prop_assert_eq!(
+                parsed["filesystem_scope"].as_array().map(|a| a.len()),
+                Some(scope.len())
+            );
+        }
+    }
+
     /// P1 installer: el registro de guilds tiene que resolver `guilds/` igual
     /// que el catalogo (cwd -> directorio del ejecutable -> ancla de
     /// compilacion). Antes usaba solo el cwd y una instalacion limpia arrancaba
