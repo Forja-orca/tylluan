@@ -8,7 +8,7 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::BTreeMap;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 pub const SEED_VERSION: i64 = 1;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -38,7 +38,8 @@ fn meta_get(conn: &Connection, key: &str) -> Option<String> {
 }
 /// ¿Hace falta copia previa antes de migrar? E2.1: base vieja con datos
 /// y sin esquema. E2.2: esquema v1 con workflows que aun no tienen
-/// `cloned_from`. La copia la hace el llamante con Path, nunca cadenas.
+/// `cloned_from`. Ronda6-11: esquema v2 sin `archive_mode`. La copia la
+/// hace el llamante con Path, nunca cadenas.
 pub fn needs_backup(conn: &Connection) -> bool {
     backup_label(conn).is_some()
 }
@@ -53,11 +54,17 @@ pub fn backup_label(conn: &Connection) -> Option<&'static str> {
             has_data.then_some("pre-e21")
         }
         Some(v) if v < SCHEMA_VERSION => {
-            let has = table_exists(conn, "runtime_workflows").unwrap_or(false)
-                && !column_exists(conn, "runtime_workflows", "cloned_from").unwrap_or(true)
+            let has_rows = table_exists(conn, "runtime_workflows").unwrap_or(false)
                 && conn.query_row("SELECT COUNT(*) FROM runtime_workflows", [],
                     |r| r.get::<_, i64>(0)).unwrap_or(0) > 0;
-            has.then_some("pre-e22")
+            if !has_rows { return None; }
+            if !column_exists(conn, "runtime_workflows", "cloned_from").unwrap_or(true) {
+                return Some("pre-e22");
+            }
+            if !column_exists(conn, "runtime_workflows", "archive_mode").unwrap_or(true) {
+                return Some("pre-ronda6-11");
+            }
+            None
         }
         _ => None,
     }
@@ -96,6 +103,7 @@ CREATE TABLE IF NOT EXISTS runtime_workflows (
     workflow_id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
     draft_version INTEGER NOT NULL DEFAULT 1, active_version INTEGER,
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1)),
+    archive_mode TEXT CHECK (archive_mode IN ('drain','stop_now')),
     is_builtin INTEGER NOT NULL DEFAULT 0 CHECK (is_builtin IN (0,1)),
     limit_to_step INTEGER NOT NULL DEFAULT 0 CHECK (limit_to_step IN (0,1)),
     content_hash TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT 'operator',
@@ -150,6 +158,17 @@ pub fn migrate_and_seed(conn: &mut Connection, now_unix: u64, seed_builtins: boo
     if !column_exists(&tx, "runtime_workflows", "cloned_from")? {
         tx.execute_batch("ALTER TABLE runtime_workflows ADD COLUMN cloned_from TEXT")?;
     }
+    // Ronda6-11 (esquema v3): modo de archivado. Lo archivado antes de
+    // este contrato queda en `drain`, el defecto de Jose: deja terminar
+    // lo que corre, nunca para nada por sorpresa al migrar.
+    if !column_exists(&tx, "runtime_workflows", "archive_mode")? {
+        tx.execute_batch(
+            "ALTER TABLE runtime_workflows ADD COLUMN archive_mode TEXT
+                 CHECK (archive_mode IN ('drain','stop_now'))")?;
+    }
+    tx.execute_batch(
+        "UPDATE runtime_workflows SET archive_mode='drain'
+         WHERE archived=1 AND archive_mode IS NULL")?;
     // Generalizar runtime_posts (comprobando columna a columna, sin .ok ciego).
     for (col, ddl) in [
         ("profile_id", "ALTER TABLE runtime_posts ADD COLUMN profile_id TEXT"),

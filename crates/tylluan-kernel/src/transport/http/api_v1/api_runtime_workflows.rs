@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::config::WorkflowsConfig;
 use crate::runtime_workflows::crud::{self, CrudError, PostWrite, WorkflowExport};
-use crate::runtime_workflows::{ProfileDef, ValidationOptions, WorkflowDef,
+use crate::runtime_workflows::{ArchiveMode, ProfileDef, ValidationOptions, WorkflowDef,
     HARNESS_LIMIT_NOTE_EN, HARNESS_LIMIT_NOTE_ES, WORKFLOW_SWITCHES};
 use crate::transport::http::auth::Principal;
 use crate::transport::http::HttpState;
@@ -338,8 +338,47 @@ workflow_action!(activate_workflow_handler,
     |conn, id, c, actor, now| crud::activate_workflow(conn, id, opts(c), actor, now));
 workflow_action!(deactivate_workflow_handler,
     |conn, id, _c, actor, now| crud::deactivate_workflow(conn, id, actor, now));
-workflow_action!(archive_workflow_handler,
-    |conn, id, _c, actor, now| crud::archive_workflow(conn, id, actor, now));
+/// Cuerpo de archivar (ronda6-11, decision de Jose via TL): sin cuerpo
+/// o `{}` = `drain` (no acepta tareas nuevas, deja terminar las que
+/// corren); `stop_now` solo si el operador humano lo pide explicitamente
+/// con `{"mode":"stop_now"}`. Modo desconocido o campo extra: 400, no
+/// se archiva a medias ni se adivina.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveWorkflowRequest {
+    #[serde(default)] pub mode: ArchiveMode,
+}
+fn parse_archive_mode(body: &[u8]) -> Result<ArchiveMode, String> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(ArchiveMode::default());
+    }
+    serde_json::from_slice::<ArchiveWorkflowRequest>(body)
+        .map(|req| req.mode)
+        .map_err(|e| format!("cuerpo de archivar invalido: {e}"))
+}
+/// Solo-humano primero: un agente no archiva ni en drain ni en
+/// stop_now, y tampoco sondea el parseo. Separado del handler para
+/// que la mutacion de quitar la guarda muera en test.
+fn archive_actor_and_mode(body: &[u8])
+    -> Result<(String, ArchiveMode), Box<axum::response::Response>> {
+    let actor = human_guard()?;
+    let mode = parse_archive_mode(body).map_err(|message| {
+        Box::new(err(StatusCode::BAD_REQUEST, "invalid_field", message))
+    })?;
+    Ok((actor, mode))
+}
+pub async fn archive_workflow_handler(State(state): State<Arc<HttpState>>,
+    Path(workflow_id): Path<String>, body: axum::body::Bytes)
+    -> axum::response::Response {
+    let (actor, mode) = match archive_actor_and_mode(&body) {
+        Ok(v) => v, Err(r) => return *r,
+    };
+    match state.agent_cards.with_runtime_conn(|conn|
+        crud::archive_workflow(conn, &workflow_id, mode, &actor, now_unix())) {
+        Ok(rec) => (StatusCode::OK, Json(rec)).into_response(),
+        Err(e) => crud_err(e),
+    }
+}
 
 pub async fn clone_workflow_handler(State(state): State<Arc<HttpState>>,
     Path(workflow_id): Path<String>, Json(req): Json<CloneRequest>) -> axum::response::Response {
@@ -503,5 +542,47 @@ mod guarda_humano_tests {
         let humano = principal(AclAuthKind::MasterToken, None, http_admin());
         let resp = humano.scope(runtime_config_handler()).await;
         assert_eq!(resp.status(), StatusCode::OK, "el operador humano si los ve");
+    }
+
+    // Ronda6-11: el defecto al archivar es drain y stop_now exige
+    // pedirlo. MUTACION: cambiar el defecto a StopNow, aceptar un modo
+    // desconocido o ignorar campos extra pone esto en rojo.
+    #[test]
+    fn r611_parse_archive_mode_defecto_drain_stop_now_explicito() {
+        assert_eq!(parse_archive_mode(b"").unwrap(), ArchiveMode::Drain);
+        assert_eq!(parse_archive_mode(b"  \n").unwrap(), ArchiveMode::Drain);
+        assert_eq!(parse_archive_mode(b"{}").unwrap(), ArchiveMode::Drain);
+        assert_eq!(parse_archive_mode(br#"{"mode":"drain"}"#).unwrap(), ArchiveMode::Drain);
+        assert_eq!(parse_archive_mode(br#"{"mode":"stop_now"}"#).unwrap(), ArchiveMode::StopNow);
+        assert!(parse_archive_mode(br#"{"mode":"parar"}"#).is_err(), "modo desconocido: 400");
+        assert!(parse_archive_mode(br#"{"mode":"stop_now","extra":1}"#).is_err(),
+            "campo extra: 400, no se adivina");
+        assert!(parse_archive_mode(b"no-json").is_err());
+        // Etiquetas en llano para la pantalla (E6): drain preseleccionado.
+        assert!(ArchiveMode::Drain.label_es().contains("dejar terminar"));
+        assert!(ArchiveMode::StopNow.label_es().contains("parar ya"));
+    }
+
+    // Ronda6-11: stop_now es solo-humano. MUTACION: quitar human_guard
+    // de archive_actor_and_mode deja pasar al agente y pone esto rojo.
+    #[tokio::test]
+    async fn r611_stop_now_solo_humano() {
+        let agente = principal(AclAuthKind::AgentToken, Some("revisor"), http_admin());
+        let r = agente.scope(async {
+            archive_actor_and_mode(br#"{"mode":"stop_now"}"#)
+        }).await;
+        assert_eq!(r.expect_err("agente no archiva").status(), StatusCode::FORBIDDEN);
+        let dev = principal(AclAuthKind::DevBypass, None, AclContext::DevBypass);
+        let r = dev.scope(async { archive_actor_and_mode(b"") }).await;
+        assert_eq!(r.expect_err("dev-bypass no archiva").status(), StatusCode::FORBIDDEN);
+        let humano = principal(AclAuthKind::MasterToken, None, http_admin());
+        let (_actor, mode) = humano.scope(async {
+            archive_actor_and_mode(br#"{"mode":"stop_now"}"#)
+        }).await.expect("el operador humano si pide stop_now");
+        assert_eq!(mode, ArchiveMode::StopNow);
+        let humano = principal(AclAuthKind::MasterToken, None, http_admin());
+        let (_actor, mode) = humano.scope(async { archive_actor_and_mode(b"") })
+            .await.expect("sin cuerpo: drain");
+        assert_eq!(mode, ArchiveMode::Drain);
     }
 }

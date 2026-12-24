@@ -15,6 +15,12 @@ pub struct WorkflowRecord {
     pub draft_version: i64,
     pub active_version: Option<i64>,
     pub archived: bool,
+    /// Modo de archivado (ronda6-11): `drain` defecto / `stop_now`
+    /// explicito; `None` si no esta archivado.
+    pub archive_mode: Option<ArchiveMode>,
+    /// Guarda de aceptacion para E4, derivada y visible en pantalla.
+    pub accepts_new_tasks: bool,
+    pub running_tasks_may_finish: bool,
     pub is_builtin: bool,
     pub cloned_from: Option<String>,
     pub content_hash: String,
@@ -23,7 +29,9 @@ pub struct WorkflowRecord {
 pub struct WorkflowSummary {
     pub workflow_id: String, pub name: String, pub description: String,
     pub draft_version: i64, pub active_version: Option<i64>,
-    pub archived: bool, pub is_builtin: bool, pub cloned_from: Option<String>,
+    pub archived: bool, pub archive_mode: Option<ArchiveMode>,
+    pub accepts_new_tasks: bool, pub running_tasks_may_finish: bool,
+    pub is_builtin: bool, pub cloned_from: Option<String>,
     pub node_count: i64, pub edge_count: i64,
 }
 
@@ -69,31 +77,50 @@ fn workflow_def(conn: &Connection, id: &str) -> CrudResult<Option<WorkflowDef>> 
 }
 
 pub fn get_workflow(conn: &Connection, id: &str) -> CrudResult<Option<WorkflowRecord>> {
-    type Meta = (i64, Option<i64>, i64, i64, Option<String>, String);
+    type Meta = (i64, Option<i64>, i64, i64, Option<String>, String, Option<String>);
     let meta: Option<Meta> = conn.query_row(
-        "SELECT draft_version,active_version,archived,is_builtin,cloned_from,content_hash
+        "SELECT draft_version,active_version,archived,is_builtin,cloned_from,content_hash,archive_mode
          FROM runtime_workflows WHERE workflow_id=?1", [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).optional()?;
-    let Some((draft_version, active_version, archived, is_builtin, cloned_from, hash)) = meta
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).optional()?;
+    let Some((draft_version, active_version, archived, is_builtin, cloned_from, hash, mode)) = meta
         else { return Ok(None) };
     let def = workflow_def(conn, id)?.ok_or(CrudError::NotFound("workflow"))?;
-    Ok(Some(WorkflowRecord { def, draft_version, active_version,
-        archived: archived != 0, is_builtin: is_builtin != 0, cloned_from, content_hash: hash }))
+    let archived = archived != 0;
+    // Invariante: archivado => modo presente (migracion v3 rellena
+    // `drain`); si una fila vieja lo rompe, se lee como `drain`, el
+    // defecto que no para nada por sorpresa.
+    let archive_mode = if archived {
+        Some(ArchiveMode::from_db(mode.as_deref()).unwrap_or_default())
+    } else { None };
+    Ok(Some(WorkflowRecord { def, draft_version, active_version, archived, archive_mode,
+        accepts_new_tasks: accepts_new_tasks(archived, active_version),
+        running_tasks_may_finish: running_tasks_may_finish(archive_mode),
+        is_builtin: is_builtin != 0, cloned_from, content_hash: hash }))
 }
 
 pub fn list_workflows(conn: &Connection) -> CrudResult<Vec<WorkflowSummary>> {
     let mut stmt = conn.prepare(
         "SELECT w.workflow_id,w.name,w.description,w.draft_version,w.active_version,w.archived,
-                w.is_builtin,w.cloned_from,
+                w.is_builtin,w.cloned_from,w.archive_mode,
                 (SELECT COUNT(*) FROM runtime_workflow_nodes n WHERE n.workflow_id=w.workflow_id),
                 (SELECT COUNT(*) FROM runtime_workflow_edges e WHERE e.workflow_id=w.workflow_id)
          FROM runtime_workflows w ORDER BY w.workflow_id")?;
-    let rows = stmt.query_map([], |r| Ok(WorkflowSummary {
-        workflow_id: r.get(0)?, name: r.get(1)?, description: r.get(2)?,
-        draft_version: r.get(3)?, active_version: r.get(4)?,
-        archived: r.get::<_, i64>(5)? != 0, is_builtin: r.get::<_, i64>(6)? != 0,
-        cloned_from: r.get(7)?, node_count: r.get(8)?, edge_count: r.get(9)?,
-    }))?;
+    let rows = stmt.query_map([], |r| {
+        let archived = r.get::<_, i64>(5)? != 0;
+        let active_version: Option<i64> = r.get(4)?;
+        let archive_mode = if archived {
+            Some(ArchiveMode::from_db(r.get::<_, Option<String>>(8)?.as_deref())
+                .unwrap_or_default())
+        } else { None };
+        Ok(WorkflowSummary {
+            workflow_id: r.get(0)?, name: r.get(1)?, description: r.get(2)?,
+            draft_version: r.get(3)?, active_version, archived, archive_mode,
+            accepts_new_tasks: accepts_new_tasks(archived, active_version),
+            running_tasks_may_finish: running_tasks_may_finish(archive_mode),
+            is_builtin: r.get::<_, i64>(6)? != 0,
+            cloned_from: r.get(7)?, node_count: r.get(9)?, edge_count: r.get(10)?,
+        })
+    })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
@@ -217,7 +244,7 @@ pub fn activate_workflow(conn: &mut Connection, id: &str, opts: ValidationOption
          VALUES (?1,?2,?3,?4,?5,?6)",
         params![id, next, serde_json::to_string(&cur.def)?, hash, actor, now])?;
     tx.execute(
-        "UPDATE runtime_workflows SET active_version=?2,archived=0,content_hash=?3,updated_at_unix=?4
+        "UPDATE runtime_workflows SET active_version=?2,archived=0,archive_mode=NULL,content_hash=?3,updated_at_unix=?4
          WHERE workflow_id=?1", params![id, next, hash, now])?;
     audit(&tx, now, actor, "workflow.activate", "workflow", id,
           &serde_json::json!({"active_version": next}).to_string())?;
@@ -238,16 +265,38 @@ pub fn deactivate_workflow(conn: &mut Connection, id: &str, actor: &str, now: i6
     Ok(rec)
 }
 
-pub fn archive_workflow(conn: &mut Connection, id: &str, actor: &str, now: i64)
-    -> CrudResult<WorkflowRecord> {
+/// Archivar en el modo elegido por el operador humano (ronda6-11).
+/// `drain` es el defecto del handler sin modo: no acepta tareas nuevas
+/// y deja terminar las vivas. `stop_now` solo llega explicito: no
+/// acepta nuevas y las vivas no deben avanzar (E4 las cierra; hoy no
+/// hay tareas que parar y no se finge). Re-archivar cambia el modo
+/// (p. ej. escalar de `drain` a `stop_now`) y queda auditado.
+pub fn archive_workflow(conn: &mut Connection, id: &str, mode: ArchiveMode,
+                        actor: &str, now: i64) -> CrudResult<WorkflowRecord> {
     if get_workflow(conn, id)?.is_none() { return Err(CrudError::NotFound("workflow")); }
     let tx = conn.transaction()?;
-    tx.execute("UPDATE runtime_workflows SET archived=1,updated_at_unix=?2 WHERE workflow_id=?1",
-        params![id, now])?;
-    audit(&tx, now, actor, "workflow.archive", "workflow", id, "{}")?;
+    tx.execute(
+        "UPDATE runtime_workflows SET archived=1,archive_mode=?2,updated_at_unix=?3
+         WHERE workflow_id=?1",
+        params![id, mode.as_str(), now])?;
+    audit(&tx, now, actor, "workflow.archive", "workflow", id,
+          &serde_json::json!({"mode": mode.as_str()}).to_string())?;
     let rec = get_workflow(&tx, id)?.ok_or(CrudError::NotFound("workflow"))?;
     tx.commit()?;
     Ok(rec)
+}
+
+/// Guarda de aceptacion para E4 (crear tarea): falso si archivado en
+/// cualquier modo o sin version publicada. Error si no existe: E4 no
+/// debe crear tareas de un workflow fantasma por un `false` ambiguo.
+pub fn workflow_accepts_new_tasks(conn: &Connection, id: &str) -> CrudResult<bool> {
+    let rec = get_workflow(conn, id)?.ok_or(CrudError::NotFound("workflow"))?;
+    Ok(rec.accepts_new_tasks)
+}
+/// Guarda para tareas vivas (E4): falso solo en `stop_now` explicito.
+pub fn workflow_running_tasks_may_finish(conn: &Connection, id: &str) -> CrudResult<bool> {
+    let rec = get_workflow(conn, id)?.ok_or(CrudError::NotFound("workflow"))?;
+    Ok(rec.running_tasks_may_finish)
 }
 
 pub fn clone_workflow(conn: &mut Connection, src: &str, new_id: &str,
@@ -344,10 +393,12 @@ mod workflow_tests {
             Err(CrudError::InUse(_))), "activo no se borra");
         let rec = activate_workflow(&mut conn, "mi-flujo", opts(), "op", 600).unwrap();
         assert_eq!(rec.active_version, Some(2));
-        let rec = archive_workflow(&mut conn, "mi-flujo", "op", 700).unwrap();
-        assert!(rec.archived);
+        let rec = archive_workflow(&mut conn, "mi-flujo", ArchiveMode::default(), "op", 700).unwrap();
+        assert!(rec.archived && rec.archive_mode == Some(ArchiveMode::Drain),
+            "archivar sin modo es drain, el defecto de Jose");
         let rec = activate_workflow(&mut conn, "mi-flujo", opts(), "op", 800).unwrap();
-        assert!(!rec.archived && rec.active_version == Some(3), "activate desarchiva y publica");
+        assert!(!rec.archived && rec.archive_mode.is_none() && rec.active_version == Some(3),
+            "activate desarchiva, limpia el modo y publica");
         deactivate_workflow(&mut conn, "mi-flujo", "op", 900).unwrap();
         delete_workflow(&mut conn, "mi-flujo", "op", 900).unwrap();
         assert!(get_workflow(&conn, "mi-flujo").unwrap().is_none());
@@ -408,5 +459,54 @@ mod workflow_tests {
         assert!(matches!(import_workflow(&mut conn, &bad, opts(), "op", 200),
             Err(CrudError::Validation(_))));
         assert!(get_workflow(&conn, "importado-mal").unwrap().is_none());
+    }
+
+    // Ronda6-11: dos modos de archivar (Jose via TL). MUTACION: si
+    // `accepts_new_tasks` ignora `archived`, si el defecto deja de ser
+    // `drain`, o si `stop_now` deja terminar lo vivo, esto se pone rojo.
+    #[test]
+    fn r611_archivar_drain_defecto_y_stop_now_explicito() {
+        assert_eq!(ArchiveMode::default(), ArchiveMode::Drain);
+        let mut conn = test_conn();
+        clone_workflow(&mut conn, "desarrollo", "flujo-arch", opts(), "op", 200).unwrap();
+        // Borrador sin publicar: no acepta tareas nuevas.
+        assert!(!workflow_accepts_new_tasks(&conn, "flujo-arch").unwrap());
+        assert!(workflow_running_tasks_may_finish(&conn, "flujo-arch").unwrap());
+        activate_workflow(&mut conn, "flujo-arch", opts(), "op", 300).unwrap();
+        assert!(workflow_accepts_new_tasks(&conn, "flujo-arch").unwrap());
+        // Archivar por defecto (drain): no acepta nuevas, lo vivo termina.
+        let rec = archive_workflow(&mut conn, "flujo-arch", ArchiveMode::default(), "op", 400).unwrap();
+        assert!(rec.archived && rec.archive_mode == Some(ArchiveMode::Drain));
+        assert!(!rec.accepts_new_tasks && rec.running_tasks_may_finish);
+        assert!(!workflow_accepts_new_tasks(&conn, "flujo-arch").unwrap());
+        assert!(workflow_running_tasks_may_finish(&conn, "flujo-arch").unwrap());
+        let sum = list_workflows(&conn).unwrap().into_iter()
+            .find(|w| w.workflow_id == "flujo-arch").unwrap();
+        assert_eq!(sum.archive_mode, Some(ArchiveMode::Drain));
+        assert!(!sum.accepts_new_tasks && sum.running_tasks_may_finish);
+        // Escalar a stop_now explicito: lo vivo ya no debe avanzar.
+        let rec = archive_workflow(&mut conn, "flujo-arch", ArchiveMode::StopNow, "op", 500).unwrap();
+        assert_eq!(rec.archive_mode, Some(ArchiveMode::StopNow));
+        assert!(!rec.accepts_new_tasks && !rec.running_tasks_may_finish);
+        assert!(!workflow_running_tasks_may_finish(&conn, "flujo-arch").unwrap());
+        // Auditoria con el modo de cada acto.
+        let modes: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT detail_json FROM runtime_audit_events
+                 WHERE action='workflow.archive' AND object_id='flujo-arch' ORDER BY id").unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap()
+                .collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(modes.len(), 2);
+        assert!(modes[0].contains("\"drain\""), "{modes:?}");
+        assert!(modes[1].contains("\"stop_now\""), "{modes:?}");
+        // Reactivar limpia modo y vuelve a aceptar.
+        let rec = activate_workflow(&mut conn, "flujo-arch", opts(), "op", 600).unwrap();
+        assert!(!rec.archived && rec.archive_mode.is_none() && rec.accepts_new_tasks);
+        // Guarda sobre workflow fantasma: error, no false ambiguo.
+        assert!(matches!(workflow_accepts_new_tasks(&conn, "no-existe"),
+            Err(CrudError::NotFound(_))));
+        assert!(matches!(archive_workflow(&mut conn, "no-existe", ArchiveMode::StopNow, "op", 700),
+            Err(CrudError::NotFound(_))));
     }
 }

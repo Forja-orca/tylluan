@@ -812,6 +812,47 @@ mod tests {
         assert_eq!(backups(&dir), 1, "reabrir es idempotente: sin copia nueva");
     }
 
+    // Ronda6-11 migracion v3 sobre copia: base v2 sin archive_mode y un
+    // workflow ya archivado. Al abrir: copia pre-ronda6-11, columna
+    // creada y lo archivado queda en `drain` (defecto de Jose: no parar
+    // nada por sorpresa al migrar); reabrir no crea otra copia.
+    // MUTACION: quitar la copia, el ALTER o el relleno drain pone rojo.
+    #[test]
+    fn r611_migracion_v3_archive_mode_sobre_copia_idempotente() {
+        let dir = std::env::temp_dir().join(format!("u-cards-test-migra-v3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent_cards.db");
+        let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(st.runtime_counts().unwrap(), (7, 7, 4));
+        drop(st);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "UPDATE runtime_workflows SET archived=1 WHERE workflow_id='desarrollo';
+                 ALTER TABLE runtime_workflows DROP COLUMN archive_mode;
+                 UPDATE runtime_schema_meta SET value='2' WHERE key='schema_version';").unwrap();
+        }
+        let backups = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".pre-ronda6-11-")).count();
+        assert_eq!(backups(&dir), 0);
+        let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(st.runtime_counts().unwrap(), (7, 7, 4), "datos intactos tras migrar");
+        assert_eq!(backups(&dir), 1, "copia previa pre-ronda6-11 creada");
+        let mode: Option<String> = Connection::open(&path).unwrap().query_row(
+            "SELECT archive_mode FROM runtime_workflows WHERE workflow_id='desarrollo'",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(mode.as_deref(), Some("drain"), "archivado previo = drain");
+        let mode: Option<String> = Connection::open(&path).unwrap().query_row(
+            "SELECT archive_mode FROM runtime_workflows WHERE workflow_id='investigacion'",
+            [], |r| r.get(0)).unwrap();
+        assert!(mode.is_none(), "no archivado = sin modo");
+        drop(st);
+        let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(st.runtime_counts().unwrap(), (7, 7, 4));
+        assert_eq!(backups(&dir), 1, "reabrir es idempotente: sin copia nueva");
+    }
+
     #[test]
     fn sesion_por_agent_id_y_sin_secretos_en_el_snapshot() {
         let st = store_tmp("agents");
