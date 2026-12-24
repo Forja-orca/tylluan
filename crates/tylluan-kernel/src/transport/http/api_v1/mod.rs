@@ -41,6 +41,7 @@ pub mod api_journal;
 pub mod api_agent_cards;
 pub mod api_agents;
 pub mod api_runtime_posts;
+pub mod api_runtime_workflows;
 pub mod api_herdr;
 pub mod api_contracts;
 pub mod api_a2a_agents;

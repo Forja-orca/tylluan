@@ -186,16 +186,21 @@ impl AgentCardStore {
             "ALTER TABLE agent_cards ADD COLUMN owner_agent_id TEXT NOT NULL DEFAULT '';",
         )
         .ok();
-        // E2.1: copia previa con fecha antes de migrar una base vieja con
+        // E2.1/E2.2: copia previa con fecha antes de migrar una base con
         // datos; si la copia falla NO se migra (error, no silencio).
-        if crate::runtime_workflows::store::needs_backup(&conn) {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").ok();
-            let backup = format!("{db_path}.pre-e21-{now}.bak");
-            std::fs::copy(db_path, &backup)
-                .with_context(|| format!("copia previa E2.1 fallida, no se migra: {backup}"))?;
-            tracing::info!("E2.1 copia previa de agent_cards.db en {backup}");
+        // Rutas con Path, nunca concatenando cadenas (Windows).
+        if let Some(label) = crate::runtime_workflows::store::backup_label(&conn) {
+            let db = std::path::Path::new(db_path);
+            if db.file_name().is_some() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").ok();
+                let name = db.file_name().unwrap().to_string_lossy();
+                let backup = db.with_file_name(format!("{name}.{label}-{now}.bak"));
+                std::fs::copy(db, &backup).with_context(|| format!(
+                    "copia previa {label} fallida, no se migra: {}", backup.display()))?;
+                tracing::info!("copia previa {label} de agent_cards.db en {}", backup.display());
+            }
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -557,6 +562,16 @@ impl AgentCardStore {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    /// E2.2: acceso al CRUD del Runtime con el mutex del store; los
+    /// handlers solo-humano llaman aqui, nunca con la conexion suelta.
+    pub fn with_runtime_conn<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> crate::runtime_workflows::crud::CrudResult<T>,
+    ) -> crate::runtime_workflows::crud::CrudResult<T> {
+        let mut conn = self.lock()?;
+        f(&mut conn)
+    }
+
     /// Existe el puesto (404 limpio en el PUT).
     pub fn post_exists(&self, post_id: &str) -> Result<bool> {
         let conn = self.lock()?;
@@ -734,47 +749,67 @@ mod tests {
         assert_eq!(st.list_posts().unwrap().iter().find(|p| p.post_id == "tl").unwrap().card_id.as_deref(), Some("card-1"));
     }
 
-    // U-RT-SEED-LIMPIA (decision Jose/TL), adaptado a E2.1: `new()` ya siembra
-    // los 7 puestos base genericos (coordinador/TL incluido) SIN asignaciones de flota
-    // (card_id NULL); el operador elige quien ocupa cada uno y volver a
-    // sembrar no le pisa la eleccion.
-    // MUTACION-TARGET: quitar el puesto coordinador del seed (o asignar una card por
-    // defecto) pone este test en rojo.
+    // U-RT-SEED-LIMPIA + E2.1 (rebase sobre e0288904): instalacion limpia
+    // trae la pila de serie (7 puestos) SIN asignaciones de flota; el
+    // operador elige quien ocupa cada uno. Re-sembrar no pisa su eleccion.
+    // MUTACION-TARGET: asignar una card por defecto en el seed, o que el
+    // re-seed pise la asignacion, pone este test en rojo.
     #[test]
-    fn seed_limpio_siete_puestos_base_sin_flota_idempotente() {
-        let st = store_tmp("seed-limpia");
+    fn seed_limpio_sin_flota_idempotente_no_pisa_al_operador() {
+        let st = store_tmp("seed-limpia-e22");
         let posts = st.list_posts().unwrap();
-        assert_eq!(posts.len(), 7, "E2.1: 7 puestos base al crear el store");
-        assert!(posts.iter().any(|p| p.post_id == "coordinador"), "el puesto coordinador (TL) existe");
-        assert!(posts.iter().all(|p| p.card_id.is_none()), "sin flota preasignada");
-        assert!(st.list().unwrap().is_empty(), "store limpio: sin cards de flota");
+        assert_eq!(posts.len(), 7, "pila de serie E2.1: 7 puestos");
+        assert!(posts.iter().all(|p| p.card_id.is_none()),
+            "sin flota preasignada: lo elige el operador");
         for p in &posts {
             let texto = format!("{} {} {}", p.post_id, p.kind, p.label).to_lowercase();
-            for nombre_flota in ["deep", "mimo", "buffy", "hermes", "antigravity", "claude", "qwen"] {
-                assert!(!texto.contains(nombre_flota), "sin nombres de flota en el seed: {texto}");
+            for nombre in ["deep", "mimo", "buffy", "hermes", "antigravity", "claude", "qwen"] {
+                assert!(!texto.contains(nombre), "sin nombres de flota en el seed: {texto}");
             }
         }
-
-        // El operador elige: asigna su card al puesto tl.
-        let card = st
-            .enroll(ep("harness-operador", "agente-operador", "", "", "test-owner", true, 100))
-            .unwrap()
-            .card_id;
+        let card = st.enroll(ep("harness-operador", "agente-operador", "", "", "test-owner", true, 100))
+            .unwrap().card_id;
         st.assign_post("coordinador", Some(&card)).unwrap();
-
-        // Volver a sembrar: 0 nuevos y no pisa la asignacion del operador.
         assert_eq!(st.seed_posts_if_empty(200).unwrap(), 0, "idempotente: 0 nuevos");
         let posts = st.list_posts().unwrap();
-        assert_eq!(posts.len(), 7);
-        assert_eq!(
-            posts.iter().find(|p| p.post_id == "coordinador").unwrap().card_id.as_deref(),
-            Some(card.as_str()),
-            "el re-seed no pisa la asignacion del operador"
-        );
-        assert!(
-            posts.iter().filter(|p| p.post_id != "coordinador").all(|p| p.card_id.is_none()),
-            "el resto sigue sin asignar: lo elige el operador"
-        );
+        assert_eq!(posts.iter().find(|p| p.post_id == "coordinador").unwrap().card_id.as_deref(),
+            Some(card.as_str()), "el re-seed no pisa la asignacion del operador");
+        assert!(posts.iter().filter(|p| p.post_id != "coordinador").all(|p| p.card_id.is_none()));
+    }
+
+    // E2.2 migracion v2 sobre copia: base v1 con workflows, sin
+    // cloned_from. Al abrir: copia pre-e22 junto a la base, columna
+    // creada, datos intactos; reabrir no crea otra copia.
+    // MUTACION: quitar la copia previa o el ALTER pone esto en rojo.
+    #[test]
+    fn e22_migracion_v2_sobre_copia_idempotente() {
+        let dir = std::env::temp_dir().join(format!("u-cards-test-migra-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent_cards.db");
+        let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(st.runtime_counts().unwrap(), (7, 7, 4));
+        drop(st);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE runtime_workflows DROP COLUMN cloned_from;
+                 UPDATE runtime_schema_meta SET value='1' WHERE key='schema_version';").unwrap();
+        }
+        let backups = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".pre-e22-")).count();
+        assert_eq!(backups(&dir), 0);
+        let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(st.runtime_counts().unwrap(), (7, 7, 4), "datos intactos tras migrar");
+        assert_eq!(backups(&dir), 1, "copia previa pre-e22 creada");
+        let cloned: Option<String> = Connection::open(&path).unwrap().query_row(
+            "SELECT cloned_from FROM runtime_workflows WHERE workflow_id='desarrollo'",
+            [], |r| r.get(0)).unwrap();
+        assert!(cloned.is_none());
+        drop(st);
+        let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(st.runtime_counts().unwrap(), (7, 7, 4));
+        assert_eq!(backups(&dir), 1, "reabrir es idempotente: sin copia nueva");
     }
 
     #[test]

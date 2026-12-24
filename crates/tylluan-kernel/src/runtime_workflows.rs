@@ -8,6 +8,7 @@
 //! registra encargos, artefactos, revisiones y puertas, e impone su ACL
 //! solo sobre las herramientas que pasan por Tylluan.
 
+pub mod crud;
 pub mod seed;
 pub mod store;
 #[cfg(test)]
@@ -94,6 +95,7 @@ impl MemoryScope {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileDef {
     pub profile_id: String,
     pub name: String,
@@ -130,6 +132,7 @@ pub enum GateKind { Efecto, Entrega }
 pub enum EdgeCondition { Always, Approved, ChangesRequested, Rejected, Error, EmptyPost, Timeout }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowNode {
     pub node_id: String,
     pub kind: NodeKind,
@@ -143,6 +146,7 @@ pub struct WorkflowNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowEdge {
     pub edge_id: String,
     pub from_node: String,
@@ -156,6 +160,7 @@ pub struct WorkflowEdge {
 fn default_condition() -> EdgeCondition { EdgeCondition::Always }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowDef {
     pub workflow_id: String,
     pub name: String,
@@ -480,3 +485,46 @@ pub fn validate_workflow(
     }
     ValidationReport::finish(errors, warnings)
 }
+
+/// E2.2: inventario de interruptores del operador (cap. D s15, los que
+/// existen hoy en `[workflows]`). Cada uno tiene control en pantalla via
+/// el esquema de Ajustes (`workflows.<clave>`, editable solo por humano:
+/// guarda en config/edit y POST /config) y su hueco E6 declarado. Un
+/// interruptor nuevo sin fila aqui y sin campo en el esquema pone rojo
+/// el test de hueco de pantalla: ninguno vive solo en fichero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SwitchDef {
+    pub key: &'static str,
+    pub label_es: &'static str,
+    pub label_en: &'static str,
+    pub default_json: &'static str,
+    /// Control en pantalla que lo cambia (contrato E6/Ajustes).
+    pub screen_control: &'static str,
+    pub note_es: &'static str,
+}
+pub const WORKFLOW_SWITCHES: &[SwitchDef] = &[
+    SwitchDef { key: "enabled", label_es: "Usar equipos y workflows", label_en: "Use teams and workflows",
+        default_json: "true", screen_control: "settings:workflows.enabled",
+        note_es: "Apagarlo deja las rutas del Runtime en 503; no borra nada." },
+    SwitchDef { key: "seed_builtins", label_es: "Sembrar la pila de serie al instalar", label_en: "Seed the built-in stack on install",
+        default_json: "true", screen_control: "settings:workflows.seed_builtins",
+        note_es: "Solo antes del primer arranque; despues no siembra en caliente." },
+    SwitchDef { key: "strict_separation_same_agent", label_es: "Separacion estricta: quien hace no revisa", label_en: "Strict separation: maker does not review",
+        default_json: "true", screen_control: "settings:workflows.strict_separation_same_agent",
+        note_es: "J1 encendido por defecto: el mismo agente no se revisa. Apagarlo deja aviso visible y un agente enganado podra aprobarse su revision; la puerta humana sigue siendo tuya. Dos credenciales del mismo agente no se cazan." },
+    SwitchDef { key: "allow_bounded_cycles", label_es: "Bucles con cota de vueltas sin humano dentro", label_en: "Bounded loops without a human inside",
+        default_json: "true", screen_control: "settings:workflows.allow_bounded_cycles",
+        note_es: "Apagarlo exige puerta humana en todo bucle." },
+    SwitchDef { key: "human_terminal_required", label_es: "Todo workflow termina en puerta humana", label_en: "Every workflow ends at a human gate",
+        default_json: "true", screen_control: "settings:workflows.human_terminal_required",
+        note_es: "Apagarlo permite terminales sin puerta; declaralo en pantalla." },
+    SwitchDef { key: "peer_delegation_enabled", label_es: "Los agentes pueden encargarse trabajo entre si", label_en: "Agents may delegate work to each other",
+        default_json: "false", screen_control: "settings:workflows.peer_delegation_enabled",
+        note_es: "Apagado por defecto; aun no hay motor de delegacion (E4)." },
+    SwitchDef { key: "max_nodes", label_es: "Nodos maximos por workflow", label_en: "Max nodes per workflow",
+        default_json: "256", screen_control: "settings:workflows.max_nodes",
+        note_es: "Tope de tamano al validar." },
+    SwitchDef { key: "max_edges", label_es: "Aristas maximas por workflow", label_en: "Max edges per workflow",
+        default_json: "1024", screen_control: "settings:workflows.max_edges",
+        note_es: "Tope de tamano al validar." },
+];

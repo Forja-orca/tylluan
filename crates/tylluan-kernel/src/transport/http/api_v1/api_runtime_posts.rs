@@ -48,12 +48,22 @@ pub async fn posts_handler(State(state): State<Arc<HttpState>>) -> axum::respons
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssignPostRequest {
     /// Alias historico; en rutas nuevas manda `connected_agent_id`.
     #[serde(default)]
     pub card_id: Option<String>,
     #[serde(default)]
     pub connected_agent_id: Option<String>,
+    /// E2.2 edicion del puesto (D s14: PUT edita y asigna). Si viene
+    /// algun campo de edicion, expected_version es obligatorio.
+    #[serde(default)] pub label: Option<String>,
+    #[serde(default)] pub description: Option<String>,
+    #[serde(default)] pub profile_id: Option<Option<String>>,
+    #[serde(default)] pub enabled: Option<bool>,
+    #[serde(default)] pub limit_always: Option<bool>,
+    #[serde(default)] pub sort_order: Option<i64>,
+    #[serde(default)] pub expected_version: Option<i64>,
 }
 
 /// PUT /api/v1/runtime/posts/{post_id} {card_id|null}.
@@ -63,10 +73,52 @@ pub async fn assign_post_handler(
     Path(post_id): Path<String>,
     Json(req): Json<AssignPostRequest>,
 ) -> axum::response::Response {
-    // F4 (deep2): asignar puestos del flujo es gestion de clase operador.
-    let caller = super::api_agent_cards::caller_identity();
-    if !caller.is_operator {
-        return (StatusCode::FORBIDDEN, Json(json!({"error": "only operator class can assign runtime posts"}))).into_response();
+    // E2.2 (D s5.2): asignar/editar puestos es solo del operador
+    // humano; dev-bypass e interno ya no bastan aunque la ruta sea
+    // clase Operador.
+    let principal = crate::transport::http::auth::Principal::capture();
+    if !principal.is_human_operator() {
+        return (StatusCode::FORBIDDEN, Json(json!({"error": {"code": "operator_only",
+            "message": "Solo el operador humano asigna puestos."}}))).into_response();
+    }
+    if !crate::config::TylluanConfig::workflows_or_default().enabled {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"code": "runtime_disabled",
+            "message": "El Runtime esta apagado por el interruptor del operador."}}))).into_response();
+    }
+    // Edicion de campos si el cuerpo trae alguno (antes de asignar).
+    let edits = req.label.is_some() || req.description.is_some() || req.profile_id.is_some()
+        || req.enabled.is_some() || req.limit_always.is_some() || req.sort_order.is_some();
+    if edits {
+        let Some(expected) = req.expected_version else {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": {"code": "invalid_field",
+                "message": "Editar un puesto exige expected_version."}}))).into_response();
+        };
+        let actor = principal.operator_id();
+        let result = state.agent_cards.with_runtime_conn(|conn| {
+            let cur = crate::runtime_workflows::crud::get_post(conn, &post_id)?
+                .ok_or(crate::runtime_workflows::crud::CrudError::NotFound("post"))?;
+            let write = crate::runtime_workflows::crud::PostWrite {
+                post_id: post_id.clone(),
+                label: req.label.clone().unwrap_or(cur.label),
+                description: req.description.clone().unwrap_or(cur.description),
+                profile_id: req.profile_id.clone().unwrap_or(cur.profile_id),
+                enabled: req.enabled.unwrap_or(cur.enabled),
+                limit_always: req.limit_always.unwrap_or(cur.limit_always),
+                sort_order: req.sort_order.unwrap_or(cur.sort_order),
+            };
+            crate::runtime_workflows::crud::update_post(conn, &write, expected, &actor,
+                now_unix() as i64)
+        });
+        if let Err(e) = result {
+            let status = match e.code() {
+                "not_found" => StatusCode::NOT_FOUND,
+                "version_conflict" | "in_use" => StatusCode::CONFLICT,
+                "invalid_field" => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            return (status, Json(json!({"error": {"code": e.code(),
+                "message": e.to_string()}}))).into_response();
+        }
     }
     let known_post = matches!(state.agent_cards.post_exists(&post_id), Ok(true));
     if !known_post {

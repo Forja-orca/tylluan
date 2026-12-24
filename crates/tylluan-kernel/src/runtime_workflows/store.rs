@@ -8,7 +8,7 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::BTreeMap;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 pub const SEED_VERSION: i64 = 1;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -36,14 +36,31 @@ fn meta_get(conn: &Connection, key: &str) -> Option<String> {
     conn.query_row("SELECT value FROM runtime_schema_meta WHERE key=?1", [key],
         |r| r.get::<_, String>(0)).ok()
 }
-/// ¿Hace falta copia previa? Base vieja con datos y sin esquema E2.1.
+/// ¿Hace falta copia previa antes de migrar? E2.1: base vieja con datos
+/// y sin esquema. E2.2: esquema v1 con workflows que aun no tienen
+/// `cloned_from`. La copia la hace el llamante con Path, nunca cadenas.
 pub fn needs_backup(conn: &Connection) -> bool {
-    if meta_get(conn, "schema_version").is_some() { return false; }
-    ["agent_cards", "runtime_posts"].iter().any(|t| {
-        table_exists(conn, t).unwrap_or(false)
-            && conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0))
-                .unwrap_or(0) > 0
-    })
+    backup_label(conn).is_some()
+}
+pub fn backup_label(conn: &Connection) -> Option<&'static str> {
+    match meta_get(conn, "schema_version").and_then(|v| v.parse::<i64>().ok()) {
+        None => {
+            let has_data = ["agent_cards", "runtime_posts"].iter().any(|t| {
+                table_exists(conn, t).unwrap_or(false)
+                    && conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [],
+                        |r| r.get::<_, i64>(0)).unwrap_or(0) > 0
+            });
+            has_data.then_some("pre-e21")
+        }
+        Some(v) if v < SCHEMA_VERSION => {
+            let has = table_exists(conn, "runtime_workflows").unwrap_or(false)
+                && !column_exists(conn, "runtime_workflows", "cloned_from").unwrap_or(true)
+                && conn.query_row("SELECT COUNT(*) FROM runtime_workflows", [],
+                    |r| r.get::<_, i64>(0)).unwrap_or(0) > 0;
+            has.then_some("pre-e22")
+        }
+        _ => None,
+    }
 }
 
 fn audit(conn: &Connection, now: i64, action: &str, object_type: &str, object_id: &str, detail: &str) -> Result<()> {
@@ -82,6 +99,7 @@ CREATE TABLE IF NOT EXISTS runtime_workflows (
     is_builtin INTEGER NOT NULL DEFAULT 0 CHECK (is_builtin IN (0,1)),
     limit_to_step INTEGER NOT NULL DEFAULT 0 CHECK (limit_to_step IN (0,1)),
     content_hash TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT 'operator',
+    cloned_from TEXT,
     created_at_unix INTEGER NOT NULL DEFAULT 0, updated_at_unix INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS runtime_workflow_nodes (
     workflow_id TEXT NOT NULL, node_id TEXT NOT NULL,
@@ -119,11 +137,19 @@ fn json_list<T: serde::Serialize>(v: &Option<Vec<T>>) -> Option<String> {
 
 pub fn migrate_and_seed(conn: &mut Connection, now_unix: u64, seed_builtins: bool) -> Result<MigrationReport> {
     let now = now_unix as i64;
-    if meta_get(conn, "seed_version").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) >= SEED_VERSION {
+    let seed_done = meta_get(conn, "seed_version")
+        .and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) >= SEED_VERSION;
+    let schema_done = meta_get(conn, "schema_version")
+        .and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) >= SCHEMA_VERSION;
+    if seed_done && schema_done {
         return Ok(MigrationReport { already_migrated: true, ..Default::default() });
     }
     let tx = conn.transaction()?;
     tx.execute_batch(DDL)?;
+    // E2.2 (esquema v2): procedencia de clon de workflow, idempotente.
+    if !column_exists(&tx, "runtime_workflows", "cloned_from")? {
+        tx.execute_batch("ALTER TABLE runtime_workflows ADD COLUMN cloned_from TEXT")?;
+    }
     // Generalizar runtime_posts (comprobando columna a columna, sin .ok ciego).
     for (col, ddl) in [
         ("profile_id", "ALTER TABLE runtime_posts ADD COLUMN profile_id TEXT"),
@@ -143,7 +169,7 @@ pub fn migrate_and_seed(conn: &mut Connection, now_unix: u64, seed_builtins: boo
          CREATE INDEX IF NOT EXISTS idx_runtime_posts_card ON runtime_posts(card_id);
          CREATE INDEX IF NOT EXISTS idx_runtime_posts_profile ON runtime_posts(profile_id);")?;
     let mut report = MigrationReport::default();
-    if seed_builtins {
+    if seed_builtins && !seed_done {
         for p in builtin_profiles() {
             let hash = content_hash(&p);
             let inserted = tx.execute(

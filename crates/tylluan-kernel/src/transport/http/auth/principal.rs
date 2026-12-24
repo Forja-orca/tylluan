@@ -98,6 +98,24 @@ impl Principal {
             )
     }
 
+    /// E2.2 (cap. D s5.2): humano real para escribir prompts, asignar,
+    /// activar workflows y tocar interruptores. Solo sesion de panel
+    /// autenticada o token maestro por cabecera, sin binding de agente.
+    /// NO humano aunque sea clase operador: dev-bypass loopback,
+    /// contexto interno/stdio, token maestro por query y cualquier
+    /// credencial de agente (incluida aprobacion permanente declarada:
+    /// eso no cambia el auth_kind). Limite honesto: quien custodia el
+    /// token maestro es el operador para Tylluan.
+    pub fn is_human_operator(&self) -> bool {
+        self.bound_agent_id.is_none()
+            && matches!(self.auth_kind,
+                Some(AclAuthKind::MasterToken) | Some(AclAuthKind::PanelSession))
+            && !matches!(self.context,
+                Some(AclContext::DevBypass)
+                    | Some(AclContext::InternalTrusted)
+                    | Some(AclContext::StdioLocalTrusted))
+    }
+
     pub fn tier(&self, acl: &AclConfig) -> RoleTier {
         if self.is_operator() {
             return RoleTier::Admin;
@@ -736,6 +754,28 @@ mod tests {
         let cred = Principal::internal().import_write_credential("ingest");
         assert_eq!(cred.channel(), Channel::Import);
         assert!(cred.origin().starts_with("import:ingest:"));
+    }
+
+    // E2.2: solo-humano (D s5.2). MUTACION: aceptar DevBypass o
+    // InternalTrusted en is_human_operator pone este test en rojo.
+    #[test]
+    fn e22_solo_humano_panel_o_maestro_sin_binding() {
+        for kind in [AclAuthKind::MasterToken, AclAuthKind::PanelSession] {
+            assert!(principal("admin", kind, None, "token:h").is_human_operator(), "{kind:?}");
+            assert!(!principal("admin", kind, Some("agente"), "token:h").is_human_operator(),
+                "con binding de agente no es humano: {kind:?}");
+        }
+        for kind in [AclAuthKind::DevBypass, AclAuthKind::MasterTokenQuery,
+                     AclAuthKind::AgentToken, AclAuthKind::OAuthJwt,
+                     AclAuthKind::GuildToken, AclAuthKind::PublicBypass] {
+            assert!(!principal("admin", kind, None, "token:x").is_human_operator(), "{kind:?}");
+        }
+        assert!(!Principal::internal().is_human_operator(), "interno/stdio no es humano");
+        let mut dev = principal("admin", AclAuthKind::MasterToken, None, "token:d");
+        dev.context = Some(AclContext::DevBypass);
+        assert!(!dev.is_human_operator());
+        // La clase operador sigue siendo mas ancha: no se rompe lo demas.
+        assert!(principal("admin", AclAuthKind::DevBypass, None, "token:d").is_operator());
     }
 
     #[tokio::test(flavor = "multi_thread")]

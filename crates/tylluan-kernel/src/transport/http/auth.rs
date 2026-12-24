@@ -383,9 +383,14 @@ fn operator_class_required_legacy(method: &str, path: &str) -> bool {
         // (GET list/get) pasa a agent-class para que el guild `repo_import`
         // (token agent-class, D-34) pueda consultar misiones; POST sigue Operador.
         || (m != "GET" && path.starts_with("/api/v1/repo-import"))
-        // RUNTIME-CARDS F4: escribir un puesto del flujo (PUT /runtime/posts/{id}) es solo operador;
-        // el handler lo repite (defensa en profundidad).
-        || (m == "PUT" && path.starts_with("/api/v1/runtime/posts/"))
+        // RUNTIME-CARDS F4 + E2.2: escribir en el Runtime es solo
+        // operador (y solo-humano en el handler); validate en seco es
+        // la unica escritura sin efectos abierta a reader+.
+        || (m != "GET" && path.starts_with("/api/v1/runtime/")
+            && path != "/api/v1/runtime/workflows/validate")
+        || (m == "GET" && (path == "/api/v1/runtime/config"
+            || path.ends_with("/export") && path.starts_with("/api/v1/runtime/workflows/")
+            || path.ends_with("/versions") && path.starts_with("/api/v1/runtime/profiles/")))
     {
         return true;
     }
@@ -759,8 +764,30 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("GET", "/api/v1/routing/anchors", RouteClass::AgentRead),
     ("POST", "/api/v1/routing/anchors", RouteClass::Operator),
     ("POST", "/api/v1/routing/anchors/reembed", RouteClass::Operator),
+    ("GET", "/api/v1/runtime/config", RouteClass::Operator),
     ("GET", "/api/v1/runtime/posts", RouteClass::AgentRead),
+    ("POST", "/api/v1/runtime/posts", RouteClass::Operator),
     ("PUT", "/api/v1/runtime/posts/{post_id}", RouteClass::Operator),
+    ("DELETE", "/api/v1/runtime/posts/{post_id}", RouteClass::Operator),
+    ("GET", "/api/v1/runtime/profiles", RouteClass::AgentRead),
+    ("POST", "/api/v1/runtime/profiles", RouteClass::Operator),
+    ("GET", "/api/v1/runtime/profiles/{profile_id}", RouteClass::AgentRead),
+    ("PUT", "/api/v1/runtime/profiles/{profile_id}", RouteClass::Operator),
+    ("DELETE", "/api/v1/runtime/profiles/{profile_id}", RouteClass::Operator),
+    ("POST", "/api/v1/runtime/profiles/{profile_id}/clone", RouteClass::Operator),
+    ("GET", "/api/v1/runtime/profiles/{profile_id}/versions", RouteClass::Operator),
+    ("GET", "/api/v1/runtime/workflows", RouteClass::AgentRead),
+    ("POST", "/api/v1/runtime/workflows", RouteClass::Operator),
+    ("POST", "/api/v1/runtime/workflows/validate", RouteClass::AgentRead),
+    ("POST", "/api/v1/runtime/workflows/import", RouteClass::Operator),
+    ("GET", "/api/v1/runtime/workflows/{workflow_id}", RouteClass::AgentRead),
+    ("PUT", "/api/v1/runtime/workflows/{workflow_id}", RouteClass::Operator),
+    ("DELETE", "/api/v1/runtime/workflows/{workflow_id}", RouteClass::Operator),
+    ("POST", "/api/v1/runtime/workflows/{workflow_id}/activate", RouteClass::Operator),
+    ("POST", "/api/v1/runtime/workflows/{workflow_id}/deactivate", RouteClass::Operator),
+    ("POST", "/api/v1/runtime/workflows/{workflow_id}/archive", RouteClass::Operator),
+    ("POST", "/api/v1/runtime/workflows/{workflow_id}/clone", RouteClass::Operator),
+    ("GET", "/api/v1/runtime/workflows/{workflow_id}/export", RouteClass::Operator),
     ("GET", "/api/v1/runtime/tasks", RouteClass::Operator),
     ("GET", "/api/v1/runtime/herdr/presence", RouteClass::Operator),
     ("GET", "/api/v1/sandbox/files/{path}", RouteClass::Operator),
@@ -993,6 +1020,49 @@ mod approvals_operator_class_tests {
     /// `repo_import` lee misiones con su token agent-class); POST (crear) sigue
     /// siendo Operador. Mutación: volver a incluir GET en el gate pone este
     /// test en rojo.
+    // E2.2: rutas del Runtime clasificadas; escritura Operador (y
+    // solo-humano en handler), lectura AgentRead, validate en seco
+    // AgentRead. MUTACION: bajar una escritura a AgentRead o quitar su
+    // fila (deny-by-default + inventario) pone esto en rojo.
+    #[test]
+    fn e22_rutas_runtime_clasificadas() {
+        for (m, path) in [
+            ("POST", "/api/v1/runtime/profiles"),
+            ("PUT", "/api/v1/runtime/profiles/mio"),
+            ("DELETE", "/api/v1/runtime/profiles/mio"),
+            ("POST", "/api/v1/runtime/profiles/mio/clone"),
+            ("GET", "/api/v1/runtime/profiles/mio/versions"),
+            ("POST", "/api/v1/runtime/posts"),
+            ("PUT", "/api/v1/runtime/posts/ejecutor"),
+            ("DELETE", "/api/v1/runtime/posts/ejecutor-2"),
+            ("POST", "/api/v1/runtime/workflows"),
+            ("PUT", "/api/v1/runtime/workflows/mi-flujo"),
+            ("DELETE", "/api/v1/runtime/workflows/mi-flujo"),
+            ("POST", "/api/v1/runtime/workflows/mi-flujo/activate"),
+            ("POST", "/api/v1/runtime/workflows/mi-flujo/deactivate"),
+            ("POST", "/api/v1/runtime/workflows/mi-flujo/archive"),
+            ("POST", "/api/v1/runtime/workflows/mi-flujo/clone"),
+            ("GET", "/api/v1/runtime/workflows/mi-flujo/export"),
+            ("POST", "/api/v1/runtime/workflows/import"),
+            ("GET", "/api/v1/runtime/config"),
+        ] {
+            assert_eq!(route_class(m, path), Some(RouteClass::Operator), "{m} {path}");
+            assert!(operator_class_required(m, path), "{m} {path}");
+        }
+        for (m, path) in [
+            ("GET", "/api/v1/runtime/profiles"),
+            ("GET", "/api/v1/runtime/profiles/mio"),
+            ("GET", "/api/v1/runtime/posts"),
+            ("GET", "/api/v1/runtime/workflows"),
+            ("GET", "/api/v1/runtime/workflows/desarrollo"),
+            ("POST", "/api/v1/runtime/workflows/validate"),
+        ] {
+            assert_eq!(route_class(m, path), Some(RouteClass::AgentRead), "{m} {path}");
+        }
+        assert_eq!(route_class("POST", "/api/v1/runtime/inventado"), Some(RouteClass::Operator),
+            "red legacy: escritura runtime sin fila nunca cae a agente");
+    }
+
     #[test]
     fn u03_guild_repo_import_get_es_agente_post_es_operador() {
         assert!(!operator_class_required("GET", "/api/v1/repo-import"));
