@@ -218,6 +218,59 @@ pub struct TylluanConfig {
     /// operador); el timeout solo acota la espera.
     #[serde(default)]
     pub runtime: RuntimeConfig,
+
+    /// E2.1 Runtime workflows: equipos de agentes con arnes propio via
+    /// MCP/REST. Tylluan no los ejecuta; coordina puestos/workflows.
+    #[serde(default)]
+    pub workflows: WorkflowsConfig,
+}
+
+/// `[workflows]` (E2.1): interruptores del operador en lenguaje llano.
+/// Ninguno afloja una puerta existente; relajar J1 es decision expresa.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowsConfig {
+    /// Usar equipos y workflows (inerte sin asignaciones).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Sembrar la pila de serie; solo antes del primer arranque.
+    #[serde(default = "default_true")]
+    pub seed_builtins: bool,
+    /// Separacion estricta: quien hace no revisa. ENCENDIDO por defecto
+    /// (J1); apagarlo deja aviso visible, nunca silencio.
+    #[serde(default = "default_true")]
+    pub strict_separation_same_agent: bool,
+    /// Bucles con cota de vueltas sin humano dentro.
+    #[serde(default = "default_true")]
+    pub allow_bounded_cycles: bool,
+    /// Todo workflow termina en puerta humana.
+    #[serde(default = "default_true")]
+    pub human_terminal_required: bool,
+    /// Delegacion entre pares sin pasar por el Coordinador: APAGADA por
+    /// defecto (TL 20:32); encenderla es decision del operador.
+    #[serde(default)]
+    pub peer_delegation_enabled: bool,
+    #[serde(default = "default_workflow_max_nodes")]
+    pub max_nodes: usize,
+    #[serde(default = "default_workflow_max_edges")]
+    pub max_edges: usize,
+}
+fn default_workflow_max_nodes() -> usize { 256 }
+fn default_workflow_max_edges() -> usize { 1024 }
+impl TylluanConfig {
+    /// `[workflows]` efectivo o defectos seguros si la config no carga.
+    pub fn workflows_or_default() -> WorkflowsConfig {
+        Self::load_cached()
+            .ok()
+            .and_then(|c| c.try_read().ok().map(|cfg| cfg.workflows.clone()))
+            .unwrap_or_default()
+    }
+}
+impl Default for WorkflowsConfig {
+    fn default() -> Self {
+        Self { enabled: true, seed_builtins: true, strict_separation_same_agent: true,
+               allow_bounded_cycles: true, human_terminal_required: true, peer_delegation_enabled: false,
+               max_nodes: default_workflow_max_nodes(), max_edges: default_workflow_max_edges() }
+    }
 }
 
 /// T-DSH-130 (ADR-025 R4): limites del apagado.
