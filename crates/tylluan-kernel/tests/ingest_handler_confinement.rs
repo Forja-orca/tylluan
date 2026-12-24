@@ -269,7 +269,15 @@ async fn handler_reads_confined_path_not_source_under_symlink_swap() {
         let silva = server.silva();
         let mut exitos = 0usize;
         let mut fuga: Option<(usize, String)> = None;
-        for i in 0..400usize {
+        // Al menos 400 vueltas SIEMPRE (esa es la potencia con que se caza la fuga: leer
+        // `source` en vez de la ruta confinada solo se nota si el enlace cambia entre la
+        // comprobacion y la lectura). Si en un runner cargado el volteador deja al hilo
+        // principal sin exitos, se sigue hasta 20_000 vueltas hasta reunir 20: antes el
+        // test fallaba de forma intermitente con "0 exitos" (CI, intento 1 de 7082f80a).
+        for i in 0..20_000usize {
+            if i >= 400 && exitos >= 20 {
+                break;
+            }
             let name = format!("swap{i}");
             let result = tylluan_kernel::transport::http::auth::Principal::internal()
                 .scope(server.handle_kernel_tool("tylluan_ingest", file_args(&source, &name)))
