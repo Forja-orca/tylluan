@@ -141,6 +141,8 @@ pub const SCHEMA: &[SchemaField] = &[
     SchemaField { key: "workflows.allow_bounded_cycles", section: "security", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"true"#, reason: "Bucles con cota de vueltas sin humano dentro" },
     SchemaField { key: "workflows.human_terminal_required", section: "security", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"true"#, reason: "Todo workflow termina en puerta humana" },
     SchemaField { key: "workflows.peer_delegation_enabled", section: "security", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"false"#, reason: "Delegacion entre pares apagada por defecto" },
+    SchemaField { key: "workflows.prompt_delivery", section: "security", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"true"#, reason: "E3.1 ofrecer el paquete del puesto al agente que llega; apagarlo deja solo el indice, no concede permisos" },
+    SchemaField { key: "workflows.max_package_bytes", section: "security", kind: "integer", editable: true, requires_restart: false, sensitive: false, min: Some(1024.0), max: Some(262144.0), options: &[], level: "advanced", default: r#"16384"#, reason: "Tamano maximo del paquete del perfil; si no cabe, indice y aviso sin truncar" },
     SchemaField { key: "workflows.max_nodes", section: "security", kind: "integer", editable: true, requires_restart: false, sensitive: false, min: Some(1.0), max: Some(4096.0), options: &[], level: "advanced", default: r#"256"#, reason: "Nodos maximos por workflow" },
     SchemaField { key: "workflows.max_edges", section: "security", kind: "integer", editable: true, requires_restart: false, sensitive: false, min: Some(1.0), max: Some(16384.0), options: &[], level: "advanced", default: r#"1024"#, reason: "Aristas maximas por workflow" },
     // HERDR-F1: interruptor del operador con control en pantalla (pestana
@@ -212,6 +214,8 @@ pub const EDITABLES_NUEVOS_PERMITIDOS: &[&str] = &[
     "workflows.allow_bounded_cycles",
     "workflows.human_terminal_required",
     "workflows.peer_delegation_enabled",
+    "workflows.prompt_delivery",
+    "workflows.max_package_bytes",
     "workflows.max_nodes",
     "workflows.max_edges",
     // HERDR-F1: interruptor de presencia, apagado por defecto y solo
@@ -1746,13 +1750,14 @@ token_agent_bindings = { "TOKEN_SECRETO_123" = "a1" }
         }
     }
 
-    /// Tamano y unicidad: 40-64 campos (T4771 pedia ~40-50; el tope subio a 56 con
+    /// Tamano y unicidad: 40-66 campos (T4771 pedia ~40-50; el tope subio a 56 con
     /// U-PANEL-PERMISOS-OPE y a 64 en E2.2 con los 8 interruptores workflows.*
-    /// que Jose exige con control en pantalla) y sin repetidas.
+    /// que Jose exige con control en pantalla; a 66 en E3.1 con los 2
+    /// interruptores de entrega del perfil) y sin repetidas.
     #[test]
     fn d227_esquema_en_rango_y_sin_claves_repetidas() {
         assert!(
-            (40..=64).contains(&SCHEMA.len()),
+            (40..=66).contains(&SCHEMA.len()),
             "SCHEMA tiene {} campos; el contrato pide ~40-50",
             SCHEMA.len()
         );

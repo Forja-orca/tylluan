@@ -9,6 +9,7 @@
 //! solo sobre las herramientas que pasan por Tylluan.
 
 pub mod crud;
+pub mod delivery;
 pub mod seed;
 pub mod store;
 #[cfg(test)]
@@ -521,6 +522,12 @@ pub const WORKFLOW_SWITCHES: &[SwitchDef] = &[
     SwitchDef { key: "peer_delegation_enabled", label_es: "Los agentes pueden encargarse trabajo entre si", label_en: "Agents may delegate work to each other",
         default_json: "false", screen_control: "settings:workflows.peer_delegation_enabled",
         note_es: "Apagado por defecto; aun no hay motor de delegacion (E4)." },
+    SwitchDef { key: "prompt_delivery", label_es: "Ofrecer el paquete del puesto al agente que llega", label_en: "Offer the post package to the arriving agent",
+        default_json: "true", screen_control: "settings:workflows.prompt_delivery",
+        note_es: "E3.1: paquete ofrecido por /runtime/me e initialize.instructions, no inyectado; apagarlo deja solo el indice de puestos. No concede permisos." },
+    SwitchDef { key: "max_package_bytes", label_es: "Tamano maximo del paquete del perfil (bytes)", label_en: "Max profile package size (bytes)",
+        default_json: "16384", screen_control: "settings:workflows.max_package_bytes",
+        note_es: "Si el paquete no cabe se entrega el indice y se avisa; nunca se trunca en silencio." },
     SwitchDef { key: "max_nodes", label_es: "Nodos maximos por workflow", label_en: "Max nodes per workflow",
         default_json: "256", screen_control: "settings:workflows.max_nodes",
         note_es: "Tope de tamano al validar." },

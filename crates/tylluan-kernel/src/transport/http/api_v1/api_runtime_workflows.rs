@@ -381,6 +381,80 @@ pub async fn import_workflow_handler(State(state): State<Arc<HttpState>>,
     }
 }
 
+// ── E3.1 entrega del perfil ─────────────────────────────────────────────
+
+fn credential_tier(principal: &Principal) -> crate::runtime_workflows::RoleTier {
+    use crate::runtime_workflows::RoleTier as Rt;
+    use crate::transport::http::auth::RoleTier as At;
+    let acl = crate::config::TylluanConfig::load_cached().ok()
+        .and_then(|c| c.try_read().ok().map(|cfg| cfg.security.acl.clone()))
+        .unwrap_or_default();
+    match principal.tier(&acl) {
+        At::Guest => Rt::Guest, At::Reader => Rt::Reader,
+        At::Writer => Rt::Writer, At::Admin => Rt::Admin,
+    }
+}
+
+/// Resuelve la entrega E3.1 en servidor: credencial -> binding -> card
+/// -> puestos PROPIOS -> perfil vigente. Ningun dato del payload elige
+/// puesto ni perfil (no hay parametro para pedir el /me ajeno).
+/// Audita por hash sin prompt; si la auditoria falla, error (no se
+/// entrega sin registro). Lo comparten REST /me y MCP initialize.
+pub fn resolve_me_delivery(state: &HttpState, via: &str)
+    -> Result<crate::runtime_workflows::delivery::MeDelivery, String> {
+    use crate::runtime_workflows::delivery::{compose_me, record_delivery, OwnPost};
+    let principal = Principal::capture();
+    let c = cfg();
+    if principal.is_human_operator() {
+        return Ok(compose_me(true, &[], credential_tier(&principal),
+            c.prompt_delivery, c.max_package_bytes));
+    }
+    let mut own: Vec<OwnPost> = Vec::new();
+    if let Some(bound) = principal.bound_agent_id.as_deref()
+        && let Ok(Some(card)) = state.agent_cards.card_for_agent(bound) {
+            for post in state.agent_cards.list_posts().unwrap_or_default()
+                .into_iter().filter(|p| p.card_id.as_deref() == Some(card.as_str())) {
+                let profile = match &post.profile_id {
+                    Some(pid) => state.agent_cards.with_runtime_conn(|conn|
+                        crud::get_profile(conn, pid)).ok().flatten(),
+                    None => None,
+                };
+                own.push(OwnPost { post_id: post.post_id, kind: post.kind,
+                    label: post.label, enabled: post.enabled,
+                    limit_always: post.limit_always, profile });
+            }
+    }
+    let delivery = compose_me(false, &own, credential_tier(&principal),
+        c.prompt_delivery, c.max_package_bytes);
+    if !delivery.posts.is_empty() {
+        let actor = principal.canonical_agent_id();
+        state.agent_cards.with_runtime_conn(|conn| {
+            record_delivery(conn, now_unix(), &actor, via, &delivery)
+                .map_err(|e| crud::CrudError::Db(anyhow::Error::new(e)))
+        }).map_err(|e| e.to_string())?;
+    }
+    Ok(delivery)
+}
+
+/// GET /api/v1/runtime/me: indice de puestos propios + paquete ofrecido
+/// del unico puesto (o solo indice con varios). Sin cache compartida.
+pub async fn runtime_me_handler(State(state): State<Arc<HttpState>>)
+    -> axum::response::Response {
+    if let Err(r) = enabled_guard() { return *r; }
+    match resolve_me_delivery(&state, "rest") {
+        Ok(delivery) => {
+            let mut resp = (StatusCode::OK, Json(delivery)).into_response();
+            resp.headers_mut().insert(axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"));
+            resp
+        }
+        Err(e) => {
+            tracing::error!("runtime-me internal error: {e}");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error".into())
+        }
+    }
+}
+
 // Adaptacion del TL (lote 95, no viene del parche de Muse): la mutacion de
 // quitar el guarda solo-humano de `human_guard` o de `runtime_config_handler`
 // sobrevivia a todos los tests de la lib. Estos dos casos la matan.

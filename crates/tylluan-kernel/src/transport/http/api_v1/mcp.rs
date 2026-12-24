@@ -483,6 +483,22 @@ pub async fn mcp_handler(
         if let Some(info) = session_resumed_info {
             result["result"]["session"] = info;
         }
+        // E3.1: paquete del puesto ofrecido (no inyectado) desde la
+        // misma fuente que GET /runtime/me. Solo con binding de agente;
+        // si la entrega o su auditoria fallan, sin instructions (el
+        // agente puede tirar de /me). El arnes decide si lo lee.
+        if crate::transport::http::auth::current_bound_agent_id().is_some()
+            && crate::config::TylluanConfig::workflows_or_default().enabled {
+            match super::api_runtime_workflows::resolve_me_delivery(&state, "mcp_initialize") {
+                Ok(delivery) => {
+                    if let Some(text) =
+                        crate::runtime_workflows::delivery::instructions_text(&delivery) {
+                        result["result"]["instructions"] = serde_json::json!(text);
+                    }
+                }
+                Err(e) => tracing::error!("runtime-me initialize delivery error: {e}"),
+            }
+        }
         // Identity continuity: if this connection's bearer token is bound to a
         // registered agent identity, hand it back at the exact moment the
         // client connects instead of making the agent re-derive who it is.
