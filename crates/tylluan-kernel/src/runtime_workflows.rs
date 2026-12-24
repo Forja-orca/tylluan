@@ -61,6 +61,62 @@ impl EffectCeiling {
     }
 }
 
+/// Archivar un workflow en dos modos (decision de Jose via TL,
+/// 2026-12-24; contrato escrito, las tareas vivas llegan en E4):
+/// - `drain` (DEFECTO): no acepta tareas nuevas, pero las que ya corren
+///   pueden terminar. Es lo que hace archivar sin decir modo.
+/// - `stop_now` (solo si el operador humano lo pide explicitamente):
+///   no acepta tareas nuevas y las que corren NO deben avanzar; E4
+///   tendra que cerrarlas/cancelarlas al aplicar este modo. Hoy no hay
+///   tabla de tareas: se registra el modo y la auditoria, no se finge
+///   haber parado nada.
+///
+/// No es un interruptor global de `[workflows]`: es la eleccion del
+/// operador en cada acto de archivar, con estas etiquetas en llano
+/// para la pantalla (E6: dos botones, `drain` preseleccionado y
+/// `stop_now` con confirmacion explicita). Reactivar (`activate`)
+/// desarchiva y limpia el modo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveMode {
+    #[default]
+    Drain,
+    StopNow,
+}
+impl ArchiveMode {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Drain => "drain", Self::StopNow => "stop_now" }
+    }
+    pub fn from_db(s: Option<&str>) -> Option<Self> {
+        match s { Some("drain") => Some(Self::Drain),
+                  Some("stop_now") => Some(Self::StopNow), _ => None }
+    }
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::Drain => "Archivar y dejar terminar lo que corre",
+            Self::StopNow => "Archivar y parar ya",
+        }
+    }
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::Drain => "Archive and let running work finish",
+            Self::StopNow => "Archive and stop now",
+        }
+    }
+}
+
+/// Guarda de aceptacion que E4 debe consultar antes de crear una tarea
+/// de un workflow: solo acepta si esta publicado y no archivado, en
+/// cualquier modo de archivado.
+pub fn accepts_new_tasks(archived: bool, active_version: Option<i64>) -> bool {
+    !archived && active_version.is_some()
+}
+/// Guarda para las tareas ya vivas (E4): pueden avanzar/terminar salvo
+/// archivado explicito `stop_now`. Sin archivar o en `drain`: si.
+pub fn running_tasks_may_finish(archive_mode: Option<ArchiveMode>) -> bool {
+    archive_mode != Some(ArchiveMode::StopNow)
+}
+
 /// Vocabulario cerrado de clases de herramienta (cap. D s3). El mapeo a
 /// herramientas reales del inventario es E3; aqui no se inventan guilds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
