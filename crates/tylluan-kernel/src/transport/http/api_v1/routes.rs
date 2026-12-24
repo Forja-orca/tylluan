@@ -406,6 +406,9 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/agent-cards/{card_id}", get(api_agent_cards::get_handler).patch(api_agent_cards::patch_card_handler))
         .route("/api/v1/agent-cards/{card_id}/nodes", get(api_agent_cards::card_nodes_handler))
         .route("/api/v1/runtime/posts", get(api_runtime_posts::posts_handler))
+        // HERDR-F1: presencia de Herdr, solo operador humano (handler) y
+        // clase Operador (auth::ROUTE_CLASSES); solo lectura agent.list.
+        .route("/api/v1/runtime/herdr/presence", get(super::api_herdr::herdr_presence_handler))
         .route("/api/v1/runtime/posts/{post_id}", put(api_runtime_posts::assign_post_handler))
         // U-SILVA-SUMMARY-RUTA (ronin-2, TL T7381): registra el GET
         // /api/v1/silva/graph/summary. El handler silva_graph_summary_handler

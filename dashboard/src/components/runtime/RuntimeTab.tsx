@@ -36,6 +36,26 @@ export type RuntimeNode = {
   weight: number;
 };
 
+export type HerdrPanel = {
+  pane_id: string;
+  workspace_id: string | null;
+  tab_id: string | null;
+  harness: string | null;
+  agent_name: string | null;
+  presence: 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
+  availability: string;
+  availability_source: string;
+};
+
+export type HerdrPresence = {
+  enabled: boolean;
+  status: 'ok' | 'disabled' | 'not_configured' | 'unreachable' | 'unsupported_platform';
+  source: string;
+  observed_at_unix: number;
+  panels: HerdrPanel[];
+  note: string;
+};
+
 type BridgeLike = {
   fetchRaw: (url: string, init?: RequestInit) => Promise<unknown>;
 };
@@ -75,6 +95,7 @@ export function RuntimeTab({ bridge }: RuntimeTabProps) {
   const [sideOpen, setSideOpen] = useState(false);
   const [sideNode, setSideNode] = useState<NodeSilva | null>(null);
   const [sideEstado, setSideEstado] = useState<NodeSideCardEstado>('carga');
+  const [herdr, setHerdr] = useState<HerdrPresence | null>(null);
 
   useEffect(() => {
     if (!bridge) {
@@ -108,6 +129,15 @@ export function RuntimeTab({ bridge }: RuntimeTabProps) {
       }
     }
     load();
+    // HERDR-F1: presencia solo del operador; si esta sesion no lo es, la
+    // seccion dice desconocido y el resto de la pestana sigue igual.
+    b.fetchRaw('/api/v1/runtime/herdr/presence')
+      .then((raw) => {
+        if (!cancelled && raw && typeof raw === 'object') setHerdr(raw as HerdrPresence);
+      })
+      .catch(() => {
+        if (!cancelled) setHerdr(null);
+      });
     return () => {
       cancelled = true;
     };
@@ -125,6 +155,34 @@ export function RuntimeTab({ bridge }: RuntimeTabProps) {
       setPosts((prev) =>
         prev ? prev.map((p) => (p.post_id === postId ? { ...p, card_id: cardId } : p)) : prev
       );
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        setUnauthorized(true);
+      } else {
+        setError(errorMessage(err));
+      }
+    }
+  };
+
+  // Interruptor del operador en pantalla: validate da el etag y edit
+  // escribe solo herdr.enabled por la via validada de config.
+  const toggleHerdr = async (enabled: boolean) => {
+    if (!bridge) return;
+    const b = bridge;
+    try {
+      const edits = [{ key: 'herdr.enabled', value: enabled }];
+      const validado = (await b.fetchRaw('/api/v1/config/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ edits }),
+      })) as { etag?: string };
+      await b.fetchRaw('/api/v1/config/edit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ edits, etag: validado?.etag }),
+      });
+      const raw = await b.fetchRaw('/api/v1/runtime/herdr/presence');
+      if (raw && typeof raw === 'object') setHerdr(raw as HerdrPresence);
     } catch (err) {
       if (isUnauthorizedError(err)) {
         setUnauthorized(true);
@@ -264,6 +322,55 @@ export function RuntimeTab({ bridge }: RuntimeTabProps) {
                   </tr>
                 );
               })}
+            </tbody>
+          </table>
+        )}
+      </section>
+
+
+      {/* HERDR-F1: presencia de paneles, separada de la disponibilidad */}
+      <section data-testid="runtime-herdr" className="runtime-herdr">
+        <h2>{t('runtime.herdr.title')}</h2>
+        <p>{t('runtime.herdr.switch_help')}</p>
+        <p>{t('runtime.herdr.presence_note')}</p>
+        <label htmlFor="runtime-herdr-switch">
+          <input
+            id="runtime-herdr-switch"
+            data-testid="runtime-herdr-switch"
+            type="checkbox"
+            checked={herdr?.enabled === true}
+            disabled={herdr === null}
+            onChange={(e) => void toggleHerdr(e.target.checked)}
+          />
+          {t('runtime.herdr.switch_label')}
+        </label>
+        {herdr === null ? (
+          <p data-testid="runtime-herdr-unknown">{t('runtime.herdr.unknown')}</p>
+        ) : herdr.status === 'disabled' ? (
+          <p data-testid="runtime-herdr-disabled">{t('runtime.herdr.disabled')}</p>
+        ) : herdr.status !== 'ok' ? (
+          <p data-testid="runtime-herdr-unreachable">{t('runtime.herdr.unreachable')}</p>
+        ) : herdr.panels.length === 0 ? (
+          <p data-testid="runtime-herdr-empty">{t('runtime.herdr.empty')}</p>
+        ) : (
+          <table data-testid="runtime-herdr-table" className="w-full border-collapse">
+            <thead>
+              <tr>
+                <th>{t('runtime.herdr.col_pane')}</th>
+                <th>{t('runtime.herdr.col_harness')}</th>
+                <th>{t('runtime.herdr.col_presence')}</th>
+                <th>{t('runtime.herdr.col_availability')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {herdr.panels.map((panel) => (
+                <tr key={panel.pane_id}>
+                  <td>{panel.agent_name ?? panel.pane_id}</td>
+                  <td>{panel.harness ?? '—'}</td>
+                  <td>{t(('runtime.herdr.state_' + panel.presence) as never)}</td>
+                  <td>{t('runtime.herdr.availability_unknown')}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
         )}

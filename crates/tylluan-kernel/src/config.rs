@@ -223,6 +223,39 @@ pub struct TylluanConfig {
     /// MCP/REST. Tylluan no los ejecuta; coordina puestos/workflows.
     #[serde(default)]
     pub workflows: WorkflowsConfig,
+
+    /// HERDR-F1 (Jose, 2026-12-24): presencia de Herdr, companero externo
+    /// supervisado. Apagado por defecto; encenderlo solo lee `agent.list`
+    /// del socket local en nombre del operador (ver `crate::herdr`).
+    #[serde(default)]
+    pub herdr: HerdrConfig,
+}
+
+/// HERDR-F1: interruptor y socket de Herdr. Todo apagado de serie y con
+/// control en pantalla (`herdr.enabled` en el esquema de Ajustes y en la
+/// pestana Equipo y workflows); `socket_path` vacio = ruta de serie de
+/// Herdr (`~/.config/herdr/herdr.sock`), nunca la variable de entorno de
+/// un panel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HerdrConfig {
+    /// «Usar Herdr para ver donde estan los agentes». Apagado: ni se
+    /// abre el socket. Encendido: solo lectura de presencia.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Socket local de la sesion de Herdr que el operador senala.
+    #[serde(default)]
+    pub socket_path: String,
+    /// Tope de espera del socket, en milisegundos.
+    #[serde(default = "default_herdr_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_herdr_timeout_ms() -> u64 { 500 }
+
+impl Default for HerdrConfig {
+    fn default() -> Self {
+        Self { enabled: false, socket_path: String::new(), timeout_ms: default_herdr_timeout_ms() }
+    }
 }
 
 /// `[workflows]` (E2.1): interruptores del operador en lenguaje llano.
