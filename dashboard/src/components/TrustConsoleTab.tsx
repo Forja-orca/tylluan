@@ -174,8 +174,8 @@ export const TrustConsoleTab: React.FC = () => {
             <span className="text-xs font-semibold text-muted-foreground">MCP Spec &amp; Extensions</span>
             <Layers className="w-4 h-4 text-cyan-700 dark:text-cyan-400" />
           </div>
-          <div className="text-xl font-mono text-cyan-700 dark:text-cyan-400 font-bold">SSE</div>
-          <div className="text-xs text-muted-foreground mt-2">Endpoint: <span className="font-mono text-cyan-700 dark:text-cyan-400">/sse</span> · Extensions: <span className="text-cyan-700 dark:text-cyan-400">tasks: &#123;&#125;, apps: &#123;&#125;</span></div>
+          <div className="text-xl font-mono text-cyan-700 dark:text-cyan-400 font-bold">HTTP</div>
+          <div className="text-xs text-muted-foreground mt-2">Endpoint: <span className="font-mono text-cyan-700 dark:text-cyan-400">/mcp</span> · Extensions: <span className="text-cyan-700 dark:text-cyan-400">tasks: &#123;&#125;, apps: &#123;&#125;</span></div>
         </div>
       </div>
 

@@ -235,7 +235,7 @@ function RealtimeAgentsTab({ notify }: { notify: (msg: string, type?: 'info' | '
  <div className="flex items-center justify-between">
  <div>
  <span className="text-xs font-bold uppercase text-slate-500">Connected Agents</span>
- <p className="text-[11px] text-slate-600 font-mono mt-0.5">MCP Protocol Bridge · HTTP Streamable + SSE</p>
+ <p className="text-[11px] text-slate-600 font-mono mt-0.5">MCP Protocol Bridge · HTTP Streamable</p>
  </div>
  <div className="flex items-center gap-3">
  <div className="flex -space-x-2">

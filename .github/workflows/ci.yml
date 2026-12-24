@@ -58,6 +58,12 @@ jobs:
       # tylluan_jobs (vacia -> [], insertado -> ese job); mata la mutacion
       # de volver a hardcodear la respuesta del handler.
       - run: cargo test -p tylluan-kernel --test u_jobs_lista_fabrica
+      # U39: tests de integracion estaticos que ningun job corria (63 de 145
+      # sin cablear en 7082f80a); estos 3 pasan en Linux y cazan rutas
+      # duplicadas, declaraciones exec sin tabla y corpus de descripciones.
+      - run: cargo test -p tylluan-kernel --test route_uniqueness
+      - run: cargo test -p tylluan-kernel --test exec_tools_declarations_cover_fn_table
+      - run: cargo test -p tylluan-kernel --test tool_description_corpus_v1
       - run: cargo test -p tylluan-cli
       # Optional features get no --features anywhere else in CI, so tylluan-link's
       # mainline-dht code never compiled: it was written against the mainline 0.x
