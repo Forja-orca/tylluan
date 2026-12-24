@@ -497,6 +497,11 @@ fn exec_like_heuristic_measured_over_guilds_outside_core() {
             "builders/plugins/sandbox.sandbox_python".to_string(),
             "builders/plugins/sandbox.sandbox_status".to_string(),
             "builders/plugins/screenshot_tools.screenshot_capture".to_string(),
+            // U39 (2026-12-24): ingest ejecuta ffprobe con argv fijo y sin
+            // shell (guilds/scholars/plugins/ingest.py, _extract_media_meta)
+            // para metadatos media; falso negativo medido, no oculto.
+            "scholars/plugins/ingest.ingest_directory".to_string(),
+            "scholars/plugins/ingest.ingest_file".to_string(),
             "scholars/plugins/search.search_code_structure".to_string(),
             "scholars/plugins/search.search_content".to_string(),
             "wardens/plugins/biome_warden.biome_format_file".to_string(),

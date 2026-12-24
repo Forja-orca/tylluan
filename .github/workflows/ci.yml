@@ -615,6 +615,10 @@ jobs:
       # layer1_corpus_acceptance is included beyond the 12 named: T2633's
       # literal output shows it green in 0.03 s with the real 348-injection
       # corpus -- inside the "los que salgan verdes" clause of T2626-(2).
+      # U39 (2026-12-24): +24 binarios del baseline medidos verdes y
+      # rapidos en Linux (<=2.5 s/binario, sin env/red/sockets/spawn/sleep
+      # en el fichero; router in-process o estaticos), lineas borradas de
+      # scripts/integration_tests_baseline.txt (regla de encogimiento T8).
       - name: Run deep-measured green integration binaries
         # M7 (TL T2682): ONE cargo invocation, many --test filters -- fourteen
         # separate calls paid the same compile/link work up to fourteen times.
@@ -645,7 +649,31 @@ jobs:
             --test f4_topology_operator_gate \
             --test f5_federation_nodes_operator_gate \
             --test federation_p2p_auth_matrix \
-            --test u67b_startup_no_sse
+            --test u67b_startup_no_sse \
+            --test agent_session_persistence \
+            --test broadcast_integration \
+            --test cola_d35_acceptance \
+            --test coloquio_invisible_text \
+            --test coloquio_pagination_e2e \
+            --test concurrent_agents \
+            --test decide_admin_read_api \
+            --test decide_parity_e2e \
+            --test dump_catalog_test \
+            --test exec_like_tool_names \
+            --test exec_like_tool_names_all_guilds \
+            --test fingerprint_counters_endpoint_test \
+            --test health_sovereign_count \
+            --test http_endpoint_tests \
+            --test mcp_2026_07_28_tasks_test \
+            --test memory_write_concurrency \
+            --test oauth_f2_consent \
+            --test oauth_f2_scope_challenges \
+            --test oauth_operator_gate \
+            --test quarantine_endpoint_test \
+            --test repo_map_endpoint_test \
+            --test router_websearch_args \
+            --test runtime_tasks \
+            --test slo_target_config
 
   desktop-tauri-check:
     name: Desktop — Tauri shell check
