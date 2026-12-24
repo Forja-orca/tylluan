@@ -1,3 +1,12 @@
+"""Harness E2E (U-HARNESS-E2E-RUTAS): sin rutas de otra maquina ni token literal.
+
+Configuracion por entorno, con defecto derivado de este fichero:
+  TYLLUAN_E2E_BASE_DIR  raiz del repo (defecto: dos niveles sobre tests/e2e/)
+  TYLLUAN_E2E_KERNEL_BIN binario del kernel (defecto: target/release/tylluan-nexus[.exe])
+  TYLLUAN_E2E_PORT      puerto del kernel de prueba (defecto: 47133, nunca el de produccion)
+  TYLLUAN_E2E_TOKEN     token Bearer (o TYLLUAN_TOKEN); sin el, el harness no arranca
+  TYLLUAN_E2E_DATA_DIR  directorio de datos (defecto: <base>/data)
+"""
 import os
 import subprocess
 import time
@@ -6,15 +15,37 @@ import sqlite3
 import json
 import uuid
 import sys
+from pathlib import Path
 
-# --- CONFIGURACIÓN SOBERANA ---
-BASE_DIR = r"e:\ProyectoPredecesor"
-KERNEL_BIN = os.path.join(BASE_DIR, "target", "release", "tylluan-nexus.exe")
-DB_MAILBOX = os.path.join(BASE_DIR, "data", "mailbox.db")
-DB_SILVA = os.path.join(BASE_DIR, "data", "silva.db")
-PORT = 3033
-TOKEN = os.environ.get("TYLLUAN_TOKEN", "")
-BASE_URL = f"http://localhost:{PORT}"
+
+def resolve_config(env=None):
+    env = os.environ if env is None else env
+    base = Path(env.get("TYLLUAN_E2E_BASE_DIR") or Path(__file__).resolve().parents[2])
+    exe = "tylluan-nexus.exe" if os.name == "nt" else "tylluan-nexus"
+    kernel_bin = env.get("TYLLUAN_E2E_KERNEL_BIN") or str(base / "target" / "release" / exe)
+    data = Path(env.get("TYLLUAN_E2E_DATA_DIR") or base / "data")
+    port = int(env.get("TYLLUAN_E2E_PORT") or 47133)
+    token = env.get("TYLLUAN_E2E_TOKEN") or env.get("TYLLUAN_TOKEN") or ""
+    return {
+        "base_dir": str(base),
+        "kernel_bin": kernel_bin,
+        "db_mailbox": str(data / "mailbox.db"),
+        "db_silva": str(data / "silva.db"),
+        "port": port,
+        "token": token,
+        "base_url": f"http://127.0.0.1:{port}",
+    }
+
+
+_CFG = resolve_config()
+BASE_DIR = _CFG["base_dir"]
+KERNEL_BIN = _CFG["kernel_bin"]
+DB_MAILBOX = _CFG["db_mailbox"]
+DB_SILVA = _CFG["db_silva"]
+PORT = _CFG["port"]
+TOKEN = _CFG["token"]
+BASE_URL = _CFG["base_url"]
+
 
 class TylluanE2EHarness:
     def __init__(self):
@@ -27,6 +58,11 @@ class TylluanE2EHarness:
         print(f"[E2E] {msg}", flush=True)
 
     def run_all(self):
+        if not TOKEN:
+            self.log("Falta TYLLUAN_E2E_TOKEN (o TYLLUAN_TOKEN): el harness no arranca sin token de entorno.")
+            self.results["P1"] = "FAILED_NO_TOKEN"
+            self.generate_report()
+            return
         try:
             self.p1_start_and_handshake()
             if self.results["P1"] == "PASSED":

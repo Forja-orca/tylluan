@@ -454,8 +454,10 @@ pub struct GuildProcess {
 }
 
 /// Determine if a guild is "destructive" based on its declared CAPABILITIES.
-/// Destructive guilds can execute system commands or write outside their sandbox.
-/// Guilds without CAPABILITIES (null) are conservatively treated as non-destructive.
+/// Destructive guilds can execute system commands, write outside their
+/// sandbox, or reach the network (U20: the network axis counts too — a guild
+/// that only talks to the network can still exfiltrate). Guilds without
+/// CAPABILITIES are conservatively treated as destructive.
 pub fn is_destructive_guild(caps: &serde_json::Value) -> bool {
     // process_execution:
     //   true          → destructive (can run any command)
@@ -484,7 +486,23 @@ pub fn is_destructive_guild(caps: &serde_json::Value) -> bool {
             return true;
         }
 
+    // U20: network axis. Declared network_hosts (non-empty list, or a
+    // non-empty string such as "*") means the guild reaches the network:
+    // mark it even when process_execution is explicitly false.
+    match caps.get("network_hosts") {
+        Some(v) if v.as_array().is_some_and(|a| !a.is_empty()) => return true,
+        Some(v) if v.as_str().is_some_and(|h| !h.trim().is_empty()) => return true,
+        _ => {}
+    }
+
     false
+}
+
+/// U20: classification from the catalog lookup. A guild that is NOT in the
+/// catalog (or has no CAPABILITIES entry) is unknown, not harmless:
+/// conservatively destructive, same as an undeclared process_execution.
+pub fn is_destructive_catalog_entry(caps: Option<&serde_json::Value>) -> bool {
+    caps.map(is_destructive_guild).unwrap_or(true)
 }
 
 /// Extract the first word (binary) from a tool call's "command" argument.
@@ -1392,11 +1410,10 @@ GuildLauncher::Python { module_path } => {
                         crate::config::SandboxProfile::Strict => true,
                         _ => {
                             let catalog = crate::router::catalog::builtin_catalog();
-                            catalog.iter()
+                            let caps = catalog.iter()
                                 .find(|d| d.name == self.name)
-                                .and_then(|d| d.capabilities.as_ref())
-                                .map(is_destructive_guild)
-                                .unwrap_or(false)
+                                .and_then(|d| d.capabilities.as_ref());
+                            is_destructive_catalog_entry(caps)
                         }
                     };
 
@@ -3164,6 +3181,33 @@ fn apply_bash_optin(launcher_env: &mut Vec<(String, String)>, guild: &str, allow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn u20_guild_solo_red_se_marca_y_fuera_de_catalogo_no_es_inocuo() {
+        // Solo red: sin ejecucion ni filesystem amplio, pero con hosts.
+        let solo_red = serde_json::json!({
+            "process_execution": false,
+            "filesystem_scope": [],
+            "network_hosts": ["example.com:443"],
+        });
+        assert!(is_destructive_guild(&solo_red), "eje de red debe marcar (U20)");
+        let red_comodin = serde_json::json!({
+            "process_execution": false,
+            "network_hosts": "*",
+        });
+        assert!(is_destructive_guild(&red_comodin));
+        // Sin red declarada ni otros ejes: no se marca (sin falsos positivos).
+        let inocuo = serde_json::json!({
+            "process_execution": false,
+            "filesystem_scope": [],
+            "network_hosts": [],
+        });
+        assert!(!is_destructive_guild(&inocuo));
+        // Fuera de catalogo / sin capabilities: desconocido != inocuo.
+        assert!(is_destructive_catalog_entry(None));
+        assert!(!is_destructive_catalog_entry(Some(&inocuo)));
+        assert!(is_destructive_catalog_entry(Some(&solo_red)));
+    }
 
     // ── U02 (muro MCP): pin de ejecutable + lista de salida ─────────────
 
