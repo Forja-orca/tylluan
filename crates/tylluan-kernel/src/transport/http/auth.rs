@@ -762,6 +762,7 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("GET", "/api/v1/runtime/posts", RouteClass::AgentRead),
     ("PUT", "/api/v1/runtime/posts/{post_id}", RouteClass::Operator),
     ("GET", "/api/v1/runtime/tasks", RouteClass::Operator),
+    ("GET", "/api/v1/runtime/herdr/presence", RouteClass::Operator),
     ("GET", "/api/v1/sandbox/files/{path}", RouteClass::Operator),
     ("GET", "/api/v1/sandbox/sessions", RouteClass::Operator),
     ("GET", "/api/v1/scheduler/confusion", RouteClass::AgentRead),

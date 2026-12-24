@@ -131,6 +131,10 @@ pub const SCHEMA: &[SchemaField] = &[
     SchemaField { key: "mesh.bootstrap_enabled", section: "network", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"true"#, reason: "sensible: mezcla malla LAN/DHT; se decide en tylluan.toml" },
     SchemaField { key: "mdns.advertise", section: "network", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"false"#, reason: "privacidad: anunciar el nodo en la LAN" },
     SchemaField { key: "mdns.discover", section: "network", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"false"#, reason: "privacidad: descubrir otros nodos en la LAN" },
+    // HERDR-F1: interruptor del operador con control en pantalla (pestana
+    // Equipo y workflows + Ajustes); apagado por defecto, solo lectura.
+    SchemaField { key: "herdr.enabled", section: "connectors", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"false"#, reason: "presencia de Herdr solo lectura; el socket no se entrega a agentes" },
+    SchemaField { key: "herdr.socket_path", section: "connectors", kind: "string", editable: false, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#""""#, reason: "ruta del socket local: la senala el operador en tylluan.toml; vacio = ruta de serie de Herdr" },
     SchemaField { key: "tunnel.enabled", section: "network", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"false"#, reason: "abre red hacia fuera: solo el operador" },
 ];
 
@@ -188,6 +192,9 @@ pub const EDITABLES_NUEVOS_PERMITIDOS: &[&str] = &[
     // U-PANEL-PERMISOS-OPE
     "security.acl.trust_agent_id_header",
     "security.bash.allow_interpreters",
+    // HERDR-F1: interruptor de presencia, apagado por defecto y solo
+    // lectura; encenderlo no concede nada a ningun agente.
+    "herdr.enabled",
 ];
 
 /// D227 v2: privacidad y red que la API **no** puede tocar (orden del TL en T4775).
