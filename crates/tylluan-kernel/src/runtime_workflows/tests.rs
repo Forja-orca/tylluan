@@ -136,3 +136,39 @@ fn defectos_tl_j1_bloqueo_y_delegacion_pares_apagada() {
     assert!(cfg.seed_builtins && cfg.human_terminal_required);
     assert!(ValidationOptions::default().strict_separation_same_agent);
 }
+
+#[test]
+fn e22_todo_interruptor_tiene_hueco_de_pantalla() {
+    // Las claves reales de [workflows] salen de serializar la config:
+    // anadir un campo sin fila en WORKFLOW_SWITCHES pone esto en rojo.
+    let cfg = serde_json::to_value(crate::config::WorkflowsConfig::default()).unwrap();
+    let keys: Vec<&str> = cfg.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys.len(), WORKFLOW_SWITCHES.len(), "claves {keys:?} vs registro");
+    for key in keys {
+        let sw = WORKFLOW_SWITCHES.iter().find(|s| s.key == key)
+            .unwrap_or_else(|| panic!("interruptor {key} sin fila de pantalla"));
+        assert_eq!(sw.screen_control, format!("settings:workflows.{key}"));
+        assert!(!sw.label_es.is_empty() && !sw.label_en.is_empty() && !sw.note_es.is_empty());
+        let declared: serde_json::Value = serde_json::from_str(sw.default_json).unwrap();
+        assert_eq!(declared, cfg[key], "defecto de {key}");
+    }
+    // J1: defecto encendido y residual escrito junto al interruptor.
+    let j1 = WORKFLOW_SWITCHES.iter().find(|s| s.key == "strict_separation_same_agent").unwrap();
+    assert_eq!(j1.default_json, "true");
+    assert!(j1.note_es.contains("Dos credenciales"));
+}
+
+#[test]
+fn e22_j1_se_lee_del_toml_real_y_sin_clave_es_bloqueo() {
+    // Lectura desde el fichero real del operador (mutacion: ignorar la
+    // clave o cambiar el defecto pone esto en rojo).
+    let sin: crate::config::TylluanConfig = toml::from_str("").unwrap();
+    assert!(sin.workflows.strict_separation_same_agent, "sin clave: bloqueo J1");
+    assert!(!sin.workflows.peer_delegation_enabled);
+    let relajado: crate::config::TylluanConfig =
+        toml::from_str("[workflows]\nstrict_separation_same_agent = false\n").unwrap();
+    assert!(!relajado.workflows.strict_separation_same_agent,
+        "solo el operador, en su config, relaja J1");
+    assert!(relajado.workflows.enabled && relajado.workflows.human_terminal_required,
+        "el resto conserva defectos seguros");
+}

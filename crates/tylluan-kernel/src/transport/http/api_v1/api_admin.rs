@@ -982,6 +982,21 @@ pub async fn save_config_handler(State(state): State<Arc<HttpState>>, Json(req):
             "reason": "Only settings marked editable can be changed over HTTP. The rest (who gets in, what listens, what runs, what leaves this machine, and anything unknown) is edited by hand in tylluan.toml."
         }))).into_response();
     }
+    // E2.2: el POST de config entera tampoco relaja interruptores del
+    // Runtime sin humano real (dev-bypass no basta, D s5.2).
+    {
+        let diff_keys: Vec<String> = super::config_safe::config_diff(&old_value, &new_value)
+            .iter().filter_map(|d| d.get("key").and_then(|k| k.as_str()).map(str::to_string)).collect();
+        if !super::config_safe::workflows_change_allowed(
+            diff_keys.iter().map(String::as_str),
+            &crate::transport::http::auth::Principal::capture(),
+        ) {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                "error": {"code": "operator_only",
+                    "message": "Los interruptores del Runtime solo los cambia el operador humano."}
+            }))).into_response();
+        }
+    }
     let old_embedding = old_config.memory.embedding_model.clone();
 
     let config_path = super::config_safe::config_path();

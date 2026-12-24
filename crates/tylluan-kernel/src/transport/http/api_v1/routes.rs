@@ -405,11 +405,27 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/agent-cards", get(api_agent_cards::list_handler))
         .route("/api/v1/agent-cards/{card_id}", get(api_agent_cards::get_handler).patch(api_agent_cards::patch_card_handler))
         .route("/api/v1/agent-cards/{card_id}/nodes", get(api_agent_cards::card_nodes_handler))
-        .route("/api/v1/runtime/posts", get(api_runtime_posts::posts_handler))
+        .route("/api/v1/runtime/posts", get(api_runtime_posts::posts_handler).post(api_runtime_workflows::create_post_handler))
         // HERDR-F1: presencia de Herdr, solo operador humano (handler) y
         // clase Operador (auth::ROUTE_CLASSES); solo lectura agent.list.
         .route("/api/v1/runtime/herdr/presence", get(super::api_herdr::herdr_presence_handler))
-        .route("/api/v1/runtime/posts/{post_id}", put(api_runtime_posts::assign_post_handler))
+        .route("/api/v1/runtime/posts/{post_id}", put(api_runtime_posts::assign_post_handler).delete(api_runtime_workflows::delete_post_handler))
+        // E2.2 CRUD solo-humano Runtime (D s14): perfiles/workflows,
+        // validate en seco, export/import, interruptores. Sin tool MCP.
+        .route("/api/v1/runtime/config", get(api_runtime_workflows::runtime_config_handler))
+        .route("/api/v1/runtime/profiles", get(api_runtime_workflows::list_profiles_handler).post(api_runtime_workflows::create_profile_handler))
+        .route("/api/v1/runtime/profiles/{profile_id}", get(api_runtime_workflows::get_profile_handler).put(api_runtime_workflows::update_profile_handler).delete(api_runtime_workflows::delete_profile_handler))
+        .route("/api/v1/runtime/profiles/{profile_id}/clone", post(api_runtime_workflows::clone_profile_handler))
+        .route("/api/v1/runtime/profiles/{profile_id}/versions", get(api_runtime_workflows::profile_versions_handler))
+        .route("/api/v1/runtime/workflows", get(api_runtime_workflows::list_workflows_handler).post(api_runtime_workflows::create_workflow_handler))
+        .route("/api/v1/runtime/workflows/validate", post(api_runtime_workflows::validate_workflow_handler))
+        .route("/api/v1/runtime/workflows/import", post(api_runtime_workflows::import_workflow_handler))
+        .route("/api/v1/runtime/workflows/{workflow_id}", get(api_runtime_workflows::get_workflow_handler).put(api_runtime_workflows::update_workflow_handler).delete(api_runtime_workflows::delete_workflow_handler))
+        .route("/api/v1/runtime/workflows/{workflow_id}/activate", post(api_runtime_workflows::activate_workflow_handler))
+        .route("/api/v1/runtime/workflows/{workflow_id}/deactivate", post(api_runtime_workflows::deactivate_workflow_handler))
+        .route("/api/v1/runtime/workflows/{workflow_id}/archive", post(api_runtime_workflows::archive_workflow_handler))
+        .route("/api/v1/runtime/workflows/{workflow_id}/clone", post(api_runtime_workflows::clone_workflow_handler))
+        .route("/api/v1/runtime/workflows/{workflow_id}/export", get(api_runtime_workflows::export_workflow_handler))
         // U-SILVA-SUMMARY-RUTA (ronin-2, TL T7381): registra el GET
         // /api/v1/silva/graph/summary. El handler silva_graph_summary_handler
         // (U-RT-NODOS pieza 2) existia en api_silva.rs sin ruta -> 404

@@ -409,6 +409,7 @@ pub fn kernel_snapshot(config: Option<&crate::config::TylluanConfig>) -> Guardia
             ("*", "/api/v1/memory/search") => "lectura con alcance del principal; sin efecto externo",
             ("*", "/api/v1/silva/analyze") => "analisis de lectura sobre el grafo propio",
             ("POST", "/api/v1/silva/edge/search") => "busqueda de lectura",
+            ("POST", "/api/v1/runtime/workflows/validate") => "dry-run sin efectos: valida sin guardar (E2.2)",
             ("*", "/sse") => "canal de eventos del principal autenticado",
             _ => return None,
         })
