@@ -765,6 +765,7 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("POST", "/api/v1/routing/anchors", RouteClass::Operator),
     ("POST", "/api/v1/routing/anchors/reembed", RouteClass::Operator),
     ("GET", "/api/v1/runtime/config", RouteClass::Operator),
+    ("GET", "/api/v1/runtime/me", RouteClass::AgentRead),
     ("GET", "/api/v1/runtime/posts", RouteClass::AgentRead),
     ("POST", "/api/v1/runtime/posts", RouteClass::Operator),
     ("PUT", "/api/v1/runtime/posts/{post_id}", RouteClass::Operator),
@@ -1056,6 +1057,9 @@ mod approvals_operator_class_tests {
             ("GET", "/api/v1/runtime/workflows"),
             ("GET", "/api/v1/runtime/workflows/desarrollo"),
             ("POST", "/api/v1/runtime/workflows/validate"),
+            // Adaptacion del TL (lote 97): la mutacion /me AgentRead -> Operator
+            // sobrevivia a todos los tests; el agente lee SOLO su paquete.
+            ("GET", "/api/v1/runtime/me"),
         ] {
             assert_eq!(route_class(m, path), Some(RouteClass::AgentRead), "{m} {path}");
         }

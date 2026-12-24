@@ -282,11 +282,20 @@ pub struct WorkflowsConfig {
     /// defecto (TL 20:32); encenderla es decision del operador.
     #[serde(default)]
     pub peer_delegation_enabled: bool,
+    /// E3.1: ofrecer el paquete del puesto (prompt/normas/permisos en
+    /// llano) al agente que llega, por /runtime/me e
+    /// initialize.instructions. Ofrecer no concede permisos.
+    #[serde(default = "default_true")]
+    pub prompt_delivery: bool,
+    /// Tope del paquete; si no cabe, indice + aviso, sin truncar.
+    #[serde(default = "default_max_package_bytes")]
+    pub max_package_bytes: usize,
     #[serde(default = "default_workflow_max_nodes")]
     pub max_nodes: usize,
     #[serde(default = "default_workflow_max_edges")]
     pub max_edges: usize,
 }
+fn default_max_package_bytes() -> usize { 16384 }
 fn default_workflow_max_nodes() -> usize { 256 }
 fn default_workflow_max_edges() -> usize { 1024 }
 impl TylluanConfig {
@@ -301,8 +310,8 @@ impl TylluanConfig {
 impl Default for WorkflowsConfig {
     fn default() -> Self {
         Self { enabled: true, seed_builtins: true, strict_separation_same_agent: true,
-               allow_bounded_cycles: true, human_terminal_required: true, peer_delegation_enabled: false,
-               max_nodes: default_workflow_max_nodes(), max_edges: default_workflow_max_edges() }
+               allow_bounded_cycles: true, human_terminal_required: true, peer_delegation_enabled: false, prompt_delivery: true,
+               max_package_bytes: default_max_package_bytes(), max_nodes: default_workflow_max_nodes(), max_edges: default_workflow_max_edges() }
     }
 }
 

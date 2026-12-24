@@ -413,6 +413,7 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         // E2.2 CRUD solo-humano Runtime (D s14): perfiles/workflows,
         // validate en seco, export/import, interruptores. Sin tool MCP.
         .route("/api/v1/runtime/config", get(api_runtime_workflows::runtime_config_handler))
+        .route("/api/v1/runtime/me", get(api_runtime_workflows::runtime_me_handler))
         .route("/api/v1/runtime/profiles", get(api_runtime_workflows::list_profiles_handler).post(api_runtime_workflows::create_profile_handler))
         .route("/api/v1/runtime/profiles/{profile_id}", get(api_runtime_workflows::get_profile_handler).put(api_runtime_workflows::update_profile_handler).delete(api_runtime_workflows::delete_profile_handler))
         .route("/api/v1/runtime/profiles/{profile_id}/clone", post(api_runtime_workflows::clone_profile_handler))
