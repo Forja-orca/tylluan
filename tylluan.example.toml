@@ -479,3 +479,21 @@ shutdown_timeout_ms = 5000
 # secuencia ordenada si el runtime seguiria esperando hilos (ONNX/SQLite).
 # Apagado por defecto: activarlo es decision del operador tras medir.
 shutdown_force_exit = false
+
+[workflows]
+# E2.1 Runtime: equipos de agentes completos con su propio arnes
+# (Claude Code, Muse, opencode, pi, DSH...) conectados por MCP o REST.
+# Tylluan NO los ejecuta ni los despierta y no es un endpoint de modelo:
+# coordina puestos, workflows, artefactos, revisiones y puertas, e impone
+# su ACL solo sobre las herramientas que pasan por Tylluan. El perfil no
+# encierra al agente en su arnes ni puede obligarle a obedecer un prompt.
+# PraisonAI, si entra, sera un agente externo mas por MCP/REST.
+# enabled = true
+# seed_builtins = true        # pila de serie; solo antes del primer arranque
+# strict_separation_same_agent = true  # quien hace no revisa (bloqueo);
+#                             # false = aviso visible, decision del operador
+# peer_delegation_enabled = false  # delegacion entre pares; apagada por defecto
+# allow_bounded_cycles = true # bucles con cota de vueltas sin humano dentro
+# human_terminal_required = true
+# max_nodes = 256
+# max_edges = 1024

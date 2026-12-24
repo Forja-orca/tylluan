@@ -189,17 +189,21 @@ async fn renombrado_puestos_y_404() {
     let (s1, posts) = call(app.clone(), get_as(MASTER, "/api/v1/runtime/posts")).await;
     assert_eq!(s1, StatusCode::OK);
     assert!(posts.as_array().unwrap().len() >= 2, "puestos sembrados");
-    let (s2, _) = call(app.clone(), put_post("tl", Some(&card))).await;
+    // E2.1: un agente puede ocupar varios puestos sin moverse (ya no hay "mover").
+    let (s2, _) = call(app.clone(), put_post("coordinador", Some(&card))).await;
     assert_eq!(s2, StatusCode::OK);
-    let (s3, _) = call(app.clone(), put_post("worker", Some(&card))).await;
+    let (s3, _) = call(app.clone(), put_post("ejecutor", Some(&card))).await;
     assert_eq!(s3, StatusCode::OK);
     let (_, list) = call(app.clone(), get_as(MASTER, "/api/v1/agent-cards")).await;
-    let mine = list.as_array().unwrap().iter().find(|c| c["card_id"] == json!(card)).unwrap().clone();
-    assert_eq!(mine["post_id"], json!("worker"), "la card se movio de puesto");
+    let mine: Vec<_> = list.as_array().unwrap().iter().filter(|c| c["card_id"] == json!(card)).collect();
+    assert_eq!(mine.len(), 1, "la card no se duplica en el listado por ocupar dos puestos");
+    assert_eq!(mine[0]["post_id"], json!("coordinador"), "el listado muestra el menor id de sus puestos");
     let (_, posts2) = call(app.clone(), get_as(MASTER, "/api/v1/runtime/posts")).await;
-    let tl = posts2.as_array().unwrap().iter().find(|p| p["post_id"] == json!("tl")).unwrap();
-    assert!(tl["card_id"].is_null(), "tl queda libre al mover");
-    let (s4, _) = call(app.clone(), put_post("tl", Some("card-inexistente"))).await;
+    for id in ["coordinador", "ejecutor"] {
+        let p = posts2.as_array().unwrap().iter().find(|p| p["post_id"] == json!(id)).unwrap();
+        assert_eq!(p["card_id"], json!(card), "{id} sigue ocupado por la misma card (no se mueve)");
+    }
+    let (s4, _) = call(app.clone(), put_post("coordinador", Some("card-inexistente"))).await;
     assert_eq!(s4, StatusCode::NOT_FOUND);
     let (s5, _) = call(app.clone(), put_post("puesto-inexistente", None)).await;
     assert_eq!(s5, StatusCode::NOT_FOUND);

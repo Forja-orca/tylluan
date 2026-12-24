@@ -31,9 +31,12 @@ pub async fn posts_handler(State(state): State<Arc<HttpState>>) -> axum::respons
         Ok(posts) => {
             let items: Vec<serde_json::Value> = posts
                 .into_iter()
-                .map(|(post_id, kind, label, card_id)| {
-                    json!({"post_id": post_id, "kind": kind, "label": label, "card_id": card_id})
-                })
+                .map(|p| json!({
+                    "post_id": p.post_id, "kind": p.kind, "label": p.label,
+                    "card_id": p.card_id, "connected_agent_id": p.card_id,
+                    "profile_id": p.profile_id, "enabled": p.enabled,
+                    "limit_always": p.limit_always, "version": p.version,
+                }))
                 .collect();
             (StatusCode::OK, Json(items)).into_response()
         }
@@ -46,7 +49,11 @@ pub async fn posts_handler(State(state): State<Arc<HttpState>>) -> axum::respons
 
 #[derive(Deserialize)]
 pub struct AssignPostRequest {
+    /// Alias historico; en rutas nuevas manda `connected_agent_id`.
+    #[serde(default)]
     pub card_id: Option<String>,
+    #[serde(default)]
+    pub connected_agent_id: Option<String>,
 }
 
 /// PUT /api/v1/runtime/posts/{post_id} {card_id|null}.
@@ -65,17 +72,25 @@ pub async fn assign_post_handler(
     if !known_post {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "post not found"}))).into_response();
     }
-    if let Some(cid) = &req.card_id {
+    let card_id = req.connected_agent_id.clone().or_else(|| req.card_id.clone());
+    if let Some(cid) = &card_id {
         let known_card = matches!(state.agent_cards.get(cid), Ok(Some(_)));
         if !known_card {
             return (StatusCode::NOT_FOUND, Json(json!({"error": "card not found"}))).into_response();
         }
     }
-    match state.agent_cards.assign_post(&post_id, req.card_id.as_deref()) {
-        Ok(()) => (StatusCode::OK, Json(json!({
+    match state.agent_cards.assign_post(&post_id, card_id.as_deref()) {
+        Ok(warnings) => (StatusCode::OK, Json(json!({
             "post_id": post_id,
-            "card_id": req.card_id,
+            "card_id": card_id,
+            "connected_agent_id": card_id,
+            "warnings": warnings,
         }))).into_response(),
+        Err(e) if e.to_string().contains("same_agent_executor_reviewer") => {
+            (StatusCode::CONFLICT, Json(json!({
+                "error": {"code": "same_agent_executor_reviewer", "message": e.to_string()}
+            }))).into_response()
+        }
         Err(e) => {
         tracing::error!("runtime-posts internal error: {e}");
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "internal error"}))).into_response()

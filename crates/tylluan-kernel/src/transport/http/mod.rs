@@ -991,8 +991,10 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
         ),
         agent_registry: crate::transport::http::api_v1::api_agents::AgentRegistry::new(7200),
         agent_cards: Arc::new(
-            crate::agent_cards::AgentCardStore::new(
+            crate::agent_cards::AgentCardStore::new_with_options(
                 &crate::config::data_file("agent_cards.db").to_string_lossy(),
+                crate::config::TylluanConfig::workflows_or_default().seed_builtins,
+                crate::config::TylluanConfig::workflows_or_default().strict_separation_same_agent,
             )
                 .expect("agent_cards.db init failed"),
         ),
