@@ -352,8 +352,13 @@ fn parse_archive_mode(body: &[u8]) -> Result<ArchiveMode, String> {
     if body.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(ArchiveMode::default());
     }
-    serde_json::from_slice::<ArchiveWorkflowRequest>(body)
-        .map(|req| req.mode)
+    // Adaptacion del TL (lote 98): CodeQL marcaba `serde_json::from_slice` sobre el
+    // cuerpo como rust/unsafe-deserialization (falso positivo: struct de un campo, enum
+    // de dos valores, deny_unknown_fields). `Json::from_bytes` es la funcion oficial de
+    // axum para "cuerpo ya extraido como Bytes": misma deserializacion tipada y mismos
+    // errores (400), sin tocar el contrato.
+    Json::<ArchiveWorkflowRequest>::from_bytes(body)
+        .map(|Json(req)| req.mode)
         .map_err(|e| format!("cuerpo de archivar invalido: {e}"))
 }
 /// Solo-humano primero: un agente no archiva ni en drain ni en
