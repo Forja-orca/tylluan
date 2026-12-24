@@ -6,7 +6,7 @@ version = "3.0.0a1"
 description = "Python tool guilds for the TylluanNexus Sovereign Agentic Hub"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 authors = [
     { name = "TylluanMCP Contributors" }
 ]

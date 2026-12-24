@@ -161,5 +161,6 @@ describe('U67c fragmentos de conexion copiables sin SSE', () => {
     // Aquí se comprueba el literal del bloque, que es el único punto del componente.
     const src = readFileSync(resolve(__dirname, '../CollectiveTab.tsx'), 'utf8');
     expect(src).not.toMatch(NO_SSE);
+    expect(src).not.toMatch(/HTTP Streamable \+ SSE/);
   });
 });

@@ -89,3 +89,13 @@ def test_install_sh_syntax_ok():
         r.stdout.decode("utf-8", "replace"),
         r.stderr.decode("utf-8", "replace"),
     )
+
+
+def test_pyproject_floor_is_311_u52():
+    # U52: pyproject declaraba >=3.12 contra el suelo 3.11 de U50 (install.sh,
+    # PY_MIN del kernel, hashes compilados para 3.11, ruff target py311): quien
+    # instalaba por pyproject en 3.11 era rechazado pese a ser el suelo oficial.
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    m = re.search(r'requires-python\s*=\s*">=3\.(\d+)"', text)
+    assert m, "requires-python no encontrado en pyproject.toml"
+    assert m.group(1) == "11", f"pyproject suelo 3.{m.group(1)} != 3.11 (U50/U52)"

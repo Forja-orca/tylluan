@@ -64,6 +64,14 @@ describe('TrustConsoleTab — sovereign tools counter (D5)', () => {
     expect(screen.getByText(/— \/ 6/)).toBeDefined();
   });
 
+  it('U67c: anuncia el transporte real HTTP /mcp, no el SSE retirado', async () => {
+    mockHealth({ ok: true, count: 6 });
+    const { container } = render(<TrustConsoleTab />);
+    await waitFor(() => expect(screen.getByText('VERIFIED')).toBeDefined());
+    expect(container.textContent).toContain('/mcp');
+    expect(container.textContent).not.toMatch(/\/sse(?![\w-])/i);
+  });
+
   describe('Salud del recall integration (LOTE AD)', () => {
     it('shows "kernel sin telemetría de recall (actualiza)" when recall field is absent in components', async () => {
       fetchRaw.mockImplementation((url: string) => {
