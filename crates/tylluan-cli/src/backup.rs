@@ -1119,9 +1119,10 @@ pub(crate) fn backup_files(
             manifest.signer_fingerprint = Some(signer.fingerprint.clone());
             let canonical = manifest_canonical_bytes(&manifest)?;
             manifest.signature = Some(hex::encode(hmac_sha256(&signer.key, &canonical)));
-            // La huella queda en el manifiesto (`signer_fingerprint`); aqui solo
-            // se dice que se firmo y con que tipo de clave, sin derivados de la clave.
-            println!("  🔏 manifiesto firmado ({}, huella en el manifiesto)", signer.kind);
+            // Tipo de firmante y huella quedan en el manifiesto (`signer`,
+            // `signer_fingerprint`); la consola solo dice que se firmo, sin
+            // nada derivado de la clave (CodeQL rust/cleartext-logging).
+            println!("  🔏 manifiesto firmado (tipo y huella en el manifiesto)");
         }
         None => println!(
             "  ⚠️  manifiesto SIN firma (no pude crear/leer la clave local de firma              junto a las fuentes): al restaurar habra que aceptar el manifiesto sin              verificar con --accept-unverified-manifest tras revisar la preview"
