@@ -45,6 +45,19 @@ pub fn registered_secret_count() -> usize {
     registry().read().map(|s| s.len()).unwrap_or(0)
 }
 
+/// Foto del registro (de más larga a más corta) para preguntar muchas
+/// veces sin reordenar en cada llamada: el guardián del doctor revisa
+/// miles de filas del diario por foto y ordena una sola vez.
+pub fn registered_secrets_snapshot() -> Vec<String> {
+    let set = match registry().read() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut values: Vec<String> = set.iter().cloned().collect();
+    values.sort_by_key(|v| std::cmp::Reverse(v.chars().count()));
+    values
+}
+
 /// Sustituye por `***` cualquier cadena registrada que aparezca en `text`.
 pub fn scrub_registered(text: &str) -> String {
     // D-111 (H26 de Buffy): un guardián de seguridad no puede fallar ABIERTO. Si el

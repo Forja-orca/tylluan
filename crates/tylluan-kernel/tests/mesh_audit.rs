@@ -622,6 +622,19 @@ async fn start_gate_listener(
     responder_identity: Arc<NodeIdentity>,
     peer_db: Arc<PeerDb>,
 ) -> (tokio::task::JoinHandle<()>, std::net::SocketAddr) {
+    start_gate_listener_with_config(
+        responder_identity,
+        peer_db,
+        Arc::new(RwLock::new(TylluanConfig::default())),
+    )
+    .await
+}
+
+async fn start_gate_listener_with_config(
+    responder_identity: Arc<NodeIdentity>,
+    peer_db: Arc<PeerDb>,
+    config: Arc<RwLock<TylluanConfig>>,
+) -> (tokio::task::JoinHandle<()>, std::net::SocketAddr) {
     use tylluan_link::p2p::start_p2p_listener_noise;
     let registry_raw = GuildRegistry::new(
         std::env::current_dir().unwrap_or_default(),
@@ -635,6 +648,7 @@ async fn start_gate_listener(
     let handler = tylluan_kernel::transport::http::build_p2p_dispatch_gate_handler(
         registry_handle,
         peer_db.clone(),
+        config,
     );
     let approved = tylluan_kernel::transport::http::build_p2p_approved_peers(peer_db);
     let (handle, bound) = start_p2p_listener_noise(
@@ -854,6 +868,76 @@ async fn test_t1277_c3_unapproved_peer_rejected_before_handler() {
         p2p_audit_x25519_rows(),
         0,
         "no gate denial may be audited — the handshake was rejected first"
+    );
+
+    listener.abort();
+    let _ = std::fs::remove_file(local_path);
+    let _ = std::fs::remove_file(responder_path);
+}
+
+/// Oleada3-D: circulo encendido en el respondedor. Un par aprobado con la
+/// herramienta en su lista pero NO ligado a un miembro se deniega en la
+/// ruta viva P2P y se audita en llano; al ligarlo (decision del operador)
+/// el mismo dispatch pasa la puerta y llega al registro.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_oleada3d_circle_gate_on_live_p2p_dispatch() {
+    ensure_p2p_audit_env();
+    let local_path = tmp_identity_path("circle_dispatch_a");
+    let responder_path = tmp_identity_path("circle_dispatch_r");
+    let local_identity = Arc::new(NodeIdentity::load_or_create(&local_path).unwrap());
+    let responder_identity = Arc::new(NodeIdentity::load_or_create(&responder_path).unwrap());
+    let responder_pubkey = responder_identity.public_key_hex().to_string();
+    let local_pubkey = local_identity.public_key_hex().to_string();
+
+    let peer_db = Arc::new(PeerDb::open(":memory:").unwrap());
+    peer_db
+        .insert(&gate_peer_row(
+            "remote-initiator-circle",
+            &local_pubkey,
+            r#"{"dispatch_allow":["test-guild.execute"]}"#,
+        ))
+        .unwrap();
+
+    // Circulo encendido, pero el unico miembro es otro hogar.
+    let mut cfg = TylluanConfig::default();
+    cfg.federation.circle = Some(
+        serde_json::from_value(serde_json::json!({
+            "name": "familia",
+            "enabled": true,
+            "shared_spaces": ["familia"],
+            "members": [{"name": "casa-otra", "peer": "casa-otra"}]
+        }))
+        .unwrap(),
+    );
+    let config = Arc::new(RwLock::new(cfg));
+    let (listener, bound) =
+        start_gate_listener_with_config(responder_identity, peer_db, config.clone()).await;
+    let state = gate_initiator_state(&responder_pubkey, bound, local_identity.clone()).await;
+
+    let json = post_remote_dispatch(&state, bound, "execute").await;
+    assert_eq!(json["success"], false, "{json}");
+    assert_eq!(json["error"].as_str().unwrap_or(""), "tool not allowed by peer policy");
+    let rows = p2p_audit_rows("remote-initiator-circle");
+    assert!(
+        rows.iter().any(|(preview, _)| preview.contains("no esta ligado")),
+        "denegado auditado en llano: {rows:?}"
+    );
+
+    // El operador liga el par autenticado a un miembro: pasa la puerta.
+    {
+        let mut cfg = config.write().await;
+        let circle = cfg.federation.circle.as_mut().unwrap();
+        circle.members[0].name = "casa-b".into();
+        circle.members[0].peer = "remote-initiator-circle".into();
+    }
+    // Estado iniciador fresco: pool de sesiones nuevo, handshake nuevo
+    // (la sesion denegada no se reutiliza; mismo patron que T1277-C).
+    let state = gate_initiator_state(&responder_pubkey, bound, local_identity).await;
+    let json = post_remote_dispatch(&state, bound, "execute").await;
+    let err = json["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("Guild 'test-guild' not found"),
+        "miembro ligado debe pasar la puerta hasta el registro: {json}"
     );
 
     listener.abort();

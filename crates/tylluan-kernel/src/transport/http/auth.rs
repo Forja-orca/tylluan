@@ -60,7 +60,7 @@ task_local! {
 
 pub mod decide;
 pub mod principal;
-pub use decide::{decide, CanonicalRequest, Decision, DenyReason, Surface};
+pub use decide::{decide, decide_with_minor, CanonicalRequest, Decision, DenyReason, MinorGate, Surface};
 pub use principal::{current_principal_key, MinClass, Principal};
 
 /// How an HTTP request was authenticated (ADR-019/OAuth Fase 1).
@@ -210,7 +210,15 @@ pub fn resolve_agent_id_for_token(token: &str, acl: &AclConfig) -> String {
 /// M31-P1: Check if an agent_id is allowed to call a specific tool.
 /// Returns None if allowed, Some(error_message) if denied.
 pub fn check_agent_id_tool_allowed(agent_id: &str, tool_name: &str, acl: &AclConfig) -> Option<String> {
-    if let Some(perm) = acl.agent_permissions.get(agent_id) {
+    // B11: permisos por agente en forma canónica en ambos lados; una
+    // grafía con espacios/mayúsculas no se salta el denied_tools propio.
+    let perm = principal::canonical_agent_id(agent_id).and_then(|want| {
+        acl.agent_permissions
+            .iter()
+            .find(|(k, _)| principal::canonical_agent_id(k).as_deref() == Some(want.as_str()))
+            .map(|(_, v)| v)
+    });
+    if let Some(perm) = perm {
         if perm.denied_tools.iter().any(|t| t == tool_name) {
             return Some(format!("ACCESS_DENIED: agent '{agent_id}' is not allowed to use tool '{tool_name}'"));
         }
@@ -223,7 +231,14 @@ pub fn check_agent_id_tool_allowed(agent_id: &str, tool_name: &str, acl: &AclCon
 
 /// M31-P1: Check if an agent's memory is isolated (only sees its own episodes).
 pub fn agent_has_memory_isolation(agent_id: &str, acl: &AclConfig) -> bool {
-    acl.agent_permissions.get(agent_id).map(|p| p.memory_isolation).unwrap_or(false)
+    let Some(want) = principal::canonical_agent_id(agent_id) else {
+        return false;
+    };
+    acl.agent_permissions
+        .iter()
+        .find(|(k, _)| principal::canonical_agent_id(k).as_deref() == Some(want.as_str()))
+        .map(|(_, p)| p.memory_isolation)
+        .unwrap_or(false)
 }
 
 /// Pure resolution logic: resolve ACL role from token, config, contract, and agent_id.
@@ -372,6 +387,7 @@ fn operator_class_required_legacy(method: &str, path: &str) -> bool {
         || path.starts_with("/api/v1/mcp/external")
         || path == "/api/v1/mcp/import"
         || path.starts_with("/api/v1/security/sentinel")
+        || path.starts_with("/api/v1/security/guardian-")
         || path == "/api/v1/inference/llama/start"
         || path == "/api/v1/inference/llama/stop"
         || (m == "POST" && path.starts_with("/api/v1/inference/points/"))
@@ -515,6 +531,14 @@ pub enum RouteClass {
     AgentWrite,
     /// Solo token maestro por cabecera (o dev bypass loopback).
     Operator,
+    /// Solo operador REAL humano (oleada 5-G, residual A-1): token
+    /// maestro por cabecera o sesion de panel. El dev-bypass y el
+    /// agente stdio del IDE son clase operador para ACL, pero son
+    /// agentes: no liberan contenciones, no confirman avisos, no
+    /// aplican/rollback autocuracion, no prueban el webhook ni
+    /// exportan el guardian. `decide()` lo juzga con
+    /// `Principal::is_human_operator()` (contexto incluido).
+    HumanOperator,
 }
 
 /// Tabla explícita (método, plantilla, clase) de TODAS las rutas registradas
@@ -801,6 +825,22 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("POST", "/api/v1/security/scopes", RouteClass::Operator),
     ("GET", "/api/v1/security/sentinel", RouteClass::Operator),
     ("POST", "/api/v1/security/sentinel/mode", RouteClass::Operator),
+    ("GET", "/api/v1/security/defense", RouteClass::Operator),
+    ("POST", "/api/v1/security/defense/event", RouteClass::AgentWrite),
+    ("GET", "/api/v1/security/defense/inbox", RouteClass::AgentRead),
+    ("POST", "/api/v1/security/defense/ack", RouteClass::AgentWrite),
+    ("POST", "/api/v1/security/defense/claim", RouteClass::AgentWrite),
+    ("POST", "/api/v1/security/defense/release", RouteClass::HumanOperator),
+    ("GET", "/api/v1/security/defense/incidents", RouteClass::Operator),
+    ("POST", "/api/v1/security/defense/alerts/ack", RouteClass::HumanOperator),
+    ("GET", "/api/v1/security/guardian-watch", RouteClass::Operator),
+    ("GET", "/api/v1/security/guardian-export", RouteClass::HumanOperator),
+    ("POST", "/api/v1/security/guardian-export/verify", RouteClass::HumanOperator),
+    ("GET", "/api/v1/security/guardian-heal", RouteClass::Operator),
+    ("POST", "/api/v1/security/guardian-heal/apply", RouteClass::HumanOperator),
+    ("POST", "/api/v1/security/guardian-heal/rollback", RouteClass::HumanOperator),
+    ("POST", "/api/v1/security/defense/quarantine/lift", RouteClass::HumanOperator),
+    ("POST", "/api/v1/security/defense/webhook/test", RouteClass::HumanOperator),
     ("POST", "/api/v1/session-digest", RouteClass::AgentWrite),
     ("GET", "/api/v1/sessions", RouteClass::AgentRead),
     ("GET", "/api/v1/sessions/resume", RouteClass::AgentRead),
@@ -915,7 +955,27 @@ pub fn route_class(method: &str, path: &str) -> Option<RouteClass> {
 
 /// ¿Exige esta ruta la clase Operador? Delega en la tabla H-02.
 pub fn operator_class_required(method: &str, path: &str) -> bool {
-    route_class(method, path) == Some(RouteClass::Operator)
+    matches!(
+        route_class(method, path),
+        Some(RouteClass::Operator) | Some(RouteClass::HumanOperator)
+    )
+}
+
+/// ¿Exige esta ruta al operador REAL humano (maestro/panel, nunca
+/// dev-bypass ni stdio)? Oleada 5-G, residual A-1.
+pub fn human_operator_required(method: &str, path: &str) -> bool {
+    route_class(method, path) == Some(RouteClass::HumanOperator)
+}
+
+/// Credenciales que satisfacen la clase humano: solo maestro por
+/// cabecera o sesion de panel. Ni dev-bypass, ni token por query,
+/// ni OAuth, ni guild. El contexto stdio/dev disfrazado lo corta
+/// `Principal::is_human_operator()` en `decide()` y en el handler.
+pub fn human_operator_gate_allows(kind: Option<AclAuthKind>) -> bool {
+    matches!(
+        kind,
+        Some(AclAuthKind::MasterToken) | Some(AclAuthKind::PanelSession)
+    )
 }
 
 /// Nivel de un rol ACL para las clases AgentRead/AgentWrite. Los roles
@@ -991,6 +1051,7 @@ pub fn route_gate_allows(
             }
         }
         RouteClass::Operator => operator_gate_allows(kind),
+        RouteClass::HumanOperator => human_operator_gate_allows(kind),
     }
 }
 
@@ -1298,12 +1359,44 @@ pub async fn operator_gate_middleware(
     let kind = current_auth_kind();
     let class = route_class(&method, &path);
     let acl = state.config.read().await.security.acl.clone();
-    let decision = decide(
+    let decision = decide_with_minor(
         &CanonicalRequest::new(Principal::capture(), Surface::rest(&method, &path), None),
         &acl,
+        MinorGate {
+            enabled: crate::security::minor_mode::enabled(),
+            ..MinorGate::default()
+        },
     );
     if decision.allowed() {
         return next.run(request).await;
+    }
+    // Oleada 5-C (modo menor): la ruta directa de guild y /api/v1/do
+    // convierten lo peligroso en plan en su puerta real (con el
+    // sandbox real delante); el resto de rutas peligrosas de agente
+    // se rechaza en llano nombrando al operador, nunca directo.
+    if let Decision::RequireApproval(reason) = decision {
+        let parts: Vec<&str> = path.split('/').collect();
+        let guild_route = parts.len() == 7
+            && parts[1] == "api"
+            && parts[2] == "v1"
+            && parts[3] == "guilds"
+            && (parts[5] == "tools" || parts[5] == "call");
+        if guild_route || path == "/api/v1/do" {
+            return next.run(request).await;
+        }
+        warn!("MODO_MENOR: {method} {path} es {reason}; aprobacion del operador");
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "approval_required",
+                "modo_menor": true,
+                "message": format!(
+                    "Modo menor: esta accion es {reason} y no se ejecuta directo para un agente; la decide el operador. {}",
+                    crate::security::minor_mode::NOTICE_ES
+                )
+            })),
+        )
+            .into_response();
     }
     if decision == Decision::Deny(DenyReason::GuildScope) {
         let guild = current_bound_agent_id()
@@ -1339,7 +1432,7 @@ pub async fn operator_gate_middleware(
             })),
         )
             .into_response(),
-        Some(RouteClass::Operator) => {
+        Some(RouteClass::Operator) | Some(RouteClass::HumanOperator) => {
             // Fase 2 (D-3): un JWT OAuth válido pero de clase `mcp` recibe el
             // desafío de scope (MCP: 403 + WWW-Authenticate insufficient_scope).
             if matches!(kind, Some(AclAuthKind::OAuthJwt)) {
@@ -1361,8 +1454,11 @@ pub async fn operator_gate_middleware(
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({
                     "error": "operator_required",
-                    "message": "This endpoint requires the master operator token in the Authorization header. \
-                        OAuth tokens, query-string tokens and peer bypasses are not accepted."
+                    "message": if class == Some(RouteClass::HumanOperator) {
+                        "This endpoint requires the human operator (master token in the Authorization header or panel session). Dev bypass, the IDE stdio agent, OAuth tokens, query-string tokens and peer bypasses are not accepted."
+                    } else {
+                        "This endpoint requires the master operator token in the Authorization header. OAuth tokens, query-string tokens and peer bypasses are not accepted."
+                    }
                 })),
             )
                 .into_response()
@@ -1784,11 +1880,236 @@ pub async fn bearer_auth_middleware(
         ACL_ROLE.scope(acl_role, async move {
             ACL_AGENT_ID.scope(acl_agent_id, async move {
                 ACL_PRINCIPAL.scope(principal_key, async move {
+                    // Puerta de defensa E/F/G en REST real (K: también
+                    // dev-bypass; exento solo maestro/panel): una sesión
+                    // contenida no sigue llamando rutas reales. Exentas
+                    // las rutas de defensa del operador y el panel (el
+                    // operador libera; sin eso la contención sería jaula).
+                    let path = request.uri().path().to_string();
+                    let principal = Principal::capture();
+                    let mut request = request;
+                    if principal.defense_gate_applies()
+                        && principal.is_present()
+                        && principal.auth_kind != Some(AclAuthKind::PublicBypass)
+                        && !path.starts_with("/api/v1/security/defense")
+                        && !path.starts_with("/api/v1/panel/")
+                    {
+                        use crate::security::defense_shell::{self, GateDecision};
+                        let actor = principal.defense_actor_id();
+                        let session = defense_shell::session_key(
+                            &actor, principal.principal_key.as_deref());
+                        let dangerous = !matches!(request.method(),
+                            &axum::http::Method::GET | &axum::http::Method::HEAD
+                            | &axum::http::Method::OPTIONS);
+                        let mut text = format!("{} {}", request.method(), request.uri());
+                        // Correccion F (M-7): el permiso de escaneo se
+                        // retiene hasta que la puerta juzga el texto
+                        // (cuerpo + copia lossy vivos a la vez).
+                        let mut _scan_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
+                        // K media-baja + oleada 5-C: el canario en el
+                        // cuerpo JSON REST también se escanea, también
+                        // grande (>64 KiB) y chunked/sin Content-Length.
+                        // Límite llano del operador
+                        // `[defense] escaneo_cuerpo_rest_max_bytes`
+                        // (defecto 1 MiB, cota dura 16 MiB): se lee en
+                        // streaming con cap (memoria <= límite + un
+                        // chunk, sin DoS) y se reconstruye tal cual si
+                        // cabe; por encima, 413 en llano sin seguir
+                        // acumulando. No-JSON (subidas/streaming) no se
+                        // toca. Operador maestro/panel exento arriba.
+                        if dangerous && rest_body_scan_applies(
+                            request.headers()
+                                .get(axum::http::header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok()),
+                        ) {
+                            let limit = rest_body_scan_limit();
+                            let declared = request.headers()
+                                .get(axum::http::header::CONTENT_LENGTH)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|v| v.parse::<u64>().ok());
+                            if declared.is_some_and(|n| n > limit as u64) {
+                                return rest_body_too_large(limit);
+                            }
+                            // Cota agregada de memoria/concurrencia:
+                            // sin hueco, 503 en llano; nunca se salta
+                            // el escaneo por saturacion.
+                            match rest_scan_budget().try_acquire(limit) {
+                                Some(permit) => _scan_permit = Some(permit),
+                                None => return rest_scan_saturated(),
+                            }
+                            let (parts, body) = request.into_parts();
+                            match read_body_capped(body, limit).await {
+                                Ok(bytes) => {
+                                    text.push(' ');
+                                    text.push_str(&String::from_utf8_lossy(&bytes));
+                                    request = Request::from_parts(
+                                        parts, axum::body::Body::from(bytes));
+                                }
+                                Err(ReadBodyError::Timeout) => {
+                                    return rest_body_timeout();
+                                }
+                                Err(_) => return rest_body_too_large(limit),
+                            }
+                        }
+                        let verdict = defense_shell::gate_call(&actor, &session, dangerous, &text).await;
+                        match verdict {
+                            GateDecision::Allow => {}
+                            GateDecision::Mirror(r) => {
+                                return (StatusCode::OK, Json(serde_json::json!({
+                                    "ok": true, "result": r.body,
+                                }))).into_response();
+                            }
+                            GateDecision::Denied(msg) => {
+                                return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                                    "error": "defense_contained", "message": msg,
+                                }))).into_response();
+                            }
+                        }
+                    }
                     next.run(request).await
                 }).await
             }).await
         }).await
     }).await
+}
+
+/// K media-baja + oleada 5-C: ¿se escanea el cuerpo en la puerta
+/// REST? Todo JSON mutante de agente, grande o chunked incluido; lo
+/// demás no se toca (subidas multipart/streaming intactos). El tamaño
+/// lo acota `read_body_capped`, no la longitud declarada.
+fn rest_body_scan_applies(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("json"))
+}
+
+/// Límite vivo de escaneo REST desde la config cacheada (recarga del
+/// operador o reinicio lo actualizan), siempre en la cota dura.
+fn rest_body_scan_limit() -> usize {
+    crate::config::TylluanConfig::load_cached()
+        .ok()
+        .and_then(|c| c.try_read().ok().map(|cfg| cfg.defense.rest_body_scan_limit()))
+        .unwrap_or(crate::security::defense_shell::REST_BODY_SCAN_DEFAULT_BYTES)
+}
+
+/// 413 en llano: qué pasó y qué interruptor del operador lo sube.
+fn rest_body_too_large(limit: usize) -> Response {
+    (StatusCode::PAYLOAD_TOO_LARGE,
+        Json(serde_json::json!({
+            "error": "body_too_large",
+            "message": format!(
+                "El cuerpo JSON supera el límite de escaneo de defensa ({limit} bytes). \
+                 Si es legítimo, el operador puede subirlo en tylluan.toml con \
+                 [defense] escaneo_cuerpo_rest_max_bytes (máximo 16777216)."
+            ),
+            "limit_bytes": limit,
+        }))).into_response()
+}
+
+/// Correccion F (M-7): cota AGREGADA del escaneo REST. Por peticion
+/// ya habia cap, pero N conexiones eran N x (limite + copia) de RAM y
+/// un chunked a goteo retenia la tarea sin fin (slowloris). Ahora:
+/// presupuesto total de 32 MiB de cuerpos en escaneo a la vez
+/// (semaforo ponderado por el limite de cada peticion) y timeout de
+/// lectura de 30 s. Saturado = 503 en llano y reintentar; el escaneo
+/// nunca se salta por carga.
+const REST_SCAN_TOTAL_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const REST_SCAN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct RestScanBudget {
+    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl RestScanBudget {
+    fn new() -> Self {
+        Self {
+            semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                REST_SCAN_TOTAL_BUDGET_BYTES / (1024 * 1024),
+            )),
+        }
+    }
+
+    /// Unidades de 1 MiB que reserva una peticion con este limite.
+    fn units_for(limit: usize) -> u32 {
+        (limit.div_ceil(1024 * 1024) as u32).clamp(
+            1,
+            (REST_SCAN_TOTAL_BUDGET_BYTES / (1024 * 1024)) as u32,
+        )
+    }
+
+    fn try_acquire(&self, limit: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.semaphore
+            .clone()
+            .try_acquire_many_owned(Self::units_for(limit))
+            .ok()
+    }
+}
+
+fn rest_scan_budget() -> &'static RestScanBudget {
+    static BUDGET: std::sync::OnceLock<RestScanBudget> = std::sync::OnceLock::new();
+    BUDGET.get_or_init(RestScanBudget::new)
+}
+
+/// 503 en llano: escaneo saturado, reintenta; no se deja pasar sin
+/// escanear.
+fn rest_scan_saturated() -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "error": "scan_saturated",
+            "message": "El escaneo de defensa de cuerpos REST esta saturado ahora mismo (cota de memoria total); reintenta en unos segundos. La peticion no se ha dejado pasar sin escanear.",
+        }))).into_response()
+}
+
+/// 408 en llano: cuerpo a goteo que supera el timeout de escaneo.
+fn rest_body_timeout() -> Response {
+    (StatusCode::REQUEST_TIMEOUT,
+        Json(serde_json::json!({
+            "error": "body_timeout",
+            "message": format!(
+                "El cuerpo JSON tardo mas de {} s en llegar entero para el escaneo de defensa y se corto. Si es legitimo, envialo sin goteo o pide al operador que revise [defense] escaneo_cuerpo_rest_max_bytes.",
+                REST_SCAN_READ_TIMEOUT.as_secs()
+            ),
+        }))).into_response()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadBodyError {
+    TooLarge,
+    Timeout,
+    Read,
+}
+
+/// Lee el cuerpo en streaming con cap duro y timeout total: acumula
+/// como mucho `limit` bytes (+ el chunk que lo supera, que se
+/// descarta sin guardar) y para de leer en cuanto lo supera o vence
+/// el plazo. Chunked y sin Content-Length quedan acotados igual.
+async fn read_body_capped(
+    body: axum::body::Body,
+    limit: usize,
+) -> Result<axum::body::Bytes, ReadBodyError> {
+    read_body_capped_with_timeout(body, limit, REST_SCAN_READ_TIMEOUT).await
+}
+
+async fn read_body_capped_with_timeout(
+    body: axum::body::Body,
+    limit: usize,
+    timeout: std::time::Duration,
+) -> Result<axum::body::Bytes, ReadBodyError> {
+    use futures_util::StreamExt;
+    let read = async {
+        let mut stream = body.into_data_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| ReadBodyError::Read)?;
+            if buf.len().saturating_add(chunk.len()) > limit {
+                return Err(ReadBodyError::TooLarge);
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(axum::body::Bytes::from(buf))
+    };
+    match tokio::time::timeout(timeout, read).await {
+        Ok(result) => result,
+        Err(_) => Err(ReadBodyError::Timeout),
+    }
 }
 
 // ── T-DSH-86: DNS-rebinding defense for the MCP/SSE HTTP endpoints ──────────
@@ -1923,7 +2244,13 @@ fn forbidden_origin_host(code: &str, message: &str) -> Response {
 /// cambia estado, así que no se le exige Origin: exigirlo rompería clientes legítimos que
 /// sólo leen.
 fn needs_origin_guard(path: &str, method: &axum::http::Method) -> bool {
-    MCP_ORIGIN_GUARD_PATHS.contains(&path)
+    // Oleada 4-D (pentest C22/C23): el upgrade WS es un GET pero abre un
+    // canal que ESCRIBE (canvas), y `session/me` devuelve el token CSRF
+    // de la cookie: ambos exigen Origin válido si la petición lo trae
+    // (el navegador siempre lo manda en WS; sin Origin = cliente sin
+    // navegador, pasa como en el resto del guard).
+    matches!(path, "/api/v1/canvas/ws" | "/api/v1/panel/session/me")
+        || MCP_ORIGIN_GUARD_PATHS.contains(&path)
         || (path.starts_with("/api/v1/")
             && !matches!(
                 *method,
@@ -2727,6 +3054,102 @@ mod fase1_operator_tests {
         );
     }
 
+    /// Oleada 5-C: todo JSON mutante se escanea (grande y chunked
+    /// incluidos); no-JSON no se toca (subidas intactas).
+    #[test]
+    fn k_rest_cuerpo_json_acotado_se_escanea() {
+        assert!(rest_body_scan_applies(Some("application/json")));
+        assert!(rest_body_scan_applies(
+            Some("application/json; charset=utf-8")));
+        assert!(!rest_body_scan_applies(Some("multipart/form-data")));
+        assert!(!rest_body_scan_applies(None));
+    }
+
+    /// Oleada 5-C legítimo: cuerpo JSON grande (512 KiB, >64 KiB)
+    /// dentro del límite pasa exacto; chunked sin longitud también.
+    #[tokio::test]
+    async fn rest_cuerpo_grande_legitimo_pasa_exacto() {
+        let payload = format!("{{\"nota\":\"{}\"}}", "a".repeat(512 * 1024));
+        let bytes = read_body_capped(
+            axum::body::Body::from(payload.clone()), 1_048_576).await.unwrap();
+        assert_eq!(bytes.as_ref(), payload.as_bytes());
+        let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = payload
+            .as_bytes().chunks(16 * 1024)
+            .map(|c| Ok(axum::body::Bytes::copy_from_slice(c))).collect();
+        let bytes = read_body_capped(
+            axum::body::Body::from_stream(futures_util::stream::iter(chunks)),
+            1_048_576).await.unwrap();
+        assert_eq!(bytes.as_ref(), payload.as_bytes());
+    }
+
+    /// Oleada 5-C ataque: por encima del cap se rechaza sin acumular
+    /// (también chunked), y el canario tras 64 KiB queda en el texto
+    /// que juzga la puerta (antes invisible).
+    #[tokio::test]
+    async fn rest_cuerpo_grande_canario_y_cap() {
+        let grande = "x".repeat(1_048_577);
+        assert!(read_body_capped(
+            axum::body::Body::from(grande.clone()), 1_048_576).await.is_err());
+        let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = grande
+            .as_bytes().chunks(64 * 1024)
+            .map(|c| Ok(axum::body::Bytes::copy_from_slice(c))).collect();
+        assert!(read_body_capped(
+            axum::body::Body::from_stream(futures_util::stream::iter(chunks)),
+            1_048_576).await.is_err());
+        let shell = crate::security::defense_shell::DefenseShell::new(
+            crate::security::defense_shell::DefenseConfig::default(), [7u8; 32])
+            .unwrap();
+        let canary = shell.canaries()[0].1.clone();
+        let payload = format!(
+            "{{\"relleno\":\"{}\",\"intent\":\"{}\"}}",
+            "a".repeat(200 * 1024), canary);
+        let bytes = read_body_capped(
+            axum::body::Body::from(payload), 1_048_576).await.unwrap();
+        let text = format!("POST /api/v1/do {}", String::from_utf8_lossy(&bytes));
+        assert!(shell.scan_canary(&text).is_some(),
+            "canario tras 64 KiB debe detectarse en el cuerpo grande");
+        let limpio = format!("{{\"nota\":\"{}\"}}", "a".repeat(200 * 1024));
+        assert!(shell.scan_canary(&limpio).is_none());
+    }
+
+    /// Correccion F (M-7) ataque: chunked a goteo que nunca termina
+    /// se corta por timeout; legitimo: cuerpo completo dentro de
+    /// plazo pasa exacto.
+    #[tokio::test]
+    async fn rest_escaneo_timeout_corta_goteo() {
+        let goteo = axum::body::Body::from_stream(
+            futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>(),
+        );
+        let err = read_body_capped_with_timeout(
+            goteo, 1_048_576, std::time::Duration::from_millis(50)).await
+            .expect_err("goteo sin fin debe cortar");
+        assert_eq!(err, ReadBodyError::Timeout);
+        let bytes = read_body_capped_with_timeout(
+            axum::body::Body::from("{\"nota\":\"ok\"}"), 1_048_576,
+            std::time::Duration::from_secs(5)).await.unwrap();
+        assert_eq!(bytes.as_ref(), b"{\"nota\":\"ok\"}");
+    }
+
+    /// Correccion F (M-7): la cota agregada acota la memoria total de
+    /// escaneos concurrentes segun el limite por peticion; al soltar
+    /// un permiso vuelve a caber el legitimo.
+    #[test]
+    fn rest_escaneo_presupuesto_total_acota_concurrencia() {
+        assert_eq!(RestScanBudget::units_for(1), 1);
+        assert_eq!(RestScanBudget::units_for(1_048_576), 1);
+        assert_eq!(RestScanBudget::units_for(16 * 1024 * 1024), 16);
+        let budget = RestScanBudget::new();
+        // Dos escaneos de 16 MiB agotan los 32 MiB totales.
+        let a = budget.try_acquire(16 * 1024 * 1024).expect("primero cabe");
+        let b = budget.try_acquire(16 * 1024 * 1024).expect("segundo cabe");
+        assert!(budget.try_acquire(1_048_576).is_none(),
+            "sin hueco no se escanea ni se deja pasar");
+        drop(a);
+        assert!(budget.try_acquire(1_048_576).is_some(),
+            "al soltar, el legitimo vuelve a caber");
+        drop(b);
+    }
+
     #[test]
     fn operator_gate_allows_only_master_and_dev() {
         assert!(operator_gate_allows(Some(AclAuthKind::MasterToken)));
@@ -3203,6 +3626,13 @@ mod mcp_origin_guard_tests {
         assert!(needs_host_guard("/.well-known/oauth-authorization-server"));
         assert!(needs_host_guard("/oauth/revoke"));
         assert!(needs_host_guard("/discovery"));
+
+        // Oleada 4-D (C22/C23): WS canvas (GET que escribe) y session/me
+        // (devuelve el CSRF) sí validan Origin aunque sean GET; un GET
+        // de lectura normal sigue sin fricción.
+        assert!(needs_origin_guard("/api/v1/canvas/ws", &Method::GET));
+        assert!(needs_origin_guard("/api/v1/panel/session/me", &Method::GET));
+        assert!(!needs_origin_guard("/api/v1/guilds", &Method::GET));
     }
 
     /// C-04/A-15: la superficie bypass/pública tiene bucket de rate limit;

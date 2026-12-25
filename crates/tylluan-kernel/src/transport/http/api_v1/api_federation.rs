@@ -7,6 +7,7 @@ use axum::{
 use std::sync::Arc;
 use serde::Deserialize;
 use crate::transport::http::HttpState;
+use crate::federation::nebula::{authorize_peer, authorize_peer_member, CircleAction};
 use crate::federation::permissions;
 use crate::security::limits;
 
@@ -28,13 +29,30 @@ fn find_peer_by_token(
     peers: &[crate::federation::FederationPeer],
     bearer: &str,
 ) -> Option<crate::federation::FederationPeer> {
+    // B29: si el token es de dos pares aprobados (DB/config heredada) no
+    // autentica a ninguno; antes ganaba el ultimo de la lista.
     let mut found = None;
+    let mut ambiguous = false;
     for p in peers.iter().filter(|p| p.approved) {
         if crate::security::guard::ExecutionGuard::secure_compare(bearer, &p.auth_token) {
+            if found.is_some() {
+                ambiguous = true;
+            }
             found = Some(p.clone());
         }
     }
+    if ambiguous {
+        tracing::warn!("federacion: token duplicado en varios pares aprobados; no autentica a ninguno");
+        return None;
+    }
     found
+}
+
+/// B28: `include_received` lo pide el par; solo surte efecto si el
+/// operador encendio «permitir replicacion transitiva»
+/// (`[federation] allow_transitive_replication`, apagado por defecto).
+fn effective_include_received(requested_by_peer: bool, operator_allows_transitive: bool) -> bool {
+    requested_by_peer && operator_allows_transitive
 }
 
 /// A-14/A-15: validación común al dar de alta o aprobar un peer.
@@ -91,6 +109,16 @@ async fn reload_peers_cache(state: &Arc<HttpState>) {
     if let Ok(peers) = state.peer_db.load_all() {
         state.config.write().await.federation_peers = peers;
     }
+}
+
+/// Oleada3-D: circulo Nebula configurado por el operador (clon pequeno;
+/// `None`/apagado = la puerta no manda y la ruta sigue como siempre).
+async fn circle_config(state: &Arc<HttpState>) -> Option<tylluan_common::nebula_circle::Circle> {
+    state.config.read().await.federation.circle.clone()
+}
+
+fn now_unix() -> u64 {
+    now_secs().max(0) as u64
 }
 
 // ── ADR-019 step 2: shared peer gates ────────────────────────────────────────
@@ -180,10 +208,28 @@ pub async fn ingest_from_peer(
     }
     let topic_key = envelope.node.get("topic_key").and_then(|v| v.as_str());
     let space = permissions::resolve_space(topic_key, raw_meta);
-    if !peer.permissions.may_receive_space(&space) {
-        let reason = format!("space '{space}' not allowed (direction receive)");
-        permissions::audit_permission_denied(&peer.name, flow, "federation", "sync", &reason);
-        return IngestOutcome::Denied(reason);
+    // Oleada3-D: con el circulo encendido manda authorize() (miembro ligado
+    // al par autenticado + shared_spaces + permiso del par); apagado/ausente
+    // sigue el permiso por par de siempre. Denegado auditado en llano.
+    let circle = circle_config(state).await;
+    match authorize_peer(
+        circle.as_ref(),
+        peer,
+        &CircleAction::ReceiveSpace(space.clone()),
+        now_unix(),
+    ) {
+        Some(decision) if !decision.allowed => {
+            let reason = decision.reasons.join("; ");
+            permissions::audit_permission_denied(&peer.name, flow, "federation", "sync", &reason);
+            return IngestOutcome::Denied(reason);
+        }
+        Some(_) => {}
+        None if !peer.permissions.may_receive_space(&space) => {
+            let reason = format!("space '{space}' not allowed (direction receive)");
+            permissions::audit_permission_denied(&peer.name, flow, "federation", "sync", &reason);
+            return IngestOutcome::Denied(reason);
+        }
+        None => {}
     }
 
     let mut meta: serde_json::Value = serde_json::from_str(raw_meta).unwrap_or_else(|_| serde_json::json!({}));
@@ -234,6 +280,21 @@ pub async fn push_body_for_peer(
     state: &Arc<HttpState>,
     peer: &crate::federation::FederationPeer,
 ) -> Vec<tylluan_link::identity::SignedEnvelope> {
+    // Oleada3-D: circulo encendido y par no miembro/revocado/caducado ->
+    // no se envia nada y se audita una vez por par (no por nodo).
+    let circle = circle_config(state).await;
+    if let Some(decision) = authorize_peer_member(circle.as_ref(), peer, now_unix())
+        && !decision.allowed
+    {
+        permissions::audit_permission_denied(
+            &peer.name,
+            "push",
+            "federation",
+            "sync",
+            &decision.reasons.join("; "),
+        );
+        return Vec::new();
+    }
     let Ok(nodes) = state.silva.get_shareable_nodes().await else {
         return Vec::new();
     };
@@ -245,7 +306,19 @@ pub async fn push_body_for_peer(
             continue; // echo-loop prevention (unchanged)
         }
         let space = permissions::resolve_space(node.topic_key.as_deref(), &node.metadata);
-        if !peer.permissions.may_send_space(&space) {
+        // Con circulo encendido: shared_spaces Y permiso del par (authorize).
+        // La exclusion por espacio en envio es filtro de politica (trace),
+        // como antes; el denegado de miembro ya se audito arriba.
+        let allowed = match authorize_peer(
+            circle.as_ref(),
+            peer,
+            &CircleAction::SendSpace(space.clone()),
+            now_unix(),
+        ) {
+            Some(decision) => decision.allowed,
+            None => peer.permissions.may_send_space(&space),
+        };
+        if !allowed {
             excluded_by_policy += 1;
             continue;
         }
@@ -312,6 +385,10 @@ pub async fn federation_add_peer(
     };
 
     if let Err(e) = state.peer_db.insert(&peer) {
+        // B17/B29: token/pubkey de otro par = conflicto en llano, no 500.
+        if e.to_string().contains("duplicad") {
+            return (StatusCode::CONFLICT, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+        }
         tracing::error!("Failed to persist peer '{}': {}", peer.name, e);
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "Failed to persist peer"}))).into_response();
     }
@@ -385,6 +462,12 @@ pub async fn federation_approve_peer(
     }
 
     let secret = req.shared_secret.as_deref();
+    // B29: aprobar con el token de otro par se rechaza en llano.
+    if let Ok(Some(conflict)) =
+        state.peer_db.duplicate_conflict(&name, Some(&req.auth_token), None)
+    {
+        return (StatusCode::CONFLICT, Json(serde_json::json!({"error": conflict}))).into_response();
+    }
     match state.peer_db.update_approved(&name, &req.auth_token, secret, true) {
         Ok(true) => {
             reload_peers_cache(&state).await;
@@ -490,6 +573,8 @@ pub async fn federation_set_permissions(
     if let Err(msg) = permissions::validate_permissions(&perms) {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response();
     }
+    // B16: se guarda y se devuelve la forma canonica (sin padding).
+    let perms = perms.canonicalized();
     let dangerous = permissions::dangerous_dispatch_entries(&perms);
     if !dangerous.is_empty() {
         tracing::warn!(
@@ -708,7 +793,29 @@ pub async fn federation_sync_export(
         None => return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Unauthorized"}))).into_response(),
     };
 
-    let include_received = params.get("include_received").map(|v| v == "true").unwrap_or(false);
+    // Oleada3-D: circulo encendido y par autenticado no miembro/revocado/
+    // caducado -> 403 en llano y auditado, antes de mirar ningun nodo.
+    let circle = circle_config(&state).await;
+    if let Some(decision) = authorize_peer_member(circle.as_ref(), &peer, now_unix())
+        && !decision.allowed
+    {
+        let reason = decision.reasons.join("; ");
+        permissions::audit_permission_denied(&peer.name, "export", "federation", "sync", &reason);
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": reason}))).into_response();
+    }
+
+    let requested_include_received =
+        params.get("include_received").map(|v| v == "true").unwrap_or(false);
+    let operator_allows_transitive =
+        state.config.read().await.federation.allow_transitive_replication;
+    let include_received =
+        effective_include_received(requested_include_received, operator_allows_transitive);
+    if requested_include_received && !operator_allows_transitive {
+        tracing::warn!(
+            "federacion: el par '{}' pidio include_received (replicacion transitiva) y el interruptor del operador esta apagado; solo se exporta lo propio. Para permitirlo: [federation] allow_transitive_replication = true",
+            peer.name
+        );
+    }
 
     let nodes = match state.silva.get_shareable_nodes().await {
         Ok(n) => n,
@@ -734,7 +841,16 @@ pub async fn federation_sync_export(
         .into_iter()
         .filter(|n| {
             let space = permissions::resolve_space(n.topic_key.as_deref(), &n.metadata);
-            let allowed = peer.permissions.may_send_space(&space);
+            // Con circulo encendido manda authorize (shared_spaces + par).
+            let allowed = match authorize_peer(
+                circle.as_ref(),
+                &peer,
+                &CircleAction::SendSpace(space.clone()),
+                now_unix(),
+            ) {
+                Some(decision) => decision.allowed,
+                None => peer.permissions.may_send_space(&space),
+            };
             if !allowed { excluded_by_policy += 1; }
             allowed
         })
@@ -1519,6 +1635,31 @@ mod step2_unit_tests {
         let mut unapproved = peers.clone();
         unapproved[0].approved = false;
         assert!(find_peer_by_token(&unapproved, "token-a-0123456789abcdef01234567").is_none());
+    }
+
+    /// B29: token duplicado en dos pares aprobados no autentica a ninguno;
+    /// el par legitimo con su token unico sigue pasando.
+    #[test]
+    fn b29_token_duplicado_no_autentica() {
+        let dup = vec![
+            peer("a", "http://127.0.0.1:1", "token-x-0123456789abcdef01234567", ""),
+            peer("b", "http://127.0.0.1:2", "token-x-0123456789abcdef01234567", ""),
+        ];
+        assert!(find_peer_by_token(&dup, "token-x-0123456789abcdef01234567").is_none());
+        let legit = vec![peer("a", "http://127.0.0.1:1", "token-x-0123456789abcdef01234567", "")];
+        assert_eq!(
+            find_peer_by_token(&legit, "token-x-0123456789abcdef01234567").unwrap().name,
+            "a"
+        );
+    }
+
+    /// B28: include_received del par solo vale con el interruptor del operador.
+    #[test]
+    fn b28_include_received_solo_con_interruptor_operador() {
+        assert!(!effective_include_received(true, false), "peticion del par no basta");
+        assert!(effective_include_received(true, true), "operador lo permite: pasa");
+        assert!(!effective_include_received(false, true));
+        assert!(!effective_include_received(false, false));
     }
 
     /// A-14/A-15: alta de peer con URL tramposa o token débil, rechazada.

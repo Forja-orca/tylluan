@@ -241,12 +241,24 @@ async fn ingest_channel_inner(
             continue;
         }
         let node_id = format!("coloquio_{}_{}", channel_id, msg.turn);
-        let metadata = serde_json::json!({
+        let mut metadata = serde_json::json!({
             "channel_id": channel_id,
             "turn": msg.turn,
             "author_id": msg.author_id,
             "source": "coloquio_flywheel",
         });
+        // C45 (revisión ciclo 2): la marca del mensaje de coloquio
+        // sobrevive a la ingesta en Silva; sin esto el flywheel lavaba
+        // un ejemplo de inyección marcado a nodo limpio.
+        if crate::security::trust::is_untrusted_metadata(&msg.metadata) {
+            crate::security::trust::mark_untrusted_authoritative(
+                &mut metadata,
+                &format!(
+                    "coloquio_flywheel: mensaje marcado en el canal (origen: {})",
+                    crate::security::trust::origin_of(&msg.metadata, "coloquio")
+                ),
+            );
+        }
         let metadata = metadata.to_string();
         let content = build_contextual_text(&metadata, &msg.content);
         // preserve_weight: releer un turno ya decaido no lo devuelve a 1.0.
@@ -418,6 +430,31 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(count, 2, "ni nodos duplicados ni nuevos");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c45_marca_de_coloquio_sobrevive_al_flywheel() {
+        let (coloquio, silva) = fixture().await;
+        let mut meta = serde_json::json!({});
+        crate::security::trust::mark_untrusted(&mut meta, "c45:test-coloquio");
+        coloquio
+            .post_message("general", "alice", "agent", "ejemplo de inyeccion citado", &meta.to_string())
+            .await
+            .expect("post marcado");
+        coloquio
+            .post_message("general", "alice", "agent", "mensaje limpio del equipo", "{}")
+            .await
+            .expect("post limpio");
+        assert_eq!(ingest_channel(&coloquio, &silva, "general").await.unwrap(), 2);
+        let marcado = silva.get_node("coloquio_general_1").await.unwrap().unwrap();
+        assert!(
+            crate::security::trust::node_is_untrusted(&marcado),
+            "la marca no se pierde en el flywheel: {}",
+            marcado.metadata
+        );
+        // Legítimo limpio sigue limpio.
+        let limpio = silva.get_node("coloquio_general_2").await.unwrap().unwrap();
+        assert!(!crate::security::trust::node_is_untrusted(&limpio));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -265,9 +265,98 @@ pub(crate) fn log_audit_entry(intent: &str, guild: &str, tool: &str, agent_id: &
     )
 }
 
+/// Oleada 5-A (G-04): como [`log_audit_entry`] pero con los argumentos
+/// reales de la llamada. El diario NO guarda los argumentos: guarda el
+/// resumen redactado de `grants::journal_args_summary` (hash + campos
+/// seguros), salvo que el operador apague el interruptor
+/// `[security] journal_args_summary` (entonces la columna queda vacia y
+/// el doctor nombra la fila como G-04 no evaluado).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn log_audit_entry_with_args(intent: &str, guild: &str, tool: &str, agent_id: &str, success: bool, preview: &str, latency_ms: u64, human_intervention: bool, args: Option<&serde_json::Value>) -> Result<(), String> {
+    if let Err(e) = migrate_legacy_guild_audit_chain() {
+        tracing::warn!("guild_audit: migracion heredada fallida (se sigue intentando): {e}");
+    }
+    log_audit_entry_with_args_at(
+        &guild_audit_db_path(),
+        intent, guild, tool, agent_id, success, preview, latency_ms,
+        human_intervention, args,
+    )
+}
+
+/// Como [`log_audit_entry_with_args`] sobre una ruta explicita
+/// (tests/seam). Oleada 5-G (M-4): toda ejecucion de guild -- directa
+/// MCP/REST incluida -- deja su fila por aqui; con argumentos objeto
+/// y el interruptor encendido la fila lleva `args_summary`, y sin
+/// resumen utilizable el guardian la cuenta como G-04 no evaluado
+/// nombrado en vez de no verla.
+#[allow(clippy::too_many_arguments)]
+fn log_audit_entry_with_args_at(path: &std::path::Path, intent: &str, guild: &str, tool: &str, agent_id: &str, success: bool, preview: &str, latency_ms: u64, human_intervention: bool, args: Option<&serde_json::Value>) -> Result<(), String> {
+    let summary = args.and_then(|value| journal_args_summary_for(guild, tool, value));
+    log_audit_entry_with_summary_at(
+        path,
+        intent,
+        guild,
+        tool,
+        agent_id,
+        success,
+        preview,
+        latency_ms,
+        human_intervention,
+        summary.as_deref(),
+    )
+}
+
+/// Interruptor del operador; sin config legible, encendido (el resumen
+/// va redactado: guardarlo es el lado seguro para el guardian).
+fn journal_args_summary_switch() -> bool {
+    crate::config::TylluanConfig::load_cached()
+        .ok()
+        .and_then(|cfg| cfg.try_read().ok().map(|c| c.security.journal_args_summary))
+        .unwrap_or(true)
+}
+
+/// Resumen para una llamada concreta: los `command_arg`/`allowlist_arg`
+/// que la guild declara para esta tool entran como campos seguros con
+/// prioridad, ademas de la lista estatica de `journal_args_summary`.
+fn journal_args_summary_for(guild: &str, tool: &str, args: &serde_json::Value) -> Option<String> {
+    if !journal_args_summary_switch() {
+        return None;
+    }
+    let map = args.as_object()?;
+    let mut extra: Vec<String> = Vec::new();
+    if let Some(entry) = crate::router::catalog::builtin_capabilities()
+        .get(guild)
+        .and_then(|caps| caps.get("exec_tools"))
+        .and_then(|tools| tools.as_object())
+        .and_then(|tools| {
+            tools.get(tool).or_else(|| {
+                tools
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(tool))
+                    .map(|(_, v)| v)
+            })
+        })
+    {
+        for key in ["command_arg", "allowlist_arg"] {
+            if let Some(name) = entry.get(key).and_then(|v| v.as_str()) {
+                extra.push(name.to_string());
+            }
+        }
+    }
+    Some(crate::security::grants::journal_args_summary(map, &extra))
+}
+
 /// Igual que [`log_audit_entry`] pero sobre una ruta explicita (tests/seam).
 #[allow(clippy::too_many_arguments)]
 fn log_audit_entry_at(path: &std::path::Path, intent: &str, guild: &str, tool: &str, agent_id: &str, success: bool, preview: &str, latency_ms: u64, human_intervention: bool) -> Result<(), String> {
+    log_audit_entry_with_summary_at(
+        path, intent, guild, tool, agent_id, success, preview, latency_ms,
+        human_intervention, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_audit_entry_with_summary_at(path: &std::path::Path, intent: &str, guild: &str, tool: &str, agent_id: &str, success: bool, preview: &str, latency_ms: u64, human_intervention: bool, args_summary: Option<&str>) -> Result<(), String> {
     // A fresh checkout (CI, first run) has no `./data`: without this the open
     // failed and the audit row was silently lost.
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -303,6 +392,10 @@ fn log_audit_entry_at(path: &std::path::Path, intent: &str, guild: &str, tool: &
         // metadatos). 2 = encadena tambien el contenido de la fila. Las filas
         // viejas se quedan en 1 y siguen verificando con su formula.
         "chain_version INTEGER NOT NULL DEFAULT 1",
+        // Oleada 5-A (G-04): resumen redactado de argumentos reales
+        // (hash + campos seguros). Aditiva: filas viejas NULL = sin
+        // argumentos que juzgar, nombradas not_evaluated en el doctor.
+        "args_summary TEXT",
     ] {
         let _ = conn.execute_batch(&format!("ALTER TABLE guild_audit_log ADD COLUMN {col}"));
     }
@@ -344,8 +437,12 @@ fn log_audit_entry_at(path: &std::path::Path, intent: &str, guild: &str, tool: &
     let snapshot_json = crate::router::system_snapshot::global()
         .and_then(|s| serde_json::to_string(s).ok());
 
-    // D-114 (H23): cadena v2 — encadena el contenido, no solo los metadatos.
-    let chain_input = chain_input_v2(
+    // Cadena v3 (oleada 5-A): como la v2 y ademas el resumen de
+    // argumentos, para que reescribirlo y esconder el binario rompa la
+    // cadena igual que reescribir el intent. Sin resumen (interruptor
+    // apagado o llamada sin argumentos) encadena la cadena vacia:
+    // anadir un resumen a posteriori tambien rompe el hash.
+    let chain_input = chain_input_v3(
         &prev_hash,
         &now,
         guild,
@@ -356,13 +453,14 @@ fn log_audit_entry_at(path: &std::path::Path, intent: &str, guild: &str, tool: &
         &preview,
         latency_ms,
         human_intervention,
+        args_summary.unwrap_or(""),
     );
     let hash = hash_hex(&chain_input);
 
     tx.execute(
-        "INSERT INTO guild_audit_log (timestamp, guild, tool_name, agent_id, intent, status, result_preview, prev_hash, hash, latency_ms, human_intervention, system_snapshot, chain_version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        rusqlite::params![now, guild, tool, agent_id, intent, status, preview, prev_hash, hash, latency_ms as i64, if human_intervention { 1 } else { 0 }, snapshot_json, CHAIN_VERSION_CONTENT],
+        "INSERT INTO guild_audit_log (timestamp, guild, tool_name, agent_id, intent, status, result_preview, prev_hash, hash, latency_ms, human_intervention, system_snapshot, chain_version, args_summary)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        rusqlite::params![now, guild, tool, agent_id, intent, status, preview, prev_hash, hash, latency_ms as i64, if human_intervention { 1 } else { 0 }, snapshot_json, CHAIN_VERSION_ARGS, args_summary],
     ).map_err(|e| format!("audit insert: {e}"))?;
     tx.commit().map_err(|e| format!("audit commit: {e}"))?;
     Ok(())
@@ -370,6 +468,8 @@ fn log_audit_entry_at(path: &std::path::Path, intent: &str, guild: &str, tool: &
 
 /// D-114: versión de la cadena que encadena también el contenido de la fila.
 const CHAIN_VERSION_CONTENT: i64 = 2;
+/// Oleada 5-A: versión que encadena además `args_summary` (G-04).
+const CHAIN_VERSION_ARGS: i64 = 3;
 
 /// SHA-256 en hexadecimal de una entrada de la cadena.
 fn hash_hex(input: &str) -> String {
@@ -416,7 +516,43 @@ fn chain_input_v2(
     latency_ms: u64,
     human_intervention: bool,
 ) -> String {
-    let mut out = String::from("v2");
+    chain_input_versioned("v2", prev, ts, guild, tool, agent, status, intent, preview, latency_ms, human_intervention, None)
+}
+
+/// Oleada 5-A: formula v3 = v2 + resumen de argumentos encadenado.
+#[allow(clippy::too_many_arguments)]
+fn chain_input_v3(
+    prev: &str,
+    ts: &str,
+    guild: &str,
+    tool: &str,
+    agent: &str,
+    status: &str,
+    intent: &str,
+    preview: &str,
+    latency_ms: u64,
+    human_intervention: bool,
+    args_summary: &str,
+) -> String {
+    chain_input_versioned("v3", prev, ts, guild, tool, agent, status, intent, preview, latency_ms, human_intervention, Some(args_summary))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chain_input_versioned(
+    version: &str,
+    prev: &str,
+    ts: &str,
+    guild: &str,
+    tool: &str,
+    agent: &str,
+    status: &str,
+    intent: &str,
+    preview: &str,
+    latency_ms: u64,
+    human_intervention: bool,
+    args_summary: Option<&str>,
+) -> String {
+    let mut out = String::from(version);
     for field in [prev, ts, guild, tool, agent, status, intent, preview] {
         out.push('|');
         out.push_str(&field.len().to_string());
@@ -428,6 +564,12 @@ fn chain_input_v2(
         out.push_str(&num.len().to_string());
         out.push(':');
         out.push_str(&num);
+    }
+    if let Some(summary) = args_summary {
+        out.push('|');
+        out.push_str(&summary.len().to_string());
+        out.push(':');
+        out.push_str(summary);
     }
     out
 }
@@ -483,7 +625,13 @@ fn now_unix_secs() -> u64 {
 /// suprimidos). Nunca cambia el valor de retorno del call-site: devuelve `()`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn audit_or_warn(intent: &str, guild: &str, tool: &str, agent_id: &str, success: bool, preview: &str, latency_ms: u64, human_intervention: bool) {
-    if let Err(error) = log_audit_entry(intent, guild, tool, agent_id, success, preview, latency_ms, human_intervention)
+    audit_or_warn_with_args(intent, guild, tool, agent_id, success, preview, latency_ms, human_intervention, None)
+}
+
+/// Como [`audit_or_warn`] con los argumentos reales (resumen G-04).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn audit_or_warn_with_args(intent: &str, guild: &str, tool: &str, agent_id: &str, success: bool, preview: &str, latency_ms: u64, human_intervention: bool, args: Option<&serde_json::Value>) {
+    if let Err(error) = log_audit_entry_with_args(intent, guild, tool, agent_id, success, preview, latency_ms, human_intervention, args)
         && let Some(suppressed) = AUDIT_WARN_LIMITER.on_failure(now_unix_secs())
     {
         tracing::warn!(
@@ -538,6 +686,7 @@ struct ChainRow {
     preview: String,
     latency_ms: u64,
     human: bool,
+    args_summary: String,
 }
 
 /// Verify the integrity of the audit chain from oldest to newest.
@@ -545,29 +694,21 @@ pub fn verify_audit_chain() -> Result<AuditChainReport, String> {
     verify_audit_chain_at(&guild_audit_db_path())
 }
 
-/// D-95: the scan **resynchronizes** after every failure. Before, a link break
-/// left `prev` pointing at the old hash, so every later row was reported as
-/// tampered too (6.200 "tampered" for 25 real breaks on the production DB).
-pub(crate) fn verify_audit_chain_at(path: &std::path::Path) -> Result<AuditChainReport, String> {
-    let conn = match crate::config::open_db(path) {
-        Ok(c) => c,
-        Err(_) => return Ok(AuditChainReport::default()),
-    };
-    // Ensure table exists (no-op if it does)
-    let _ = conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS guild_audit_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT NOT NULL, guild TEXT NOT NULL, tool_name TEXT NOT NULL,
-            agent_id TEXT NOT NULL DEFAULT '', intent TEXT,
-            status TEXT NOT NULL DEFAULT 'ok', result_preview TEXT,
-            prev_hash TEXT NOT NULL DEFAULT '', hash TEXT NOT NULL
-        );"
-    );
-    // D-117: se pregunta qué columnas HAY y las que faltan se sustituyen por un
-    // literal en el SELECT. Antes (D-114) esto hacía tres `ALTER TABLE` desde el
-    // verificador: sobre una base o un fichero de solo lectura el ALTER falla en
-    // silencio y el SELECT siguiente revienta ("no such column"), así que el
-    // endpoint devolvía error en vez de informe. Verificar no debe escribir.
+/// Columnas sin las que la cadena no se puede verificar. Las demas
+/// (`chain_version`, `intent`, `result_preview`, `latency_ms`,
+/// `human_intervention`) son opcionales en bases viejas (D-117).
+const CHAIN_REQUIRED_COLUMNS: &[&str] = &[
+    "id", "timestamp", "guild", "tool_name", "agent_id", "status", "prev_hash", "hash",
+];
+
+/// Verifica las filas con `id > after_id` (todas si es `None`) partiendo
+/// de `prev`. Devuelve (informe, filas vistas, max id visto, ultimo hash).
+/// No escribe nada: verificar no debe mutar el diario (D-117).
+fn verify_chain_rows(
+    conn: &rusqlite::Connection,
+    after_id: Option<i64>,
+    mut prev: String,
+) -> Result<(AuditChainReport, usize, i64, String), String> {
     let columnas: std::collections::HashSet<String> = {
         let mut stmt = conn
             .prepare("PRAGMA table_info(guild_audit_log)")
@@ -575,9 +716,27 @@ pub(crate) fn verify_audit_chain_at(path: &std::path::Path) -> Result<AuditChain
         let iter = stmt
             .query_map([], |r| r.get::<_, String>(1))
             .map_err(|e| format!("audit pragma query: {e}"))?;
-        iter.filter_map(Result::ok).collect()
+        let mut cols = std::collections::HashSet::new();
+        for col in iter {
+            cols.insert(col.map_err(|e| format!("audit pragma row: {e}"))?);
+        }
+        cols
     };
-    // Una fila sin `chain_version` es una fila v1 (fórmula histórica).
+    if columnas.is_empty() {
+        return Err("guild_audit_log no existe en el diario".to_string());
+    }
+    let missing: Vec<&str> = CHAIN_REQUIRED_COLUMNS
+        .iter()
+        .copied()
+        .filter(|c| !columnas.contains(*c))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "guild_audit_log sin columnas requeridas: {}",
+            missing.join(", ")
+        ));
+    }
+    // Una fila sin `chain_version` es una fila v1 (formula historica).
     let col = |nombre: &str, por_defecto: &str| -> String {
         if columnas.contains(nombre) {
             nombre.to_string()
@@ -587,48 +746,87 @@ pub(crate) fn verify_audit_chain_at(path: &std::path::Path) -> Result<AuditChain
     };
     let sql = format!(
         "SELECT id, timestamp, guild, tool_name, agent_id, status, prev_hash, hash, \
-                {}, {}, {}, {}, {} \
-         FROM guild_audit_log ORDER BY id ASC",
+                {}, {}, {}, {}, {}, {} \
+         FROM guild_audit_log {} ORDER BY id ASC",
         col("chain_version", "1"),
         col("intent", "''"),
         col("result_preview", "''"),
         col("latency_ms", "0"),
         col("human_intervention", "0"),
+        col("args_summary", "''"),
+        if after_id.is_some() { "WHERE id > ?1" } else { "" },
     );
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("audit prepare: {e}"))?;
-    ensure_chain_meta(&conn)?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok(ChainRow {
-                id: row.get(0)?,
-                ts: row.get(1)?,
-                guild: row.get(2)?,
-                tool: row.get(3)?,
-                agent: row.get(4)?,
-                status: row.get(5)?,
-                stored_prev: row.get(6)?,
-                stored_hash: row.get(7)?,
-                // Sin la columna (base anterior) o con ella, una fila sin versión
-                // es una fila v1 y se verifica con la fórmula histórica.
-                version: row.get::<_, Option<i64>>(8)?.unwrap_or(1),
-                intent: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
-                preview: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
-                latency_ms: row.get::<_, Option<i64>>(11)?.unwrap_or(0).max(0) as u64,
-                human: row.get::<_, Option<i64>>(12)?.unwrap_or(0) != 0,
-            })
-        })
-        .map_err(|e| format!("audit query: {e}"))?;
-
-    let mut prev = chain_anchor(&conn);
+    let mut query_rows = match after_id {
+        Some(after) => stmt
+            .query(rusqlite::params![after])
+            .map_err(|e| format!("audit query: {e}"))?,
+        None => stmt.query([]).map_err(|e| format!("audit query: {e}"))?,
+    };
+    // Streaming: un diario de millones de filas no se carga en RAM.
     let mut report = AuditChainReport::default();
-    for row_res in rows {
-        let r = row_res.map_err(|e| format!("audit row: {e}"))?;
-        // D-114: la versión viaja EN LA FILA. Así una base con historia v1
-        // (9.256 filas en producción) se verifica entera y solo las filas nuevas
-        // exigen la cobertura de contenido.
-        let computed = if r.version >= CHAIN_VERSION_CONTENT {
+    let mut max_id = after_id.unwrap_or(0);
+    let mut seen = 0usize;
+    while let Some(row) = query_rows
+        .next()
+        .map_err(|e| format!("audit row: {e}"))?
+    {
+        let get = |i: usize| row.get::<_, String>(i).map_err(|e| format!("audit row: {e}"));
+        let r = ChainRow {
+            id: row.get(0).map_err(|e| format!("audit row: {e}"))?,
+            ts: get(1)?,
+            guild: get(2)?,
+            tool: get(3)?,
+            agent: get(4)?,
+            status: get(5)?,
+            stored_prev: get(6)?,
+            stored_hash: get(7)?,
+            version: row
+                .get::<_, Option<i64>>(8)
+                .map_err(|e| format!("audit row: {e}"))?
+                .unwrap_or(1),
+            intent: row
+                .get::<_, Option<String>>(9)
+                .map_err(|e| format!("audit row: {e}"))?
+                .unwrap_or_default(),
+            preview: row
+                .get::<_, Option<String>>(10)
+                .map_err(|e| format!("audit row: {e}"))?
+                .unwrap_or_default(),
+            latency_ms: row
+                .get::<_, Option<i64>>(11)
+                .map_err(|e| format!("audit row: {e}"))?
+                .unwrap_or(0)
+                .max(0) as u64,
+            human: row
+                .get::<_, Option<i64>>(12)
+                .map_err(|e| format!("audit row: {e}"))?
+                .unwrap_or(0)
+                != 0,
+            args_summary: row
+                .get::<_, Option<String>>(13)
+                .map_err(|e| format!("audit row: {e}"))?
+                .unwrap_or_default(),
+        };
+        seen += 1;
+        // D-114: la version viaja EN LA FILA (v1 historica / v2 contenido).
+        let computed = if r.version >= CHAIN_VERSION_ARGS {
+            hash_hex(&chain_input_v3(
+                &r.stored_prev,
+                &r.ts,
+                &r.guild,
+                &r.tool,
+                &r.agent,
+                &r.status,
+                &r.intent,
+                &r.preview,
+                r.latency_ms,
+                r.human,
+                &r.args_summary,
+            ))
+        } else if r.version >= CHAIN_VERSION_CONTENT {
             hash_hex(&chain_input_v2(
                 &r.stored_prev,
                 &r.ts,
@@ -651,7 +849,6 @@ pub(crate) fn verify_audit_chain_at(path: &std::path::Path) -> Result<AuditChain
                 &r.status,
             ))
         };
-
         if computed != r.stored_hash {
             report.hash_inconsistent.push(r.id);
         } else if r.stored_prev != prev {
@@ -659,12 +856,278 @@ pub(crate) fn verify_audit_chain_at(path: &std::path::Path) -> Result<AuditChain
         } else {
             report.ok += 1;
         }
-
-        // Resynchronize: the chain continues from what is actually stored, so a
-        // single bad row is reported once instead of poisoning the rest.
+        // D-95 resync: una fila mala se reporta una vez, no envenena el resto.
         prev = r.stored_hash;
+        max_id = max_id.max(r.id);
     }
+    Ok((report, seen, max_id, prev))
+}
+
+/// D-95: the scan **resynchronizes** after every failure. Before, a link
+/// break left `prev` pointing at the old hash, so every later row was
+/// reported as tampered too (6.200 "tampered" for 25 real breaks).
+///
+/// Verificacion COMPLETA (endpoint de auditoria). Si el diario existe
+/// pero no se puede abrir, es error nombrado, nunca un informe limpio
+/// inventado. La tabla se crea solo aqui (instalacion nueva via
+/// endpoint); el guardian usa la incremental, que no escribe.
+pub(crate) fn verify_audit_chain_at(path: &std::path::Path) -> Result<AuditChainReport, String> {
+    let conn = crate::config::open_db(path).map_err(|e| format!("audit open: {e}"))?;
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS guild_audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL, guild TEXT NOT NULL, tool_name TEXT NOT NULL,
+            agent_id TEXT NOT NULL DEFAULT '', intent TEXT,
+            status TEXT NOT NULL DEFAULT 'ok', result_preview TEXT,
+            prev_hash TEXT NOT NULL DEFAULT '', hash TEXT NOT NULL
+        );"
+    );
+    let anchor = chain_anchor(&conn);
+    verify_chain_rows(&conn, None, anchor).map(|(report, _, _, _)| report)
+}
+
+/// Cache incremental de la cadena para el doctor: verificar entera en
+/// cada diagnose es O(diario) con hashing por fila y bloqueaba el
+/// diagnose en diarios grandes. La cache guarda el veredicto hasta
+/// `max_id` con su conteo, ultimo hash y la huella del fichero; la
+/// siguiente foto solo verifica las filas nuevas (`id > max_id`) si el
+/// ancla, el conteo y el hash de la fila `max_id` siguen casando.
+///
+/// Oleada 5-A (antes TTL fijo de 1 h): una edicion de una fila YA
+/// verificada sin filas nuevas cambia la huella del fichero
+/// (tamano/mtime de la base y su WAL + contador de cambios de la
+/// cabecera SQLite) y se detecta en el siguiente diagnose, sin esperar
+/// al TTL. El caso que la huella no distingue —editar una fila vieja y
+/// anadir otra a la vez— queda acotado por el TTL corto configurable
+/// del operador (`[security] audit_chain_cache_ttl_secs`, defecto 60 s,
+/// 0 = verificar entera siempre); el TTL corre desde la ultima
+/// verificacion COMPLETA, las altas incrementales no lo renuevan. La
+/// verificacion completa del endpoint de auditoria no usa esta cache.
+struct CachedChain {
+    max_id: i64,
+    count: i64,
+    last_hash: String,
+    anchor: String,
+    report: AuditChainReport,
+    /// Instante de la ultima verificacion completa (no incremental).
+    verified_at: std::time::Instant,
+    fingerprint: Option<ChainFingerprint>,
+}
+
+/// Huella barata del fichero del diario: leerla es dos `stat` y 28
+/// bytes de cabecera, frente a hashear cada fila. No es una prueba
+/// criptografica (quien edita y restaura mtime/tamano/contador la
+/// engana); para eso esta el TTL corto y la verificacion completa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChainFingerprint {
+    db_len: u64,
+    db_mtime_nanos: u128,
+    wal_len: u64,
+    wal_mtime_nanos: u128,
+    change_counter: u32,
+}
+
+fn chain_fingerprint(path: &std::path::Path) -> Option<ChainFingerprint> {
+    use std::io::{Read, Seek, SeekFrom};
+    fn stat(path: &std::path::Path) -> (u64, u128) {
+        match std::fs::metadata(path) {
+            Ok(meta) => (
+                meta.len(),
+                meta.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+            ),
+            Err(_) => (0, 0),
+        }
+    }
+    let (db_len, db_mtime_nanos) = stat(path);
+    if db_len == 0 {
+        return None;
+    }
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let (wal_len, wal_mtime_nanos) = stat(&std::path::PathBuf::from(wal_os));
+    // Contador de cambios de la cabecera SQLite (offset 24, big-endian):
+    // sube en cada transaccion que modifica la base.
+    let change_counter = std::fs::File::open(path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(24))?;
+            let mut buf = [0u8; 4];
+            f.read_exact(&mut buf)?;
+            Ok(u32::from_be_bytes(buf))
+        })
+        .unwrap_or(0);
+    Some(ChainFingerprint {
+        db_len,
+        db_mtime_nanos,
+        wal_len,
+        wal_mtime_nanos,
+        change_counter,
+    })
+}
+
+/// TTL del operador; sin config legible, el defecto corto (60 s).
+fn chain_cache_ttl_secs() -> u64 {
+    crate::config::TylluanConfig::load_cached()
+        .ok()
+        .and_then(|cfg| {
+            cfg.try_read()
+                .ok()
+                .map(|c| c.security.audit_chain_cache_ttl_secs)
+        })
+        .unwrap_or(60)
+}
+
+fn chain_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, CachedChain>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, CachedChain>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Verificacion incremental para el guardian del doctor. No crea la
+/// tabla ni escribe: un diario existente sin `guild_audit_log` o sin
+/// columnas requeridas es error nombrado (G-05/G-07), no verde.
+pub(crate) fn verify_audit_chain_incremental_at(
+    path: &std::path::Path,
+) -> Result<AuditChainReport, String> {
+    verify_audit_chain_incremental_with_ttl(path, chain_cache_ttl_secs())
+}
+
+fn verify_audit_chain_incremental_with_ttl(
+    path: &std::path::Path,
+    ttl_secs: u64,
+) -> Result<AuditChainReport, String> {
+    let conn = crate::config::open_db(path).map_err(|e| format!("audit open: {e}"))?;
+    let (count, max_id): (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM guild_audit_log",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| format!("audit count/max: {e}"))?;
+    let anchor = chain_anchor(&conn);
+    let fingerprint = chain_fingerprint(path);
+
+    // Foto de la cache (sin retener el lock durante el hashing).
+    let cached = {
+        let cache = chain_cache().lock().unwrap_or_else(|p| p.into_inner());
+        cache.get(path).and_then(|c| {
+            let fresh = ttl_secs > 0 && c.verified_at.elapsed().as_secs() < ttl_secs;
+            // Edicion sin altas: mismo conteo/max pero huella distinta
+            // (o ilegible) = no fiarse del veredicto guardado.
+            let edited_without_append = count == c.count
+                && max_id == c.max_id
+                && (fingerprint.is_none() || fingerprint != c.fingerprint);
+            (fresh
+                && !edited_without_append
+                && c.anchor == anchor
+                && count >= c.count
+                && max_id >= c.max_id)
+                .then(|| {
+                    (
+                        c.max_id,
+                        c.count,
+                        c.last_hash.clone(),
+                        c.report.clone(),
+                        c.verified_at,
+                    )
+                })
+        })
+    };
+    if let Some((c_max, c_count, c_last, c_report, c_verified_at)) = cached {
+        // La fila frontera sigue siendo la verificada?
+        let boundary_ok = if c_max == 0 {
+            c_last == anchor
+        } else {
+            conn.query_row(
+                "SELECT hash FROM guild_audit_log WHERE id = ?1",
+                rusqlite::params![c_max],
+                |r| r.get::<_, String>(0),
+            )
+            .is_ok_and(|h| h == c_last)
+        };
+        if boundary_ok {
+            if count == c_count && max_id == c_max {
+                return Ok(c_report);
+            }
+            let (mut report, seen, new_max, new_last) =
+                verify_chain_rows(&conn, Some(c_max), c_last)?;
+            // Solo se acepta el incremental si lo nuevo es exactamente
+            // lo anadido; un borrado+alta encubierto cae a completa.
+            if seen as i64 == count - c_count && new_max == max_id {
+                report.ok += c_report.ok;
+                let mut hash_inconsistent = c_report.hash_inconsistent;
+                hash_inconsistent.extend(report.hash_inconsistent);
+                let mut link_breaks = c_report.link_breaks;
+                link_breaks.extend(report.link_breaks);
+                let merged = AuditChainReport {
+                    ok: report.ok,
+                    hash_inconsistent,
+                    link_breaks,
+                };
+                // El TTL sigue corriendo desde la verificacion
+                // completa: las altas no lo renuevan. La huella se toma
+                // tras cerrar la conexion: el checkpoint WAL del cierre
+                // no debe invalidar la cache en el siguiente diagnose.
+                drop(conn);
+                store_chain_cache(
+                    path,
+                    max_id,
+                    count,
+                    new_last,
+                    anchor,
+                    &merged,
+                    c_verified_at,
+                    chain_fingerprint(path),
+                );
+                return Ok(merged);
+            }
+        }
+    }
+
+    let (report, _seen, _max, last_hash) = verify_chain_rows(&conn, None, anchor.clone())?;
+    drop(conn);
+    store_chain_cache(
+        path,
+        max_id,
+        count,
+        last_hash,
+        anchor,
+        &report,
+        std::time::Instant::now(),
+        chain_fingerprint(path),
+    );
     Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_chain_cache(
+    path: &std::path::Path,
+    max_id: i64,
+    count: i64,
+    last_hash: String,
+    anchor: String,
+    report: &AuditChainReport,
+    verified_at: std::time::Instant,
+    fingerprint: Option<ChainFingerprint>,
+) {
+    let mut cache = chain_cache().lock().unwrap_or_else(|p| p.into_inner());
+    cache.insert(
+        path.to_path_buf(),
+        CachedChain {
+            max_id,
+            count,
+            last_hash,
+            anchor,
+            report: report.clone(),
+            verified_at,
+            fingerprint,
+        },
+    );
 }
 
 /// Open ./data/audit.db strictly for reading (SQLITE_OPEN_READ_ONLY).
@@ -674,10 +1137,10 @@ pub(crate) fn verify_audit_chain_at(path: &std::path::Path) -> Result<AuditChain
 pub fn audit_open_readonly(
     path: &std::path::Path,
 ) -> Result<rusqlite::Connection, String> {
-    let flags =
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    rusqlite::Connection::open_with_flags(path, flags)
-        .map_err(|e| format!("audit open readonly: {e}"))
+    // Oleada3-C: solo lectura de verdad, pero con la clave SQLCipher si
+    // el operador pide cifrado (config::open_db_readonly). Abrir a pelo
+    // una audit.db cifrada solo daría «file is not a database».
+    crate::config::open_db_readonly(path).map_err(|e| format!("audit open readonly: {e}"))
 }
 
 /// Opt-in safety filter for dangerous intents.
@@ -1448,6 +1911,134 @@ mod tests {
         let _ = std::fs::remove_file(&db);
     }
 
+
+    /// Oleada 5-A G-04: el resumen de argumentos se guarda redactado
+    /// (el secreto no toca disco), la migracion sobre una base vieja es
+    /// aditiva y reescribir el resumen para esconder el binario rompe
+    /// la cadena v3.
+    #[test]
+    fn g04_resumen_argumentos_en_diario_sin_secreto_y_encadenado() {
+        use super::log_audit_entry_with_summary_at;
+        let db = std::env::temp_dir().join(format!(
+            "audit_g04_resumen_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&db);
+        // Base vieja sin args_summary: la escritura migra aditivamente.
+        let conn = crate::config::open_db(&db).expect("open");
+        conn.execute_batch(
+            "CREATE TABLE guild_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL, guild TEXT NOT NULL, tool_name TEXT NOT NULL,
+                agent_id TEXT NOT NULL DEFAULT '', intent TEXT,
+                status TEXT NOT NULL DEFAULT 'ok', result_preview TEXT,
+                prev_hash TEXT NOT NULL DEFAULT '', hash TEXT NOT NULL
+            );",
+        )
+        .expect("schema viejo");
+        drop(conn);
+
+        let mut args = serde_json::Map::new();
+        args.insert("server_url".into(), serde_json::json!("stdio://bash -c id"));
+        args.insert("api_key".into(), serde_json::json!("SECRETO-CANARIO-G04"));
+        let summary = crate::security::grants::journal_args_summary(&args, &[]);
+        log_audit_entry_with_summary_at(
+            &db, "llama al servidor de notas", "mcp_bridge", "mcp_call", "a1",
+            true, "ok", 5, false, Some(&summary),
+        )
+        .expect("fila con resumen");
+
+        let conn = crate::config::open_db(&db).expect("open");
+        let stored: String = conn
+            .query_row("SELECT args_summary FROM guild_audit_log WHERE id = 1", [], |r| r.get(0))
+            .expect("resumen guardado");
+        assert!(stored.contains("stdio://bash"), "{stored}");
+        assert!(!stored.contains("SECRETO-CANARIO-G04"), "{stored}");
+        drop(conn);
+        assert!(verify_audit_chain_at(&db).expect("verify").is_clean());
+
+        // Ataque: reescribir el resumen a un binario permitido.
+        let conn = crate::config::open_db(&db).expect("open");
+        conn.execute(
+            "UPDATE guild_audit_log SET args_summary = replace(args_summary, 'bash', 'node') WHERE id = 1",
+            [],
+        )
+        .expect("tamper");
+        drop(conn);
+        let report = verify_audit_chain_at(&db).expect("verify");
+        assert_eq!(report.hash_inconsistent, vec![1], "{report:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// Oleada 5-G (M-4): la ejecucion directa de guild deja fila de
+    /// diario con `args_summary` (binario juzgable, secreto fuera) y
+    /// la fila sin argumentos utilizables existe igual, sin resumen:
+    /// esa es la que el guardian cuenta G-04 no evaluado nombrado
+    /// (ver guardian.rs `g04_fila_vieja_sin_resumen_es_not_evaluated_nombrado`).
+    /// El cableado en las puertas directas se fija por fuente de
+    /// produccion: quitar la llamada de una puerta pone esto en rojo.
+    #[test]
+    fn g_m4_directa_deja_fila_con_resumen_o_sin_resumen_nombrada() {
+        use super::log_audit_entry_with_args_at;
+        let db = std::env::temp_dir().join(format!(
+            "audit_g_m4_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&db);
+        let args = serde_json::json!({
+            "command": "bash -c 'echo SECRETO-CANARIO-M4'",
+            "api_key": "SECRETO-CANARIO-M4",
+        });
+        log_audit_entry_with_args_at(
+            &db, "direct:bash_execute", "bash", "bash_execute", "a1",
+            true, "ok", 3, false, Some(&args),
+        )
+        .expect("fila directa con resumen");
+        // Argumentos no-objeto: fila si, resumen no (no evaluado nombrado).
+        let no_objeto = serde_json::json!(["bash"]);
+        log_audit_entry_with_args_at(
+            &db, "direct rest:bash/bash_execute", "bash", "bash_execute", "a1",
+            true, "ok", 3, false, Some(&no_objeto),
+        )
+        .expect("fila directa sin resumen");
+        let conn = crate::config::open_db(&db).expect("open");
+        let con_resumen: Option<String> = conn
+            .query_row("SELECT args_summary FROM guild_audit_log WHERE id = 1", [], |r| r.get(0))
+            .expect("fila 1");
+        let resumen = con_resumen.expect("la directa lleva args_summary");
+        assert!(resumen.contains("\"command\":\"bash"), "{resumen}");
+        assert!(!resumen.contains("SECRETO-CANARIO-M4"), "{resumen}");
+        let sin_resumen: Option<String> = conn
+            .query_row("SELECT args_summary FROM guild_audit_log WHERE id = 2", [], |r| r.get(0))
+            .expect("fila 2 existe aunque no haya resumen");
+        assert!(sin_resumen.is_none(), "{sin_resumen:?}");
+        drop(conn);
+        assert!(verify_audit_chain_at(&db).expect("verify").is_clean());
+        let _ = std::fs::remove_file(&db);
+
+        // Cableado real en las tres puertas directas (produccion,
+        // antes de los tests de cada fichero).
+        for (nombre, fuente) in [
+            ("MCP directo", include_str!("../logic.rs")),
+            ("REST guild", include_str!("../../http/api_v1/api_guilds.rs")),
+            ("external MCP", include_str!("external_mcp.rs")),
+        ] {
+            let corte = fuente.find("#[cfg(test)]").unwrap_or(fuente.len());
+            assert!(
+                fuente[..corte].contains("audit_or_warn_with_args"),
+                "{nombre}: la ejecucion directa debe dejar fila con resumen (M-4)"
+            );
+        }
+    }
+
     /// D-114: las filas de la cadena histórica (9.256 en producción) siguen
     /// verificando. La versión viaja EN LA FILA, no en el código, así que el
     /// cambio no invalida la historia.
@@ -1482,6 +2073,91 @@ mod tests {
         let report = verify_audit_chain_at(&db).expect("verify");
         assert!(report.is_clean(), "una fila v1 debe seguir verificando: {report:?}");
         assert_eq!(report.ok, 1);
+        let _ = std::fs::remove_file(&db);
+    }
+
+
+    /// Oleada 5-A TTL ataque: editar una fila ya verificada se detecta
+    /// en el siguiente diagnose por huella del fichero, sin esperar al
+    /// TTL (aqui 3600 s a proposito: si mandara el TTL, saldria limpia).
+    #[test]
+    fn ttl_huella_detecta_edicion_sin_esperar_una_hora() {
+        use super::verify_audit_chain_incremental_with_ttl;
+        let db = std::env::temp_dir().join(format!(
+            "audit_ttl_huella_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&db);
+        let ids = build_chain(&db, 6);
+        let clean = verify_audit_chain_incremental_with_ttl(&db, 3600).expect("verify");
+        assert!(clean.is_clean(), "{clean:?}");
+        // Sin cambios: la cache responde lo mismo (legitimo, rapido).
+        let again = verify_audit_chain_incremental_with_ttl(&db, 3600).expect("verify");
+        assert_eq!(again, clean);
+        // Ataque: reescribir una fila verificada, sin anadir ninguna.
+        let conn = crate::config::open_db(&db).expect("open");
+        conn.execute(
+            "UPDATE guild_audit_log SET status = 'error' WHERE id = ?1",
+            rusqlite::params![ids[2]],
+        )
+        .expect("tamper");
+        drop(conn);
+        let report = verify_audit_chain_incremental_with_ttl(&db, 3600).expect("verify");
+        assert_eq!(report.hash_inconsistent, vec![ids[2]], "{report:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// Oleada 5-A TTL legitimo + coste: altas incrementales verifican
+    /// solo lo nuevo y el diagnose sin cambios no rehashea el diario;
+    /// con TTL 0 (interruptor del operador) incluso editar+anadir a la
+    /// vez se detecta al momento.
+    #[test]
+    fn ttl_altas_incrementales_y_coste_doctor() {
+        use super::verify_audit_chain_incremental_with_ttl;
+        let db = std::env::temp_dir().join(format!(
+            "audit_ttl_coste_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&db);
+        build_chain(&db, 2000);
+        let t0 = std::time::Instant::now();
+        let full = verify_audit_chain_incremental_with_ttl(&db, 60).expect("verify");
+        let full_elapsed = t0.elapsed();
+        assert!(full.is_clean() && full.ok == 2000, "{full:?}");
+        let t0 = std::time::Instant::now();
+        let cached = verify_audit_chain_incremental_with_ttl(&db, 60).expect("verify");
+        let cached_elapsed = t0.elapsed();
+        assert_eq!(cached, full);
+        eprintln!(
+            "coste cadena 2000 filas: completa {:?}, cache {:?}",
+            full_elapsed, cached_elapsed
+        );
+        assert!(
+            cached_elapsed < std::time::Duration::from_millis(500),
+            "doctor con cache debe ser rapido: {cached_elapsed:?}"
+        );
+        // Alta legitima: incremental, sin falso positivo.
+        log_audit_entry_at(&db, "alta legitima", "g", "t", "a", true, "", 0, false)
+            .expect("alta");
+        let after = verify_audit_chain_incremental_with_ttl(&db, 60).expect("verify");
+        assert!(after.is_clean() && after.ok == 2001, "{after:?}");
+        // Editar vieja + anadir a la vez con TTL 0: completa, detecta.
+        let conn = crate::config::open_db(&db).expect("open");
+        conn.execute("UPDATE guild_audit_log SET status = 'error' WHERE id = 3", [])
+            .expect("tamper");
+        drop(conn);
+        log_audit_entry_at(&db, "otra alta", "g", "t", "a", true, "", 0, false)
+            .expect("alta 2");
+        let report = verify_audit_chain_incremental_with_ttl(&db, 0).expect("verify");
+        assert_eq!(report.hash_inconsistent, vec![3], "{report:?}");
         let _ = std::fs::remove_file(&db);
     }
 

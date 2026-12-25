@@ -9,6 +9,14 @@ license.workspace = true
 name = "tylluan-cli"
 path = "src/main.rs"
 
+[features]
+# Oleada3-C: SQLCipher en el CLI oficial (backup/repair-fts sobre bases
+# cifradas con la misma clave que el kernel). El binario de release se
+# compila siempre con esta feature, igual que el kernel; Windows necesita
+# nasm en CI para el OpenSSL vendored. Licencias: MIT (rusqlite) +
+# BSD-3-Clause (SQLCipher) + Apache-2.0 (OpenSSL).
+encryption = ["rusqlite/bundled-sqlcipher-vendored-openssl", "dep:argon2", "dep:keyring"]
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 tokio = { workspace = true }
@@ -39,6 +47,11 @@ vsss-rs = { version = "3.4", default-features = false, features = ["std"] }
 age = "0.11"
 p256 = { version = "0.13", features = ["arithmetic"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+# Oleada3-C: solo con `encryption`, para leer la clave existente del kernel
+# (semilla de fichero / llavero) sin generar nunca una nueva. Mismas
+# versiones que el kernel: ya están en Cargo.lock.
+argon2 = { version = "0.5", optional = true }
+keyring = { version = "3", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

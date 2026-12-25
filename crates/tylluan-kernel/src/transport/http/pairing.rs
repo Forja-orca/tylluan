@@ -290,11 +290,12 @@ pub async fn pair_handler(
     session: Session,
     Json(body): Json<PairRequest>,
 ) -> Response {
-    let (enabled, ttl_hours) = {
+    let (enabled, ttl_hours, absolute_ttl_hours) = {
         let config = state.config.read().await;
         (
             config.security.panel_session.enabled,
             config.security.panel_session.ttl_hours_clamped(),
+            config.security.panel_session.absolute_ttl_hours_clamped(),
         )
     };
     if !enabled {
@@ -329,7 +330,7 @@ pub async fn pair_handler(
     }
     match state.pairing.redeem(&body.code, Instant::now()) {
         Redeem::Accepted => {
-            let response = panel_session::start_operator_session(&session, ttl_hours).await;
+            let response = panel_session::start_operator_session(&session, ttl_hours, absolute_ttl_hours).await;
             if !response.status().is_success() {
                 state.pairing.reopen_after_failure(Instant::now());
             } else {

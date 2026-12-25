@@ -478,7 +478,7 @@ async fn handle_message_send(
     // and the check is skipped. This is a known limitation — there is no mechanism
     // today to bind an agent identity to a dev_mode session.
     if let Some(bound_id) = &principal.bound_agent_id
-        && bound_id != declared_agent_id
+        && !crate::transport::http::auth::principal::same_agent_id(bound_id, declared_agent_id)
         && params.get("agent_id").is_some()
     {
         return Json(jsonrpc_error(

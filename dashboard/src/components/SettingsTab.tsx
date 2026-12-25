@@ -2,7 +2,9 @@ import React, { useState, useRef } from 'react';
 import type { NexusBridge } from '../lib/nexus-bridge';
 import { Key } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { OperatorModesPanel } from './settings/OperatorModesPanel';
 import { GeneralSettingsPanel } from './settings/GeneralSettingsPanel';
+import { useT } from '../i18n';
 import { InferenceSettingsPanel } from './settings/InferenceSettingsPanel';
 import { SecuritySettingsPanel } from './settings/SecuritySettingsPanel';
 import { OperatorPermissionsPanel } from './settings/OperatorPermissionsPanel';
@@ -15,7 +17,7 @@ export interface SettingsTabProps {
   onOpenAuthModal: () => void;
 }
 
-export type SubSection = 'general' | 'inference' | 'security' | 'permissions' | 'connectors' | 'maintenance';
+export type SubSection = 'modes' | 'general' | 'inference' | 'security' | 'permissions' | 'connectors' | 'maintenance';
 
 interface TabItem {
   id: SubSection;
@@ -23,6 +25,7 @@ interface TabItem {
 }
 
 const TABS: TabItem[] = [
+  { id: 'modes', label: 'Modos' },
   { id: 'general', label: 'General' },
   { id: 'inference', label: 'Inferencia' },
   { id: 'security', label: 'Seguridad' },
@@ -32,16 +35,18 @@ const TABS: TabItem[] = [
 ];
 
 export function SettingsTab({ bridge, notify, onOpenAuthModal }: SettingsTabProps) {
+  const { t } = useT();
   const [section, setSection] = useState<SubSection>(() => {
     if (typeof window !== 'undefined') {
       const p = new URLSearchParams(window.location.search).get('section');
-      if (p === 'general' || p === 'inference' || p === 'security' || p === 'permissions' || p === 'connectors' || p === 'maintenance') {
+      if (p === 'modes' || p === 'general' || p === 'inference' || p === 'security' || p === 'permissions' || p === 'connectors' || p === 'maintenance') {
         return p;
       }
     }
-    return 'general';
+    return 'modes';
   });
   const tabRefs = useRef<Record<SubSection, HTMLButtonElement | null>>({
+    modes: null,
     general: null,
     inference: null,
     security: null,
@@ -113,7 +118,7 @@ export function SettingsTab({ bridge, notify, onOpenAuthModal }: SettingsTabProp
                     : "bg-muted/50 border-border text-muted-foreground hover:bg-muted hover:text-foreground"
                 )}
               >
-                {tab.label}
+                {tab.id === 'modes' ? t('settings.modes') : tab.label}
               </button>
             );
           })}
@@ -128,6 +133,9 @@ export function SettingsTab({ bridge, notify, onOpenAuthModal }: SettingsTabProp
           aria-labelledby={`settings-tab-${section}`}
           className="focus-visible:outline-none"
         >
+          {section === 'modes' && (
+            <OperatorModesPanel bridge={bridge} notify={notify} />
+          )}
           {section === 'general' && (
             <GeneralSettingsPanel bridge={bridge} notify={notify} />
           )}

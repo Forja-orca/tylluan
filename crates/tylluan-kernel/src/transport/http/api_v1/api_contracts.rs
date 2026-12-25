@@ -259,7 +259,7 @@ fn bound_agent_mismatch(
         None
     };
     match authenticated {
-        Some(auth) if auth == declared => None,
+        Some(auth) if crate::transport::http::auth::principal::same_agent_id(&auth, declared) => None,
         Some(auth) => Some((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -279,8 +279,10 @@ fn bound_agent_mismatch(
 }
 
 fn is_roster_member(contract: &WorkContract, agent_id: &str) -> bool {
-    agent_id == contract.consolidator
-        || contract.team.iter().any(|m| m == agent_id)
+    crate::transport::http::auth::principal::same_agent_id(agent_id, &contract.consolidator)
+        || contract.team.iter().any(|m| {
+            crate::transport::http::auth::principal::same_agent_id(m, agent_id)
+        })
         || crate::transport::http::auth::Principal::capture().is_operator()
 }
 

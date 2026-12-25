@@ -17,6 +17,32 @@ const asContract = (impl: (url: string, init?: RequestInit) => Promise<FakeHttp>
   };
 
 
+// Oleada 5-D: la pestana monta tambien la pantalla de incidentes, que lee
+// rutas de operador reales. Sin credencial responden 401 como aprobaciones;
+// con ella, lista vacia y webhook apagado (defecto del kernel).
+const incidentsOk = {
+  ok: true,
+  status: 200,
+  json: async () => ({ incidents: [], alerts: [] }),
+};
+const defenseOk = {
+  ok: true,
+  status: 200,
+  json: async () => ({
+    defense: {
+      aviso_webhook: {
+        activo: false,
+        configurado: false,
+        firmado: false,
+        permitir_loopback: false,
+        destino_tipo: 'sin-configurar',
+        ultimo_envio: null,
+        nota: 'Aviso externo apagado por defecto.',
+      },
+    },
+  }),
+};
+
 vi.mock('../TrustConsoleTab', () => ({ TrustConsoleTab: () => <div /> }));
 vi.mock('../QuarantinePanel', () => ({ QuarantinePanel: () => <div /> }));
 vi.mock('../AuditTrailPanel', () => ({ default: () => <div /> }));
@@ -34,14 +60,22 @@ describe('Flujo de aprobaciones hold/withdraw con 401/403/409 (T4385)', () => {
       if (url === '/api/v1/approvals') {
         return { ok: false, status: 401, json: async () => ({ code: 'unauthorized' }) };
       }
+      // Rutas de operador de incidentes/defensa: sin credencial, 401 igual.
+      if (url === '/api/v1/security/defense/incidents' || url === '/api/v1/security/defense') {
+        return { ok: false, status: 401, json: async () => ({ code: 'unauthorized' }) };
+      }
       return { ok: false, status: 404, json: async () => ({}) };
     });
 
     const bridge = { fetchRaw: asContract(fetchRaw) } as unknown as NexusBridge;
     render(<ApprovalsAndSecurityTab bridge={bridge} onOpenAuthModal={onOpenAuthModal} />);
 
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(/HTTP 401/i);
+    // Dos alertas legitimas conviven (aprobaciones e incidentes): cada una
+    // se aserta por su texto, ninguna se esconde.
+    expect(await screen.findByText(/Autenticación requerida \(HTTP 401\)/i)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/No se pudo leer la lista real de incidentes: Unauthorized/i),
+    ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Configurar Token/i }));
     expect(onOpenAuthModal).toHaveBeenCalledTimes(1);
@@ -78,6 +112,8 @@ describe('Flujo de aprobaciones hold/withdraw con 401/403/409 (T4385)', () => {
       if (url === '/api/v1/approvals/ap-403-1/hold') {
         return { ok: false, status: 403, json: async () => ({ error: 'forbidden' }) };
       }
+      if (url === '/api/v1/security/defense/incidents') return incidentsOk;
+      if (url === '/api/v1/security/defense') return defenseOk;
       return { ok: false, status: 404, json: async () => ({}) };
     });
 
@@ -140,6 +176,8 @@ describe('Flujo de aprobaciones hold/withdraw con 401/403/409 (T4385)', () => {
         withdrawn = true;
         return { ok: true, status: 200, json: async () => ({ status: 'withdrawn' }) };
       }
+      if (url === '/api/v1/security/defense/incidents') return incidentsOk;
+      if (url === '/api/v1/security/defense') return defenseOk;
       return { ok: false, status: 404, json: async () => ({}) };
     });
 

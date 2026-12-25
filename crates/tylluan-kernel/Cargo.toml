@@ -73,9 +73,9 @@ parking_lot = "0.12"
 chrono = "0.4"
 chrono-tz = "0.10"
 
-# SQLite — default: bundled (no encryption)
-# For encryption at rest, change "bundled" to "bundled-sqlcipher" and install OpenSSL dev headers.
-# Then set [security] encrypt_at_rest = true and TYLLUAN_DB_KEY env var (64-character hex string).
+# SQLite — bundled. El binario oficial de release añade la feature
+# `encryption` (SQLCipher vendored, ver [features] abajo): cifrado en
+# reposo por defecto, interruptor del operador [security] encrypt_at_rest.
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "vtab", "trace", "cache"] }
 
 # Config

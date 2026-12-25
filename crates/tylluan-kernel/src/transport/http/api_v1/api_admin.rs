@@ -1944,6 +1944,10 @@ pub async fn admin_kill_guild_handler(
 // --- SESSIONS ---
 
 pub async fn list_sessions_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
+    // Ciclo 2: last_intent ajeno redactado salvo operador o interruptor
+    // «flota visible para agentes» (apagado por defecto).
+    let principal = crate::transport::http::auth::Principal::capture();
+    let fleet_visible = state.config.read().await.security.fleet_visible_to_agents;
     let sessions = state.sessions.read().await;
     let list: Vec<serde_json::Value> = sessions.values().map(|s| {
         serde_json::json!({
@@ -1951,7 +1955,8 @@ pub async fn list_sessions_handler(State(state): State<Arc<HttpState>>) -> impl 
             "client_name": s.client_name,
             "agent_id": s.agent_id,
             "tool_count": s.tool_count,
-            "last_intent": s.last_intent,
+            "last_intent": crate::transport::http::auth::principal::visible_last_intent(
+                &principal, fleet_visible, s.agent_id.as_deref(), &s.last_intent),
             "last_guild": s.last_guild,
             "last_active_unix": s.last_active_unix,
             "created_unix": s.created_unix,
@@ -1964,6 +1969,8 @@ pub async fn session_detail_handler(
     State(state): State<Arc<HttpState>>,
     Path(session_id): axum::extract::Path<String>,
 ) -> impl IntoResponse {
+    let principal = crate::transport::http::auth::Principal::capture();
+    let fleet_visible = state.config.read().await.security.fleet_visible_to_agents;
     let sessions = state.sessions.read().await;
     match sessions.get(&session_id) {
         Some(s) => Json(serde_json::json!({
@@ -1971,7 +1978,8 @@ pub async fn session_detail_handler(
             "client_name": s.client_name,
             "agent_id": s.agent_id,
             "tool_count": s.tool_count,
-            "last_intent": s.last_intent,
+            "last_intent": crate::transport::http::auth::principal::visible_last_intent(
+                &principal, fleet_visible, s.agent_id.as_deref(), &s.last_intent),
             "last_guild": s.last_guild,
             "last_active_unix": s.last_active_unix,
             "created_unix": s.created_unix,
@@ -2009,6 +2017,24 @@ pub async fn sessions_resume_handler(
         }))).into_response(),
     };
 
+    // Ciclo 2: reanudar la sesión de OTRO agente (su resumen y memoria
+    // reciente) es detalle de flota: operador o interruptor, no reader.
+    {
+        let principal = crate::transport::http::auth::Principal::capture();
+        let fleet_visible = state.config.read().await.security.fleet_visible_to_agents;
+        let own = principal
+            .bound_canonical()
+            .unwrap_or_else(|| principal.canonical_agent_id());
+        if !crate::transport::http::auth::principal::can_see_fleet_detail(
+            &principal, fleet_visible,
+        ) && !crate::transport::http::auth::principal::same_agent_id(&agent_id, &own)
+        {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                "error": "access_denied",
+                "reason": "solo puedes reanudar tu propia sesión; el operador puede encender [security] fleet_visible_to_agents si quiere la flota visible para agentes",
+            }))).into_response();
+        }
+    }
     let ctx = crate::transport::server::bootstrap::build_resume_context(
         state.silva.clone(), &state.journal, &agent_id,
     ).await;
@@ -2153,7 +2179,48 @@ pub async fn sessions_resume_action_handler(
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "success": false, "message": "session_id no puede estar vacío" }))).into_response();
     }
 
+    // Revisión ciclo 2: juzgar ANTES de mutar o devolver snapshot, y
+    // sobre el DUEÑO de la sesión si existe — no sobre el `agent_id`
+    // declarado (sesión de la víctima + agent_id propio pasaba, y sin
+    // agent_id la mutación ya había ocurrido al denegar).
+    let principal = crate::transport::http::auth::Principal::capture();
+    let fleet_visible = state.config.read().await.security.fleet_visible_to_agents;
+    let session_owner: Option<Option<String>> = {
+        let sessions = state.sessions.read().await;
+        sessions.get(session_id).map(|s| s.agent_id.clone())
+    };
+    let requested_agent_id = req
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    if !crate::transport::http::auth::principal::resume_target_allowed(
+        &principal,
+        fleet_visible,
+        session_owner
+            .as_ref()
+            .map(|owner| owner.as_deref()),
+        requested_agent_id,
+    ) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+            "success": false,
+            "error": "access_denied",
+            "reason": "solo puedes reanudar tu propia sesión; el operador puede encender [security] fleet_visible_to_agents si quiere la flota visible para agentes",
+        }))).into_response();
+    }
+
+    // Resume target agent: el dueño de la sesión manda; sin sesión, el
+    // agente pedido (ya juzgado propio u operador/flota); si no hay
+    // ninguno, "anonymous" (solo alcanzable por operador/flota).
+    let agent_id = session_owner
+        .clone()
+        .flatten()
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| requested_agent_id.map(str::to_string))
+        .unwrap_or_else(|| "anonymous".to_string());
+
     // Real side effect: refresh the session's last_active + optional client rebind.
+    // Solo tras el chequeo: una sesión ajena no se toca ni se fotografía.
     let mut session_snapshot = None;
     {
         let mut sessions = state.sessions.write().await;
@@ -2174,13 +2241,6 @@ pub async fn sessions_resume_action_handler(
             }));
         }
     }
-
-    // Resume target agent: explicit arg wins, then the session's bound agent,
-    // then "anonymous" (never guessed, never fabricated).
-    let agent_id = req.agent_id.clone()
-        .filter(|id| !id.trim().is_empty())
-        .or_else(|| session_snapshot.as_ref().and_then(|s| s["agent_id"].as_str().map(|v| v.to_string())))
-        .unwrap_or_else(|| "anonymous".to_string());
 
     let context = crate::transport::server::bootstrap::build_resume_context(
         state.silva.clone(), &state.journal, &agent_id,

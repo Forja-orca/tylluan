@@ -37,25 +37,100 @@ pub struct PeerPermissions {
     pub coloquio_channels: Vec<String>,
 }
 
+fn direction_union(a: Direction, b: Direction) -> Direction {
+    match (a, b) {
+        (Direction::Both, _) | (_, Direction::Both) => Direction::Both,
+        (Direction::Pull, Direction::Push) | (Direction::Push, Direction::Pull) => Direction::Both,
+        (Direction::None, other) | (other, Direction::None) => other,
+        (same, _) => same,
+    }
+}
+
+/// Nombre de espacio canónico o `None` si nunca puede concederse:
+/// vacío, `default` (cajón de todo nodo sin etiqueta, B16) o comodín.
+fn canonical_space(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() || name == "default" || name.contains('*') {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Entrada `guild.tool` canónica o `None` si es malformada/comodín.
+fn canonical_dispatch(raw: &str) -> Option<String> {
+    let entry = raw.trim();
+    let mut parts = entry.split('.');
+    let (guild, tool) = (parts.next()?, parts.next()?);
+    if parts.next().is_some()
+        || guild.is_empty()
+        || tool.is_empty()
+        || entry.contains('*')
+        || entry.chars().any(char::is_whitespace)
+    {
+        None
+    } else {
+        Some(entry.to_string())
+    }
+}
+
 impl PeerPermissions {
+    /// B16 (pentest oleada 3): forma canónica única de los permisos.
+    /// Recorta el padding que antes se guardaba crudo y nunca casaba
+    /// (el operador creía compartir y no replicaba), fusiona espacios
+    /// duplicados uniendo direcciones, ordena y descarta lo que nunca
+    /// puede concederse (`default`, comodines, entradas malformadas):
+    /// un `default` metido a mano en la DB ya no replica. Se aplica al
+    /// parsear y al guardar, así lo almacenado y lo comparado coinciden.
+    pub fn canonicalized(&self) -> Self {
+        let mut spaces: Vec<SpacePermission> = Vec::new();
+        for raw in &self.sync_spaces {
+            let Some(space) = canonical_space(&raw.space) else { continue };
+            if raw.direction == Direction::None {
+                continue;
+            }
+            if let Some(existing) = spaces.iter_mut().find(|s| s.space == space) {
+                existing.direction = direction_union(existing.direction, raw.direction);
+            } else {
+                spaces.push(SpacePermission { space, direction: raw.direction });
+            }
+        }
+        spaces.sort_by(|a, b| a.space.cmp(&b.space));
+        let mut dispatch_allow: Vec<String> =
+            self.dispatch_allow.iter().filter_map(|e| canonical_dispatch(e)).collect();
+        dispatch_allow.sort();
+        dispatch_allow.dedup();
+        let mut coloquio_channels: Vec<String> = self
+            .coloquio_channels
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty() && !c.contains('*'))
+            .collect();
+        coloquio_channels.sort();
+        coloquio_channels.dedup();
+        Self { sync_spaces: spaces, dispatch_allow, coloquio_channels }
+    }
+
     /// May the local node SEND `space` to the peer? (direction push|both)
     pub fn may_send_space(&self, space: &str) -> bool {
+        let Some(space) = canonical_space(space) else { return false };
         self.sync_spaces.iter().any(|s| {
-            s.space == space && matches!(s.direction, Direction::Push | Direction::Both)
+            s.space.trim() == space && matches!(s.direction, Direction::Push | Direction::Both)
         })
     }
 
     /// May the local node RECEIVE `space` pushed by the peer? (pull|both)
     pub fn may_receive_space(&self, space: &str) -> bool {
+        let Some(space) = canonical_space(space) else { return false };
         self.sync_spaces.iter().any(|s| {
-            s.space == space && matches!(s.direction, Direction::Pull | Direction::Both)
+            s.space.trim() == space && matches!(s.direction, Direction::Pull | Direction::Both)
         })
     }
 
     /// Exact `guild.tool` match against the allow-list. Empty list denies all.
     pub fn may_dispatch(&self, guild: &str, tool: &str) -> bool {
         let key = format!("{guild}.{tool}");
-        self.dispatch_allow.iter().any(|e| e == &key)
+        self.dispatch_allow.iter().any(|e| e.trim() == key)
     }
 }
 
@@ -67,7 +142,8 @@ pub fn parse_permissions(raw: &str) -> PeerPermissions {
         return PeerPermissions::default();
     }
     match serde_json::from_str::<PeerPermissions>(trimmed) {
-        Ok(p) => p,
+        // B16: lo leído de DB se canonicaliza igual que lo guardado.
+        Ok(p) => p.canonicalized(),
         Err(e) => {
             tracing::warn!(
                 "federation permissions: unparseable JSON ({e}) — denying everything for this peer"
@@ -78,7 +154,8 @@ pub fn parse_permissions(raw: &str) -> PeerPermissions {
 }
 
 pub fn permissions_to_json(p: &PeerPermissions) -> String {
-    serde_json::to_string(p).unwrap_or_else(|_| "{}".to_string())
+    // B16: a DB solo llega la forma canónica, nunca el padding crudo.
+    serde_json::to_string(&p.canonicalized()).unwrap_or_else(|_| "{}".to_string())
 }
 
 /// Resolve a node's space deterministically: `topic_key` -> `metadata["space"]`
@@ -183,7 +260,9 @@ pub fn peer_by_x25519<'a>(
     remote_x25519_hex: &str,
 ) -> Option<&'a FederationPeer> {
     let remote = decode_hex32(remote_x25519_hex)?;
-    peers.iter().find(|p| {
+    // B17: una pubkey duplicada en dos filas no resuelve a ninguna
+    // (revocar una no debe dejar viva la otra); fail-closed.
+    let mut matches = peers.iter().filter(|p| {
         p.approved
             && !p.ed25519_pubkey.is_empty()
             && match tylluan_link::noise::x25519_from_ed25519_hex(&p.ed25519_pubkey) {
@@ -197,7 +276,15 @@ pub fn peer_by_x25519<'a>(
                     false
                 }
             }
-    })
+    });
+    match (matches.next(), matches.next()) {
+        (Some(peer), None) => Some(peer),
+        (Some(_), Some(_)) => {
+            tracing::warn!("P2P: pubkey duplicada en varios pares aprobados; no resuelve a ninguno");
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Decision of the P2P dispatch gate for one inbound request: the audit label
@@ -298,18 +385,22 @@ mod tests {
 
     #[test]
     fn validate_rejects_default_wildcards_and_bad_format() {
-        let d = perms(r#"{"sync_spaces":[{"space":"default","direction":"both"}]}"#);
+        // B16: el endpoint deserializa el cuerpo SIN canonicalizar y
+        // validate da el error en llano; parse_permissions (DB) en cambio
+        // canonicaliza y descarta lo no concedible en silencio seguro.
+        let raw = |json: &str| serde_json::from_str::<PeerPermissions>(json).unwrap();
+        let d = raw(r#"{"sync_spaces":[{"space":"default","direction":"both"}]}"#);
         let err = validate_permissions(&d).unwrap_err();
         assert!(err.contains("'default' cannot be shared"), "clear error: {err}");
 
-        let w = perms(r#"{"sync_spaces":[{"space":"proj*","direction":"push"}]}"#);
+        let w = raw(r#"{"sync_spaces":[{"space":"proj*","direction":"push"}]}"#);
         assert!(validate_permissions(&w).is_err());
 
-        let bad = perms(r#"{"dispatch_allow":["bash"]}"#);
+        let bad = raw(r#"{"dispatch_allow":["bash"]}"#);
         assert!(validate_permissions(&bad).is_err());
-        let bad2 = perms(r#"{"dispatch_allow":["*"] }"#);
+        let bad2 = raw(r#"{"dispatch_allow":["*"] }"#);
         assert!(validate_permissions(&bad2).is_err());
-        let star = perms(r#"{"sync_spaces":[{"space":"ok","direction":"both"}],"dispatch_allow":["bash.*"]}"#);
+        let star = raw(r#"{"sync_spaces":[{"space":"ok","direction":"both"}],"dispatch_allow":["bash.*"]}"#);
         assert!(validate_permissions(&star).is_err());
 
         let good = perms(
@@ -409,6 +500,28 @@ mod tests {
         let stranger: String = std::iter::repeat_n("aa", 32).collect();
         assert!(!dispatch_gate_decision(&approved, &stranger, "git", "status").1);
         assert!(!dispatch_gate_decision(&approved, "00", "git", "status").1);
+    }
+
+    #[test]
+    fn b16_padding_canonicalizado_y_default_en_db_no_replica() {
+        // Ataque/error B16: padding guardado crudo nunca casaba.
+        let p = perms(
+            r#"{"sync_spaces":[{"space":" familia ","direction":"push"},{"space":"familia","direction":"pull"}],
+                "dispatch_allow":[" git.status "]}"#,
+        );
+        assert_eq!(p.sync_spaces.len(), 1, "duplicados fusionados: {p:?}");
+        assert!(p.may_send_space("familia") && p.may_receive_space("familia"), "union push+pull=both");
+        assert!(p.may_dispatch("git", "status"));
+        // Lo guardado es la forma canónica, sin padding.
+        let json = permissions_to_json(&p);
+        assert!(!json.contains(" familia "), "{json}");
+        // `default` metido en DB (saltando el endpoint) no replica.
+        let d = perms(r#"{"sync_spaces":[{"space":"default","direction":"both"}]}"#);
+        assert!(!d.may_send_space("default") && !d.may_receive_space("default"));
+        assert!(d.sync_spaces.is_empty(), "default descartado al canonicalizar");
+        // Legítimo intacto.
+        let ok = perms(r#"{"sync_spaces":[{"space":"proyecto-x","direction":"both"}]}"#);
+        assert!(ok.may_send_space("proyecto-x") && ok.may_receive_space("proyecto-x"));
     }
 
     #[test]

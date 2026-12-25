@@ -48,13 +48,17 @@ pub async fn handle_repo_import_intent(
     // POST /api/v1/repo-import. Guest/writer por intent no la crea.
     let principal = crate::transport::http::auth::Principal::capture();
     let acl = crate::transport::http::auth::principal::load_acl().await;
-    if !crate::transport::http::auth::decide(
+    if !crate::transport::http::auth::decide_with_minor(
         &crate::transport::http::auth::CanonicalRequest::new(
             principal,
             crate::transport::http::auth::Surface::do_prefix("repo_import", true),
             None,
         ),
         &acl,
+        crate::transport::http::auth::MinorGate {
+            enabled: crate::security::minor_mode::enabled(),
+            ..crate::transport::http::auth::MinorGate::default()
+        },
     )
     .allowed()
     {

@@ -23,16 +23,25 @@ pub async fn memory_write_handler(State(state): State<Arc<HttpState>>, Json(req)
     // `tylluan_remember`, pero hasta ahora escribía sin capa 1 ni juez: B-9
     // midió 8/8 muestras de inyección aceptadas aquí sin ninguna marca. Misma
     // severidad que `remember`: rechazo duro, antes de tocar la BD.
-    if crate::security::poison_patterns::matches_injection_pattern(content) {
-        tracing::warn!("memory/write rejected: content matches a known injection pattern (ASI06 Layer 1)");
+    // C45: misma regla que tylluan_remember — cita visible se guarda
+    // marcada sin autoridad; payload oculto se rechaza; el operador
+    // manda con [security] allow_injection_examples_in_notes.
+    let note_verdict = crate::security::trust::classify_note_write(
+        content,
+        crate::security::trust::allow_injection_examples_switch(),
+    );
+    if note_verdict == crate::security::trust::NoteWriteVerdict::Reject {
+        tracing::warn!("memory/write rejected: hidden or disallowed injection pattern (ASI06 Layer 1 / C45)");
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
                 "error": "ACCESS_DENIED",
-                "reason": "content matches a known prompt-injection pattern and was rejected before being written to memory."
+                "reason": "content carries a hidden prompt-injection payload (or injection examples are disabled by the operator with [security] allow_injection_examples_in_notes = false) and was rejected before being written to memory."
             })),
         ).into_response();
     }
+    let store_marked =
+        note_verdict == crate::security::trust::NoteWriteVerdict::StoreMarked;
     // Previously hardcoded to node_id "manual" -- every single call to this
     // endpoint (e.g. guilds/core/coloquio_digest.py's _store()) silently
     // overwrote the same node instead of creating a new one, losing all
@@ -54,15 +63,20 @@ pub async fn memory_write_handler(State(state): State<Arc<HttpState>>, Json(req)
     // ni privatiza en nombre de otro.
     let principal = crate::transport::http::auth::Principal::capture();
     let declared_agent = req.get("agent_id").and_then(|v| v.as_str());
+    // B11: atribución guardada solo en forma canónica.
     let own_id = if principal.is_operator() {
-        declared_agent.unwrap_or("operator").to_string()
-    } else if let Some(bound) = &principal.bound_agent_id {
-        bound.clone()
+        declared_agent
+            .and_then(crate::transport::http::auth::principal::canonical_agent_id)
+            .unwrap_or_else(|| "operator".to_string())
+    } else if let Some(bound) = principal.bound_canonical() {
+        bound
     } else if principal.guild_name() == Some("coloquio_digest") {
         // Atribución de resúmenes al agente del canal: se guarda como
         // atribución declarada, no como identidad (guild de confianza
         // acotada por A-07).
-        declared_agent.unwrap_or("coloquio_digest").to_string()
+        declared_agent
+            .and_then(crate::transport::http::auth::principal::canonical_agent_id)
+            .unwrap_or_else(|| "coloquio_digest".to_string())
     } else {
         principal.canonical_agent_id()
     };
@@ -89,7 +103,14 @@ pub async fn memory_write_handler(State(state): State<Arc<HttpState>>, Json(req)
             "reason": format!("node_type '{node_type}' is operator-only"),
         }))).into_response();
     }
-    let metadata = serde_json::json!({ "agent_id": own_id }).to_string();
+    let mut metadata_val = serde_json::json!({ "agent_id": own_id });
+    if store_marked {
+        crate::security::trust::mark_untrusted(
+            &mut metadata_val,
+            "ASI06 Layer 1 (memory/write): visible injection-pattern example stored marked, not rejected (C45)",
+        );
+    }
+    let metadata = metadata_val.to_string();
     // Oleada 1.5: credencial de canal desde el principal autenticado
     // (guild ⇒ Untrusted; agente/operador-por-superficie-de-agente ⇒ Agent).
     let opts = crate::memory::silva::NodeWriteOptions::new("agent_generated")
@@ -114,6 +135,7 @@ pub async fn memory_write_handler(State(state): State<Arc<HttpState>>, Json(req)
                     "status": "ok",
                     "node_id": node_id,
                     "content_hash": crate::memory::episodes::sha256_hex(content),
+                    "marked_untrusted": store_marked,
                 })),
             )
                 .into_response()

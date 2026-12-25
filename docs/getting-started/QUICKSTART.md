@@ -35,8 +35,10 @@ The installer downloads the pre-built release binaries (`tylluan-nexus` and `tyl
 git clone https://github.com/Forja-orca/tylluan.git
 cd tylluan
 
-# Build kernel binary
-cargo build --release -p tylluan-kernel
+# Build kernel + CLI binaries (same as the official release: SQLCipher
+# encryption at rest on by default; on Windows this needs nasm installed)
+cargo build --release -p tylluan-kernel --features encryption
+cargo build --release -p tylluan-cli --features encryption
 
 # (Optional) Set up Python virtual environment for guilds
 python -m venv .venv

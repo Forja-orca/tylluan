@@ -174,11 +174,9 @@ describe('ApprovalsAndSecurityTab', () => {
 
     render(<ApprovalsAndSecurityTab bridge={bridge} onOpenAuthModal={onOpenAuthModal} />);
 
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(/HTTP 401/i);
-    });
-    expect(screen.getByRole('alert')).toHaveTextContent(/Autenticación requerida/i);
-    expect(screen.getByRole('alert')).not.toHaveTextContent(/Bearer\s+[A-Za-z0-9_-]{8,}/);
+    const alerta = await screen.findByText(/Autenticación requerida/i);
+    expect(alerta).toHaveTextContent(/HTTP 401/i);
+    expect(alerta).not.toHaveTextContent(/Bearer\s+[A-Za-z0-9_-]{8,}/);
 
     const tokenBtn = screen.getByRole('button', { name: /Configurar Token/i });
     fireEvent.click(tokenBtn);
@@ -191,9 +189,7 @@ describe('ApprovalsAndSecurityTab', () => {
 
     render(<ApprovalsAndSecurityTab bridge={bridge} />);
 
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(/HTTP Error: 500: silva db locked/);
-    });
+    expect((await screen.findAllByText(/HTTP Error: 500: silva db locked/)).length).toBeGreaterThan(0);
   });
 
   it.each([

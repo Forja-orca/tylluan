@@ -87,6 +87,9 @@ pub struct PanelSessionData {
 #[derive(Clone)]
 pub struct SqliteSessionStore {
     conn: Arc<Mutex<rusqlite::Connection>>,
+    /// TTL absoluto en segundos desde `created_unix`; `None` = sin tope
+    /// (operador puso `absolute_ttl_hours = 0`).
+    absolute_ttl_secs: Option<i64>,
 }
 
 impl std::fmt::Debug for SqliteSessionStore {
@@ -118,8 +121,9 @@ impl SqliteSessionStore {
         // SECURITY.md:56 / claim encrypt-at-rest-single-choke-point): esta BD
         // guarda ids de sesión, roles y tokens CSRF en el data dir. Con
         // encrypt_at_rest=true un `Connection::open` directo la crearía en
-        // claro; open_db aplica la clave SQLCipher primero y, si el binario no
-        // soporta cifrado, falla (fail-closed) y el llamador degrada a memoria.
+        // claro; open_db aplica la clave SQLCipher primero, migra una base
+        // en claro previa y, si el binario no soporta cifrado, falla
+        // (fail-closed) y el llamador degrada a memoria.
         let conn = crate::config::open_db(path)?;
         Self::init(conn)
     }
@@ -132,7 +136,28 @@ impl SqliteSessionStore {
                 expiry_unix INTEGER NOT NULL
             );",
         )?;
-        Ok(Self { conn: Arc::new(Mutex::new(conn)) })
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            absolute_ttl_secs: Some(168 * 3600),
+        })
+    }
+
+    /// Fija el TTL absoluto desde config (`None` = sin tope, decisión
+    /// del operador). Se lee al construir el router: cambiarlo pide
+    /// reiniciar, igual que `ttl_hours`.
+    pub fn with_absolute_ttl_hours(mut self, hours: Option<u64>) -> Self {
+        self.absolute_ttl_secs = hours.map(|h| (h as i64).saturating_mul(3600));
+        self
+    }
+
+    fn absolute_expired(&self, data: &HashMap<String, serde_json::Value>) -> bool {
+        let Some(ttl) = self.absolute_ttl_secs else { return false };
+        // Sesiones antiguas sin created_unix: manda el TTL de
+        // inactividad (no se echa a nadie por un campo que no existía).
+        let Some(created) = data.get(KEY_CREATED_UNIX).and_then(|v| v.as_i64()) else {
+            return false;
+        };
+        created.saturating_add(ttl) <= now_unix()
     }
 
     fn load_record(&self, id: &Id) -> StoreResult<Option<Record>> {
@@ -155,6 +180,13 @@ impl SqliteSessionStore {
                 }
                 let data: HashMap<String, serde_json::Value> = serde_json::from_str(&data)
                     .map_err(|e| StoreError::Decode(e.to_string()))?;
+                if self.absolute_expired(&data) {
+                    let _ = conn.execute(
+                        "DELETE FROM panel_sessions WHERE id_hash = ?1",
+                        rusqlite::params![hash_session_id(&id.to_string())],
+                    );
+                    return Ok(None);
+                }
                 let expiry_date = time::OffsetDateTime::from_unix_timestamp(expiry_unix)
                     .map_err(|e| StoreError::Decode(e.to_string()))?;
                 Ok(Some(Record { id: *id, data, expiry_date }))
@@ -223,6 +255,16 @@ impl SessionStore for SqliteSessionStore {
     async fn save(&self, record: &Record) -> StoreResult<()> {
         let data =
             serde_json::to_string(&record.data).map_err(|e| StoreError::Encode(e.to_string()))?;
+        // La fila nunca vive más allá del TTL absoluto, aunque el uso
+        // renueve el de inactividad.
+        let expiry_unix = match (self.absolute_ttl_secs,
+            record.data.get(KEY_CREATED_UNIX).and_then(|v| v.as_i64())) {
+            (Some(ttl), Some(created)) => record
+                .expiry_date
+                .unix_timestamp()
+                .min(created.saturating_add(ttl)),
+            _ => record.expiry_date.unix_timestamp(),
+        };
         let conn = self.conn.lock().map_err(|e| StoreError::Backend(e.to_string()))?;
         conn.execute(
             "INSERT INTO panel_sessions (id_hash, data, expiry_unix) VALUES (?1, ?2, ?3)
@@ -230,7 +272,7 @@ impl SessionStore for SqliteSessionStore {
             rusqlite::params![
                 hash_session_id(&record.id.to_string()),
                 data,
-                record.expiry_date.unix_timestamp()
+                expiry_unix
             ],
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -297,11 +339,12 @@ pub async fn login_handler(
     session: Session,
     Json(body): Json<LoginRequest>,
 ) -> Response {
-    let (enabled, ttl_hours) = {
+    let (enabled, ttl_hours, absolute_ttl_hours) = {
         let config = state.config.read().await;
         (
             config.security.panel_session.enabled,
             config.security.panel_session.ttl_hours_clamped(),
+            config.security.panel_session.absolute_ttl_hours_clamped(),
         )
     };
     if !enabled {
@@ -336,14 +379,18 @@ pub async fn login_handler(
             .into_response();
     }
 
-    start_operator_session(&session, ttl_hours).await
+    start_operator_session(&session, ttl_hours, absolute_ttl_hours).await
 }
 
 /// Emite la sesion de operador: cookie HttpOnly + token CSRF. Es la UNICA
 /// emision de sesion: la usan el login con token maestro y el
 /// emparejamiento por codigo (`pairing.rs`), asi ninguno puede divergir
 /// del otro (id nuevo, CSRF, TTL).
-pub(crate) async fn start_operator_session(session: &Session, ttl_hours: u64) -> Response {
+pub(crate) async fn start_operator_session(
+    session: &Session,
+    ttl_hours: u64,
+    absolute_ttl_hours: Option<u64>,
+) -> Response {
     // Id nuevo antes de guardar identidad: una sesion fijada por un
     // tercero no se convierte en sesion de operador.
     if let Err(e) = session.cycle_id().await {
@@ -380,6 +427,7 @@ pub(crate) async fn start_operator_session(session: &Session, ttl_hours: u64) ->
             "auth_kind": "panel_session",
             "csrf_token": csrf_token,
             "ttl_hours": ttl_hours,
+            "absolute_ttl_hours": absolute_ttl_hours,
         })),
     )
         .into_response()
@@ -453,6 +501,39 @@ mod tests {
             data,
             expiry_date: time::OffsetDateTime::from_unix_timestamp(expiry_unix).unwrap(),
         }
+    }
+
+    /// Oleada 4-D (A:C05): TTL absoluto — una sesión creada hace más
+    /// del tope caduca aunque su expiry de inactividad siga vivo; la
+    /// reciente pasa, y con el interruptor a 0 (sin tope) la antigua
+    /// también pasa (decisión del operador).
+    #[tokio::test]
+    async fn oleada4d_ttl_absoluto_caduca_aunque_haya_actividad() {
+        let store = SqliteSessionStore::open_in_memory().unwrap()
+            .with_absolute_ttl_hours(Some(1));
+        let id = Id::default();
+        let mut rec = record(id, true, now_unix() + 12 * 3600);
+        rec.data.insert(KEY_CREATED_UNIX.to_string(),
+            serde_json::json!(now_unix() - 2 * 3600));
+        store.save(&rec).await.unwrap();
+        assert!(store.lookup_operator(&id.to_string()).is_none(),
+            "creada hace 2 h con tope 1 h: caducada pese a inactividad viva");
+        assert_eq!(store.count_active(), 0, "la fila caducada se borra");
+
+        // Legítima reciente: pasa.
+        let id2 = Id::default();
+        store.save(&record(id2, true, now_unix() + 12 * 3600)).await.unwrap();
+        assert!(store.lookup_operator(&id2.to_string()).is_some());
+
+        // Interruptor a 0 (sin tope absoluto): la antigua pasa.
+        let store_sin_tope = SqliteSessionStore::open_in_memory().unwrap()
+            .with_absolute_ttl_hours(None);
+        let id3 = Id::default();
+        let mut rec3 = record(id3, true, now_unix() + 12 * 3600);
+        rec3.data.insert(KEY_CREATED_UNIX.to_string(),
+            serde_json::json!(now_unix() - 24 * 3600));
+        store_sin_tope.save(&rec3).await.unwrap();
+        assert!(store_sin_tope.lookup_operator(&id3.to_string()).is_some());
     }
 
     #[tokio::test]

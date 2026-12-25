@@ -568,7 +568,7 @@ fn backup_covers_every_db_file_in_data_dir() {
     assert_eq!(restored, expected, "U56: el restore debe devolver todas las .db");
 }
 
-/// D6: manifiesto v2 con SHA-256 de las 15 bases y drill verificable:
+/// D6/B20: manifiesto v3 firmado con SHA-256 de las 15 bases y drill verificable:
 /// íntegro pasa; un byte alterado (mismo tamaño) lo hace fallar.
 #[test]
 fn manifest_sha256_y_drill_byte_alterado_falla() {
@@ -577,7 +577,8 @@ fn manifest_sha256_y_drill_byte_alterado_falla() {
     let out = setup.run(&["backup", backup.to_str().unwrap(), "--require-all"]);
     assert!(out.status.success(), "backup: {}", String::from_utf8_lossy(&out.stderr));
     let manifest = manifest_of(&backup);
-    assert_eq!(manifest["version"], 2);
+    assert_eq!(manifest["version"], 3);
+    assert!(manifest["signature"].as_str().is_some_and(|v| v.len() == 64), "B20: manifiesto firmado");
     assert_eq!(manifest["missing"].as_array().unwrap().len(), 0);
     let entries = manifest["entries"].as_array().unwrap();
     assert_eq!(entries.len(), DATA_DBS.len(), "15/15 bases");

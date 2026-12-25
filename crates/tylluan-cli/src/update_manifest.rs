@@ -45,6 +45,27 @@ pub struct UpdateManifest {
 pub struct UpdateState {
     pub highest_sequence: u64,
     pub highest_version: String,
+    /// B23 (ciclo2): SHA-256 de (secuencia, version) para detectar un
+    /// estado corrupto/editado a mano. Ausente solo se acepta en un
+    /// estado legado con secuencia 0 (sin historia que resucitar): un
+    /// legado con secuencia > 0 sin checksum es indistinguible de
+    /// "editar la secuencia a la baja y borrar el checksum", asi que
+    /// para y pide el interruptor de recuperacion. No es una firma
+    /// (quien escribe en la carpeta de binarios puede recalcularlo y
+    /// tambien sustituir los binarios); cierra corrupcion y edicion
+    /// ingenua, no ese atacante.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<String>,
+}
+
+fn state_checksum(highest_sequence: u64, highest_version: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"tylluan-update-state-v1\0");
+    h.update(highest_sequence.to_be_bytes());
+    h.update(b"\0");
+    h.update(highest_version.as_bytes());
+    hex::encode(h.finalize())
 }
 
 /// Política del operador para la puerta de firma. `None` = default seguro:
@@ -200,6 +221,20 @@ pub fn check_anti_rollback(
     if allow_downgrade {
         return Ok(());
     }
+    // B23: reusar la misma secuencia para otra version es rollback
+    // disfrazado; reinstalar la misma version/secuencia (reparacion)
+    // sigue permitido sin friccion.
+    if manifest.sequence == state.highest_sequence
+        && state.highest_sequence > 0
+        && manifest.version.trim_start_matches('v') != state.highest_version.trim_start_matches('v')
+    {
+        anyhow::bail!(
+            "anti-rollback: la secuencia {} ya se uso para la version {} y esta              release dice ser {}; una secuencia no se reutiliza. No se instala.              Si es a proposito, repite con --allow-downgrade.",
+            state.highest_sequence,
+            state.highest_version,
+            manifest.version
+        );
+    }
     if manifest.sequence < state.highest_sequence {
         anyhow::bail!(
             "anti-rollback: la release {} trae secuencia {} y ya instalaste la {} ({}). \
@@ -218,22 +253,187 @@ pub fn state_path(bin_dir: &Path) -> PathBuf {
     bin_dir.join(".tylluan-update-state.json")
 }
 
-pub fn load_state(bin_dir: &Path) -> UpdateState {
-    std::fs::read(state_path(bin_dir))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+/// B23 (ciclo2): cargar el estado anti-rollback es fail-closed. Antes,
+/// borrar o corromper `.tylluan-update-state.json` devolvia secuencia 0
+/// y cualquier release vieja volvia a ser instalable en silencio.
+/// Ahora:
+/// - Estado presente y valido (checksum si lo trae): manda el.
+/// - Estado corrupto/ilegible/checksum que no casa: error en llano con
+///   recuperacion guiada, no se instala nada.
+/// - Estado ausente pero hay binarios Tylluan en la carpeta: puede ser
+///   la primera actualizacion con manifiesto firmado o un estado
+///   borrado; indistinguibles, asi que tambien para y pide el
+///   interruptor de recuperacion. Sin binarios (instalacion nueva de
+///   verdad) el estado vacio es legitimo.
+///
+/// La recuperacion guiada es `--reset-update-state`: cuarentena el
+/// estado danado (no lo borra) y parte de cero solo en esa ejecucion,
+/// como decision explicita del operador tras el aviso.
+pub fn load_state(bin_dir: &Path) -> Result<UpdateState> {
+    load_state_inner(bin_dir, false)
 }
 
+/// Como `load_state`, con el interruptor de recuperacion guiada del
+/// operador. Devuelve tambien la ruta de cuarentena si hubo que apartar
+/// un estado danado, para avisarlo en llano.
+pub fn load_state_recovering(
+    bin_dir: &Path,
+    reset_by_operator: bool,
+) -> Result<(UpdateState, Option<PathBuf>)> {
+    match load_state_inner(bin_dir, reset_by_operator) {
+        Ok(state) => {
+            let quarantined = if reset_by_operator {
+                quarantine_state(bin_dir)?
+            } else {
+                None
+            };
+            Ok((state, quarantined))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn quarantine_state(bin_dir: &Path) -> Result<Option<PathBuf>> {
+    let path = state_path(bin_dir);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut dest = bin_dir.join(format!(".tylluan-update-state.json.corrupt-{stamp}"));
+    let mut n = 1u32;
+    while dest.exists() {
+        dest = bin_dir.join(format!(".tylluan-update-state.json.corrupt-{stamp}-{n}"));
+        n += 1;
+    }
+    std::fs::rename(&path, &dest).with_context(|| {
+        format!("no se pudo apartar el estado anti-rollback danado {}", path.display())
+    })?;
+    Ok(Some(dest))
+}
+
+fn load_state_inner(bin_dir: &Path, reset_by_operator: bool) -> Result<UpdateState> {
+    let path = state_path(bin_dir);
+    let guiada = "Recuperacion guiada: si este estado se perdio o se dano y quieres \
+                  seguir tu, repite con --reset-update-state (aparta el estado danado \
+                  en cuarentena, no lo borra, y parte de cero solo en esta ejecucion). \
+                  Sin ese interruptor no instalo nada";
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let parsed: std::result::Result<UpdateState, _> = serde_json::from_slice(&bytes);
+            match parsed {
+                Ok(state)
+                    if match state.checksum.as_deref() {
+                        Some(c) => {
+                            c == state_checksum(state.highest_sequence, &state.highest_version)
+                        }
+                        // B23 ciclo2: legado sin checksum solo con
+                        // secuencia 0. Con historia (>0) borrar el
+                        // campo ya no resucita el estado editado.
+                        None => state.highest_sequence == 0,
+                    } =>
+                {
+                    if reset_by_operator {
+                        // El operador pide partir de cero aunque el estado
+                        // sea legible: su carpeta, su decision, avisada.
+                        return Ok(UpdateState::default());
+                    }
+                    Ok(state)
+                }
+                _ => {
+                    if reset_by_operator {
+                        return Ok(UpdateState::default());
+                    }
+                    anyhow::bail!(
+                        "el estado anti-rollback {} esta corrupto o editado (o es un \
+                         estado legado con historia y sin checksum, indistinguible \
+                         de una edicion a la baja con el checksum borrado) y no sigo \
+                         como si no hubiera historia (eso abriria la vuelta a una \
+                         version vieja). No se instala nada. {guiada}",
+                        path.display()
+                    )
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let hay_binarios = ["tylluan-cli", "tylluan-cli.exe", "tylluan-nexus", "tylluan-nexus.exe"]
+                .iter()
+                .any(|name| bin_dir.join(name).exists());
+            if hay_binarios && !reset_by_operator {
+                anyhow::bail!(
+                    "no hay estado anti-rollback ({}) pero si binarios Tylluan en {}: \
+                     puede ser tu primera actualizacion con manifiesto firmado o un \
+                     estado borrado, y no los distingo. No sigo con secuencia 0 en \
+                     silencio. {guiada}",
+                    path.display(),
+                    bin_dir.display()
+                );
+            }
+            Ok(UpdateState::default())
+        }
+        Err(e) => {
+            if reset_by_operator {
+                return Ok(UpdateState::default());
+            }
+            anyhow::bail!(
+                "no se pudo leer el estado anti-rollback {} ({e}) y no sigo como si \
+                 no hubiera historia. No se instala nada. {guiada}",
+                path.display()
+            )
+        }
+    }
+}
+
+/// Solo tests: el flujo real usa `save_state_after_load` con la historia cargada.
+#[cfg(test)]
 pub fn save_state(bin_dir: &Path, manifest: &UpdateManifest) -> Result<()> {
-    let current = load_state(bin_dir);
-    let next = UpdateState {
-        highest_sequence: current.highest_sequence.max(manifest.sequence),
-        highest_version: if manifest.sequence >= current.highest_sequence {
-            manifest.version.clone()
-        } else {
-            current.highest_version
+    save_state_inner(bin_dir, manifest, None)
+}
+
+/// Como `save_state`, con el estado que el operador ya cargo (y cuya
+/// recuperacion guiada, si la hubo, ya aparto el fichero danado). B23
+/// ciclo2: si el fichero desaparece entre la carga y el guardado, la
+/// historia cargada se conserva en la fusion en vez de partir de cero
+/// en silencio; si el fichero presente esta danado/editado, se para.
+pub fn save_state_after_load(
+    bin_dir: &Path,
+    manifest: &UpdateManifest,
+    loaded: &UpdateState,
+) -> Result<()> {
+    save_state_inner(bin_dir, manifest, Some(loaded))
+}
+
+fn save_state_inner(
+    bin_dir: &Path,
+    manifest: &UpdateManifest,
+    loaded: Option<&UpdateState>,
+) -> Result<()> {
+    // Guardar tambien es fail-closed: si el estado existente esta danado
+    // no se sobrescribe en silencio perdiendo la historia; la
+    // recuperacion guiada ya lo aparto antes de instalar. Ausente con
+    // binarios y sin carga previa del operador = error, no cero.
+    let current = match load_state(bin_dir) {
+        Ok(state) => match loaded {
+            Some(prev) if prev.highest_sequence > state.highest_sequence => prev.clone(),
+            _ => state,
         },
+        Err(_) if !state_path(bin_dir).exists() && loaded.is_some() => {
+            loaded.expect("comprobado arriba").clone()
+        }
+        Err(e) => return Err(e),
+    };
+    let highest_sequence = current.highest_sequence.max(manifest.sequence);
+    let highest_version = if manifest.sequence >= current.highest_sequence {
+        manifest.version.clone()
+    } else {
+        current.highest_version.clone()
+    };
+    let next = UpdateState {
+        checksum: Some(state_checksum(highest_sequence, &highest_version)),
+        highest_sequence,
+        highest_version,
     };
     let tmp = bin_dir.join(".tylluan-update-state.json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)
@@ -424,9 +624,14 @@ mod tests {
 
     #[test]
     fn anti_rollback_rechaza_secuencia_menor_y_operador_puede_forzar() {
-        let state = UpdateState { highest_sequence: 10, highest_version: "0.17.4".into() };
+        let state = UpdateState { highest_sequence: 10, highest_version: "0.17.4".into(), checksum: None };
         assert!(check_anti_rollback(&manifest(9), &state, false).is_err());
-        assert!(check_anti_rollback(&manifest(10), &state, false).is_ok());
+        // B23: misma secuencia con otra version = reuso, rechazado;
+        // reinstalar la misma version/secuencia sigue permitido.
+        assert!(check_anti_rollback(&manifest(10), &state, false).is_err());
+        let mut misma = manifest(10);
+        misma.version = "0.17.4".into();
+        assert!(check_anti_rollback(&misma, &state, false).is_ok());
         assert!(check_anti_rollback(&manifest(11), &state, false).is_ok());
         // Interruptor del operador: vuelta atrás explícita permitida.
         assert!(check_anti_rollback(&manifest(9), &state, true).is_ok());
@@ -445,9 +650,115 @@ mod tests {
     fn estado_anti_rollback_persiste_y_no_retrocede() {
         let dir = tempfile::tempdir().unwrap();
         save_state(dir.path(), &manifest(7)).unwrap();
-        assert_eq!(load_state(dir.path()).highest_sequence, 7);
+        assert_eq!(load_state(dir.path()).unwrap().highest_sequence, 7);
         save_state(dir.path(), &manifest(3)).unwrap();
-        assert_eq!(load_state(dir.path()).highest_sequence, 7);
+        assert_eq!(load_state(dir.path()).unwrap().highest_sequence, 7);
+    }
+
+
+    /// B23 ataque: estado corrupto, editado a la baja o borrado con
+    /// binarios presentes. Nada de secuencia 0 silenciosa.
+    #[test]
+    fn b23_estado_corrupto_borrado_o_editado_falla_cerrado() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tylluan-cli"), b"binario").unwrap();
+        // Borrado con binarios: para y guia.
+        let err = load_state(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("--reset-update-state"), "got: {err}");
+        // Corrupto: para y guia.
+        std::fs::write(state_path(dir.path()), b"esto no es json").unwrap();
+        let err = load_state(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("corrupto"), "got: {err}");
+        // Editado a la baja con checksum viejo: para.
+        save_state(dir.path(), &manifest(10)).unwrap_err();
+        let (state, cuarentena) = load_state_recovering(dir.path(), true).unwrap();
+        assert_eq!(state.highest_sequence, 0);
+        let cuarentena = cuarentena.expect("el estado danado queda en cuarentena");
+        assert!(cuarentena.exists(), "no se borra, se aparta");
+        assert!(!state_path(dir.path()).exists());
+        save_state_after_load(dir.path(), &manifest(10), &state).unwrap();
+        assert_eq!(load_state(dir.path()).unwrap().highest_sequence, 10);
+        let mut editado = load_state(dir.path()).unwrap();
+        editado.highest_sequence = 1;
+        std::fs::write(state_path(dir.path()), serde_json::to_vec(&editado).unwrap()).unwrap();
+        assert!(load_state(dir.path()).is_err(), "checksum caza la edicion a la baja");
+        // Y el rollback viejo no pasa contra el estado bueno restaurado.
+        let (state, _) = load_state_recovering(dir.path(), true).unwrap();
+        assert_eq!(state.highest_sequence, 0, "solo el interruptor parte de cero");
+    }
+
+    /// B23 legitimo: instalacion nueva sin binarios ni estado parte de
+    /// cero sin friccion; legado sin checksum con secuencia 0 tambien.
+    /// Un legado con historia y sin checksum pide el interruptor del
+    /// operador la primera vez (cuarentena + guardar ya con checksum).
+    #[test]
+    fn b23_instalacion_nueva_y_legado_sin_friccion() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_state(dir.path()).unwrap().highest_sequence, 0);
+        std::fs::write(
+            state_path(dir.path()),
+            br#"{"highest_sequence":0,"highest_version":""}"#,
+        )
+        .unwrap();
+        assert_eq!(load_state(dir.path()).unwrap().highest_sequence, 0);
+        save_state(dir.path(), &manifest(6)).unwrap();
+        let state = load_state(dir.path()).unwrap();
+        assert_eq!(state.highest_sequence, 6);
+        assert!(state.checksum.is_some());
+
+        // Legado con historia sin checksum: sin interruptor para, con
+        // el interruptor del operador sigue y queda con checksum.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            state_path(dir.path()),
+            br#"{"highest_sequence":5,"highest_version":"0.17.4"}"#,
+        )
+        .unwrap();
+        let err = load_state(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("--reset-update-state"), "guiada: {err}");
+        let (state, cuarentena) = load_state_recovering(dir.path(), true).unwrap();
+        assert!(cuarentena.is_some(), "el legado queda apartado, no borrado");
+        save_state_after_load(dir.path(), &manifest(6), &state).unwrap();
+        let state = load_state(dir.path()).unwrap();
+        assert_eq!(state.highest_sequence, 6);
+        assert!(state.checksum.is_some());
+    }
+
+    /// B23 ciclo2 ataque: editar la secuencia a la baja Y borrar el
+    /// checksum ya no resucita el estado legado; y borrar el estado
+    /// entre la carga y el guardado no pierde la historia cargada.
+    #[test]
+    fn b23_editar_secuencia_y_borrar_checksum_no_resucita() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tylluan-cli"), b"binario").unwrap();
+        let (state, _) = load_state_recovering(dir.path(), true).unwrap();
+        save_state_after_load(dir.path(), &manifest(10), &state).unwrap();
+        let bueno = load_state(dir.path()).unwrap();
+        assert_eq!(bueno.highest_sequence, 10);
+        // Ataque ingenuo: secuencia a la baja + checksum borrado.
+        std::fs::write(
+            state_path(dir.path()),
+            br#"{"highest_sequence":1,"highest_version":"0.1.0"}"#,
+        )
+        .unwrap();
+        let err = load_state(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("--reset-update-state"), "guiada: {err}");
+        assert!(
+            save_state(dir.path(), &manifest(2)).is_err(),
+            "guardar tampoco pisa el estado editado en silencio"
+        );
+        // Borrado entre carga y guardado: la historia cargada manda.
+        std::fs::remove_file(state_path(dir.path())).unwrap();
+        assert!(
+            save_state(dir.path(), &manifest(2)).is_err(),
+            "sin carga previa, ausente con binarios no parte de cero"
+        );
+        save_state_after_load(dir.path(), &manifest(2), &bueno).unwrap();
+        assert_eq!(
+            load_state(dir.path()).unwrap().highest_sequence,
+            10,
+            "la historia no se pierde aunque el fichero desaparezca"
+        );
     }
 
     #[test]

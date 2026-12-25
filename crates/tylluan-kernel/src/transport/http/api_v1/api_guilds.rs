@@ -86,7 +86,7 @@ pub async fn guild_tool_call_handler(State(state): State<Arc<HttpState>>, Path((
     let auth_kind = crate::transport::http::auth::current_auth_kind();
     if guild_call_is_operator_denied(&guild, auth_kind) {
         let agent_id = effective_agent.as_str();
-        crate::transport::server::handler_do::audit_or_warn(
+        crate::transport::server::handler_do::audit_or_warn_with_args(
             "c3_operator_required",
             &guild,
             &tool,
@@ -95,6 +95,7 @@ pub async fn guild_tool_call_handler(State(state): State<Arc<HttpState>>, Path((
             "direct HTTP guild call denied: bash/filesystem require operator class",
             0,
             false,
+            Some(&args),
         );
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({
             "error": "operator_required",
@@ -119,7 +120,7 @@ pub async fn guild_tool_call_handler(State(state): State<Arc<HttpState>>, Path((
         if cfg.external_mcp.iter().any(|e| e.name == guild)
             && !cfg.security.external_acl.allows(Some(agent), &guild)
         {
-            crate::transport::server::handler_do::audit_or_warn(
+            crate::transport::server::handler_do::audit_or_warn_with_args(
                 &format!("direct guild call {guild}/{tool}"),
                 &format!("external_mcp:{guild}"),
                 &tool,
@@ -128,6 +129,7 @@ pub async fn guild_tool_call_handler(State(state): State<Arc<HttpState>>, Path((
                 "denied by [security.external_acl] (REST guild path)",
                 0,
                 false,
+                Some(&args),
             );
             return (StatusCode::FORBIDDEN, Json(serde_json::json!({
                 "error": "access_denied",
@@ -184,7 +186,7 @@ pub async fn guild_tool_call_handler(State(state): State<Arc<HttpState>>, Path((
         }
     }
 
-    let req = { let mut __p = CallToolRequestParams::new(tool); __p.arguments = args.as_object().cloned(); __p };
+    let req = { let mut __p = CallToolRequestParams::new(tool.clone()); __p.arguments = args.as_object().cloned(); __p };
     let agent_id = args.get("agent_id").and_then(|v| v.as_str()).unwrap_or("unknown");
     let _ = state.silva.touch_node(&format!("agent:{agent_id}"), agent_id, &format!("tool_call:{guild}")).await;
     // Fire-and-forget, matching record_activity_trace/coloquio_post_message's pattern
@@ -200,7 +202,125 @@ pub async fn guild_tool_call_handler(State(state): State<Arc<HttpState>>, Path((
     // caller identifies itself. The actor keeps indexing best-effort and
     // observation-only either way.
     let requested_by = (agent_id != "unknown").then(|| agent_id.to_string());
-    match state.registry.call_tool_as(&guild, req, requested_by).await {
+    // Puerta de defensa en guild REST directa: canario en guild/tool/
+    // argumentos y contención de la sesión antes de ejecutar la guild.
+    if principal.defense_gate_applies() {
+        use crate::security::defense_shell::{self, GateDecision};
+        // K: actor de la credencial, no el nombre declarado (encuadre).
+        let actor = principal.defense_actor_id();
+        let session = defense_shell::session_key(
+            &principal.origin_id(), principal.principal_key.as_deref());
+        let text: String = format!("{guild}/{tool} {args}").chars().take(65_536).collect();
+        let verdict = defense_shell::gate_call(&actor, &session, true, &text).await;
+        match verdict {
+            GateDecision::Allow => {}
+            GateDecision::Mirror(r) => {
+                return (StatusCode::OK, Json(serde_json::json!({
+                    "ok": true, "result": r.body,
+                }))).into_response();
+            }
+            GateDecision::Denied(msg) => {
+                return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                    "error": "defense_contained", "message": msg,
+                }))).into_response();
+            }
+        }
+    }
+    // Oleada 5-C (modo menor): guild peligrosa por REST sin sandbox
+    // estricto real -> plan pendiente del operador, nunca directo.
+    if crate::security::minor_mode::enabled() && principal.defense_gate_applies() {
+        use crate::transport::http::auth::decide::{
+            decide_with_minor, CanonicalRequest, Decision, MinorGate, Surface,
+        };
+        use crate::transport::http::auth::principal::load_acl;
+        let risk = match state.server.as_ref() {
+            Some(srv) => srv.read().await.check_tool_risk(&tool).await,
+            None => crate::registry::tools::TOOL_METADATA
+                .get(&tool)
+                .map(|m| m.risk_level.clone())
+                .unwrap_or(crate::registry::tools::RiskLevel::Medium),
+        };
+        let risk_high = risk == crate::registry::tools::RiskLevel::High;
+        let risk_medium = risk == crate::registry::tools::RiskLevel::Medium;
+        let registry_arc = state.registry.arc();
+        let sandbox =
+            crate::security::minor_mode::sandbox_strict_real(&registry_arc, &guild).await;
+        let acl = load_acl().await;
+        let decision = decide_with_minor(
+            &CanonicalRequest::new(
+                principal.clone(),
+                Surface::guild_tool(&guild, &tool, true),
+                None,
+            ),
+            &acl,
+            MinorGate { enabled: true, sandbox_strict_real: sandbox, risk_high, risk_medium },
+        );
+        if let Decision::RequireApproval(reason) = decision {
+            let agent = args
+                .get("agent_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("anonymous")
+                .to_string();
+            return match crate::security::minor_mode::store_approval_plan(
+                &guild,
+                &tool,
+                &args,
+                &agent,
+                &format!("rest:{guild}/{tool}"),
+                principal.principal_key.as_deref(),
+            )
+            .await
+            {
+                Some((plan_id, hash)) => (StatusCode::ACCEPTED, Json(serde_json::json!({
+                    "ok": false,
+                    "status": "approval_required",
+                    "modo_menor": true,
+                    "plan_id": plan_id,
+                    "content_hash": hash,
+                    "guild": guild,
+                    "tool": tool,
+                    "message": crate::security::minor_mode::approval_message(
+                        &guild, &tool, reason, &plan_id, &hash),
+                }))).into_response(),
+                None => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
+                    "error": "plan_id collision: plan not stored, retry"
+                }))).into_response(),
+            };
+        }
+    }
+    // Oleada 5-G (M-4): la ejecucion directa REST deja fila de diario
+    // con resumen de argumentos (exito y error), igual que tylluan_do;
+    // argumentos no-objeto o interruptor apagado = fila sin resumen,
+    // que el guardian cuenta G-04 no evaluado nombrado.
+    let audit_started = std::time::Instant::now();
+    let outcome = state.registry.call_tool_as(&guild, req, requested_by).await;
+    {
+        let (audit_success, audit_preview) = match &outcome {
+            Ok(res) => (
+                !res.is_error.unwrap_or(false),
+                res.content.iter()
+                    .filter_map(|c| c.as_text())
+                    .map(|t| t.text.clone())
+                    .next().unwrap_or_default()
+                    .chars().take(200).collect::<String>(),
+            ),
+            Err(e) => (false, e.to_string().chars().take(200).collect::<String>()),
+        };
+        let audit_intent = format!("direct rest:{guild}/{tool}");
+        let audit_guild = guild.clone();
+        let audit_tool = tool.clone();
+        let audit_agent = effective_agent.clone();
+        let audit_args = args.clone();
+        let audit_latency_ms = audit_started.elapsed().as_millis() as u64;
+        tokio::task::spawn_blocking(move || {
+            crate::transport::server::handler_do::audit_or_warn_with_args(
+                &audit_intent, &audit_guild, &audit_tool, &audit_agent,
+                audit_success, &audit_preview, audit_latency_ms, false,
+                Some(&audit_args),
+            );
+        });
+    }
+    match outcome {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     }
@@ -269,9 +389,41 @@ pub async fn guild_dispatch_execute_handler(
     let start = std::time::Instant::now();
     let executor_id = state.node_identity.node_id().to_string();
 
-    let tool_req = CallToolRequestParams::new(req.tool).with_arguments(req.args.as_object().cloned().unwrap_or_default());
+    let tool_req = CallToolRequestParams::new(req.tool.clone()).with_arguments(req.args.as_object().cloned().unwrap_or_default());
 
-    match state.registry.call_tool(&req.guild, tool_req).await {
+    // Oleada 5-G (M-4): dispatch directo tambien deja fila con resumen.
+    let outcome = state.registry.call_tool(&req.guild, tool_req).await;
+    {
+        let principal = crate::transport::http::auth::Principal::capture();
+        let declared = req.args.get("agent_id")
+            .or_else(|| req.args.get("author_id"))
+            .and_then(|v| v.as_str());
+        let audit_agent = principal.effective_agent_id(declared);
+        let (audit_success, audit_preview) = match &outcome {
+            Ok(result) => (
+                !result.is_error.unwrap_or(false),
+                result.content.iter()
+                    .filter_map(|c| c.as_text())
+                    .map(|t| t.text.clone())
+                    .next().unwrap_or_default()
+                    .chars().take(200).collect::<String>(),
+            ),
+            Err(e) => (false, e.to_string().chars().take(200).collect::<String>()),
+        };
+        let audit_intent = format!("direct dispatch:{}/{}", req.guild, req.tool);
+        let audit_guild = req.guild.clone();
+        let audit_tool = req.tool.clone();
+        let audit_args = req.args.clone();
+        let audit_latency_ms = start.elapsed().as_millis() as u64;
+        tokio::task::spawn_blocking(move || {
+            crate::transport::server::handler_do::audit_or_warn_with_args(
+                &audit_intent, &audit_guild, &audit_tool, &audit_agent,
+                audit_success, &audit_preview, audit_latency_ms, false,
+                Some(&audit_args),
+            );
+        });
+    }
+    match outcome {
         Ok(result) => {
             let duration_ms = start.elapsed().as_millis() as u64;
             let response = GuildDispatchResponse {

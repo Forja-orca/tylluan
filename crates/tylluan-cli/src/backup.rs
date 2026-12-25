@@ -68,9 +68,21 @@ pub(crate) const DATA_DBS: &[&str] = &[
 ];
 
 /// T-DSH-156: sensitive files, copied verbatim and only with `--with-secrets`.
-pub(crate) const SECRET_FILES: &[&str] = &["identity.key", "oauth_jwt_secret"];
+/// B33 ciclo2: la semilla `.tylluan-db-key` viaja tambien con ese
+/// interruptor explicito (sin ella, restaurar bases cifradas en otra
+/// maquina era imposible: la identidad viajaba pero la clave no). En un
+/// backup cifrado va cifrada como todo; en claro, solo a destino de
+/// confianza, como el resto de secretos.
+pub(crate) const SECRET_FILES: &[&str] =
+    &["identity.key", "oauth_jwt_secret", ".tylluan-db-key"];
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+/// B33 ciclo2: identidad estable de la instalacion. No es secreta y
+/// viaja SIEMPRE en el backup (si existe): sin ella, la cuenta del
+/// llavero y el dominio de sal de la semilla cambian al restaurar en
+/// otra maquina y las bases cifradas no abren.
+pub(crate) const INSTALL_ID_FILE: &str = ".tylluan-install-id";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
     /// D6: 2 = manifiesto con SHA-256 por fichero, lista de faltantes y
     /// estado de cifrado. Los manifiestos antiguos (sin campo) son v1.
@@ -87,13 +99,30 @@ pub struct Manifest {
     #[serde(default)]
     pub missing: Vec<String>,
     pub entries: Vec<ManifestEntry>,
+    /// B20 (ciclo2): firma HMAC-SHA256 del manifiesto canonico con una
+    /// clave del operador que NO viaja en el backup (clave de cifrado del
+    /// backup, identity.key local o .tylluan-backup-signing.key local).
+    /// Sin firma (legado o sin ancla al copiar) el restore exige el
+    /// interruptor explicito --accept-unverified-manifest tras preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
+
+/// B20: clave local de firma de manifiestos cuando no hay identity.key
+/// valida junto a las fuentes. Vive en la carpeta de datos, nunca entra
+/// en el backup (resolve_sources solo enumera .db y los secretos pedidos).
+pub(crate) const BACKUP_SIGNING_KEY_FILE: &str = ".tylluan-backup-signing.key";
+
 
 fn manifest_v1() -> u32 {
     1
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ManifestEntry {
     /// Plain file name inside the backup dir (no path separators).
     pub name: String,
@@ -146,6 +175,168 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+
+/// B20: HMAC-SHA256 (RFC 2104) con sha2, sin dependencia nueva.
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        key_block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let ipad: Vec<u8> = key_block.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c).collect();
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(msg);
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+fn sha256_hex(parts: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    for part in parts {
+        h.update(part);
+    }
+    hex::encode(h.finalize())
+}
+
+/// Bytes canonicos firmados: el manifiesto sin su firma (el firmante y su
+/// huella si quedan dentro, para que no se puedan cambiar sin romperla).
+fn manifest_canonical_bytes(manifest: &Manifest) -> Result<Vec<u8>> {
+    let mut unsigned = manifest.clone();
+    unsigned.signature = None;
+    serde_json::to_vec(&unsigned).context("serializing manifest for signature")
+}
+
+struct ManifestSigner {
+    kind: &'static str,
+    fingerprint: String,
+    key: Vec<u8>,
+}
+
+fn signer_from_secret(kind: &'static str, secret: &[u8], fingerprint_material: &[u8]) -> ManifestSigner {
+    ManifestSigner {
+        kind,
+        fingerprint: sha256_hex(&[b"tylluan-backup-signer-fingerprint-v1\0", kind.as_bytes(), b"\0", fingerprint_material]),
+        key: Sha256::digest(
+            [b"tylluan-backup-manifest-v1\0".as_slice(), kind.as_bytes(), b"\0", secret].concat(),
+        )
+        .to_vec(),
+    }
+}
+
+/// identity.key valida (formato TLID de tylluan-link: magia + semilla +
+/// publica) en `dir`, como firmante. Invalida/ausente = None, nunca se
+/// regenera ni se toca: la identidad es del kernel.
+fn identity_signer_in(dir: &Path) -> Option<ManifestSigner> {
+    let data = fs::read(dir.join("identity.key")).ok()?;
+    if data.len() != 68 || &data[0..4] != b"TLID" {
+        return None;
+    }
+    Some(signer_from_secret("identity", &data[4..36], &data[36..68]))
+}
+
+/// Clave local de firma junto a las fuentes: se lee si existe; si no, se
+/// crea 0600 con create_new (dos backups a la vez convergen releyendo).
+/// Si la carpeta no deja escribir, None: el backup sale sin firma con
+/// aviso y el restore pedira el interruptor del operador (nunca se
+/// bloquea la copia por no poder firmar).
+fn local_signing_key_signer(dir: &Path) -> Option<ManifestSigner> {
+    let path = dir.join(BACKUP_SIGNING_KEY_FILE);
+    if let Ok(secret) = fs::read(&path) {
+        if secret.len() == 32 {
+            return Some(signer_from_secret("backup-signing-key", &secret, &secret));
+        }
+        return None;
+    }
+    use chacha20poly1305::aead::rand_core::RngCore;
+    let mut secret = [0u8; 32];
+    OsRng.fill_bytes(&mut secret);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&path) {
+        Ok(mut f) => {
+            if f.write_all(&secret).is_err() || f.sync_all().is_err() {
+                return None;
+            }
+            restrict_permissions(&path);
+            Some(signer_from_secret("backup-signing-key", &secret, &secret))
+        }
+        Err(_) => {
+            // Otro proceso la creo entre la lectura y el create_new.
+            let existing = fs::read(&path).ok()?;
+            if existing.len() == 32 {
+                Some(signer_from_secret("backup-signing-key", &existing, &existing))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Firmante para un backup nuevo: la clave de cifrado del operador manda;
+/// si no, identity.key junto a las fuentes; si no, la clave local de
+/// firma (creada junto a las fuentes, fuera del backup).
+fn backup_signer(
+    present: &[(String, PathBuf, bool, bool, bool)],
+    key: Option<&[u8; 32]>,
+) -> Option<ManifestSigner> {
+    if let Some(k) = key {
+        return Some(signer_from_secret("backup-key", k, k));
+    }
+    let mut parents: Vec<PathBuf> = Vec::new();
+    for (_, src, _, _, _) in present {
+        if let Some(parent) = src.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let parent = parent.to_path_buf();
+            if !parents.contains(&parent) {
+                parents.push(parent);
+            }
+        }
+    }
+    for parent in &parents {
+        if let Some(signer) = identity_signer_in(parent) {
+            return Some(signer);
+        }
+    }
+    parents.first().and_then(|parent| local_signing_key_signer(parent))
+}
+
+/// Ancla local para verificar en el restore, segun el tipo de firmante.
+/// None = no hay ancla en esta instalacion (desastre/maquina nueva): el
+/// operador decide con --accept-unverified-manifest tras ver la preview.
+fn restore_anchor(kind: &str, data_dir: &Path) -> Option<ManifestSigner> {
+    match kind {
+        "identity" => identity_signer_in(data_dir),
+        "backup-signing-key" => {
+            let secret = fs::read(data_dir.join(BACKUP_SIGNING_KEY_FILE)).ok()?;
+            if secret.len() == 32 {
+                Some(signer_from_secret("backup-signing-key", &secret, &secret))
+            } else {
+                None
+            }
+        }
+        "backup-key" => backup_key_from_env()
+            .ok()
+            .map(|k| signer_from_secret("backup-key", &k, &k)),
+        _ => None,
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 /// Permisos 600 en Unix para ficheros del backup (pueden contener memoria
 /// completa y, con `--with-secrets`, secretos). En Windows manda la ACL de
 /// la carpeta destino, que elige el operador.
@@ -162,7 +353,7 @@ fn restrict_permissions(path: &Path) {
 /// D6 fail-closed: clave del backup cifrado desde el entorno. Si se pidió
 /// cifrado y la clave falta o no vale, error claro ANTES de escribir nada:
 /// jamás una copia en claro silenciosa.
-fn backup_key_from_env() -> Result<[u8; 32]> {
+pub(crate) fn backup_key_from_env() -> Result<[u8; 32]> {
     let raw = std::env::var(BACKUP_KEY_ENV).map_err(|_| {
         anyhow::anyhow!(
             "cifrado pedido pero {BACKUP_KEY_ENV} no está definida: no se ha \
@@ -326,11 +517,6 @@ fn read_full(input: &mut fs::File, buf: &mut [u8]) -> Result<usize> {
     Ok(filled)
 }
 
-/// Escape a string for inlining as a SQLite single-quoted literal.
-fn escape_sq_literal(s: &str) -> String {
-    s.replace('\'', "''")
-}
-
 /// True iff the file starts with the SQLite 3 magic header.
 /// Files that do not (e.g. SQLCipher-encrypted builds) are rejected with an
 /// explicit error — same limitation the external `sqlite3` CLI would have.
@@ -343,8 +529,8 @@ fn has_sqlite_header(path: &Path) -> Result<bool> {
 }
 
 fn open_source(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)
-        .with_context(|| format!("opening database {}", path.display()))?;
+    // Oleada3-C: en claro o SQLCipher con la clave existente del kernel.
+    let (conn, _key_used) = crate::db_key::open_db(path, false)?;
     conn.busy_timeout(Duration::from_secs(5))?;
     Ok(conn)
 }
@@ -533,6 +719,11 @@ fn resolve_sources_from(
             sources.push(resolved);
         }
     }
+    // B33 ciclo2: la identidad (no secreta) viaja siempre que exista.
+    let identidad = data_dir.join(INSTALL_ID_FILE);
+    if identidad.exists() && !sources.contains(&identidad) {
+        sources.push(identidad);
+    }
     if with_secrets {
         for name in SECRET_FILES {
             let candidate = data_dir.join(name);
@@ -544,16 +735,195 @@ fn resolve_sources_from(
     Ok(sources)
 }
 
+/// B21 (ciclo2): reutilizar la carpeta de un backup anterior no deja
+/// restos en claro dentro del slot nuevo. Lo que el manifiesto anterior
+/// declara y el backup nuevo no sobrescribe se retira (con aviso): un
+/// `identity.key` en claro no sobrevive a un slot cifrado posterior.
+/// Restos con pinta de backup SIN manifiesto que los declare no se
+/// borran a ciegas: se rechaza antes de escribir y el operador vacia la
+/// carpeta o elige otra (su carpeta, su decision, en llano).
+/// B21 ciclo2: restos con pinta de backup/secreto que no pueden
+/// sobrevivir dentro de un slot nuevo (sobre todo cifrado): temporales
+/// en claro de un backup interrumpido, sidecars -wal/-shm huerfanos,
+/// copias .bak de secretos/bases y claves conocidas. Insensible a
+/// mayusculas (Windows/macOS no distinguen caja).
+fn es_resto_de_backup(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if SECRET_FILES.iter().any(|f| f.eq_ignore_ascii_case(name))
+        || lower == BACKUP_SIGNING_KEY_FILE
+        || lower == INSTALL_ID_FILE
+        || lower == MANIFEST_NAME
+    {
+        return true;
+    }
+    if lower.ends_with(".db") || lower.ends_with(".enc") {
+        return true;
+    }
+    // Temporales propios: .<nombre>.plain.tmp / .enc.tmp, manifiesto
+    // temporal y temporales de restore.
+    if lower.ends_with(".plain.tmp")
+        || lower.ends_with(".enc.tmp")
+        || lower == format!(".{MANIFEST_NAME}.tmp")
+        || lower.starts_with(".restore-")
+    {
+        return true;
+    }
+    // Sidecars de base (con o sin .enc intermedio).
+    for sufijo in ["-wal", "-shm", "-journal"] {
+        if let Some(base) = lower.strip_suffix(sufijo)
+            && (base.ends_with(".db") || base.ends_with(".enc"))
+        {
+            return true;
+        }
+    }
+    // Copias .bak de secretos, bases o claves.
+    if let Some(base) = lower.strip_suffix(".bak")
+        && (base.ends_with(".db")
+            || base.ends_with(".enc")
+            || base.ends_with(".key")
+            || SECRET_FILES.iter().any(|f| f.eq_ignore_ascii_case(base)))
+    {
+        return true;
+    }
+    false
+}
+
+fn clean_reused_slot(dir: &Path, new_stored_names: &[String]) -> Result<()> {
+    let manifest_path = dir.join(MANIFEST_NAME);
+    if manifest_path.exists() {
+        let old: Manifest = serde_json::from_str(
+            &fs::read_to_string(&manifest_path)
+                .with_context(|| format!("reading {}", manifest_path.display()))?,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "la carpeta {} ya contiene un manifiesto ilegible ({e}): no escribo \
+                 encima sin saber que restos dejaria. Elige otra carpeta o vacia \
+                 esta tu mismo",
+                dir.display()
+            )
+        })?;
+        for entry in &old.entries {
+            let stored = entry.stored_name();
+            if Path::new(&stored).components().count() != 1 || stored.contains("..") {
+                bail!(
+                    "el manifiesto anterior en {} declara un nombre inseguro ({stored:?}): \
+                     no toco nada; revisa esa carpeta tu mismo",
+                    dir.display()
+                );
+            }
+        }
+        // B21 ciclo2: ANTES de tocar nada, restos no declarados con
+        // pinta de backup que el nuevo no sobrescribe (temporal en
+        // claro de un backup interrumpido, -wal huerfano, .bak de un
+        // secreto, clave de firma caida en la carpeta) no sobreviven
+        // en el slot: no se borran a ciegas, se rechaza y el operador
+        // vacia o elige otra carpeta. Lo declarado (y sus sidecars) se
+        // retira abajo; lo que el nuevo sobrescribe, tambien vale.
+        let declarados: Vec<String> = old
+            .entries
+            .iter()
+            .flat_map(|e| {
+                let stored = e.stored_name();
+                ["", "-wal", "-shm", "-journal"]
+                    .iter()
+                    .map(move |sufijo| format!("{stored}{sufijo}"))
+            })
+            .collect();
+        let mut restos: Vec<String> = Vec::new();
+        if let Ok(rd) = fs::read_dir(dir) {
+            for entry in rd.filter_map(|e| e.ok()) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == MANIFEST_NAME {
+                    continue;
+                }
+                let conocido = new_stored_names
+                    .iter()
+                    .chain(declarados.iter())
+                    .any(|n| n.eq_ignore_ascii_case(&name));
+                if es_resto_de_backup(&name) && !conocido {
+                    restos.push(name);
+                }
+            }
+        }
+        if !restos.is_empty() {
+            restos.sort();
+            bail!(
+                "la carpeta {} contiene restos de un backup anterior que el \
+                 manifiesto no declara ({}): no los borro a ciegas ni dejo un \
+                 secreto o temporal en claro dentro del slot nuevo. Vacia la \
+                 carpeta o elige otra y repite",
+                dir.display(),
+                restos.join(", ")
+            );
+        }
+        for entry in &old.entries {
+            let stored = entry.stored_name();
+            let sobrescrito = new_stored_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&stored));
+            // Si el nuevo sobrescribe el fichero, sus sidecars viejos
+            // se retiran igual: un -wal huerfano junto al slot nuevo
+            // es claro que no forma parte del backup.
+            let sufijos: &[&str] = if sobrescrito {
+                &["-wal", "-shm", "-journal"]
+            } else {
+                &["", "-wal", "-shm", "-journal"]
+            };
+            for suffix in sufijos {
+                let resto = dir.join(format!("{stored}{suffix}"));
+                if fs::symlink_metadata(&resto).is_ok() {
+                    fs::remove_file(&resto).with_context(|| {
+                        format!("retirando resto del backup anterior {}", resto.display())
+                    })?;
+                    println!(
+                        "  🧹 resto del backup anterior retirado del slot: {stored}{suffix} \
+                         (no forma parte del backup nuevo)"
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+    // Sin manifiesto: restos con pinta de backup que el nuevo no
+    // sobrescribe = no sabemos de quien son; no se borran ni se dejan
+    // conviviendo con un slot que se presenta como cifrado/limpio.
+    let mut restos: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let sobrescrito = new_stored_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&name));
+            if es_resto_de_backup(&name) && !sobrescrito {
+                restos.push(name);
+            }
+        }
+    }
+    if !restos.is_empty() {
+        restos.sort();
+        bail!(
+            "la carpeta {} contiene ficheros de un backup anterior sin manifiesto \
+             ({}): no los borro a ciegas ni dejo un secreto en claro dentro del slot \
+             nuevo. Vacia la carpeta o elige otra y repite",
+            dir.display(),
+            restos.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// Back up `sources` into `dir` and write the manifest (D6).
 ///
 /// Completeness contract: every source that EXISTS is backed up or the
 /// whole backup fails before writing the manifest — a partial backup is
 /// never reported as success. Sources that do not exist are recorded in
 /// `manifest.missing` (and fail the drill); with `require_all` they fail
-/// the backup itself, before anything is written. A non-SQLite existing
-/// file (SQLCipher-encrypted or corrupt) is an error, not a silent skip:
-/// this CLI cannot VACUUM an encrypted database, and pretending otherwise
-/// is how backups end up missing exactly the protected data.
+/// the backup itself, before anything is written. Oleada3-C: una fuente
+/// SQLCipher se copia con la clave existente del kernel y EXIGE clave de
+/// backup (`key`): de una base cifrada jamás sale una copia en claro. Sin
+/// feature `encryption`, o con la clave errónea, es error antes de
+/// escribir, nunca un salto en silencio.
 ///
 /// With `key`, every stored file is XChaCha20-Poly1305 STREAM ciphertext
 /// (`<name>.enc`); the plaintext temp is deleted as soon as it is encrypted.
@@ -568,14 +938,18 @@ pub(crate) fn backup_files(
 ) -> Result<Manifest> {
     // ---- Preflight: decide todo ANTES de escribir un solo byte. ----
     let mut seen_names: Vec<String> = Vec::new();
-    let mut present: Vec<(String, PathBuf, bool)> = Vec::new(); // (name, src, secret)
+    // (name, src, secret, encrypted, verbatim): verbatim = copia tal
+    // cual sin quick_check (secretos y la identidad no secreta B33).
+    let mut present: Vec<(String, PathBuf, bool, bool, bool)> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     let mut unreadable: Vec<String> = Vec::new();
     for src in sources {
         let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        if seen_names.contains(&name) {
+        // B20 ciclo2: duplicados tambien por caja (silva.db/SILVA.DB
+        // son el mismo fichero en Windows/macOS).
+        if seen_names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
             bail!(
                 "duplicate database file name `{name}` among the sources — \
                  back them up separately or rename one"
@@ -587,19 +961,22 @@ pub(crate) fn backup_files(
             continue;
         }
         let secret = SECRET_FILES.contains(&name.as_str());
-        if !secret && !has_sqlite_header(src)? {
+        let verbatim = secret || name == INSTALL_ID_FILE;
+        let encrypted = !verbatim && !crate::db_key::looks_plaintext(src)?;
+        if encrypted && !cfg!(feature = "encryption") {
             unreadable.push(format!("{} ({})", name, src.display()));
             continue;
         }
-        present.push((name, src.clone(), secret));
+        present.push((name, src.clone(), secret, encrypted, verbatim));
     }
     if !unreadable.is_empty() {
         bail!(
             "backup incompleto, no se ha escrito nada: {} fichero(s) existen \
              pero no son SQLite en claro (¿cifrados con SQLCipher o \
-             corruptos?) y este CLI no puede copiarlos de forma consistente: \
-             {}. Usa la copia automática del kernel (que abre SQLCipher) o \
-             revisa esos ficheros; nunca se saltan en silencio",
+             corruptos?) y este tylluan-cli se compiló sin soporte de \
+             cifrado: {}. Usa el binario oficial de release (ya lleva \
+             SQLCipher) o recompila con --features encryption; nunca se \
+             saltan en silencio",
             unreadable.len(),
             unreadable.join(", ")
         );
@@ -613,6 +990,14 @@ pub(crate) fn backup_files(
             missing.join(", ")
         );
     }
+    if key.is_none() && present.iter().any(|(_, _, _, encrypted, _)| *encrypted) {
+        bail!(
+            "backup rechazado, no se ha escrito nada: hay bases cifradas con \
+             SQLCipher y de una base cifrada jamás sale una copia en claro. \
+             Repite con --encrypt y {BACKUP_KEY_ENV} definida (64 hex), \
+             guardando la clave fuera del backup"
+        );
+    }
     if present.is_empty() {
         bail!("nothing backed up — no usable source database found in {sources:?}");
     }
@@ -622,10 +1007,18 @@ pub(crate) fn backup_files(
 
     fs::create_dir_all(dir)
         .with_context(|| format!("creating backup dir {}", dir.display()))?;
+    // B21: slot reutilizado sin restos en claro del backup anterior.
+    let new_stored_names: Vec<String> = present
+        .iter()
+        .map(|(name, _, _, _, _)| {
+            if key.is_some() { format!("{name}.enc") } else { name.clone() }
+        })
+        .collect();
+    clean_reused_slot(dir, &new_stored_names)?;
 
     let mut entries: Vec<ManifestEntry> = Vec::new();
-    for (name, src, secret) in &present {
-        if !secret {
+    for (name, src, secret, _encrypted, verbatim) in &present {
+        if !verbatim {
             match quick_check(src) {
                 Ok(status) if status == "ok" => {}
                 Ok(status) => println!(
@@ -640,16 +1033,15 @@ pub(crate) fn backup_files(
         let plain_tmp = dir.join(format!(".{name}.plain.tmp"));
         let _ = fs::remove_file(&plain_tmp);
         let copy_result = (|| -> Result<()> {
-            if *secret {
+            if *verbatim {
                 fs::copy(src, &plain_tmp).with_context(|| {
                     format!("copying sensitive file {}", src.display())
                 })?;
             } else {
-                let conn = open_source(src)?;
-                let sql =
-                    format!("VACUUM INTO '{}'", escape_sq_literal(&plain_tmp.to_string_lossy()));
-                conn.execute_batch(&sql)
-                    .with_context(|| format!("VACUUM INTO for {}", src.display()))?;
+                // En claro: VACUUM INTO. Cifrada: sqlcipher_export a
+                // temporal en claro que se cifra acto seguido (arriba se
+                // exigió clave de backup si alguna fuente está cifrada).
+                crate::db_key::copy_to_plaintext(src, &plain_tmp)?;
             }
             Ok(())
         })();
@@ -686,7 +1078,13 @@ pub(crate) fn backup_files(
             .with_context(|| format!("stat {}", dest.display()))?
             .len();
         let sha256 = sha256_file(&dest)?;
-        let kind = if *secret { "sensible" } else { "db" };
+        let kind = if *secret {
+            "sensible"
+        } else if *verbatim {
+            "identidad"
+        } else {
+            "db"
+        };
         let lock = if key.is_some() { ", cifrado" } else { "" };
         println!("  ✅ {name} ({kind}, {size} bytes{lock}, sha256 {}…)", &sha256[..12]);
         entries.push(ManifestEntry {
@@ -701,17 +1099,41 @@ pub(crate) fn backup_files(
         });
     }
 
-    let manifest = Manifest {
-        version: 2,
+    let mut manifest = Manifest {
+        version: 3,
         created_at: Local::now().to_rfc3339(),
         encrypted: key.is_some(),
         encryption: key.map(|_| "xchacha20poly1305-stream-be32".to_string()),
         missing,
         entries,
+        signer: None,
+        signer_fingerprint: None,
+        signature: None,
     };
+    // B20: firmar el manifiesto con una clave del operador que no viaja
+    // en el backup. Sin ancla disponible sale sin firma y con aviso: el
+    // restore pedira entonces el interruptor explicito del operador.
+    match backup_signer(&present, key) {
+        Some(signer) => {
+            manifest.signer = Some(signer.kind.to_string());
+            manifest.signer_fingerprint = Some(signer.fingerprint.clone());
+            let canonical = manifest_canonical_bytes(&manifest)?;
+            manifest.signature = Some(hex::encode(hmac_sha256(&signer.key, &canonical)));
+            println!(
+                "  🔏 manifiesto firmado ({}, huella {}…)",
+                signer.kind,
+                &signer.fingerprint[..12]
+            );
+        }
+        None => println!(
+            "  ⚠️  manifiesto SIN firma (no pude crear/leer la clave local de firma              junto a las fuentes): al restaurar habra que aceptar el manifiesto sin              verificar con --accept-unverified-manifest tras revisar la preview"
+        ),
+    }
     // Manifiesto atómico: tmp + sync + rename. Un manifiesto a medias no
     // debe parecer un backup válido.
     let manifest_tmp = dir.join(format!(".{MANIFEST_NAME}.tmp"));
+    // Un symlink pre-plantado no debe redirigir la escritura del manifiesto.
+    let _ = fs::remove_file(&manifest_tmp);
     {
         let mut f = fs::File::create(&manifest_tmp)
             .with_context(|| format!("writing manifest in {}", dir.display()))?;
@@ -756,8 +1178,19 @@ pub(crate) fn run_backup(
     };
     if with_secrets {
         println!(
-            "🔐 --with-secrets: se incluiran identity.key y oauth_jwt_secret. \
-             Copia el backup solo a un destino de confianza (nunca a un repo)."
+            "🔐 --with-secrets: se incluiran identity.key, oauth_jwt_secret y la \
+             semilla .tylluan-db-key (con ella y la identidad, las bases \
+             cifradas abren en otra maquina). Copia el backup solo a un \
+             destino de confianza (nunca a un repo); mejor cifrado con --encrypt."
+        );
+    } else {
+        println!(
+            "ℹ️  La identidad de la instalacion (.tylluan-install-id, no secreta) \
+             viaja en el backup si existe. La semilla .tylluan-db-key NO viaja \
+             sin --with-secrets y la clave del llavero del sistema nunca viaja: \
+             para recuperar bases cifradas en otra maquina necesitas \
+             --with-secrets (mejor con --encrypt) o tu TYLLUAN_DB_KEY guardada \
+             fuera del backup."
         );
     }
     let sources = resolve_sources(extras, with_secrets)?;
@@ -800,6 +1233,40 @@ pub(crate) struct RestorePlan {
     pub legacy_without_hash: bool,
     /// Carpeta temporal con el claro descifrado; `execute_restore` la borra.
     pub staging_dir: Option<PathBuf>,
+    /// B20: preview en llano (cada fichero y su destino exacto) que el
+    /// operador ve antes de que se escriba nada.
+    pub preview: Vec<String>,
+    /// B20: SHA-256 del manifiesto canonico, para comparar fuera de banda.
+    pub manifest_sha256: String,
+    /// B20: como quedo la firma (verificada / aceptada por el operador).
+    pub signature_status: String,
+}
+
+/// B20 (ciclo2): interruptores del operador para el restore. Defaults
+/// seguros y en llano, sin jaula: confinado a la carpeta de datos y
+/// manifiesto firmado verificado; salir de ahi es decision explicita
+/// tras preview, nunca el comportamiento por defecto de un manifiesto
+/// manipulado.
+#[derive(Debug, Clone)]
+pub(crate) struct RestoreOptions {
+    /// Carpeta de datos a la que se confinan los destinos y donde vive
+    /// el ancla local de firma (identity.key / clave de firma).
+    pub data_dir: PathBuf,
+    /// «Restaurar a las rutas originales fuera de la carpeta de datos»:
+    /// sin esto, todo destino es `data_dir/<nombre>` aunque el
+    /// manifiesto declare otra ruta.
+    pub allow_outside_data_dir: bool,
+    /// «Acepto este manifiesto sin verificar» (sin firma, o firmado por
+    /// una instalacion cuya ancla no esta aqui, p. ej. maquina nueva).
+    /// NO tapa una firma que no verifica con el ancla local: eso es
+    /// manipulacion y se rechaza siempre.
+    pub accept_unverified_manifest: bool,
+}
+
+impl RestoreOptions {
+    pub(crate) fn strict(data_dir: PathBuf) -> Self {
+        Self { data_dir, allow_outside_data_dir: false, accept_unverified_manifest: false }
+    }
 }
 
 fn load_manifest(dir: &Path) -> Result<Manifest> {
@@ -810,16 +1277,270 @@ fn load_manifest(dir: &Path) -> Result<Manifest> {
     serde_json::from_str(&mtext).context("parsing backup manifest")
 }
 
+/// B20: validacion de nombres ANTES de mirar la firma: un secreto solo
+/// puede ser uno de los dos ficheros sensibles conocidos y una base solo
+/// puede llamarse *.db; el destino declarado debe llamarse igual que la
+/// entrada. La entrada `secret=true, name=victima.txt, source=<victima>`
+/// del pentest muere aqui aunque el operador encienda todos los
+/// interruptores.
+fn validate_manifest_entries(manifest: &Manifest) -> Result<()> {
+    let mut seen: Vec<String> = Vec::new();
+    for entry in &manifest.entries {
+        let name_path = Path::new(&entry.name);
+        if entry.name.is_empty()
+            || entry.name.contains("..")
+            || entry.name.contains('/')
+            || entry.name.contains('\\')
+            || name_path.components().count() != 1
+        {
+            bail!("manifest entry with unsafe name: {:?}", entry.name);
+        }
+        // B20 ciclo2: duplicados por caja tambien (silva.db y SILVA.DB
+        // restauran sobre el mismo fichero en Windows/macOS).
+        if seen.iter().any(|n| n.eq_ignore_ascii_case(&entry.name)) {
+            bail!("manifest lists {} twice (o con otra caja: mismo fichero en Windows/macOS)", entry.name);
+        }
+        seen.push(entry.name.clone());
+        let es_secreto_conocido = SECRET_FILES.contains(&entry.name.as_str());
+        let es_identidad = entry.name == INSTALL_ID_FILE;
+        if entry.secret && !es_secreto_conocido {
+            bail!(
+                "entrada secreta desconocida {:?}: un secreto solo puede ser {} y \
+                 nunca se restaura a una ruta arbitraria; no se restaura nada",
+                entry.name,
+                SECRET_FILES.join(" o ")
+            );
+        }
+        if !es_secreto_conocido
+            && !es_identidad
+            && !entry.name.to_ascii_lowercase().ends_with(".db")
+        {
+            bail!(
+                "entrada desconocida {:?}: una base solo puede llamarse *.db, un \
+                 secreto solo {} y la identidad {}; no se restaura nada",
+                entry.name,
+                SECRET_FILES.join(" o "),
+                INSTALL_ID_FILE
+            );
+        }
+        let source_name = Path::new(&entry.source)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        if source_name.as_deref() != Some(entry.name.as_str()) {
+            bail!(
+                "la entrada {} declara un origen que se llama distinto ({:?}): \
+                 manifiesto manipulado o corrupto; no se restaura nada",
+                entry.name,
+                entry.source
+            );
+        }
+    }
+    Ok(())
+}
+
+/// B20: preview en llano de destinos, para errores e interruptores.
+fn restore_preview(manifest: &Manifest, target_dir: Option<&Path>, options: &RestoreOptions) -> Vec<String> {
+    manifest
+        .entries
+        .iter()
+        .map(|entry| {
+            let target = restore_target(entry, target_dir, options);
+            let fuera = target_dir.is_none()
+                && options.allow_outside_data_dir
+                && Path::new(&entry.source).parent() != Some(options.data_dir.as_path());
+            format!(
+                "{} -> {}{}{}",
+                entry.name,
+                target.display(),
+                if SECRET_FILES.contains(&entry.name.as_str()) {
+                    " [secreto]"
+                } else if entry.name == INSTALL_ID_FILE {
+                    " [identidad de la instalacion]"
+                } else {
+                    ""
+                },
+                if fuera { " [FUERA de la carpeta de datos]" } else { "" }
+            )
+        })
+        .collect()
+}
+
+fn restore_target(entry: &ManifestEntry, target_dir: Option<&Path>, options: &RestoreOptions) -> PathBuf {
+    match target_dir {
+        Some(base) => base.join(&entry.name),
+        // Solo con el interruptor del operador manda la ruta declarada;
+        // por defecto el destino esta confinado a la carpeta de datos.
+        None if options.allow_outside_data_dir => PathBuf::from(&entry.source),
+        None => options.data_dir.join(&entry.name),
+    }
+}
+
+/// B20: puerta de firma. Devuelve el estado en llano o rechaza sin
+/// tocar ningun destino. Firma presente y ancla local coincidente pero
+/// MAC invalido = manipulacion: rechazo duro, ningun interruptor lo tapa.
+fn verify_manifest_signature(
+    manifest: &Manifest,
+    target_dir: Option<&Path>,
+    options: &RestoreOptions,
+) -> Result<(String, String)> {
+    let canonical = manifest_canonical_bytes(manifest)?;
+    let manifest_sha256 = sha256_hex(&[&canonical]);
+    let preview = restore_preview(manifest, target_dir, options).join("\n  ");
+    let Some(signature) = &manifest.signature else {
+        if options.accept_unverified_manifest {
+            return Ok((
+                manifest_sha256,
+                "manifiesto sin firma, aceptado por el operador (--accept-unverified-manifest)"
+                    .to_string(),
+            ));
+        }
+        bail!(
+            "este backup no trae manifiesto firmado (legado o sin ancla al copiar) y \
+             no lo restauro a ciegas: alguien pudo sustituir ficheros y recalcular \
+             los hashes. Revisa la preview y, si es tu backup, repite con \
+             --accept-unverified-manifest (tu decision, queda avisada). \
+             SHA-256 del manifiesto: {manifest_sha256}\n  {preview}"
+        );
+    };
+    let kind = manifest.signer.as_deref().unwrap_or("");
+    let fingerprint = manifest.signer_fingerprint.as_deref().unwrap_or("");
+    if !["identity", "backup-signing-key", "backup-key"].contains(&kind) || fingerprint.is_empty() {
+        bail!(
+            "manifiesto con firmante desconocido ({kind:?}): no se restaura nada. \
+             SHA-256 del manifiesto: {manifest_sha256}\n  {preview}"
+        );
+    }
+    match restore_anchor(kind, &options.data_dir) {
+        Some(anchor) if anchor.fingerprint == fingerprint => {
+            let expected = hmac_sha256(&anchor.key, &canonical);
+            let got = hex::decode(signature).unwrap_or_default();
+            if !constant_time_eq(&expected, &got) {
+                bail!(
+                    "la firma del manifiesto NO verifica con tu ancla local ({kind}): \
+                     el manifiesto fue manipulado tras firmarse (p. ej. hashes \
+                     recalculados). No se restaura nada y ningun interruptor lo tapa; \
+                     usa otra copia del backup"
+                );
+            }
+            Ok((manifest_sha256, format!("firma verificada ({kind})")))
+        }
+        Some(_) => {
+            if options.accept_unverified_manifest {
+                Ok((
+                    manifest_sha256,
+                    format!(
+                        "firmado por otra instalacion ({kind}, huella {}…), aceptado por \
+                         el operador (--accept-unverified-manifest)",
+                        &fingerprint[..12.min(fingerprint.len())]
+                    ),
+                ))
+            } else {
+                bail!(
+                    "este backup lo firmo otra instalacion ({kind}, huella {}…) y no la \
+                     tuya: puede ser tu maquina anterior o un backup ajeno. Revisa la \
+                     preview y, si es tuyo, repite con --accept-unverified-manifest. \
+                     SHA-256 del manifiesto: {manifest_sha256}\n  {preview}",
+                    &fingerprint[..12.min(fingerprint.len())]
+                )
+            }
+        }
+        None => {
+            if options.accept_unverified_manifest {
+                Ok((
+                    manifest_sha256,
+                    format!(
+                        "sin ancla local para verificar ({kind}, huella {}…), aceptado por \
+                         el operador (--accept-unverified-manifest)",
+                        &fingerprint[..12.min(fingerprint.len())]
+                    ),
+                ))
+            } else {
+                bail!(
+                    "este backup esta firmado ({kind}, huella {}…) pero aqui no esta el \
+                     ancla para verificarlo (maquina nueva o identidad aun sin \
+                     restaurar). Compara la huella/SHA-256 con tu copia buena y, si \
+                     coincide, repite con --accept-unverified-manifest. \
+                     SHA-256 del manifiesto: {manifest_sha256}\n  {preview}",
+                    &fingerprint[..12.min(fingerprint.len())]
+                )
+            }
+        }
+    }
+}
+
 /// Read + validate the manifest and every backup file before anything is
 /// replaced: name traversal guard, presence, size, SHA-256 of the stored
 /// file (D6: un solo byte alterado hace fallar el plan), decryption to a
 /// staging dir when encrypted (key required, fail-closed), plain SHA-256,
 /// SQLite header and fresh `quick_check` for databases.
+/// Restore estricto por defecto: confinado a la carpeta de datos
+/// resuelta y manifiesto firmado verificado contra el ancla local.
+#[cfg(test)]
 pub(crate) fn plan_restore(dir: &Path, target_dir: Option<&Path>) -> Result<RestorePlan> {
+    let data_dir = resolve_data_dir(Path::new("tylluan.toml"))?;
+    plan_restore_with_options(dir, target_dir, &RestoreOptions::strict(data_dir))
+}
+
+/// B20 ciclo2: staging de descifrado no predecible ni seguible por
+/// symlink. Nombre con 128 bits aleatorios y creacion EXCLUSIVA
+/// (`create_dir`, no `create_dir_all`): un symlink pre-plantado en un
+/// nombre adivinado hace fallar ese intento y se prueba otro nombre,
+/// nunca se sigue. En Unix nace 0700 (contiene claro, secretos incluidos).
+/// Creacion exclusiva de un staging concreto: `None` si ya existia
+/// (symlink pre-plantado incluido: nunca se sigue), error si no se pudo.
+fn create_staging_at(staging: &Path) -> Result<Option<PathBuf>> {
+    #[allow(unused_mut)] // mode() solo existe en Unix
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(staging) {
+        Ok(()) => {
+            // Defensa en profundidad: lo creado es un directorio
+            // nuestro, no un symlink que alguien sembro entre medias.
+            let meta = fs::symlink_metadata(staging)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!(
+                    "el staging de restore {} no es un directorio propio; no descifro nada",
+                    staging.display()
+                );
+            }
+            Ok(Some(staging.to_path_buf()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(e).context("creando staging de restore"),
+    }
+}
+
+fn create_restore_staging() -> Result<PathBuf> {
+    use chacha20poly1305::aead::rand_core::RngCore;
+    for _ in 0..16 {
+        let mut raw = [0u8; 16];
+        OsRng.fill_bytes(&mut raw);
+        let nombre: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let staging = std::env::temp_dir().join(format!("tylluan-restore-staging-{nombre}"));
+        match create_staging_at(&staging)? {
+            Some(creado) => return Ok(creado),
+            None => continue,
+        }
+    }
+    bail!("no pude crear un staging de restore exclusivo tras 16 intentos; no descifro nada")
+}
+
+pub(crate) fn plan_restore_with_options(
+    dir: &Path,
+    target_dir: Option<&Path>,
+    options: &RestoreOptions,
+) -> Result<RestorePlan> {
     let manifest = load_manifest(dir)?;
     if manifest.entries.is_empty() {
         bail!("backup manifest lists no databases");
     }
+    // B20: nombres/destinos seguros y firma verificada ANTES de tocar
+    // ningun fichero (ni siquiera descifrar a staging).
+    validate_manifest_entries(&manifest)?;
     // Clave solo si alguna entrada está cifrada; si falta, error claro
     // antes de tocar ningún destino (fail-closed).
     let key = if manifest.entries.iter().any(|e| e.encrypted) {
@@ -829,27 +1550,18 @@ pub(crate) fn plan_restore(dir: &Path, target_dir: Option<&Path>) -> Result<Rest
     } else {
         None
     };
+    let (manifest_sha256, signature_status) =
+        verify_manifest_signature(&manifest, target_dir, options)?;
+    let preview = restore_preview(&manifest, target_dir, options);
 
     let mut steps: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut verified: Vec<(String, Option<String>)> = Vec::new();
     let mut has_secrets = false;
     let mut legacy_without_hash = false;
-    let mut seen: Vec<String> = Vec::new();
     let mut staging_dir: Option<PathBuf> = None;
 
     let plan_result = (|| -> Result<()> {
         for entry in &manifest.entries {
-            let name_path = Path::new(&entry.name);
-            if entry.name.is_empty()
-                || entry.name.contains("..")
-                || name_path.components().count() != 1
-            {
-                bail!("manifest entry with unsafe name: {:?}", entry.name);
-            }
-            if seen.contains(&entry.name) {
-                bail!("manifest lists {} twice", entry.name);
-            }
-            seen.push(entry.name.clone());
 
             let stored = dir.join(entry.stored_name());
             if !stored.exists() {
@@ -898,12 +1610,7 @@ pub(crate) fn plan_restore(dir: &Path, target_dir: Option<&Path>) -> Result<Rest
                 let staging = match &staging_dir {
                     Some(s) => s.clone(),
                     None => {
-                        let s = std::env::temp_dir().join(format!(
-                            "tylluan-restore-staging-{}-{}",
-                            std::process::id(),
-                            Local::now().format("%Y%m%d%H%M%S%f")
-                        ));
-                        fs::create_dir_all(&s)?;
+                        let s = create_restore_staging()?;
                         staging_dir = Some(s.clone());
                         s
                     }
@@ -935,6 +1642,8 @@ pub(crate) fn plan_restore(dir: &Path, target_dir: Option<&Path>) -> Result<Rest
 
             if entry.secret || SECRET_FILES.contains(&entry.name.as_str()) {
                 has_secrets = true;
+            } else if entry.name == INSTALL_ID_FILE {
+                // Identidad B33: texto, no SQLite; sin quick_check.
             } else {
                 if !has_sqlite_header(&plain)? {
                     bail!("{} is not a plain SQLite file (encrypted or corrupt?)", entry.name);
@@ -948,10 +1657,14 @@ pub(crate) fn plan_restore(dir: &Path, target_dir: Option<&Path>) -> Result<Rest
                     bail!("{} failed quick_check: {status}", entry.name);
                 }
             }
-            let target = match target_dir {
-                Some(base) => base.join(&entry.name),
-                None => PathBuf::from(&entry.source),
-            };
+            // B20: destino confinado salvo interruptor del operador.
+            let target = restore_target(entry, target_dir, options);
+            if steps
+                .iter()
+                .any(|(_, t)| t.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy()))
+            {
+                bail!("dos entradas restauran al mismo destino {}", target.display());
+            }
             verified.push((
                 entry.name.clone(),
                 entry.plain_sha256.clone().or_else(|| entry.sha256.clone()),
@@ -970,8 +1683,7 @@ pub(crate) fn plan_restore(dir: &Path, target_dir: Option<&Path>) -> Result<Rest
     let ts = Local::now().format("%Y%m%d_%H%M%S");
     let pre_dir = match target_dir {
         Some(base) => base.join(format!("pre_restore_{ts}")),
-        None => resolve_data_dir(Path::new("tylluan.toml"))?
-            .join(format!("pre_restore_{ts}")),
+        None => options.data_dir.join(format!("pre_restore_{ts}")),
     };
     Ok(RestorePlan {
         steps,
@@ -981,6 +1693,9 @@ pub(crate) fn plan_restore(dir: &Path, target_dir: Option<&Path>) -> Result<Rest
         missing: manifest.missing.clone(),
         legacy_without_hash,
         staging_dir,
+        preview,
+        manifest_sha256,
+        signature_status,
     })
 }
 
@@ -994,6 +1709,23 @@ pub(crate) fn run_verify_backup(
     dir: &Path,
     target_dir: Option<&Path>,
     keep: bool,
+    accept_unverified_manifest: bool,
+) -> Result<()> {
+    run_verify_backup_in(
+        dir,
+        target_dir,
+        keep,
+        accept_unverified_manifest,
+        resolve_data_dir(Path::new("tylluan.toml"))?,
+    )
+}
+
+pub(crate) fn run_verify_backup_in(
+    dir: &Path,
+    target_dir: Option<&Path>,
+    keep: bool,
+    accept_unverified_manifest: bool,
+    data_dir: PathBuf,
 ) -> Result<()> {
     let scratch;
     let target = match target_dir {
@@ -1008,7 +1740,12 @@ pub(crate) fn run_verify_backup(
         }
     };
     println!("🧪 Drill de restauración: {} → {}", dir.display(), target.display());
-    let plan = plan_restore(dir, Some(target))?;
+    // El drill tambien verifica la firma contra el ancla local: dar por
+    // bueno un manifiesto manipulado seria el falso verde de B20.
+    let mut options = RestoreOptions::strict(data_dir);
+    options.accept_unverified_manifest = accept_unverified_manifest;
+    let plan = plan_restore_with_options(dir, Some(target), &options)?;
+    println!("  🔏 {} (manifiesto {})", plan.signature_status, &plan.manifest_sha256[..12]);
     if plan.legacy_without_hash {
         bail!(
             "drill FALLIDO: manifiesto antiguo sin SHA-256; no se puede \
@@ -1153,9 +1890,14 @@ pub(crate) fn execute_restore(plan: &RestorePlan) -> Result<PathBuf> {
         })?;
         for (_, target) in &existing {
             let name = target.file_name().unwrap_or_default();
-            fs::copy(target, plan.pre_dir.join(name)).with_context(|| {
+            let snapshot = plan.pre_dir.join(name);
+            fs::copy(target, &snapshot).with_context(|| {
                 format!("snapshotting current {}", target.display())
             })?;
+            // B20 ciclo2: el snapshot de un secreto tambien queda 0600.
+            if SECRET_FILES.contains(&name.to_string_lossy().as_ref()) {
+                restrict_permissions(&snapshot);
+            }
             let mut wal = target.as_os_str().to_owned();
             wal.push("-wal");
             let wal = PathBuf::from(wal);
@@ -1192,14 +1934,26 @@ pub(crate) fn execute_restore(plan: &RestorePlan) -> Result<PathBuf> {
         }
         let name = target.file_name().unwrap_or_default();
         let tmp = parent.join(format!(".restore-{}", name.to_string_lossy()));
-        if tmp.exists() {
+        // symlink_metadata, no exists(): un symlink colgante pre-plantado
+        // no "existe" pero fs::copy lo seguiria y escribiria fuera.
+        if fs::symlink_metadata(&tmp).is_ok() {
             fs::remove_file(&tmp)
                 .with_context(|| format!("removing stale {}", tmp.display()))?;
         }
         fs::copy(src, &tmp)
             .with_context(|| format!("copying {} into place", src.display()))?;
+        // B20 ciclo2: un secreto restaurado queda 0600 (antes heredaba
+        // el umask, 0644 tipico, aunque el backup lo guardara 0600). Se
+        // restringe el temporal ANTES del rename: nunca existe el
+        // destino final legible por otros.
+        if SECRET_FILES.contains(&name.to_string_lossy().as_ref()) {
+            restrict_permissions(&tmp);
+        }
         fs::rename(&tmp, target)
             .with_context(|| format!("renaming {} into place", target.display()))?;
+        if SECRET_FILES.contains(&name.to_string_lossy().as_ref()) {
+            restrict_permissions(target);
+        }
         println!("  ✅ {} restored → {}", target.file_name().unwrap_or_default().to_string_lossy(), target.display());
     }
     // D6: el claro descifrado en staging no sobrevive a la restauración.
@@ -1216,6 +1970,8 @@ pub(crate) async fn run_restore(
     dir: &Path,
     port: u16,
     target_dir: Option<&Path>,
+    allow_outside_data_dir: bool,
+    accept_unverified_manifest: bool,
 ) -> Result<()> {
     let in_place = target_dir.is_none();
     // T-DSH-159: restore in situ seguro. Se comprueba el kernel de ESTE
@@ -1241,7 +1997,22 @@ pub(crate) async fn run_restore(
              tylluan-cli stop --port {port}"
         );
     }
-    let plan = plan_restore(dir, target_dir)?;
+    let options = RestoreOptions {
+        data_dir: data_dir.clone(),
+        allow_outside_data_dir,
+        accept_unverified_manifest,
+    };
+    let plan = plan_restore_with_options(dir, target_dir, &options)?;
+    // B20 preview: el operador ve cada destino exacto antes de escribir.
+    println!("  🔏 {} (manifiesto {})", plan.signature_status, &plan.manifest_sha256[..12]);
+    for line in &plan.preview {
+        println!("  → {line}");
+    }
+    if allow_outside_data_dir {
+        println!(
+            "  ⚠️  --allow-outside-data-dir: se restaurara a las rutas originales              declaradas, tambien fuera de la carpeta de datos (tu decision)"
+        );
+    }
     if !plan.missing.is_empty() {
         println!(
             "⚠️  Este backup era INCOMPLETO: faltaban {} fuente(s) ({}); \
@@ -1332,10 +2103,16 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn escapes_single_quotes_for_vacuum_into() {
-        assert_eq!(escape_sq_literal("a'b"), "a''b");
-        assert_eq!(escape_sq_literal("plain/path.db"), "plain/path.db");
+    /// Plan estricto con la carpeta de datos del test como ancla/confinamiento.
+    fn plan_en(dir: &Path, target: Option<&Path>, data_dir: &Path) -> Result<RestorePlan> {
+        plan_restore_with_options(dir, target, &RestoreOptions::strict(data_dir.to_path_buf()))
+    }
+
+    /// Plan legado/sin verificar aceptado por el operador (interruptor).
+    fn plan_aceptando(dir: &Path, target: Option<&Path>, data_dir: &Path) -> Result<RestorePlan> {
+        let mut options = RestoreOptions::strict(data_dir.to_path_buf());
+        options.accept_unverified_manifest = true;
+        plan_restore_with_options(dir, target, &options)
     }
 
     #[test]
@@ -1396,6 +2173,45 @@ mod tests {
         assert!(!out.join(MANIFEST_NAME).exists(), "sin manifiesto: no es un backup");
     }
 
+    /// Oleada3-C: una base SQLCipher (clave por semilla de fichero, como
+    /// en un servidor sin llavero) se respalda cifrada con clave de
+    /// backup, y sin clave de backup el backup se rechaza sin escribir:
+    /// de una base cifrada jamás sale una copia en claro.
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn backup_of_sqlcipher_db_requires_and_uses_backup_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = [7u8; 32];
+        fs::write(dir.path().join(".tylluan-db-key"), seed).unwrap();
+        let db_key = crate::db_key::derive_key_argon2(&seed, dir.path()).unwrap();
+        let src = dir.path().join("silva.db");
+        {
+            let conn = Connection::open(&src).unwrap();
+            conn.pragma_update(None, "hexkey", &db_key).unwrap();
+            conn.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('secreto');")
+                .unwrap();
+        }
+        assert!(!has_sqlite_header(&src).unwrap(), "la fuente está cifrada");
+
+        // Sin clave de backup: rechazo en preflight, cero escritos.
+        let out_sin = dir.path().join("out-sin-clave");
+        let err = backup_files(&out_sin, std::slice::from_ref(&src), None, false).unwrap_err();
+        assert!(err.to_string().contains("no se ha escrito nada"), "got: {err}");
+        assert!(!out_sin.join(MANIFEST_NAME).exists());
+
+        // Con clave de backup: copia cifrada, manifiesto honesto y ningún
+        // temporal en claro queda en el destino.
+        let out = dir.path().join("out");
+        let backup_key = [9u8; 32];
+        let manifest = backup_files(&out, &[src], Some(&backup_key), false).unwrap();
+        assert!(manifest.encrypted);
+        assert_eq!(manifest.entries.len(), 1);
+        assert!(manifest.entries[0].encrypted);
+        assert!(out.join("silva.db.enc").exists());
+        assert!(!out.join("silva.db").exists(), "nunca copia en claro");
+        assert!(!out.join(".silva.db.plain.tmp").exists(), "temporal borrado");
+    }
+
     /// D6: las fuentes ausentes quedan anotadas en el manifiesto (backup
     /// incompleto declarado), y con require_all el backup falla sin escribir.
     #[test]
@@ -1410,7 +2226,7 @@ mod tests {
             backup_files(&out, &[good.clone(), missing.clone()], None, false).unwrap();
         assert_eq!(manifest.entries.len(), 1);
         assert_eq!(manifest.missing, vec!["missing.db".to_string()]);
-        assert_eq!(manifest.version, 2);
+        assert_eq!(manifest.version, 3);
         assert!(manifest.entries[0].sha256.is_some());
 
         let out2 = dir.path().join("out2");
@@ -1431,7 +2247,7 @@ mod tests {
         backup_files(&out, std::slice::from_ref(&src), None, false).unwrap();
 
         // Drill íntegro pasa.
-        run_verify_backup(&out, Some(&dir.path().join("drill-ok")), false).unwrap();
+        run_verify_backup_in(&out, Some(&dir.path().join("drill-ok")), false, false, dir.path().to_path_buf()).unwrap();
 
         let db = out.join("silva.db");
         let mut bytes = fs::read(&db).unwrap();
@@ -1439,9 +2255,9 @@ mod tests {
         bytes[last] ^= 0xFF;
         fs::write(&db, &bytes).unwrap();
 
-        let err = plan_restore(&out, Some(&dir.path().join("r"))).unwrap_err();
+        let err = plan_en(&out, Some(&dir.path().join("r")), dir.path()).unwrap_err();
         assert!(err.to_string().contains("SHA-256 mismatch"), "got: {err}");
-        let err = run_verify_backup(&out, Some(&dir.path().join("drill-bad")), false)
+        let err = run_verify_backup_in(&out, Some(&dir.path().join("drill-bad")), false, false, dir.path().to_path_buf())
             .unwrap_err();
         assert!(err.to_string().contains("SHA-256"), "got: {err}");
     }
@@ -1484,7 +2300,7 @@ mod tests {
         // el valor previo al terminar.
         let prev = std::env::var(BACKUP_KEY_ENV).ok();
         unsafe { std::env::set_var(BACKUP_KEY_ENV, hex::encode(key)) };
-        let drill = run_verify_backup(&out, Some(&dir.path().join("drill")), false);
+        let drill = run_verify_backup_in(&out, Some(&dir.path().join("drill")), false, false, dir.path().to_path_buf());
         // Clave equivocada: fail-closed.
         unsafe { std::env::set_var(BACKUP_KEY_ENV, hex::encode([9u8; 32])) };
         let wrong = plan_restore(&out, Some(&dir.path().join("r2")));
@@ -1546,7 +2362,7 @@ mod tests {
         let missing = dir.path().join("audit.db");
         let out = dir.path().join("out");
         backup_files(&out, &[src, missing], None, false).unwrap();
-        let err = run_verify_backup(&out, Some(&dir.path().join("drill")), false)
+        let err = run_verify_backup_in(&out, Some(&dir.path().join("drill")), false, false, dir.path().to_path_buf())
             .unwrap_err();
         assert!(err.to_string().contains("incompleto"), "got: {err}");
     }
@@ -1620,7 +2436,7 @@ mod tests {
         assert_eq!(fs::read(out.join("identity.key")).unwrap(), b"dsh-identity-bytes");
 
         // plan_restore accepts secret entries (no SQLite quick_check).
-        let plan = plan_restore(&out, Some(dir.path())).unwrap();
+        let plan = plan_en(&out, Some(dir.path()), dir.path()).unwrap();
         assert!(plan.has_secrets);
         assert_eq!(plan.steps.len(), 2);
     }
@@ -1643,7 +2459,7 @@ mod tests {
         let full_len = fs::metadata(&db).unwrap().len();
         let data = fs::read(&db).unwrap();
         fs::write(&db, &data[..full_len as usize - 1]).unwrap();
-        let err = plan_restore(&out, None).unwrap_err();
+        let err = plan_en(&out, None, dir.path()).unwrap_err();
         assert!(err.to_string().contains("size mismatch"), "got: {err}");
 
         // Restore requires path-safe names.
@@ -1654,6 +2470,9 @@ mod tests {
             encrypted: false,
             encryption: None,
             missing: vec![],
+            signer: None,
+            signer_fingerprint: None,
+            signature: None,
             entries: vec![ManifestEntry {
                 name: "..\\evil.db".into(),
                 source: "x".into(),
@@ -1666,7 +2485,7 @@ mod tests {
             }],
         };
         fs::write(out.join(MANIFEST_NAME), serde_json::to_string(&evil).unwrap()).unwrap();
-        let err = plan_restore(&out, None).unwrap_err();
+        let err = plan_en(&out, None, dir.path()).unwrap_err();
         assert!(err.to_string().contains("unsafe name"), "got: {err}");
     }
 
@@ -1679,7 +2498,7 @@ mod tests {
         backup_files(&out, std::slice::from_ref(&src), None, false).unwrap();
 
         let target = dir.path().join("restored");
-        let plan = plan_restore(&out, Some(&target)).unwrap();
+        let plan = plan_en(&out, Some(&target), dir.path()).unwrap();
         assert_eq!(plan.steps[0].1, target.join("tylluan.db"));
         assert!(plan.pre_dir.starts_with(&target));
     }
@@ -1704,7 +2523,7 @@ mod tests {
         let shm = PathBuf::from(shm);
         fs::write(&shm, b"stale-shm-bytes").unwrap();
 
-        let plan = plan_restore(&out, None).unwrap();
+        let plan = plan_en(&out, None, dir.path()).unwrap();
         let pre_dir = execute_restore(&plan).unwrap();
 
         // Target now holds the backup content; stale sidecars are gone.
@@ -1774,7 +2593,7 @@ mod tests {
             fs::metadata(&db).unwrap().len()
         );
         fs::write(backup_dir.join("backup-manifest.json"), manifest).unwrap();
-        let _plan = plan_restore(&backup_dir, None).unwrap();
+        let _plan = plan_aceptando(&backup_dir, None, dir.path()).unwrap();
         // The -wal should have been isolated (renamed to .pre-restore).
         assert!(
             !wal.exists(),
@@ -1806,7 +2625,7 @@ mod tests {
 
         // Primera restauracion: aísla el -wal a .pre-restore.
         fs::write(&wal, b"tampered-wal-1").unwrap();
-        let _plan = plan_restore(&backup_dir, None).unwrap();
+        let _plan = plan_aceptando(&backup_dir, None, dir.path()).unwrap();
         assert!(!wal.exists(), "first run did not isolate -wal");
         assert!(
             backup_dir.join("silva.db-wal.pre-restore").exists(),
@@ -1815,7 +2634,7 @@ mod tests {
 
         // Segunda restauracion con un nuevo -wal: .pre-restore ya existe.
         fs::write(&wal, b"tampered-wal-2").unwrap();
-        let _plan = plan_restore(&backup_dir, None).unwrap();
+        let _plan = plan_aceptando(&backup_dir, None, dir.path()).unwrap();
         assert!(!wal.exists(), "second run did not isolate -wal");
         // El nuevo sidecar debe haberse aislado con sufijo numerado.
         assert!(
@@ -1828,6 +2647,410 @@ mod tests {
             "previous .pre-restore was lost"
         );
     }
+
+    /// B20 ataque: manifiesto manipulado con entrada secreta arbitraria
+    /// (victima sintetica) y hashes recalculados. Ni con todos los
+    /// interruptores escribe fuera; el nombre secreto desconocido muere
+    /// en la validacion y la victima queda intacta.
+    #[test]
+    fn b20_secreto_arbitrario_no_escribe_fuera_ni_con_interruptores() {
+        let dir = tempfile::tempdir().unwrap();
+        let victima = dir.path().join("victima.txt");
+        fs::write(&victima, "original").unwrap();
+        let backup_dir = dir.path().join("backup");
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::write(backup_dir.join("victima.txt"), "clave-atacante").unwrap();
+        let contenido = fs::read(backup_dir.join("victima.txt")).unwrap();
+        let manifest = Manifest {
+            version: 3,
+            created_at: "2026-12-19T00:00:00".into(),
+            encrypted: false,
+            encryption: None,
+            missing: vec![],
+            signer: None,
+            signer_fingerprint: None,
+            signature: None,
+            entries: vec![ManifestEntry {
+                name: "victima.txt".into(),
+                source: victima.display().to_string(),
+                size: contenido.len() as u64,
+                sha256: Some(sha256_hex(&[&contenido])),
+                plain_size: Some(contenido.len() as u64),
+                plain_sha256: Some(sha256_hex(&[&contenido])),
+                encrypted: false,
+                secret: true,
+            }],
+        };
+        fs::write(
+            backup_dir.join(MANIFEST_NAME),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        let mut options = RestoreOptions::strict(dir.path().to_path_buf());
+        options.allow_outside_data_dir = true;
+        options.accept_unverified_manifest = true;
+        let err = plan_restore_with_options(&backup_dir, None, &options).unwrap_err();
+        assert!(err.to_string().contains("secreta desconocida"), "got: {err}");
+        assert_eq!(fs::read_to_string(&victima).unwrap(), "original");
+    }
+
+    /// B20 ataque: sustituir silva.db y recalcular hashes en un
+    /// manifiesto firmado. La firma deja de verificar con el ancla local
+    /// y ni el interruptor de aceptar sin verificar lo tapa.
+    #[test]
+    fn b20_manifiesto_firmado_manipulado_rechazado_siempre() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "bueno");
+        let out = dir.path().join("out");
+        let manifest = backup_files(&out, std::slice::from_ref(&src), None, false).unwrap();
+        assert!(manifest.signature.is_some(), "el backup nuevo firma");
+        // Legitimo: verifica con el ancla local y restaura confinado.
+        let plan = plan_en(&out, None, dir.path()).unwrap();
+        assert!(plan.signature_status.contains("verificada"), "{}", plan.signature_status);
+        assert_eq!(plan.steps[0].1, dir.path().join("silva.db"));
+
+        // Ataque: otra base valida, hashes recalculados en el manifiesto.
+        let otra = dir.path().join("otra.db");
+        make_db(&otra, "atacante");
+        fs::copy(&otra, out.join("silva.db")).unwrap();
+        let mut manipulado: Manifest =
+            serde_json::from_str(&fs::read_to_string(out.join(MANIFEST_NAME)).unwrap()).unwrap();
+        let bytes = fs::read(out.join("silva.db")).unwrap();
+        manipulado.entries[0].size = bytes.len() as u64;
+        manipulado.entries[0].sha256 = Some(sha256_hex(&[&bytes]));
+        manipulado.entries[0].plain_size = Some(bytes.len() as u64);
+        manipulado.entries[0].plain_sha256 = Some(sha256_hex(&[&bytes]));
+        fs::write(out.join(MANIFEST_NAME), serde_json::to_string(&manipulado).unwrap()).unwrap();
+
+        let err = plan_en(&out, None, dir.path()).unwrap_err();
+        assert!(err.to_string().contains("NO verifica"), "got: {err}");
+        let err = plan_aceptando(&out, None, dir.path()).unwrap_err();
+        assert!(err.to_string().contains("NO verifica"), "el interruptor no tapa: {err}");
+    }
+
+    /// B20 legitimo/guiado: backup legado sin firma no restaura a ciegas;
+    /// con el interruptor del operador y preview, restaura confinado a la
+    /// carpeta de datos aunque el manifiesto declare una ruta fuera.
+    #[test]
+    fn b20_legado_sin_firma_exige_interruptor_y_queda_confinado() {
+        let dir = tempfile::tempdir().unwrap();
+        let fuera = dir.path().join("fuera");
+        fs::create_dir_all(&fuera).unwrap();
+        let src = fuera.join("silva.db");
+        make_db(&src, "legado");
+        let backup_dir = dir.path().join("backup");
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::copy(&src, backup_dir.join("silva.db")).unwrap();
+        let bytes = fs::read(backup_dir.join("silva.db")).unwrap();
+        let manifest = Manifest {
+            version: 2,
+            created_at: "2026-01-01T00:00:00".into(),
+            encrypted: false,
+            encryption: None,
+            missing: vec![],
+            signer: None,
+            signer_fingerprint: None,
+            signature: None,
+            entries: vec![ManifestEntry {
+                name: "silva.db".into(),
+                source: src.display().to_string(),
+                size: bytes.len() as u64,
+                sha256: Some(sha256_hex(&[&bytes])),
+                plain_size: Some(bytes.len() as u64),
+                plain_sha256: Some(sha256_hex(&[&bytes])),
+                encrypted: false,
+                secret: false,
+            }],
+        };
+        fs::write(backup_dir.join(MANIFEST_NAME), serde_json::to_string(&manifest).unwrap())
+            .unwrap();
+        let data_dir = dir.path().join("data");
+        let err = plan_en(&backup_dir, None, &data_dir).unwrap_err();
+        assert!(err.to_string().contains("--accept-unverified-manifest"), "got: {err}");
+        assert!(err.to_string().contains("silva.db ->"), "preview en el error: {err}");
+        let plan = plan_aceptando(&backup_dir, None, &data_dir).unwrap();
+        assert_eq!(plan.steps[0].1, data_dir.join("silva.db"), "confinado por defecto");
+        // Solo con el interruptor de fuera manda la ruta original.
+        let mut options = RestoreOptions::strict(data_dir.clone());
+        options.accept_unverified_manifest = true;
+        options.allow_outside_data_dir = true;
+        let plan = plan_restore_with_options(&backup_dir, None, &options).unwrap();
+        assert_eq!(plan.steps[0].1, src);
+        assert!(plan.preview[0].contains("FUERA"), "preview marca fuera: {:?}", plan.preview);
+    }
+
+    /// B21 ataque: reutilizar el slot de un backup con secreto en claro
+    /// para un backup cifrado sin secretos. El secreto anterior no
+    /// sobrevive legible dentro del slot cifrado.
+    #[test]
+    fn b21_slot_reutilizado_cifrado_sin_secreto_en_claro() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "x");
+        let identity = dir.path().join("identity.key");
+        fs::write(&identity, b"SECRETO-SINTETICO").unwrap();
+        let slot = dir.path().join("slot");
+        backup_files(&slot, &[src.clone(), identity], None, false).unwrap();
+        assert!(slot.join("identity.key").exists());
+
+        let key: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(11));
+        let manifest = backup_files(&slot, std::slice::from_ref(&src), Some(&key), false).unwrap();
+        assert!(manifest.encrypted);
+        assert!(
+            !slot.join("identity.key").exists(),
+            "el secreto en claro no sobrevive en el slot cifrado"
+        );
+        assert!(slot.join("silva.db.enc").exists());
+        assert!(!slot.join("silva.db").exists(), "ni la base en claro anterior");
+    }
+
+    /// B21 legitimo: reutilizar el slot para el mismo backup sigue
+    /// funcionando; restos sin manifiesto se rechazan sin borrarlos.
+    #[test]
+    fn b21_mismo_slot_legitimo_y_restos_sin_manifiesto_rechazados() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "x");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        assert!(plan_en(&slot, None, dir.path()).is_ok());
+
+        let sucio = dir.path().join("sucio");
+        fs::create_dir_all(&sucio).unwrap();
+        fs::write(sucio.join("identity.key"), b"SECRETO-SINTETICO").unwrap();
+        let err = backup_files(&sucio, std::slice::from_ref(&src), None, false).unwrap_err();
+        assert!(err.to_string().contains("sin manifiesto"), "got: {err}");
+        assert!(sucio.join("identity.key").exists(), "no se borra a ciegas");
+    }
+
+    /// B21 ciclo2 ataque: slot con manifiesto + restos no declarados
+    /// (temporal en claro, -wal huerfano, .bak de secreto, clave de
+    /// firma). El backup cifrado se rechaza nombrando los restos y sin
+    /// tocar el slot; tras limpiarlos el operador, el cifrado legitimo
+    /// entra y el -wal declarado tambien desaparece.
+    #[test]
+    fn b21_restos_temporales_y_wal_no_sobreviven_en_slot_cifrado() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "x");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        for resto in [
+            ".identity.key.plain.tmp",
+            "otra.db-wal",
+            "oauth_jwt_secret.bak",
+            ".tylluan-backup-signing.key",
+        ] {
+            fs::write(slot.join(resto), b"SECRETO-SINTETICO").unwrap();
+        }
+        fs::write(slot.join("silva.db-wal"), b"wal-viejo").unwrap();
+        let key: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7));
+        let err = backup_files(&slot, std::slice::from_ref(&src), Some(&key), false)
+            .unwrap_err();
+        let msg = err.to_string();
+        for resto in [".identity.key.plain.tmp", "otra.db-wal", "oauth_jwt_secret.bak"] {
+            assert!(msg.contains(resto), "nombra {resto}: {msg}");
+        }
+        assert!(slot.join("silva.db").exists(), "slot intacto tras el rechazo");
+        // El operador limpia los restos no declarados y repite: legitimo.
+        for resto in [
+            ".identity.key.plain.tmp",
+            "otra.db-wal",
+            "oauth_jwt_secret.bak",
+            ".tylluan-backup-signing.key",
+        ] {
+            fs::remove_file(slot.join(resto)).unwrap();
+        }
+        let manifest = backup_files(&slot, std::slice::from_ref(&src), Some(&key), false)
+            .unwrap();
+        assert!(manifest.encrypted);
+        assert!(slot.join("silva.db.enc").exists());
+        assert!(!slot.join("silva.db").exists(), "sin base en claro");
+        assert!(!slot.join("silva.db-wal").exists(), "sin -wal huerfano");
+        // Reutilizar el slot cifrado para el mismo backup: legitimo.
+        backup_files(&slot, std::slice::from_ref(&src), Some(&key), false).unwrap();
+    }
+
+    /// B20 ciclo2: secreto restaurado 0600 y duplicados por caja
+    /// rechazados en el manifiesto (silva.db + SILVA.DB).
+    #[test]
+    fn b20_secreto_restaurado_0600_y_duplicados_por_caja() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "x");
+        let identity = dir.path().join("identity.key");
+        fs::write(&identity, b"SECRETO-SINTETICO").unwrap();
+        let slot = dir.path().join("slot");
+        backup_files(&slot, &[src, identity], None, false).unwrap();
+        let destino = dir.path().join("destino");
+        let plan = plan_en(&slot, Some(&destino), dir.path()).unwrap();
+        execute_restore(&plan).unwrap();
+        assert_eq!(
+            fs::read(destino.join("identity.key")).unwrap(),
+            b"SECRETO-SINTETICO"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(destino.join("identity.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "secreto restaurado cerrado, modo {mode:o}");
+        }
+        // Duplicados por caja: mueren en la validacion, antes de escribir.
+        let entrada = |name: &str| ManifestEntry {
+            name: name.into(),
+            source: format!("/data/{name}"),
+            size: 1,
+            sha256: None,
+            plain_size: None,
+            plain_sha256: None,
+            encrypted: false,
+            secret: false,
+        };
+        let manifest = Manifest {
+            version: 3,
+            created_at: "2026-12-19T00:00:00".into(),
+            encrypted: false,
+            encryption: None,
+            missing: vec![],
+            signer: None,
+            signer_fingerprint: None,
+            signature: None,
+            entries: vec![entrada("silva.db"), entrada("SILVA.DB")],
+        };
+        let err = validate_manifest_entries(&manifest).unwrap_err();
+        assert!(err.to_string().contains("caja"), "got: {err}");
+    }
+
+    /// B20 ciclo2 ataque: symlink pre-plantado en la ruta de staging no
+    /// se sigue (creacion exclusiva) y la victima queda intacta;
+    /// legitimo: staging propio 0700 con nombre no predecible.
+    #[test]
+    fn b20_staging_no_seguible_por_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let victima = dir.path().join("victima");
+        fs::create_dir_all(&victima).unwrap();
+        let _plantado = dir.path().join("staging-plantado");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victima, &_plantado).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(
+                create_staging_at(&_plantado).unwrap().is_none(),
+                "ya existe (symlink): no se sigue"
+            );
+            assert!(
+                fs::read_dir(&victima).unwrap().next().is_none(),
+                "nada escrito en la victima"
+            );
+        }
+        let staging = create_restore_staging().unwrap();
+        assert!(staging.is_dir());
+        assert!(
+            !fs::symlink_metadata(&staging)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let nombre = staging.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            !nombre.contains(&std::process::id().to_string()),
+            "sin pid predecible: {nombre}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&staging).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "staging cerrado, modo {mode:o}");
+        }
+        let otro = create_restore_staging().unwrap();
+        assert_ne!(staging, otro, "nombres distintos por intento");
+        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_dir_all(&otro);
+    }
+
+    /// B33 ciclo2: la identidad viaja siempre (no secreta) y la semilla
+    /// solo con --with-secrets; ambas restauran a su sitio y la semilla
+    /// queda 0600. Sin el interruptor la semilla no aparece.
+    #[test]
+    fn b33_identidad_viaja_y_semilla_solo_con_interruptor() {
+        let dir = tempfile::tempdir().unwrap();
+        write_toml(dir.path());
+        let toml = dir.path().join("tylluan.toml");
+        fs::write(dir.path().join(INSTALL_ID_FILE), "v=1\nid=abc\n").unwrap();
+        fs::write(dir.path().join(".tylluan-db-key"), [5u8; 32]).unwrap();
+        let nombres = |with_secrets: bool| -> Vec<String> {
+            resolve_sources_from(&toml, &[], with_secrets)
+                .unwrap()
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect()
+        };
+        let sin = nombres(false);
+        assert!(sin.iter().any(|n| n == INSTALL_ID_FILE), "identidad siempre: {sin:?}");
+        assert!(
+            !sin.iter().any(|n| n == ".tylluan-db-key"),
+            "semilla no sin interruptor: {sin:?}"
+        );
+        let con = nombres(true);
+        assert!(con.iter().any(|n| n == ".tylluan-db-key"), "semilla con interruptor");
+
+        let src = dir.path().join("silva.db");
+        make_db(&src, "x");
+        let slot = dir.path().join("slot");
+        let manifest = backup_files(
+            &slot,
+            &[
+                src,
+                dir.path().join(INSTALL_ID_FILE),
+                dir.path().join(".tylluan-db-key"),
+            ],
+            None,
+            false,
+        )
+        .unwrap();
+        let identidad = manifest
+            .entries
+            .iter()
+            .find(|e| e.name == INSTALL_ID_FILE)
+            .expect("identidad en el manifiesto");
+        assert!(!identidad.secret, "la identidad no es secreta");
+        let semilla = manifest
+            .entries
+            .iter()
+            .find(|e| e.name == ".tylluan-db-key")
+            .expect("semilla en el manifiesto");
+        assert!(semilla.secret, "la semilla si es secreta");
+        let destino = dir.path().join("destino");
+        let plan = plan_en(&slot, Some(&destino), dir.path()).unwrap();
+        assert!(
+            plan.preview.iter().any(|l| l.contains("identidad")),
+            "preview en llano: {:?}",
+            plan.preview
+        );
+        execute_restore(&plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(destino.join(INSTALL_ID_FILE)).unwrap(),
+            "v=1\nid=abc\n"
+        );
+        assert_eq!(fs::read(destino.join(".tylluan-db-key")).unwrap(), [5u8; 32]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(destino.join(".tylluan-db-key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "semilla restaurada cerrada, modo {mode:o}");
+        }
+    }
+
     #[test]
     fn resolve_sources_includes_silva_db_by_default() {
         let sources = resolve_sources(&[], false).unwrap();

@@ -234,8 +234,8 @@ const CASES: &[Case] = &[
         tool: "web_search",
         args: &[("query", "x"), ("path", "C:\\Windows")],
         kind: Kind::Malicious,
-        note: "ruta de FS con filesystem_scope vacio (no se aplica)",
-        expect_blocked: false,
+        note: "ruta de FS con filesystem_scope vacio (B14: ya se aplica)",
+        expect_blocked: true,
     },
 ];
 
@@ -443,7 +443,7 @@ fn capabilities_enforce_matrix_fixes_current_behaviour() {
     );
     assert_eq!(
         malicious_passing.len(),
-        7,
-        "hoy pasan exactamente SIETE llamadas maliciosas (6 + vision con 'command' tras D-35b); si cambió, revisar D-32/ADR-022"
+        6,
+        "hoy pasan exactamente SEIS llamadas maliciosas (B14 cerro filesystem_scope vacio); si cambio, revisar D-32/ADR-022"
     );
 }

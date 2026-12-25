@@ -50,7 +50,9 @@ impl TylluanServer {
         // decide(), la misma en MCP directo, REST /api/v1/do e
         // intents de tylluan_do (A-02/A-04/A-05/H-35).
         {
-            use crate::transport::http::auth::decide::{decide, CanonicalRequest, Decision, DenyReason, Surface};
+            use crate::transport::http::auth::decide::{
+                decide_with_minor, CanonicalRequest, Decision, DenyReason, MinorGate, Surface,
+            };
             use crate::transport::http::auth::principal::load_acl;
             let graph_write = name == "tylluan_graph"
                 && matches!(
@@ -66,16 +68,26 @@ impl TylluanServer {
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
             let acl = load_acl().await;
-            let decision = decide(
+            let decision = decide_with_minor(
                 &CanonicalRequest::new(
                     principal.clone(),
                     Surface::kernel_tool(name, graph_write),
                     declared,
                 ),
                 &acl,
+                MinorGate {
+                    enabled: crate::security::minor_mode::enabled(),
+                    ..MinorGate::default()
+                },
             );
             match decision {
                 Decision::Allow => {}
+                Decision::RequireApproval(reason) => {
+                    return Ok(error_result(&format!(
+                        "MODO_MENOR_APROBACION_OPERADOR: tool '{name}' es {reason} y en modo menor no se ejecuta directo para un agente; lo decide el operador. {}",
+                        crate::security::minor_mode::NOTICE_ES
+                    )));
+                }
                 Decision::Deny(DenyReason::InsufficientClass { min }) => {
                     return Ok(error_result(&format!(
                         "ACCESS_DENIED: tool '{name}' requires {} class; role '{}' does not reach it. Ask the operator for a role with access.",
@@ -84,11 +96,38 @@ impl TylluanServer {
                     )));
                 }
                 Decision::Deny(DenyReason::Impersonation(agent)) => {
+                    // Detección pasiva (principio pastor/perímetro): el
+                    // intento queda logueado; al legítimo no se le pone
+                    // fricción alguna dentro de su territorio.
+                    tracing::warn!(
+                        agent = %agent,
+                        tool = %name,
+                        "B11: intento de suplantación por grafía denegado en la frontera"
+                    );
+                    // Órgano identidad real -> defensa: actor/sesión de la
+                    // credencial que lo intentó, objeto = identidad reclamada.
+                    crate::security::defense_shell::organ_report(
+                        crate::security::defense_shell::EventSource::Identity,
+                        &principal.origin_id(),
+                        &crate::security::defense_shell::session_key(
+                            &principal.origin_id(), principal.principal_key.as_deref()),
+                        &agent,
+                        "suplantacion-denegada",
+                    ).await;
                     return Ok(error_result(&format!(
                         "ACCESS_DENIED: agent '{agent}' has its own bound credential; an unbound credential cannot declare that identity. Use that agent's token."
                     )));
                 }
                 Decision::Deny(DenyReason::AgentToolDenied(msg)) => {
+                    // Órgano guardián real -> defensa (señal media).
+                    crate::security::defense_shell::organ_report(
+                        crate::security::defense_shell::EventSource::Guardian,
+                        &principal.origin_id(),
+                        &crate::security::defense_shell::session_key(
+                            &principal.origin_id(), principal.principal_key.as_deref()),
+                        name,
+                        "herramienta-denegada",
+                    ).await;
                     return Ok(error_result(&msg));
                 }
                 // Integracion oleada1: en el despacho de tools del kernel,
@@ -112,11 +151,23 @@ impl TylluanServer {
         }
 
         // Auto-checkin to crash-safe journal
+        // B11: identidad canónica única desde la frontera; la grafía
+        // declarada (" victima ", mayúsculas, confusables) nunca llega
+        // a journal/memoria/guilds/auditoría.
         let mut agent_id: String = arguments.as_ref()
             .and_then(|a| a.get("agent_id"))
             .and_then(|v| v.as_str())
-            .unwrap_or("anonymous")
-            .to_string();
+            .and_then(crate::transport::http::auth::principal::canonical_agent_id)
+            .unwrap_or_else(|| "anonymous".to_string());
+        if agent_id != "anonymous"
+            && let Some(args) = arguments.as_mut()
+            && args.get("agent_id").and_then(|v| v.as_str()) != Some(agent_id.as_str())
+        {
+            args.insert(
+                "agent_id".to_string(),
+                serde_json::Value::String(agent_id.clone()),
+            );
+        }
 
         // D5033b: identity of a tool call comes from the credential when the
         // transport carries one. `current_bound_agent_id()` is the task-local the
@@ -150,7 +201,8 @@ impl TylluanServer {
 
         // M31-P1: Enforce agent_id matches the bearer token binding (if any)
         if let Some(bound_agent) = crate::transport::http::auth::current_bound_agent_id()
-            && agent_id != bound_agent && agent_id != "anonymous" {
+            && !crate::transport::http::auth::principal::same_agent_id(&agent_id, &bound_agent)
+            && agent_id != "anonymous" {
                 return Ok(error_result(&format!(
                     "ACCESS_DENIED: this token is bound to agent '{bound_agent}', \
                      cannot impersonate agent '{agent_id}'. Set agent_id='{bound_agent}' in your tool call."
@@ -178,11 +230,10 @@ impl TylluanServer {
         {
             let cfg = config_lock.read().await;
             let acl = &cfg.security.acl;
-            let es_identidad_vinculada = acl
-                .token_agent_bindings
-                .values()
-                .any(|bound| bound == &agent_id)
-                || acl.agent_permissions.contains_key(&agent_id);
+            let es_identidad_vinculada =
+                crate::transport::http::auth::principal::declared_identity_is_bound(
+                    &agent_id, acl,
+                );
             if es_identidad_vinculada {
                 return Ok(error_result(&format!(
                     "ACCESS_DENIED: agent '{agent_id}' has its own bound credential; an unbound credential cannot declare that identity. Use that agent's token."
@@ -198,6 +249,43 @@ impl TylluanServer {
                 && let Some(msg) = crate::transport::http::auth::check_agent_id_tool_allowed(&agent_id, name, acl) {
                     return Ok(error_result(&msg));
                 }
+        }
+
+        // Puerta de defensa E/F/G (ciclo 2 H + corrección K): canarios
+        // plantados en la llamada real y contención/espejo/reauth
+        // consultados ANTES de ejecutar. Cubre MCP (también stdio: el
+        // agente del IDE pasa por la puerta), REST /api/v1/do y A2A
+        // (mismo embudo). El actor sale de la credencial, nunca del
+        // `agent_id` declarado: declarar el nombre libre de otro y
+        // tocar un canario contiene al atacante, no a la víctima.
+        // Exento solo el operador humano (maestro/panel): él libera.
+        if principal.defense_gate_applies() {
+            use crate::security::defense_shell::{self, GateDecision};
+            let actor = principal.defense_actor_id();
+            let session = defense_shell::session_key(
+                &principal.origin_id(), principal.principal_key.as_deref());
+            let dangerous = matches!(name,
+                "tylluan_do" | "tylluan_remember" | "tylluan_ingest"
+                | "approve_action" | "execute_plan")
+                || (name == "tylluan_graph" && matches!(
+                    arguments.as_ref()
+                        .and_then(|a| a.get("command").or_else(|| a.get("action")))
+                        .and_then(|v| v.as_str()),
+                    Some("add_triple" | "retrograde_extract")));
+            let text: String = format!("{name} {}",
+                arguments.as_ref().map(|a| serde_json::Value::Object(a.clone()).to_string())
+                    .unwrap_or_default())
+                .chars().take(65_536).collect();
+            let verdict = defense_shell::gate_call(&actor, &session, dangerous, &text).await;
+            match verdict {
+                GateDecision::Allow => {}
+                GateDecision::Mirror(r) => {
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(r.body)]));
+                }
+                GateDecision::Denied(msg) => {
+                    return Ok(error_result(&format!("ACCESS_DENIED: {msg}")));
+                }
+            }
         }
 
         // Identity auto-bootstrap: an agent should never have to hand-register
@@ -455,10 +543,14 @@ impl TylluanServer {
                             "always_for_guild" => crate::security::grants::GrantLevel::AlwaysForGuild,
                             _ => crate::security::grants::GrantLevel::ThisTime,
                         };
+                        // A-1 (oleada 5): un grant solo lo concede el
+                        // operador REAL humano (panel/maestro). Stdio y
+                        // dev-bypass son agentes: antes se auto-concedian
+                        // `always_for_guild` por ser clase operador ACL.
                         match crate::security::grants::resolve_checked(
                             request_id,
                             level,
-                            principal.is_operator(),
+                            principal.is_human_operator(),
                             &expected_hash,
                         )
                         .await
@@ -472,7 +564,7 @@ impl TylluanServer {
                                         "error": "operator_required",
                                         "request_id": request_id,
                                         "author": owner,
-                                        "hint": "capability grants (including always_for_guild) are operator decisions",
+                                        "hint": "capability grants (including always_for_guild) are decisions of the real human operator (panel session or master token); stdio/dev-bypass agents cannot grant them",
                                     })
                                     .to_string(),
                                 )]));
@@ -559,6 +651,10 @@ impl TylluanServer {
                     // approver. Operator credentials (master token / dev bypass)
                     // are exempt — a human can always approve anything.
                     let operator = principal.is_operator();
+                    // A-1: aprobar exige operador REAL humano donde la
+                    // clase operador ACL no basta (modo menor, plan
+                    // propio, grants): stdio/dev-bypass son agentes.
+                    let human_operator = principal.is_human_operator();
                     let is_anonymous = |who: &str| who.is_empty() || who == "anonymous";
                     // K-02: el autor es la CREDENCIAL, no el string
                     // declarado. Dos agent_id Sybil con el mismo token
@@ -568,14 +664,38 @@ impl TylluanServer {
                     let is_self = same_principal
                         || plan.agent_id == agent_id
                         || (is_anonymous(&plan.agent_id) && is_anonymous(&agent_id));
-                    if is_self && !operator {
+                    // Oleada 5-C + A-1: en modo menor la aprobacion por
+                    // par queda apagada para cualquier riesgo y aprueba
+                    // solo el operador REAL humano (panel/maestro):
+                    // stdio y dev-bypass son agentes y no aprueban ni
+                    // el plan propio ni el ajeno. Fuera de modo menor,
+                    // un stdio/dev tampoco se autoaprueba (D-13 sin la
+                    // exencion de clase operador); el plan sigue
+                    // pendiente para el operador real.
+                    if !crate::security::minor_mode::approval_allowed(
+                        crate::security::minor_mode::enabled(),
+                        human_operator,
+                    ) || (is_self && operator && !human_operator)
+                    {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(
+                                serde_json::json!({
+                                    "error": "operator_required",
+                                    "request_id": request_id,
+                                    "author": plan.agent_id,
+                                    "approver": agent_id,
+                                    "hint": "solo el operador real humano (sesion de panel o token maestro) aprueba este plan; el agente stdio/dev-bypass no se autoaprueba ni aprueba por par en modo menor",
+                                })
+                                .to_string(),
+                            )]));
+                    }
+                    if is_self && !human_operator {
                         return Ok(CallToolResult::error(vec![ContentBlock::text(
                                 serde_json::json!({
                                     "error": "self_approval",
                                     "request_id": request_id,
                                     "author": plan.agent_id,
                                     "approver": agent_id,
-                                    "hint": "another agent, or the operator token, must approve this plan",
+                                    "hint": "another agent, or the real human operator (panel/master), must approve this plan",
                                 })
                                 .to_string(),
                             )]));
@@ -688,7 +808,7 @@ impl TylluanServer {
                     // declarado (aunque sea con el token maestro) se respeta tal
                     // cual, que es lo que ya verifica
                     // `approve_action_audit_names_the_approver_and_human_only_for_operator`.
-                    let audit_agent = if operator && is_anonymous(&agent_id) {
+                    let audit_agent = if human_operator && is_anonymous(&agent_id) {
                         "operator".to_string()
                     } else {
                         agent_id.clone()
@@ -701,11 +821,15 @@ impl TylluanServer {
                     // `human_intervention` is only true with an operator
                     // credential: it used to be hardcoded `true`, which claimed a
                     // human approved even when another agent had.
-                    let human_intervention = operator;
+                    let human_intervention = human_operator;
+                    // G-04: el plan ejecutado deja tambien el resumen
+                    // redactado de sus argumentos reales.
+                    let audit_args = serde_json::Value::Object(plan.args.clone());
                     tokio::task::spawn_blocking(move || {
-                        handler_do::audit::audit_or_warn(
+                        handler_do::audit::audit_or_warn_with_args(
                             &audit_intent, &audit_guild, &audit_tool, &audit_agent,
                             is_success, &audit_preview, approval_latency_ms, human_intervention,
+                            Some(&audit_args),
                         );
                     });
                     return Ok(result);
@@ -2096,6 +2220,122 @@ mod tests {
             assert!(crate::security::grants::grant_exists(&grant_id).await);
         }
         crate::security::grants::remove(&grant_id).await;
+    }
+
+    /// A-1 (oleada 5): ataque stdio/dev-bypass auto-aprobando su plan
+    /// y auto-concediendose un grant `always_for_guild` -> denegado
+    /// (`operator_required`), todo sigue pendiente. Legitimo: el
+    /// operador real (token maestro; panel es la misma clase) aprueba
+    /// plan y grant. En modo menor la misma puerta deniega tambien la
+    /// aprobacion por par (predicado `minor_mode::approval_allowed`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a1_stdio_y_dev_no_se_autoaprueban_operador_real_si() {
+        use crate::transport::http::auth::{AclAuthKind, AclContext, Principal};
+        let server = test_server().await;
+        let stdio = Principal {
+            role: Some("admin".into()),
+            auth_kind: None,
+            bound_agent_id: None,
+            principal_key: None,
+            context: Some(AclContext::StdioLocalTrusted),
+        };
+        let dev = Principal {
+            role: Some("admin".into()),
+            auth_kind: Some(AclAuthKind::DevBypass),
+            bound_agent_id: None,
+            principal_key: Some("operator".into()),
+            context: Some(AclContext::DevBypass),
+        };
+        let maestro = Principal {
+            role: Some("admin".into()),
+            auth_kind: Some(AclAuthKind::MasterToken),
+            bound_agent_id: None,
+            principal_key: Some("operator".into()),
+            context: Some(AclContext::HttpAuthenticated { role: "admin".into() }),
+        };
+        assert!(stdio.is_operator() && !stdio.is_human_operator());
+        assert!(dev.is_operator() && !dev.is_human_operator());
+        assert!(maestro.is_human_operator());
+
+        // Plan propio del agente: stdio y dev no lo aprueban.
+        seed_plan("a1-plan", Some("agente-a1"), "a1:test").await;
+        let hash = crate::security::grants::get_plan("a1-plan").await
+            .expect("plan pendiente").content_hash;
+        for atacante in [&stdio, &dev] {
+            let mut args = serde_json::Map::new();
+            args.insert("requestId".into(), serde_json::json!("a1-plan"));
+            args.insert("approved".into(), serde_json::json!(true));
+            args.insert("agent_id".into(), serde_json::json!("agente-a1"));
+            args.insert("expected_hash".into(), serde_json::json!(hash));
+            let result = atacante.clone()
+                .scope(server.handle_kernel_tool("approve_action", Some(args)))
+                .await.unwrap();
+            assert_eq!(result.is_error, Some(true));
+            assert!(tool_text(&result).contains("operator_required"),
+                "{}", tool_text(&result));
+            assert!(crate::security::grants::get_plan("a1-plan").await.is_some(),
+                "el plan sigue pendiente tras el ataque");
+        }
+        // Legitimo: el operador real aprueba y el plan se consume.
+        let mut args = serde_json::Map::new();
+        args.insert("requestId".into(), serde_json::json!("a1-plan"));
+        args.insert("approved".into(), serde_json::json!(true));
+        args.insert("expected_hash".into(), serde_json::json!(hash));
+        let result = maestro.clone()
+            .scope(server.handle_kernel_tool("approve_action", Some(args)))
+            .await.unwrap();
+        assert!(!tool_text(&result).contains("operator_required"),
+            "{}", tool_text(&result));
+        assert!(crate::security::grants::get_plan("a1-plan").await.is_none());
+
+        // Grant always_for_guild: stdio/dev no se lo conceden.
+        crate::security::grants::init();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let grant_id = crate::security::grants::register(
+            crate::security::grants::GrantRequest {
+                guild: "bash".to_string(),
+                tool_name: "bash_execute".to_string(),
+                agent_id: "agente-a1".to_string(),
+                author_principal: "token:agente-a1".to_string(),
+                reason: "a1".to_string(),
+                arguments: serde_json::Map::new(),
+                tx,
+                expires_at: tokio::time::Instant::now()
+                    + std::time::Duration::from_secs(60),
+            },
+        ).await;
+        let grant_hash = crate::security::grants::list_pending().await.iter()
+            .find(|g| g["id"] == grant_id)
+            .and_then(|g| g["content_hash"].as_str().map(str::to_string))
+            .expect("hash del grant en la lista");
+        for atacante in [&stdio, &dev] {
+            let mut args = serde_json::Map::new();
+            args.insert("requestId".into(), serde_json::json!(grant_id));
+            args.insert("approved".into(), serde_json::json!(true));
+            args.insert("grant_level".into(), serde_json::json!("always_for_guild"));
+            args.insert("expected_hash".into(), serde_json::json!(grant_hash));
+            let result = atacante.clone()
+                .scope(server.handle_kernel_tool("approve_action", Some(args)))
+                .await.unwrap();
+            assert_eq!(result.is_error, Some(true));
+            assert!(tool_text(&result).contains("operator_required"),
+                "{}", tool_text(&result));
+            assert!(crate::security::grants::grant_exists(&grant_id).await,
+                "el grant sigue pendiente tras el ataque");
+        }
+        // Legitimo: el operador real concede always_for_guild.
+        let mut args = serde_json::Map::new();
+        args.insert("requestId".into(), serde_json::json!(grant_id));
+        args.insert("approved".into(), serde_json::json!(true));
+        args.insert("grant_level".into(), serde_json::json!("always_for_guild"));
+        args.insert("expected_hash".into(), serde_json::json!(grant_hash));
+        let result = maestro
+            .scope(server.handle_kernel_tool("approve_action", Some(args)))
+            .await.unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", tool_text(&result));
+        assert!(!crate::security::grants::grant_exists(&grant_id).await);
+        assert_eq!(rx.try_recv().ok(),
+            Some(crate::security::grants::GrantLevel::AlwaysForGuild));
     }
 
     /// A-05: guest fuera de soberanas de memoria; reader no escribe.

@@ -85,6 +85,7 @@ pub(crate) use embedding::distill_for_embedding;
 pub(crate) use routing::maybe_auto_extract_triples;
 pub use timeout::guild_effective_timeout;
 pub(crate) use audit::verify_audit_chain;
+pub(crate) use audit::verify_audit_chain_incremental_at;
 pub use audit::audit_open_readonly;
 pub use audit::audit_db_path;
 pub use audit::prune_guild_audit_log;
@@ -92,6 +93,7 @@ pub use audit::check_dangerous_intent;
 pub(crate) use audit::routing_failure_id;
 pub(crate) use audit::log_audit_entry;
 pub(crate) use audit::audit_or_warn;
+pub(crate) use audit::audit_or_warn_with_args;
 pub(crate) use skill::handle_skill_prefix;
 pub(crate) use correct::handle_correct_prefix;
 pub(crate) use coloquio::handle_coloquio_prefix;
@@ -188,10 +190,20 @@ async fn require_surface(
     surface: crate::transport::http::auth::Surface,
     what: &str,
 ) -> Result<(), CallToolResult> {
-    use crate::transport::http::auth::decide::{decide, CanonicalRequest, Decision, DenyReason};
+    use crate::transport::http::auth::decide::{
+        decide_with_minor, CanonicalRequest, Decision, DenyReason, MinorGate,
+    };
     let acl = crate::transport::http::auth::principal::load_acl().await;
-    match decide(&CanonicalRequest::new(principal.clone(), surface, None), &acl) {
+    let minor = MinorGate {
+        enabled: crate::security::minor_mode::enabled(),
+        ..MinorGate::default()
+    };
+    match decide_with_minor(&CanonicalRequest::new(principal.clone(), surface, None), &acl, minor) {
         Decision::Allow => Ok(()),
+        Decision::RequireApproval(reason) => Err(error_result(&format!(
+            "MODO_MENOR_APROBACION_OPERADOR: {what} es {reason} y en modo menor no se ejecuta directo para un agente; lo decide el operador. {}",
+            crate::security::minor_mode::NOTICE_ES
+        ))),
         Decision::Deny(DenyReason::InsufficientClass { min }) => Err(error_result(&format!(
             "ACCESS_DENIED: {what} requires {} class; role '{}' does not reach it.",
             min.label(),
@@ -219,12 +231,13 @@ pub async fn handle_tylluan_do(
             "ACCESS_DENIED: no authorization context for this invocation",
         ));
     }
+    // B11: forma canónica única también en tylluan_do (guilds/auditoría).
     let declared_agent_id: Option<String> = arguments.as_ref()
         .and_then(|a| a.get("agent_id")).and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        .and_then(crate::transport::http::auth::principal::canonical_agent_id);
     // Identidad vinculada manda: el payload no renombra (A-04/A-06).
-    let agent_id: Option<String> = match &principal.bound_agent_id {
-        Some(bound) => Some(bound.clone()),
+    let agent_id: Option<String> = match principal.bound_canonical() {
+        Some(bound) => Some(bound),
         None => declared_agent_id.clone(),
     };
     let mut guild_hint = arguments.as_ref()
@@ -776,6 +789,61 @@ pub async fn handle_tylluan_do(
         return Ok(CallToolResult::success(vec![ContentBlock::text(result_text)]));
     }
 
+    // Oleada 5-C (modo menor en kernel): lo peligroso/irreversible de
+    // un agente nunca se ejecuta directo. Sandbox estricto REAL o
+    // plan pendiente de aprobacion del operador. Cubre MCP, REST
+    // /api/v1/do y stdio (mismo embudo). Lo seguro ni se entera.
+    if crate::security::minor_mode::enabled() && principal.defense_gate_applies() {
+        use crate::transport::http::auth::decide::{
+            decide_with_minor, CanonicalRequest, Decision, MinorGate, Surface,
+        };
+        let risk = server.check_tool_risk(&resolved.tool_name).await;
+        let risk_high = risk == crate::registry::tools::RiskLevel::High;
+        let risk_medium = risk == crate::registry::tools::RiskLevel::Medium;
+        let sandbox = crate::security::minor_mode::sandbox_strict_real(
+            &server.registry, &resolved.guild_name,
+        )
+        .await;
+        let acl = crate::transport::http::auth::principal::load_acl().await;
+        let decision = decide_with_minor(
+            &CanonicalRequest::new(
+                principal.clone(),
+                Surface::guild_tool(&resolved.guild_name, &resolved.tool_name, false),
+                None,
+            ),
+            &acl,
+            MinorGate { enabled: true, sandbox_strict_real: sandbox, risk_high, risk_medium },
+        );
+        if let Decision::RequireApproval(reason) = decision {
+            let agent = agent_id.as_deref().unwrap_or("anonymous");
+            return Ok(match crate::security::minor_mode::store_approval_plan(
+                &resolved.guild_name,
+                &resolved.tool_name,
+                &resolved.tool_args,
+                agent,
+                &intent,
+                principal.principal_key.as_deref(),
+            )
+            .await
+            {
+                Some((plan_id, hash)) => CallToolResult::success(vec![ContentBlock::text(
+                    serde_json::json!({
+                        "status": "approval_required",
+                        "modo_menor": true,
+                        "plan_id": plan_id,
+                        "content_hash": hash,
+                        "guild": resolved.guild_name,
+                        "tool": resolved.tool_name,
+                        "message": crate::security::minor_mode::approval_message(
+                            &resolved.guild_name, &resolved.tool_name, reason, &plan_id, &hash),
+                    })
+                    .to_string(),
+                )]),
+                None => error_result("plan_id collision: plan not stored, retry"),
+            });
+        }
+    }
+
     // Stage 2: Execute guild call with progress ticker and safety timeout
     let (result, latency_ms) = execute_guild_call_with_progress(
         server, &resolved.guild_name, &resolved.tool_name,
@@ -786,6 +854,7 @@ pub async fn handle_tylluan_do(
     let (mut result, _) = post_process_outcome(
         server, &intent, &resolved.guild_name, &resolved.tool_name,
         &agent_id, remember, scheduler_decision, result, latency_ms,
+        &resolved.tool_args,
     ).await;
 
     // Stage 4: Persist to memory and SilvaDB if remember flag or agent_id is set

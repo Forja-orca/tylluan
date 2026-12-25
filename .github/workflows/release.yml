@@ -61,11 +61,19 @@ jobs:
         working-directory: dashboard
         run: pnpm install --frozen-lockfile --ignore-scripts && pnpm run build
 
+      # Oleada3-C: el binario oficial lleva SQLCipher siempre (cifrado en
+      # reposo por defecto, interruptor [security] encrypt_at_rest). El
+      # OpenSSL vendored en Windows necesita nasm, igual que el job
+      # sqlcipher-vendored de ci.yml. Sin esto la release salía en claro.
+      - name: Install nasm (Windows, OpenSSL vendored)
+        if: runner.os == 'Windows'
+        run: choco install nasm -y
+
       - name: Build tylluan-nexus (release)
-        run: cargo build --release -p tylluan-kernel --target ${{ matrix.target }} --features bundled-dashboard
+        run: cargo build --release -p tylluan-kernel --target ${{ matrix.target }} --features bundled-dashboard,encryption
 
       - name: Build tylluan-cli (release)
-        run: cargo build --release -p tylluan-cli --target ${{ matrix.target }}
+        run: cargo build --release -p tylluan-cli --target ${{ matrix.target }} --features encryption
 
       - name: Prepare artifacts
         shell: bash
@@ -435,6 +443,40 @@ jobs:
           fi
           echo "::notice::GET / sirve el panel (HTTP 200, titulo del dashboard)"
 
+          # Oleada3-C: gate de cifrado. El binario oficial cifra en reposo
+          # por defecto: tras arrancar, ninguna base en ~/.tylluan puede
+          # llevar la cabecera de SQLite en claro. Si alguna la lleva, la
+          # release se compiló sin --features encryption o el defecto se
+          # apagó: no se publica.
+          sleep 2
+          PLAIN_DBS=0
+          TINY_DBS=0
+          TOTAL_DBS=0
+          while IFS= read -r db; do
+            # Sin bases, el heredoc entrega una línea vacía: no cuenta
+            # como base (TOTAL_DBS quedaría en 1 y el gate pasaría con
+            # cero bases comprobadas). Cero bases = rojo abajo.
+            [ -n "$db" ] || continue
+            TOTAL_DBS=$((TOTAL_DBS + 1))
+            # Una base real (claro o SQLCipher) ocupa al menos una
+            # pagina (>=512 B): un fichero diminuto no prueba cifrado.
+            if [ "$(stat -c%s "$db")" -lt 512 ]; then
+              echo "::error::Base demasiado pequena para ser una base real: $db"
+              TINY_DBS=$((TINY_DBS + 1))
+            elif [ "$(head -c 15 "$db")" = "SQLite format 3" ]; then
+              echo "::error::Base en claro tras arrancar la release: $db"
+              PLAIN_DBS=$((PLAIN_DBS + 1))
+            fi
+          done <<EOF
+          $(find "$HOME/.tylluan/data" -maxdepth 1 -name '*.db' -size +0c 2>/dev/null)
+          EOF
+          if [ "$TOTAL_DBS" -eq 0 ] || [ "$PLAIN_DBS" -ne 0 ] || [ "$TINY_DBS" -ne 0 ]; then
+            echo "::error::Gate de cifrado: $PLAIN_DBS/$TOTAL_DBS bases en claro, $TINY_DBS diminutas"
+            pkill -x tylluan-nexus || true
+            exit 1
+          fi
+          echo "::notice::Gate de cifrado OK: $TOTAL_DBS bases, ninguna en claro"
+
           # Cleanly stop the background kernel
           pkill -x tylluan-nexus || true
 
@@ -485,6 +527,24 @@ jobs:
             Stop-Process -Name tylluan-nexus -Force -ErrorAction SilentlyContinue
             exit 1
           }
+
+          # Oleada3-C: gate de cifrado (mismo criterio que en Unix): tras
+          # arrancar la release, ninguna base puede estar en claro.
+          Start-Sleep -Seconds 2
+          $dbs = Get-ChildItem -Path "$env:USERPROFILE\.tylluan\data" -Filter *.db -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }
+          # Una base real ocupa al menos una pagina (>=512 B): un
+          # fichero diminuto no prueba cifrado.
+          $tiny = @($dbs | Where-Object { $_.Length -lt 512 })
+          $plain = @($dbs | Where-Object { $_.Length -ge 512 } | Where-Object {
+            $bytes = [System.IO.File]::ReadAllBytes($_.FullName)[0..14]
+            [System.Text.Encoding]::ASCII.GetString($bytes) -eq "SQLite format 3"
+          })
+          if (-not $dbs -or $plain.Count -ne 0 -or $tiny.Count -ne 0) {
+            Write-Host "::error::Gate de cifrado: $($plain.Count)/$($dbs.Count) bases en claro, $($tiny.Count) diminutas"
+            Stop-Process -Name tylluan-nexus -Force -ErrorAction SilentlyContinue
+            exit 1
+          }
+          Write-Host "::notice::Gate de cifrado OK: $($dbs.Count) bases, ninguna en claro"
 
           # Cleanly stop the background kernel
           Stop-Process -Name tylluan-nexus -Force -ErrorAction SilentlyContinue

@@ -153,6 +153,37 @@ pub(crate) fn gossip_addr_allowed(
     configured_addrs.contains(&sock.to_string())
 }
 
+/// B30 (pentest oleada 3): una entrada gossip que anuncia pubkey tiene
+/// que demostrar que la posee (firma Ed25519 sobre la entrada). La
+/// direccion no publica solo vale si es la configurada por el operador
+/// o si la firma es de un par aprobado; copiar la pubkey publica de un
+/// par aprobado ya no siembra rutas hacia la LAN interna.
+pub(crate) fn gossip_entry_allowed(
+    entry: &tylluan_link::gossip::GossipEntry,
+    approved_pubkeys: &std::collections::HashSet<String>,
+    configured_addrs: &std::collections::HashSet<String>,
+) -> bool {
+    if !entry.claim_is_authentic() {
+        return false;
+    }
+    let Ok(sock) = entry.addr.trim().parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    if sock.port() == 0 {
+        return false;
+    }
+    if !gossip_ip_is_non_public(sock.ip()) {
+        return true;
+    }
+    if configured_addrs.contains(&sock.to_string()) {
+        return true;
+    }
+    entry.ed25519_pubkey.as_ref().is_some_and(|pk| {
+        approved_pubkeys.contains(&crate::federation::canonical_pubkey(pk))
+            && entry.has_valid_possession_proof()
+    })
+}
+
 /// Conjuntos de confianza para [`gossip_addr_allowed`]: pubkeys de pares
 /// aprobados y direcciones configuradas por el operador (seed nodes y
 /// host:puerto de la URL / dirección externa de pares aprobados).
@@ -172,7 +203,7 @@ pub(crate) fn gossip_trust_sets(
     }
     for peer in peers.iter().filter(|p| p.approved) {
         if !peer.ed25519_pubkey.is_empty() {
-            pubkeys.insert(peer.ed25519_pubkey.clone());
+            pubkeys.insert(crate::federation::canonical_pubkey(&peer.ed25519_pubkey));
         }
         if let Ok(sock) = peer.external_address.trim().parse::<std::net::SocketAddr>() {
             addrs.insert(sock.to_string());
@@ -905,6 +936,14 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
         tracing::warn!("⚠️ [A-12] oauth_remembered_consent=true: un consentimiento recordado emitira codes sin credencial del operador (client_id+redirect conocidos bastan). Riesgo aceptado por config.");
     }
     let oauth_operator = auth_token.clone();
+    // Oleada 4-D: poda/tope de codes OAuth desde config del operador.
+    let (oauth_codes_max, oauth_code_ttl_secs) = crate::config::TylluanConfig::load_cached()
+        .ok()
+        .and_then(|c| c.try_read().ok().map(|g| (
+            g.security.oauth_codes_max,
+            g.security.oauth_code_ttl_secs.clamp(10, 600),
+        )))
+        .unwrap_or((128, 60));
     let oauth_data_dir = std::path::PathBuf::from(
         std::env::var("TYLLUAN_DATA_DIR").unwrap_or_else(|_| "data".to_string()),
     );
@@ -912,13 +951,19 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
     // Oleada 2 bloque 1: store de sesiones del panel en el directorio
     // de datos. Si el fichero no abre, se degrada a memoria con aviso:
     // el login sigue en este proceso y el bearer nunca depende de ello.
+    let panel_absolute_ttl = crate::config::TylluanConfig::load_cached()
+        .ok()
+        .and_then(|c| c.try_read().ok()
+            .map(|g| g.security.panel_session.absolute_ttl_hours_clamped()))
+        .unwrap_or(Some(168));
     let panel_sessions = match panel_session::SqliteSessionStore::open(
         &crate::config::data_file("panel_sessions.db"),
     ) {
-        Ok(store) => store,
+        Ok(store) => store.with_absolute_ttl_hours(panel_absolute_ttl),
         Err(e) => {
             warn!("panel session: no pude abrir panel_sessions.db ({e}); sesiones solo en memoria de este proceso");
             panel_session::SqliteSessionStore::default()
+                .with_absolute_ttl_hours(panel_absolute_ttl)
         }
     };
 
@@ -977,6 +1022,7 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                 .with_persisted_secret(&oauth_data_dir)
                 .with_operator_credential(oauth_operator)
                 .with_remembered_consent(oauth_remembered)
+                .with_codes_limits(oauth_codes_max, oauth_code_ttl_secs)
                 .with_consent_dir(&oauth_data_dir),
         ),
         metrics_ring: metrics_ring.clone(),
@@ -1073,7 +1119,11 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
             // One-time migration: copy any TOML-seeded peers into DB
             let toml_peers = state.config.read().await.federation_peers.clone();
             for p in &toml_peers {
-                let _ = state.peer_db.insert(p);
+                // B17/B29: un duplicado en la semilla TOML se nombra, no
+                // se traga en silencio.
+                if let Err(e) = state.peer_db.insert(p) {
+                    warn!("federacion: par semilla '{}' no insertado: {e}", p.name);
+                }
             }
         }
         // DB is now the source of truth — sync into in-memory config
@@ -1163,14 +1213,17 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
             let clock = {
                 gossip_state.gossip_engine.write().await.advance_clock()
             };
-            let local_entry = tylluan_link::gossip::GossipEntry {
+            let mut local_entry = tylluan_link::gossip::GossipEntry {
                 node_id: local_id.clone(),
                 addr: local_addr,
                 capabilities: vec!["mesh".into()],
                 clock,
                 hardware: tylluan_link::gossip::HardwareCaps::default(),
-                ed25519_pubkey: Some(gossip_state.node_identity.public_key_hex().to_string()),
+                ed25519_pubkey: None,
+                signature: None,
             };
+            // B30: prueba de posesion de nuestra pubkey en cada entrada.
+            local_entry.sign(&gossip_state.node_identity);
             // Store our own entry so it's available for Pull responses
             gossip_state.gossip_engine.write().await.store_entries(std::slice::from_ref(&local_entry));
 
@@ -1296,12 +1349,7 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                         let response_entries: Vec<_> = response_entries
                             .into_iter()
                             .filter(|e| {
-                                gossip_addr_allowed(
-                                    &e.addr,
-                                    e.ed25519_pubkey.as_deref(),
-                                    &approved_pubkeys,
-                                    &configured_addrs,
-                                )
+                                gossip_entry_allowed(e, &approved_pubkeys, &configured_addrs)
                             })
                             .collect();
                         gossip_state.gossip_engine.write().await.store_entries(&response_entries);
@@ -1355,12 +1403,7 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                         let response_entries: Vec<_> = response_entries
                             .into_iter()
                             .filter(|e| {
-                                gossip_addr_allowed(
-                                    &e.addr,
-                                    e.ed25519_pubkey.as_deref(),
-                                    &approved_pubkeys,
-                                    &configured_addrs,
-                                )
+                                gossip_entry_allowed(e, &approved_pubkeys, &configured_addrs)
                             })
                             .collect();
                         gossip_state.gossip_engine.write().await.store_entries(&response_entries);
@@ -1390,7 +1433,7 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|p| p.approved && !p.ed25519_pubkey.is_empty())
-                .map(|p| p.ed25519_pubkey)
+                .map(|p| crate::federation::canonical_pubkey(&p.ed25519_pubkey))
                 .collect();
 
             // Read engine first (async), then lock registry (sync) — avoids holding
@@ -1484,6 +1527,73 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
     );
 
     sse::spawn_metrics_broadcaster(broadcast_tx.clone(), state.doctor.clone());
+
+    // Oleada 5 bloque B (hueco 3): vigia firmado asincrono del guardian.
+    // Cada 15 min verifica la exportacion anterior ANTES de regenerarla;
+    // firma invalida = hallazgo en log + ultimo ciclo visible en
+    // GET /api/v1/security/guardian-watch, evidencia sin pisar.
+    // Interruptor del operador: [security.guardian_watch] vigia_firmado.
+    {
+        let watch_config = state.config.clone();
+        let watch_token = state.auth_token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            loop {
+                let cfg = watch_config.read().await.clone();
+                let token = watch_token.clone();
+                let cycle = tokio::task::spawn_blocking(move || {
+                    let dir = crate::config::data_dir();
+                    let installation =
+                        crate::security::defense_shell::resolve_key(token.as_deref(), &dir);
+                    let audit_db =
+                        crate::transport::server::handler_do::audit::guild_audit_db_path();
+                    let cycle = crate::security::guardian_watch::watch_cycle(
+                        &dir,
+                        &audit_db,
+                        Some(&cfg),
+                        &installation,
+                        chrono::Utc::now().timestamp(),
+                    );
+                    // Hueco 4: solo si el operador eligio "automatica"
+                    // se aplica la lista blanca derivada reversible,
+                    // con snapshot + verificacion + rollback y auditoria.
+                    if crate::security::guardian_watch::heal_mode(
+                        &cfg.security.guardian_watch.autocuracion,
+                    ) == crate::security::guardian_watch::HealMode::Automatica
+                    {
+                        let key = crate::security::guardian_watch::watch_key(&installation);
+                        for cand in crate::security::guardian_watch::heal_candidates(&dir, &key) {
+                            let out = crate::security::guardian_watch::heal_apply(
+                                &dir,
+                                &audit_db,
+                                Some(&cfg),
+                                &installation,
+                                &cand.id,
+                                false,
+                                chrono::Utc::now().timestamp(),
+                            );
+                            tracing::warn!("guardian-heal automatica {}: {}", out.estado, out.plain);
+                        }
+                    }
+                    cycle
+                })
+                .await;
+                match cycle {
+                    Ok(cycle) => {
+                        if cycle.anterior.as_ref().is_some_and(|v| !v.valida) {
+                            tracing::error!("guardian-watch: {}", cycle.plain);
+                            eprintln!("ERROR guardian: {}", cycle.plain);
+                        }
+                        crate::security::guardian_watch::record_cycle(cycle);
+                    }
+                    Err(e) => tracing::error!(
+                        "guardian-watch: el ciclo del vigia no pudo correr: {e}; no se finge verificacion"
+                    ),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(15 * 60)).await;
+            }
+        });
+    }
 
     // Auto-linking: background task that runs once at startup to connect existing nodes
     let silva_clone = state.silva.clone();
@@ -1606,6 +1716,7 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
         let handler = build_p2p_dispatch_gate_handler(
             p2p_state.registry.clone(),
             p2p_state.peer_db.clone(),
+            p2p_state.config.clone(),
         );
         let approved_x25519 = build_p2p_approved_peers(p2p_state.peer_db.clone());
         match start_p2p_listener_noise(addr, identity, handler, approved_x25519).await {
@@ -1662,22 +1773,57 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
 /// The handler receives the caller's X25519 static key (revealed by the Noise
 /// handshake and already approval-checked in tylluan-link) and enforces the
 /// peer's dispatch allow-list (deny-by-default; denials are audited).
+/// Oleada3-D: with the operator's Nebula circle enabled, `authorize_peer`
+/// also decides (member bound to the authenticated peer; dangerous
+/// families need `allow_dangerous_dispatch`). Circle absent/off keeps the
+/// allow-list behaviour unchanged. The denial reason audited for the
+/// operator is plain language; the requester still gets the generic error.
 pub fn build_p2p_dispatch_gate_handler(
     registry: RegistryHandle,
     gate_peers: std::sync::Arc<crate::federation::PeerDb>,
+    config: Arc<RwLock<crate::config::TylluanConfig>>,
 ) -> P2pHandlerFn {
     Arc::new(move |req: tylluan_link::dispatch::GuildDispatchRequest, caller_x25519: String| {
         let reg = registry.clone();
         let gate_peers = gate_peers.clone();
+        let config = config.clone();
         Box::pin(async move {
-            let (peer_label, allowed) = {
+            let circle = config.read().await.federation.circle.clone();
+            let (peer_label, allowed, deny_reason) = {
                 let peers = gate_peers.load_all().unwrap_or_default();
-                crate::federation::permissions::dispatch_gate_decision(
-                    &peers,
-                    &caller_x25519,
-                    &req.guild,
-                    &req.tool,
-                )
+                match crate::federation::permissions::peer_by_x25519(&peers, &caller_x25519) {
+                    Some(peer) => {
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        match crate::federation::nebula::authorize_peer(
+                            circle.as_ref(),
+                            peer,
+                            &crate::federation::nebula::CircleAction::Dispatch {
+                                guild: req.guild.clone(),
+                                tool: req.tool.clone(),
+                            },
+                            now_unix,
+                        ) {
+                            Some(decision) => (
+                                peer.name.clone(),
+                                decision.allowed,
+                                decision.reasons.join("; "),
+                            ),
+                            None => (
+                                peer.name.clone(),
+                                peer.permissions.may_dispatch(&req.guild, &req.tool),
+                                "tool not allowed by peer policy".to_string(),
+                            ),
+                        }
+                    }
+                    None => (
+                        format!("x25519:{caller_x25519}"),
+                        false,
+                        "tool not allowed by peer policy".to_string(),
+                    ),
+                }
             };
             if !allowed {
                 crate::federation::permissions::audit_permission_denied(
@@ -1685,7 +1831,7 @@ pub fn build_p2p_dispatch_gate_handler(
                     "dispatch",
                     &req.guild,
                     &req.tool,
-                    "tool not allowed by peer policy",
+                    &deny_reason,
                 );
                 return tylluan_link::dispatch::GuildDispatchResponse {
                     request_id: req.request_id,
@@ -2446,6 +2592,35 @@ pub fn guilds_down_summary(
         .collect()
 }
 
+/// Oleada 4-D (pentest C43/A60/A61): ¿puede esta petición ver el
+/// diagnóstico detallado sin ser operador? Solo si el operador encendió
+/// «diagnóstico público» (`[security] public_diagnostics = true`) o si
+/// presenta el token maestro. Sin eso, `/health` y `/discovery` dicen
+/// solo estado/protocolo: sin versión, commit, guilds caídas por nombre,
+/// sentinel ni catálogo. El operador conserva `/health?verbose=true`.
+fn public_diagnostics_decision(
+    public_diagnostics: bool,
+    bearer: Option<&str>,
+    master_token: Option<&str>,
+) -> bool {
+    public_diagnostics
+        || matches!((bearer, master_token),
+            (Some(b), Some(m)) if !m.is_empty()
+                && crate::security::guard::ExecutionGuard::secure_compare(b, m))
+}
+
+fn public_diagnostics_allowed(state: &HttpState, headers: &axum::http::HeaderMap) -> bool {
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    public_diagnostics_decision(
+        state.config.try_read().map(|c| c.security.public_diagnostics).unwrap_or(false),
+        bearer,
+        state.auth_token.as_deref(),
+    )
+}
+
 async fn health_handler(
     State(state): State<Arc<HttpState>>,
     Query(query): Query<HealthQuery>,
@@ -2681,11 +2856,29 @@ async fn health_handler(
             ref estado => Some(estado.codigo().to_string()),
         },
     };
+    if !public_diagnostics_allowed(&state, &headers) {
+        // Detalle reducido público: estado y readiness bastan para
+        // instaladores/probes; el resto es inventario para un guest.
+        return (readiness.http_status(), Json(serde_json::json!({
+            "status": resp.status,
+            "readiness": resp.readiness,
+        }))).into_response();
+    }
     (readiness.http_status(), Json(resp)).into_response()
 }
 
 /// Returns the 6 sovereign MCP tools for agent discovery.
-async fn discovery_handler() -> impl IntoResponse {
+async fn discovery_handler(
+    State(state): State<Arc<HttpState>>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    if !public_diagnostics_allowed(&state, &headers) {
+        return (StatusCode::OK, Json(serde_json::json!({
+            "server": "tylluan-nexus-sovereign",
+            "protocol": "MCP",
+            "endpoints": { "sse": "/sse", "messages": "/messages", "health": "/health" }
+        }))).into_response();
+    }
     (StatusCode::OK, Json(serde_json::json!({
         "server": "tylluan-nexus-sovereign",
         "version": env!("CARGO_PKG_VERSION"),
@@ -2703,7 +2896,7 @@ async fn discovery_handler() -> impl IntoResponse {
             "messages": "/messages",
             "health":   "/health"
         }
-    })))
+    }))).into_response()
 }
 
 pub(crate) fn find_workspace_root() -> std::path::PathBuf {
@@ -3321,6 +3514,43 @@ mod tests {
         assert!(gossip_addr_allowed("192.168.1.50:47004", None, &approved, &configured));
     }
 
+    #[test]
+    fn b30_gossip_entry_privada_exige_firma_de_par_aprobado() {
+        let identity = test_identity();
+        let approved: std::collections::HashSet<String> =
+            [identity.public_key_hex().to_string()].into_iter().collect();
+        let configured: std::collections::HashSet<String> = Default::default();
+        let mut entry = tylluan_link::gossip::GossipEntry {
+            node_id: String::new(),
+            addr: "192.168.1.50:47004".into(),
+            capabilities: vec!["mesh".into()],
+            hardware: tylluan_link::gossip::HardwareCaps::default(),
+            clock: 3,
+            ed25519_pubkey: None,
+            signature: None,
+        };
+        // Ataque: copiar la pubkey aprobada sin poseer la clave.
+        entry.ed25519_pubkey = Some(identity.public_key_hex().to_string());
+        entry.node_id = identity.node_id().to_string();
+        assert!(
+            !gossip_entry_allowed(&entry, &approved, &configured),
+            "pubkey copiada sin firma no siembra ruta privada"
+        );
+        // Legitimo: el dueno firma su entrada y pasa.
+        entry.sign(&identity);
+        assert!(gossip_entry_allowed(&entry, &approved, &configured));
+        // Firmada pero no aprobada: la privada sigue sin valer.
+        let nadie: std::collections::HashSet<String> = Default::default();
+        assert!(!gossip_entry_allowed(&entry, &nadie, &configured));
+        // Direccion configurada por el operador: vale sin firma.
+        let mut sin_firma = entry.clone();
+        sin_firma.ed25519_pubkey = None;
+        sin_firma.signature = None;
+        let configured: std::collections::HashSet<String> =
+            ["192.168.1.50:47004".to_string()].into_iter().collect();
+        assert!(gossip_entry_allowed(&sin_firma, &nadie, &configured));
+    }
+
     #[tokio::test]
     async fn test_gossip_decrypt_plaintext_chacha_fallback_roundtrip() {
         let identity = test_identity();
@@ -3390,6 +3620,17 @@ mod tests {
 
         let result = gossip_decrypt_plaintext(&wire, "", false, &identity_b, &rt).await;
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn oleada4d_diagnostico_publico_apagado_por_defecto_y_operador_pasa() {
+        // Guest sin credencial: detalle reducido.
+        assert!(!public_diagnostics_decision(false, None, Some("maestro")));
+        assert!(!public_diagnostics_decision(false, Some("otro"), Some("maestro")));
+        // Operador con token maestro: detalle completo sin interruptor.
+        assert!(public_diagnostics_decision(false, Some("maestro"), Some("maestro")));
+        // Interruptor del operador encendido: detalle público (su red, su decisión).
+        assert!(public_diagnostics_decision(true, None, Some("maestro")));
     }
 
     #[test]

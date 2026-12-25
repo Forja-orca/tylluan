@@ -6,11 +6,12 @@
 //!   el operador instala en cada hogar. Tylluan solo genera la configuracion
 //!   (YAML por miembro) y el plan de comandos `nebula-cert` (CA + firma).
 //! - Alcanzable != autorizado. Que el tunel llegue a un hogar (ruta overlay
-//!   + firewall) no autoriza nada. LIMITE (F): el contrato de autorizacion
-//!   del kernel (`federation::nebula::authorize`, permisos por
-//!   espacio/herramienta, revocacion y caducidad) esta testeado pero aun
-//!   NO cableado en la ruta viva de federacion; no es proteccion activa. Este modulo modela la parte de red y la
-//!   simulacion local honesta de dos hogares; no afirma tunel real.
+//!   + firewall) no autoriza nada. La autorizacion la decide el kernel
+//!   (`federation::nebula::authorize`, cableado en la ruta viva de
+//!   federacion desde oleada3-D: recepcion, envio/export y dispatch P2P,
+//!   con el miembro ligado al par autenticado, nunca autodeclarado).
+//!   Este modulo modela la parte de red y la simulacion local honesta de
+//!   dos hogares; no afirma tunel real.
 //! - Todo es decision del operador: circulo apagado por defecto
 //!   (`enabled = false`), puerto y grupos configurables, y emitir ficheros
 //!   es un comando explicito de CLI que no sobrescribe sin `--force`.
@@ -27,11 +28,20 @@ pub const DEFAULT_NEBULA_PORT: u16 = 4242;
 pub const DEFAULT_TYLLUAN_PORT: u16 = 47004;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CircleMember {
     /// Nombre corto del hogar/nodo, p.ej. `casa-a`. Slug: [a-z0-9-].
     pub name: String,
     /// IP dentro de la red overlay del circulo, p.ej. `10.42.0.2`.
+    /// Solo hace falta para emitir YAML/certs; la puerta de autorizacion
+    /// en `tylluan.toml` puede omitirla (la identidad no viene de la IP).
+    #[serde(default)]
     pub overlay_ip: String,
+    /// Nombre del par de federacion AUTENTICADO al que este miembro esta
+    /// ligado (el que el kernel resuelve por token/Noise, nunca un nombre
+    /// que el remoto declare en el payload). Vacio = mismo que `name`.
+    #[serde(default)]
+    pub peer: String,
     /// Grupos Nebula del certificado, p.ej. `["tylluan-familia"]`.
     #[serde(default)]
     pub groups: Vec<String>,
@@ -46,10 +56,15 @@ pub struct CircleMember {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Circle {
     /// Nombre del circulo, p.ej. `familia`. Slug: [a-z0-9-].
+    #[serde(default = "default_circle_name")]
     pub name: String,
     /// Red overlay, p.ej. `10.42.0.0/24`. Debe ser privada (RFC1918).
+    /// Solo para emitir YAML/certs; la puerta en `tylluan.toml` puede
+    /// omitirla y quedarse con este defecto.
+    #[serde(default = "default_cidr")]
     pub cidr: String,
     /// Interruptor del operador. Apagado por defecto: sin circulo no hay
     /// red nueva ni friccion en el uso normal.
@@ -63,10 +78,21 @@ pub struct Circle {
     pub tylluan_port: u16,
     /// Nombre del miembro faro (lighthouse): debe estar en `members` y su
     /// `public_endpoint` es la unica direccion publica del circulo.
+    #[serde(default)]
     pub lighthouse: String,
     /// Endpoint publico del faro, `host:puerto` (IP o DNS del operador).
+    /// Solo para emitir YAML; la puerta de autorizacion no lo necesita.
+    #[serde(default)]
     pub lighthouse_endpoint: String,
+    #[serde(default)]
     pub members: Vec<CircleMember>,
+    /// Interruptor del operador en llano: que espacios pueden replicarse
+    /// por el circulo. Vacio (defecto) = ninguno: encender el circulo sin
+    /// listar espacios no replica nada (fail-closed). Es una interseccion
+    /// con los permisos por par: un espacio necesita estar aqui Y concedido
+    /// al par en sus permisos de federacion, en la direccion correcta.
+    #[serde(default)]
+    pub shared_spaces: Vec<String>,
     /// Puerta dura SOLO para herramientas peligrosas (bash/filesystem/code)
     /// via dispatch entre hogares. Apagado por defecto; el operador puede
     /// encenderlo a sabiendas. Compartir espacios normales no lo necesita.
@@ -74,6 +100,12 @@ pub struct Circle {
     pub allow_dangerous_dispatch: bool,
 }
 
+fn default_circle_name() -> String {
+    "circulo".to_string()
+}
+fn default_cidr() -> String {
+    "10.42.0.0/24".to_string()
+}
 fn default_nebula_port() -> u16 {
     DEFAULT_NEBULA_PORT
 }
@@ -119,9 +151,30 @@ fn ip_in_cidr(ip: Ipv4Addr, network: Ipv4Addr, prefix: u8) -> bool {
     (u32::from(ip) & mask) == (u32::from(network) & mask)
 }
 
+impl CircleMember {
+    /// Par de federacion autenticado ligado a este miembro.
+    pub fn peer_name(&self) -> &str {
+        if self.peer.trim().is_empty() {
+            &self.name
+        } else {
+            self.peer.trim()
+        }
+    }
+}
+
 impl Circle {
     pub fn member(&self, name: &str) -> Option<&CircleMember> {
         self.members.iter().find(|m| m.name == name)
+    }
+
+    /// Miembros ligados a un par autenticado. La ruta viva exige
+    /// exactamente uno: cero = no es del circulo, mas de uno = vinculo
+    /// ambiguo del operador y se deniega en llano (nunca se elige uno).
+    pub fn members_for_peer<'a>(&'a self, peer_name: &str) -> Vec<&'a CircleMember> {
+        self.members
+            .iter()
+            .filter(|m| m.peer_name() == peer_name)
+            .collect()
     }
 
     /// Validacion completa antes de emitir nada. Errores en llano, para el
@@ -148,6 +201,7 @@ impl Circle {
             );
         }
         let mut names = BTreeSet::new();
+        let mut peers = BTreeSet::new();
         let mut ips = BTreeSet::new();
         for m in &self.members {
             if !is_slug(&m.name) {
@@ -158,6 +212,12 @@ impl Circle {
             }
             if !names.insert(m.name.clone()) {
                 return Err(format!("miembro duplicado '{}'", m.name));
+            }
+            if !peers.insert(m.peer_name().to_string()) {
+                return Err(format!(
+                    "par de federacion '{}' ligado a dos miembros: vinculo ambiguo",
+                    m.peer_name()
+                ));
             }
             let ip: Ipv4Addr = m
                 .overlay_ip
@@ -383,6 +443,7 @@ mod tests {
                 CircleMember {
                     name: "faro".into(),
                     overlay_ip: "10.42.0.1".into(),
+                    peer: String::new(),
                     groups: vec![],
                     cert_not_after_unix: None,
                     revoked: false,
@@ -390,6 +451,7 @@ mod tests {
                 CircleMember {
                     name: "casa-a".into(),
                     overlay_ip: "10.42.0.2".into(),
+                    peer: String::new(),
                     groups: vec![],
                     cert_not_after_unix: None,
                     revoked: false,
@@ -397,11 +459,13 @@ mod tests {
                 CircleMember {
                     name: "casa-b".into(),
                     overlay_ip: "10.42.0.3".into(),
+                    peer: String::new(),
                     groups: vec![],
                     cert_not_after_unix: None,
                     revoked: false,
                 },
             ],
+            shared_spaces: vec!["familia".into()],
             allow_dangerous_dispatch: false,
         }
     }
@@ -495,6 +559,8 @@ mod tests {
         .unwrap();
         assert!(!c.enabled);
         assert!(!c.allow_dangerous_dispatch);
+        assert!(c.shared_spaces.is_empty(), "sin listar espacios no se replica nada");
+        assert_eq!(c.members[1].peer_name(), "casa-a", "vinculo por defecto = nombre");
         assert_eq!(c.nebula_port, 4242);
         assert_eq!(c.tylluan_port, 47004);
         c.validate().unwrap();

@@ -1,10 +1,11 @@
 //! Oleada 2 bloque 3 — guardian Cedar (Apache-2.0, cedar-policy/cedar).
 //!
-//! Segundo motor del guardian del doctor: las reglas evaluadas
-//! (G-01/G-02/G-06/G-07/G-12) se expresan tambien como politicas Cedar
-//! `forbid` sobre los mismos hechos de la foto, y se cruzan con el motor
-//! Rust de [`super::guardian`]. Las demas reglas (G-03..G-05, G-08..G-11)
-//! siguen nombradas como `not_evaluated`: Cedar no las inventa.
+//! Segundo motor del guardian del doctor: las 12 reglas evaluadas se
+//! expresan tambien como politicas Cedar `forbid` sobre los mismos
+//! hechos de la foto, y se cruzan con el motor Rust de
+//! [`super::guardian`] (oleada 3 bloque A: G-03..G-05 y G-08..G-11
+//! entraron con hechos reales; Cedar deriva sus conjuntos de forma
+//! independiente, asi que una discrepancia entre motores se nombra).
 //!
 //! **El peligro que este wrapper cierra:** Cedar evalua con
 //! *skip-on-error* — una politica que da error al evaluar (atributo
@@ -29,7 +30,7 @@ use cedar_policy::{
 };
 use serde::Serialize;
 
-use super::guardian::{ConfigFacts, GuardianSnapshot, RouteFact};
+use super::guardian::{destruction_within_window, ConfigFacts, GuardianSnapshot, RouteFact};
 
 /// Modo del guardian Cedar, decision del operador en config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -207,11 +208,39 @@ const RULE_POLICIES: &[(&str, &str)] = &[
     ),
     (
         "G-07",
-        "forbid(principal, action, resource) when { !context.config_readable || !context.rutas_malformadas.isEmpty() || !context.clases_desconocidas.isEmpty() };",
+        "forbid(principal, action, resource) when { !context.config_readable || !context.rutas_malformadas.isEmpty() || !context.clases_desconocidas.isEmpty() || !context.fuentes_ilegibles.isEmpty() };",
     ),
     (
         "G-12",
         "forbid(principal, action, resource) when { context.config_readable && (context.dev_mode || context.oauth_remembered_consent || !context.capabilities_enforce || context.allow_query_token || context.expose_guild_tools) };",
+    ),
+    (
+        "G-03",
+        "forbid(principal, action, resource) when { !context.acciones_no_confiables_sin_aprobacion.isEmpty() };",
+    ),
+    (
+        "G-04",
+        "forbid(principal, action, resource) when { !context.usos_fuera_de_declarado.isEmpty() };",
+    ),
+    (
+        "G-05",
+        "forbid(principal, action, resource) when { context.diario_roto };",
+    ),
+    (
+        "G-08",
+        "forbid(principal, action, resource) when { !context.tools_sin_reconsentimiento.isEmpty() };",
+    ),
+    (
+        "G-09",
+        "forbid(principal, action, resource) when { !context.egress_con_secreto.isEmpty() };",
+    ),
+    (
+        "G-10",
+        "forbid(principal, action, resource) when { !context.destrucciones_sin_vuelta.isEmpty() };",
+    ),
+    (
+        "G-11",
+        "forbid(principal, action, resource) when { !context.pares_con_replica_indebida.isEmpty() };",
     ),
 ];
 
@@ -222,7 +251,7 @@ fn norm(value: &str) -> String {
 }
 
 const MUTATING: &[&str] = &["POST", "PUT", "PATCH", "DELETE", "*"];
-const KNOWN_CLASSES: &[&str] = &["public", "authenticated", "agent_read", "agent_write", "operator"];
+const KNOWN_CLASSES: &[&str] = &["public", "authenticated", "agent_read", "agent_write", "operator", "human_operator"];
 
 /// Hechos de la foto como contexto Cedar. La clasificacion de rutas se
 /// deriva aqui de forma independiente del motor Rust a proposito: si
@@ -258,6 +287,100 @@ fn context_pairs(snapshot: &GuardianSnapshot) -> Vec<(String, RestrictedExpressi
         );
     }
 
+    // Oleada 3: conjuntos derivados de forma independiente del motor
+    // Rust (misma foto, otra derivacion; la discrepancia se nombra).
+    let acciones_sin_aprobacion: Vec<String> = snapshot
+        .actions
+        .iter()
+        .filter(|a| a.untrusted_source && a.external)
+        .filter(|a| {
+            let approval = a.approval.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            approval.is_none()
+                || matches!((approval, a.content_hash.as_deref()), (Some(x), Some(y)) if x != y)
+        })
+        .map(|a| a.subject.clone())
+        .collect();
+    let usos_fuera: Vec<String> = snapshot
+        .tool_uses
+        .iter()
+        .filter(|u| {
+            let declared: Vec<String> = u.declared.iter().map(|c| norm(c)).collect();
+            u.used.iter().any(|c| !declared.contains(&norm(c)))
+        })
+        .map(|u| u.subject.clone())
+        .collect();
+    let diario_roto = snapshot.journal.as_ref().is_some_and(|j| {
+        j.error.is_some() || !j.hash_inconsistent.is_empty() || !j.link_breaks.is_empty()
+    });
+    let tools_sin_reconsentimiento: Vec<String> = snapshot
+        .tool_consents
+        .iter()
+        .filter(|c| c.active)
+        .filter(|c| {
+            c.approved_fingerprint.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                != Some(c.current_fingerprint.trim())
+        })
+        .map(|c| c.subject.clone())
+        .collect();
+    let egress_con_secreto: Vec<String> = snapshot
+        .egress
+        .iter()
+        .filter(|e| e.external && e.secret_present && !e.redacted)
+        .map(|e| e.subject.clone())
+        .collect();
+    let destrucciones_sin_vuelta: Vec<String> = snapshot
+        .destructions
+        .iter()
+        .filter(|d| {
+            d.irreversible
+                && !d.backup_before
+                && !d.approval_present
+                && destruction_within_window(d, snapshot.now_unix)
+        })
+        .map(|d| d.subject.clone())
+        .collect();
+    let mut pares_indebidos: Vec<String> = snapshot
+        .peers
+        .iter()
+        .filter(|p| {
+            p.send_spaces
+                .iter()
+                .chain(p.receive_spaces.iter())
+                .any(|s| s.trim() == "default" || s.contains('*'))
+                || (!p.approved
+                    && (!p.send_spaces.is_empty()
+                        || !p.receive_spaces.is_empty()
+                        || !p.dispatch_allow.is_empty()))
+        })
+        .map(|p| p.name.clone())
+        .collect();
+    if let Some(circle) = &snapshot.circle
+        && circle.enabled
+    {
+        for member in &circle.members {
+            let peer = snapshot.peers.iter().find(|p| p.name == member.peer);
+            let effective = peer.is_some_and(|p| {
+                p.send_spaces
+                    .iter()
+                    .chain(p.receive_spaces.iter())
+                    .any(|s| circle.shared_spaces.contains(s))
+                    || !p.dispatch_allow.is_empty()
+            });
+            let bindings = circle
+                .members
+                .iter()
+                .filter(|m| m.peer == member.peer)
+                .count();
+            if ((member.revoked || member.expired) && effective)
+                || (bindings > 1 && effective)
+                || (!circle.shared_spaces.is_empty()
+                    && peer.is_none_or(|p| !p.approved))
+            {
+                pares_indebidos.push(member.name.clone());
+            }
+        }
+}
+
     let bool_pair = |name: &str, value: bool| (name.to_string(), RestrictedExpression::new_bool(value));
     let set_pair = |name: &str, values: Vec<String>| {
         (
@@ -280,6 +403,14 @@ fn context_pairs(snapshot: &GuardianSnapshot) -> Vec<(String, RestrictedExpressi
         set_pair("rutas_duplicadas", duplicadas),
         set_pair("rutas_malformadas", malformadas),
         set_pair("clases_desconocidas", clases_desconocidas),
+        set_pair("fuentes_ilegibles", snapshot.unreadable_sources.clone()),
+        set_pair("acciones_no_confiables_sin_aprobacion", acciones_sin_aprobacion),
+        set_pair("usos_fuera_de_declarado", usos_fuera),
+        bool_pair("diario_roto", diario_roto),
+        set_pair("tools_sin_reconsentimiento", tools_sin_reconsentimiento),
+        set_pair("egress_con_secreto", egress_con_secreto),
+        set_pair("destrucciones_sin_vuelta", destrucciones_sin_vuelta),
+        set_pair("pares_con_replica_indebida", pares_indebidos),
     ]
 }
 
@@ -305,7 +436,7 @@ fn classify_route(
     match class.as_deref() {
         None => unclassified.push(subject),
         Some(c) if !KNOWN_CLASSES.contains(&c) => clases_desconocidas.push(subject),
-        Some("agent_write") | Some("operator") => {}
+        Some("agent_write") | Some("operator") | Some("human_operator") => {}
         Some("public") => {
             if route.own_auth.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
                 public_sin_auth.push(subject);
@@ -437,19 +568,20 @@ mod tests {
         assert!(evaluation.not_evaluated());
     }
 
-    /// Control legitimo: foto limpia = las 5 reglas limpias, cero
+    /// Control legitimo: foto limpia = las 12 reglas limpias, cero
     /// errores. El uso normal no se bloquea.
     #[test]
-    fn foto_limpia_cinco_reglas_limpias() {
+    fn foto_limpia_doce_reglas_limpias() {
         let snapshot = GuardianSnapshot {
             routes: vec![
                 route("GET", "/health", Some("public")),
                 route("POST", "/api/v1/approvals/{id}/approve", Some("operator")),
             ],
             config: clean_config(),
+            ..Default::default()
         };
         let outcome = evaluate_snapshot(&snapshot, CedarMode::Enforce);
-        assert_eq!(outcome.rules.len(), 5);
+        assert_eq!(outcome.rules.len(), 12);
         assert!(
             outcome.rules.iter().all(|r| r.verdict == CedarRuleVerdict::Clean),
             "{:?}",
@@ -465,7 +597,7 @@ mod tests {
         let mut cfg = clean_config();
         cfg.trust_agent_id_header = true;
         let outcome = evaluate_snapshot(
-            &GuardianSnapshot { routes: vec![], config: cfg },
+            &GuardianSnapshot { routes: vec![], config: cfg, ..Default::default() },
             CedarMode::Enforce,
         );
         assert_eq!(outcome.rules[0].verdict, CedarRuleVerdict::Triggered);
@@ -479,6 +611,7 @@ mod tests {
                 route("POST", "/api/v1/rara", Some("superadmin")),
             ],
             config: clean_config(),
+            ..Default::default()
         };
         let outcome = evaluate_snapshot(&snapshot, CedarMode::Enforce);
         let verdict = |id: &str| {
@@ -496,6 +629,7 @@ mod tests {
             &GuardianSnapshot {
                 routes: vec![],
                 config: ConfigFacts { readable: false, cedar_mode: "enforce".into(), ..Default::default() },
+                ..Default::default()
             },
             CedarMode::Enforce,
         );
@@ -511,7 +645,7 @@ mod tests {
     /// desconocido cae al default seguro enforce.
     #[test]
     fn interruptor_del_operador_off_y_desconocido() {
-        let snapshot = GuardianSnapshot { routes: vec![], config: clean_config() };
+        let snapshot = GuardianSnapshot { routes: vec![], config: clean_config(), ..Default::default() };
         let outcome = evaluate_snapshot(&snapshot, CedarMode::Off);
         assert!(outcome.rules.is_empty());
         assert_eq!(outcome.audit.len(), 1);

@@ -29,7 +29,9 @@
 //! puerta de clase/identidad/ACL; esas comprobaciones son la segunda
 //! cerradura, nunca un sustituto de esta.
 
-use super::principal::{declared_identity_is_bound, guild_tool_is_write, MinClass, Principal};
+use super::principal::{
+    canonical_agent_id, declared_identity_is_bound, guild_tool_is_write, MinClass, Principal,
+};
 use super::{acl_can_access, check_agent_id_tool_allowed, guild_route_allowed, route_class,
             route_gate_allows, AclAuthKind, RouteClass};
 use crate::config::AclConfig;
@@ -87,6 +89,11 @@ pub struct CanonicalRequest {
 
 impl CanonicalRequest {
     pub fn new(principal: Principal, surface: Surface, declared_agent_id: Option<String>) -> Self {
+        // B11: la frontera canonicaliza ANTES de comparar; decide nunca
+        // ve la grafía cruda declarada.
+        let declared_agent_id = declared_agent_id
+            .as_deref()
+            .and_then(canonical_agent_id);
         let effective_agent_id = principal.effective_agent_id(declared_agent_id.as_deref());
         Self { principal, surface, declared_agent_id, effective_agent_id }
     }
@@ -96,6 +103,8 @@ impl CanonicalRequest {
     /// sin declarada no hay suplantación que juzgar aquí; la juzgó la
     /// frontera que capturó el payload.
     pub fn with_effective(principal: Principal, surface: Surface, effective_agent_id: String) -> Self {
+        let effective_agent_id = canonical_agent_id(&effective_agent_id)
+            .unwrap_or(effective_agent_id);
         Self { principal, surface, declared_agent_id: None, effective_agent_id }
     }
 }
@@ -128,6 +137,24 @@ pub enum DenyReason {
 pub enum Decision {
     Allow,
     Deny(DenyReason),
+    /// Oleada 5-C (modo menor): superficie peligrosa/irreversible para
+    /// un agente sin sandbox estricto real. No es un denegar seco: la
+    /// puerta real la convierte en plan pendiente de aprobacion del
+    /// operador (guild) o la rechaza en llano nombrando al operador
+    /// (kernel/REST/prefijo). Nunca ejecucion directa.
+    RequireApproval(&'static str),
+}
+
+/// Oleada 5-C: contexto de modo menor para `decide_with_minor`. La
+/// puerta real aporta lo que la superficie no sabe: si el modo esta
+/// encendido, si la guild corre en sandbox estricto real y si la tool
+/// declara riesgo alto o medio (A-2: Medium tambien para).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MinorGate {
+    pub enabled: bool,
+    pub sandbox_strict_real: bool,
+    pub risk_high: bool,
+    pub risk_medium: bool,
 }
 
 impl Decision {
@@ -246,7 +273,9 @@ pub fn surface_min_class(surface: &Surface) -> Option<MinClass> {
             Some(RouteClass::Authenticated) => Some(MinClass::Authenticated),
             Some(RouteClass::AgentRead) => Some(MinClass::AgentRead),
             Some(RouteClass::AgentWrite) => Some(MinClass::AgentWrite),
-            Some(RouteClass::Operator) => Some(MinClass::Operator),
+            Some(RouteClass::Operator) | Some(RouteClass::HumanOperator) => {
+                Some(MinClass::Operator)
+            }
             Some(RouteClass::Public) | None => None,
         },
         Surface::KernelTool { name, write } => class_of(KERNEL_TOOL_CLASSES, name, *write),
@@ -265,10 +294,64 @@ pub fn surface_min_class(surface: &Surface) -> Option<MinClass> {
     }
 }
 
-/// La frontera única. Función pura: misma petición canónica + misma
-/// ACL ⇒ misma decisión, sin estado, sin reloj, sin red. Fail-closed
-/// en ausencia de contexto y en superficie sin clasificar.
+/// La frontera única sin modo menor (defecto historico exacto).
 pub fn decide(req: &CanonicalRequest, acl: &AclConfig) -> Decision {
+    decide_with_minor(req, acl, MinorGate::default())
+}
+
+/// La frontera única. Función pura: misma petición canónica + misma
+/// ACL (+ mismo contexto de modo menor) ⇒ misma decisión, sin estado,
+/// sin reloj, sin red. Fail-closed en ausencia de contexto y en
+/// superficie sin clasificar. Con modo menor encendido, un agente
+/// (nunca el operador humano maestro/panel; el stdio y el dev-bypass
+/// son agentes) no ejecuta directo lo peligroso/irreversible: sandbox
+/// estricto real o aprobacion del operador.
+pub fn decide_with_minor(req: &CanonicalRequest, acl: &AclConfig, minor: MinorGate) -> Decision {
+    let base = decide_base(req, acl);
+    if base != Decision::Allow || !minor.enabled {
+        return base;
+    }
+    if !req.principal.defense_gate_applies() {
+        return Decision::Allow;
+    }
+    use crate::security::minor_mode;
+    let danger: Option<&'static str> = match &req.surface {
+        Surface::GuildTool { guild, tool, .. } => {
+            minor_mode::guild_tool_danger(guild, tool, minor.risk_high, minor.risk_medium)
+        }
+        Surface::KernelTool { name, .. } => minor_mode::kernel_tool_danger(name),
+        Surface::DoPrefix { name, write } => minor_mode::do_prefix_danger(name, *write),
+        Surface::A2aMethod { method } => match method.as_str() {
+            "message/send" | "message/stream" => {
+                Some("despachar a un agente externo (salida a la red)")
+            }
+            _ => None,
+        },
+        Surface::McpMethod { .. } => None,
+        Surface::Rest { method, path } => {
+            // Ruta directa de guild: se juzga como su tool (la puerta
+            // REST la convierte en plan; aqui solo se clasifica).
+            let parts: Vec<&str> = path.split('/').collect();
+            if parts.len() == 7
+                && parts[1] == "api"
+                && parts[2] == "v1"
+                && parts[3] == "guilds"
+                && (parts[5] == "tools" || parts[5] == "call")
+            {
+                minor_mode::guild_tool_danger(parts[4], parts[6], minor.risk_high, minor.risk_medium)
+            } else {
+                minor_mode::rest_danger(method, path)
+            }
+        }
+    };
+    match danger {
+        None => Decision::Allow,
+        Some(_) if minor.sandbox_strict_real => Decision::Allow,
+        Some(reason) => Decision::RequireApproval(reason),
+    }
+}
+
+fn decide_base(req: &CanonicalRequest, acl: &AclConfig) -> Decision {
     let principal = &req.principal;
 
     // REST pública es la única superficie que no exige principal:
@@ -301,6 +384,20 @@ pub fn decide(req: &CanonicalRequest, acl: &AclConfig) -> Decision {
             let Some(class) = route_class(method, path) else {
                 return Decision::Deny(DenyReason::Unclassified);
             };
+            // Oleada 5-G (residual A-1): las rutas de operador humano
+            // exigen `is_human_operator()` con contexto incluido:
+            // dev-bypass y stdio (clase operador para ACL, agentes en
+            // realidad) denegados, y ni una credencial de guild con
+            // scope ampliado por el operador las alcanza.
+            if class == RouteClass::HumanOperator {
+                return if principal.is_human_operator() {
+                    Decision::Allow
+                } else {
+                    Decision::Deny(DenyReason::InsufficientClass {
+                        min: MinClass::Operator,
+                    })
+                };
+            }
             // A-07: la credencial de guild solo alcanza su allowlist
             // mínima, sea cual sea la clase de la ruta (la excepción
             // auditada D-34 ya está en la allowlist).
@@ -444,6 +541,122 @@ mod tests {
     }
 
     // ── Inventario 0.3 ───────────────────────────────────────────────
+
+    /// B11: declarar la identidad vinculada con espacios/tabs/
+    /// mayúsculas/confusable se deniega igual que la grafía exacta;
+    /// el legítimo (su propio binding o un nombre libre) pasa.
+    #[test]
+    fn b11_suplantacion_por_grafia_denegada_en_decide() {
+        let acl = acl();
+        let atacante = principal("writer", AclAuthKind::AgentToken, None);
+        for grafia in [" victima ", "\tVICTIMA\n", "victim\u{0430}", "vic tima"] {
+            let decision = decide(
+                &CanonicalRequest::new(
+                    atacante.clone(),
+                    Surface::kernel_tool("tylluan_remember", false),
+                    Some(grafia.to_string()),
+                ),
+                &acl,
+            );
+            assert!(
+                matches!(decision, Decision::Deny(DenyReason::Impersonation(_))),
+                "{grafia:?} -> {decision:?}"
+            );
+        }
+        // Legítimo: la propia víctima con su binding, y un nombre libre.
+        let victima = principal("writer", AclAuthKind::AgentToken, Some("victima"));
+        assert!(decide(
+            &CanonicalRequest::new(
+                victima,
+                Surface::kernel_tool("tylluan_remember", false),
+                Some(" victima ".to_string()),
+            ),
+            &acl,
+        )
+        .allowed());
+        let libre = CanonicalRequest::new(
+            atacante,
+            Surface::kernel_tool("tylluan_remember", false),
+            Some(" Agente Libre ".to_string()),
+        );
+        assert_eq!(libre.effective_agent_id, "agentelibre");
+        assert!(decide(&libre, &acl).allowed());
+    }
+
+    /// Oleada 5-G (residual A-1) ataque+legitimo: las rutas nuevas
+    /// de operador (liberar contencion/cuarentena, ack, heal
+    /// apply/rollback, webhook test, guardian-export) exigen
+    /// operador REAL humano. Dev-bypass y stdio son clase operador
+    /// para ACL pero agentes: denegados tambien disfrazados con
+    /// auth_kind maestro. Maestro y panel pasan. La lectura de
+    /// incidentes sigue clase operador (dev la alcanza): no se
+    /// ensancha ni se estrecha fuera de lo nombrado.
+    #[test]
+    fn g_rutas_operador_humano_dev_y_stdio_denegados() {
+        let acl = acl();
+        let rutas = [
+            ("POST", "/api/v1/security/defense/release"),
+            ("POST", "/api/v1/security/defense/quarantine/lift"),
+            ("POST", "/api/v1/security/defense/alerts/ack"),
+            ("POST", "/api/v1/security/guardian-heal/apply"),
+            ("POST", "/api/v1/security/guardian-heal/rollback"),
+            ("POST", "/api/v1/security/defense/webhook/test"),
+            ("GET", "/api/v1/security/guardian-export"),
+            ("POST", "/api/v1/security/guardian-export/verify"),
+        ];
+        let dev = principal("admin", AclAuthKind::DevBypass, None);
+        let stdio = Principal {
+            role: Some("admin".into()),
+            auth_kind: None,
+            bound_agent_id: None,
+            principal_key: None,
+            context: Some(crate::transport::http::auth::AclContext::StdioLocalTrusted),
+        };
+        let stdio_disfraz = Principal {
+            auth_kind: Some(AclAuthKind::MasterToken),
+            ..stdio.clone()
+        };
+        let dev_disfraz = Principal {
+            role: Some("admin".into()),
+            auth_kind: Some(AclAuthKind::PanelSession),
+            bound_agent_id: None,
+            principal_key: None,
+            context: Some(crate::transport::http::auth::AclContext::DevBypass),
+        };
+        for (m, path) in rutas {
+            assert!(crate::transport::http::auth::human_operator_required(m, path), "{m} {path}");
+            assert!(crate::transport::http::auth::operator_class_required(m, path), "{m} {path}");
+            for atacante in [&dev, &stdio, &stdio_disfraz, &dev_disfraz] {
+                assert!(
+                    !decide(&req(atacante.clone(), Surface::rest(m, path)), &acl).allowed(),
+                    "{m} {path} debe denegar a {atacante:?}"
+                );
+            }
+            for humano in [
+                principal("admin", AclAuthKind::MasterToken, None),
+                principal("admin", AclAuthKind::PanelSession, None),
+            ] {
+                assert!(
+                    decide(&req(humano, Surface::rest(m, path)), &acl).allowed(),
+                    "{m} {path} debe dejar pasar al operador humano"
+                );
+            }
+        }
+        // Fuera de lo nombrado no cambia: incidentes (lectura) sigue
+        // clase operador y el dev-bypass la alcanza.
+        assert!(!crate::transport::http::auth::human_operator_required(
+            "GET", "/api/v1/security/defense/incidents"));
+        assert!(decide(
+            &req(dev, Surface::rest("GET", "/api/v1/security/defense/incidents")),
+            &acl,
+        )
+        .allowed());
+        // La puerta por credencial sola tambien deniega dev/query.
+        assert!(!crate::transport::http::auth::human_operator_gate_allows(Some(AclAuthKind::DevBypass)));
+        assert!(!crate::transport::http::auth::human_operator_gate_allows(Some(AclAuthKind::MasterTokenQuery)));
+        assert!(crate::transport::http::auth::human_operator_gate_allows(Some(AclAuthKind::MasterToken)));
+        assert!(crate::transport::http::auth::human_operator_gate_allows(Some(AclAuthKind::PanelSession)));
+    }
 
     /// Toda tool anunciada tiene clase y brazo de despacho; toda fila
     /// de la tabla es una tool anunciada (o nodo_status) con despacho.
@@ -881,5 +1094,64 @@ mod tests {
             "rutas sin clase en ROUTE_CLASSES: {}",
             sin_clase.join("\n")
         );
+    }
+
+    /// Oleada 5-C: modo menor en la frontera unica. Ataque peligroso
+    /// de agente -> aprobacion (nunca directo); sandbox estricto real
+    /// -> pasa aislado; seguro -> fluye; operador humano -> sin cerca;
+    /// modo apagado (dev) -> sin friccion nueva.
+    #[test]
+    fn modo_menor_en_decide_ataque_y_legitimo() {
+        let acl = acl();
+        let writer = principal("writer", AclAuthKind::AgentToken, None);
+        let on = MinorGate { enabled: true, sandbox_strict_real: false, risk_high: true, risk_medium: false };
+        let bash = Surface::guild_tool("bash", "bash_execute", false);
+        assert!(matches!(
+            decide_with_minor(&req(writer.clone(), bash.clone()), &acl, on),
+            Decision::RequireApproval(_)
+        ));
+        let sandboxed = MinorGate { sandbox_strict_real: true, ..on };
+        assert!(decide_with_minor(&req(writer.clone(), bash.clone()), &acl, sandboxed).allowed());
+        // Dev sin modo menor: la misma llamada pasa las puertas de siempre.
+        assert!(decide_with_minor(&req(writer.clone(), bash), &acl, MinorGate::default()).allowed());
+        // Legitimo seguro fluye con el modo encendido (sin riesgo alto
+        // declarado: ese flag es por llamada, no global).
+        let on_safe = MinorGate { risk_high: false, ..on };
+        for surface in [
+            Surface::guild_tool("knowledge", "search_knowledge", false),
+            Surface::kernel_tool("tylluan_recall", false),
+            Surface::kernel_tool("tylluan_remember", false),
+            Surface::rest("POST", "/api/v1/coloquio/channels/general/post"),
+            Surface::rest("POST", "/api/v1/memory/write"),
+        ] {
+            assert!(
+                decide_with_minor(&req(writer.clone(), surface.clone()), &acl, on_safe).allowed(),
+                "{surface:?} debio fluir"
+            );
+        }
+        // Peligroso por otras superficies: mismo veredicto.
+        for surface in [
+            Surface::kernel_tool("undo_last_action", false),
+            Surface::do_prefix("forget", true),
+            Surface::do_prefix("agent", true),
+            Surface::rest("POST", "/api/v1/mailbox/send"),
+            Surface::rest("POST", "/api/v1/guilds/bash/tools/bash_execute"),
+            Surface::A2aMethod { method: "message/send".into() },
+        ] {
+            assert!(
+                matches!(
+                    decide_with_minor(&req(writer.clone(), surface.clone()), &acl, on),
+                    Decision::RequireApproval(_)
+                ),
+                "{surface:?} debio pedir aprobacion"
+            );
+        }
+        // El operador humano no esta cercado por el modo menor.
+        assert!(decide_with_minor(
+            &req(operator(), Surface::kernel_tool("undo_last_action", false)),
+            &acl,
+            on,
+        )
+        .allowed());
     }
 }

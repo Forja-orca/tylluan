@@ -50,11 +50,9 @@ impl From<&ExternalAgent> for ExternalAgentView {
 }
 
 fn validate_url(url: &str) -> Result<(), String> {
-    if url.starts_with("http://") || url.starts_with("https://") {
-        Ok(())
-    } else {
-        Err("url must start with http:// or https://".to_string())
-    }
+    // C17: registrar un agente local sigue permitido (despacharlo pide el
+    // interruptor), pero la URL configurada no lleva userinfo/fragmento.
+    crate::security::limits::parse_outbound_url(url).map(|_| ())
 }
 
 /// GET /api/v1/a2a/agents — list configured external agents (no secrets).
@@ -183,11 +181,17 @@ pub async fn a2a_agents_test_handler(
         );
     }
 
+    // C17: interruptor del operador «agentes A2A en mi red local».
+    let allow_local = state
+        .config
+        .read()
+        .await
+        .security
+        .allow_a2a_agents_on_local_network;
+    let client = (*state.a2a_client).clone().with_allow_local_network(allow_local);
+
     let started = std::time::Instant::now();
-    let card = match tokio::time::timeout(
-        Duration::from_secs(10),
-        state.a2a_client.fetch_card(&agent),
-    )
+    let card = match tokio::time::timeout(Duration::from_secs(10), client.fetch_card(&agent))
     .await
     {
         Ok(Ok(card)) => card,
@@ -213,7 +217,7 @@ pub async fn a2a_agents_test_handler(
         }
     };
 
-    let endpoint = match A2aClient::resolve_endpoint(&card, &agent.url) {
+    let endpoint = match A2aClient::resolve_endpoint(&card, &agent.url, allow_local) {
         Ok(e) => e,
         Err(msg) => {
             return (
@@ -223,7 +227,7 @@ pub async fn a2a_agents_test_handler(
         }
     };
 
-    let task = match tokio::time::timeout(Duration::from_secs(20), state.a2a_client.message_send(&agent, &endpoint, "ping")).await {
+    let task = match tokio::time::timeout(Duration::from_secs(20), client.message_send(&agent, &endpoint, "ping")).await {
         Ok(Ok(task)) => task,
         Ok(Err(e)) => {
             return (

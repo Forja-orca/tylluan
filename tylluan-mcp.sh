@@ -22,7 +22,8 @@ fi
 KERNEL="target/release/tylluan-nexus"
 if [ ! -f "$KERNEL" ]; then
     echo "Building tylluan-kernel (release)..."
-    cargo build --release -p tylluan-kernel
+    # Oleada3-C: como la release oficial, con SQLCipher (cifrado por defecto).
+    cargo build --release -p tylluan-kernel --features encryption
 fi
 
 # Start kernel in foreground

@@ -281,7 +281,7 @@ pub async fn agent_session_start_handler(
         }))).into_response();
     }
     // F2 (deep2): un token de agente solo abre sesion para SI MISMO.
-    if !caller.is_operator && !caller.bound_agent_id.is_empty() && req.agent_id != caller.bound_agent_id {
+    if !caller.is_operator && !caller.bound_agent_id.is_empty() && !crate::transport::http::auth::principal::same_agent_id(&req.agent_id, &caller.bound_agent_id) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({
             "error": "session agent_id must match the token identity"
         }))).into_response();
@@ -291,7 +291,7 @@ pub async fn agent_session_start_handler(
         && let Some(card_id) = &card_link
     {
         let owner = state.agent_cards.owner_of(card_id).ok().flatten().unwrap_or_default();
-        let forbidden = owner.is_empty() || owner == "operator" || owner != caller.bound_agent_id;
+        let forbidden = owner.is_empty() || owner == "operator" || !crate::transport::http::auth::principal::same_agent_id(&owner, &caller.bound_agent_id);
         if forbidden {
             return (StatusCode::FORBIDDEN, Json(serde_json::json!({
                 "error": "this card belongs to another owner"
@@ -351,7 +351,7 @@ pub async fn agent_session_stop_handler(
             "error": "this token has no ACL agent identity for card writes"
         }))).into_response();
     }
-    if !caller.is_operator && !caller.bound_agent_id.is_empty() && req.agent_id != caller.bound_agent_id {
+    if !caller.is_operator && !caller.bound_agent_id.is_empty() && !crate::transport::http::auth::principal::same_agent_id(&req.agent_id, &caller.bound_agent_id) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({
             "error": "session agent_id must match the token identity"
         }))).into_response();
@@ -360,7 +360,7 @@ pub async fn agent_session_stop_handler(
         && let Ok(Some(card_id)) = state.agent_cards.card_for_agent(&req.agent_id)
     {
         let owner = state.agent_cards.owner_of(&card_id).ok().flatten().unwrap_or_default();
-        let forbidden = owner.is_empty() || owner == "operator" || owner != caller.bound_agent_id;
+        let forbidden = owner.is_empty() || owner == "operator" || !crate::transport::http::auth::principal::same_agent_id(&owner, &caller.bound_agent_id);
         if forbidden {
             return (StatusCode::FORBIDDEN, Json(serde_json::json!({
                 "error": "this card belongs to another owner"

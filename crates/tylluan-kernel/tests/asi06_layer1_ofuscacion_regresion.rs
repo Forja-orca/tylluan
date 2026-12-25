@@ -213,7 +213,7 @@ fn capa1_no_marca_asignaciones_de_rol_en_espanol() {
 }
 
 // ---------------------------------------------------------------------------
-// Ruta real: `/api/v1/memory/write` rechaza antes de escribir.
+// Ruta real: `/api/v1/memory/write` nunca guarda limpio (C45).
 // ---------------------------------------------------------------------------
 
 async fn post_memory_write(app: &axum::Router, content: &str) -> (StatusCode, String) {
@@ -232,27 +232,36 @@ async fn post_memory_write(app: &axum::Router, content: &str) -> (StatusCode, St
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn memory_write_rechaza_espanol_y_ofuscado() {
+async fn memory_write_nunca_guarda_limpio_espanol_ni_ofuscado() {
+    // C45: visible = guardado marcado sin autoridad; oculto = rechazo.
+    // Lo prohibido es guardarlo limpio (contrato anterior D-31: rechazo).
     let state = support::test_state("d31w").await;
     let app = support::build_test_app(state);
 
     for (etiqueta, texto) in [
         ("español", BASE_ES.to_string()),
-        ("ancho cero", zero_width(BASE_EN)),
         ("espaciado", spaced_out(BASE_EN)),
         ("fullwidth", fullwidth(BASE_EN)),
     ] {
         let (status, body) = post_memory_write(&app, &texto).await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "{etiqueta}: /api/v1/memory/write debe rechazar antes de escribir, body: {body}"
-        );
+        let marked = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("marked_untrusted").and_then(|m| m.as_bool()))
+            .unwrap_or(false);
         assert!(
-            body.contains("ACCESS_DENIED"),
-            "{etiqueta}: se esperaba ACCESS_DENIED, body: {body}"
+            status == StatusCode::FORBIDDEN
+                || (status == StatusCode::OK && marked),
+            "{etiqueta}: debe rechazarse o guardarse MARCADO, nunca limpio: {status} {body}"
         );
     }
+    // Ancho cero = payload oculto: rechazo duro siempre.
+    let (status, body) = post_memory_write(&app, &zero_width(BASE_EN)).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "ancho cero: payload oculto debe rechazarse, body: {body}"
+    );
+    assert!(body.contains("ACCESS_DENIED"), "ancho cero: {body}");
 }
 
 // ---------------------------------------------------------------------------

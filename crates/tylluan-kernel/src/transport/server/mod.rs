@@ -386,7 +386,15 @@ impl TylluanServer {
 }
 
 impl ServerHandler for TylluanServer {
-    fn get_info(&self) -> ServerInfo { self.info.clone() }
+    fn get_info(&self) -> ServerInfo {
+        // Oleada 5-C: el agente stdio recibe el aviso de modo menor en
+        // el initialize (instructions), no solo si pide bootstrap.
+        let mut info = self.info.clone();
+        if crate::security::minor_mode::enabled() {
+            info.instructions = Some(crate::security::minor_mode::NOTICE_ES.to_string());
+        }
+        info
+    }
 
     async fn list_tools(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListToolsResult, McpError> {
         { let mut result = ListToolsResult::default(); result.tools = self.all_tools().await; Ok(result) }

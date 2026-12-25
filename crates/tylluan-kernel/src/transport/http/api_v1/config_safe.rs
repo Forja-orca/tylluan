@@ -115,10 +115,28 @@ pub const SCHEMA: &[SchemaField] = &[
     SchemaField { key: "security.encrypt_at_rest", section: "security", kind: "boolean", editable: false, requires_restart: true, sensitive: true, min: None, max: None, options: &[], level: "advanced", default: r#"false"#, reason: "sensible: solo lectura; depende de la feature encryption" },
     SchemaField { key: "security.external_acl.enabled", section: "security", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"false"#, reason: "B1/D-96: solo el operador en tylluan.toml" },
     SchemaField { key: "security.capabilities_enforce", section: "security", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "advanced", default: r#"true"#, reason: "sensible: solo lectura" },
+    // Oleada 5-C: modo menor en el kernel. Sensible solo-TOML como el
+    // resto de seguridad: la API no lo escribe ni para apagarlo.
+    SchemaField { key: "security.modo_menor", section: "security", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"false"#, reason: "modo menor: lo peligroso va a sandbox estricto o aprobacion del operador; solo el operador en tylluan.toml [security] (recarga o reinicio), apagarlo queda auditado" },
     SchemaField { key: "nexus.expose_guild_tools", section: "security", kind: "boolean", editable: false, requires_restart: true, sensitive: true, min: None, max: None, options: &[], level: "advanced", default: r#"false"#, reason: "excepcion opt-in de AUD-07: amplia las tools del contrato" },
     // U-PANEL-PERMISOS-OPE: operator-editable security config keys
     SchemaField { key: "security.acl.trust_agent_id_header", section: "security", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"false"#, reason: "confia en cabecera X-Agent-Id para flota OAuth interna; nunca concede admin ni *" },
     SchemaField { key: "security.bash.allow_interpreters", section: "security", kind: "boolean", editable: true, requires_restart: true, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"false"#, reason: "inyecta TYLLUAN_BASH_ALLOW_INTERPRETERS=1 en guild bash; OR logico con var env; el entorno se fija al arrancar el guild: requiere reinicio del guild bash" },
+    // defense (oleada 4, E/F/G): interruptores del shell de defensa. Se
+    // EXPONEN en el esquema para que el panel de modos muestre diff real
+    // contra la config, pero son sensibles solo-TOML: la API nunca los
+    // escribe (ni para encender el espejo ni para apagar la defensa), asi
+    // que ningun agente puede debilitar ni ampliar la puerta por esta via.
+    // El alta de agentes/dispositivos/canarios declarados tambien es TOML.
+    SchemaField { key: "defense.engano", section: "defense", kind: "enum", editable: false, requires_restart: true, sensitive: true, min: None, max: None, options: &["apagado", "solo-avisar", "espejo"], level: "essential", default: r#""solo-avisar""#, reason: "defensa: solo el operador en tylluan.toml [defense]" },
+    SchemaField { key: "defense.perimetro", section: "defense", kind: "enum", editable: false, requires_restart: true, sensitive: true, min: None, max: None, options: &["solo-esta-maquina", "mis-agentes", "mi-red-hasta-router", "mi-circulo"], level: "essential", default: r#""solo-esta-maquina""#, reason: "defensa: el alcance legal lo declara el operador en tylluan.toml [defense]" },
+    SchemaField { key: "defense.equipo", section: "defense", kind: "enum", editable: false, requires_restart: true, sensitive: true, min: None, max: None, options: &["apagado", "solo-avisar", "coordinarse"], level: "essential", default: r#""solo-avisar""#, reason: "defensa: solo el operador en tylluan.toml [defense]" },
+    SchemaField { key: "defense.contencion_automatica", section: "defense", kind: "enum", editable: false, requires_restart: true, sensitive: true, min: None, max: None, options: &["nunca-sin-mi", "solo-aislar-sesion", "aislar-y-congelar"], level: "essential", default: r#""solo-aislar-sesion""#, reason: "defensa: solo el operador en tylluan.toml [defense]" },
+    SchemaField { key: "defense.a_quien_despertar", section: "defense", kind: "enum", editable: false, requires_restart: true, sensitive: true, min: None, max: None, options: &["solo-a-mi", "mi-circulo", "persona-de-guardia"], level: "essential", default: r#""solo-a-mi""#, reason: "defensa: solo el operador en tylluan.toml [defense]; persona-de-guardia exige persona_de_guardia" },
+    SchemaField { key: "defense.proteger_agente_stdio", section: "defense", kind: "boolean", editable: false, requires_restart: true, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"true"#, reason: "defensa: el agente de tu IDE por MCP stdio pasa por la puerta (canarios y contencion); false lo exime, solo el operador en tylluan.toml [defense]" },
+    // Oleada 5-C: escaneo del cuerpo JSON REST grande/chunked.
+    SchemaField { key: "defense.escaneo_cuerpo_rest_max_bytes", section: "defense", kind: "integer", editable: false, requires_restart: false, sensitive: true, min: Some(65536.0), max: Some(16777216.0), options: &[], level: "advanced", default: r#"1048576"#, reason: "defensa: bytes de cuerpo JSON REST de agente que escanea la puerta (incluye chunked, en streaming con cap); por encima 413 en llano; solo el operador en tylluan.toml [defense], cota dura 16 MiB" },
+    SchemaField { key: "defense.aviso_webhook_activo", section: "defense", kind: "boolean", editable: false, requires_restart: true, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"false"#, reason: "defensa: aviso externo al operador (webhook), apagado por defecto; destino y secreto solo en tylluan.toml [defense], nunca por API" },
     // connectors
     SchemaField { key: "guilds.core.always_on", section: "connectors", kind: "array", editable: false, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "essential", default: r#"["bash","memory","filesystem"]"#, reason: "se activan por guild desde /api/v1/guilds, no reescribiendo la lista" },
     SchemaField { key: "guilds.core.warm_pool", section: "connectors", kind: "array", editable: false, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "essential", default: r#"[]"#, reason: "se activan por guild desde /api/v1/guilds" },
@@ -235,6 +253,17 @@ pub const FUERA_DE_LA_API: &[&str] = &[
     "p2p.enabled",
     "federation.auto_sync_mode",
     "inference.primary_model",
+    // Oleada 4: la defensa se lee en el esquema pero jamas se escribe por API.
+    "defense.engano",
+    "defense.perimetro",
+    "defense.equipo",
+    "defense.contencion_automatica",
+    "defense.a_quien_despertar",
+    "defense.proteger_agente_stdio",
+    "defense.escaneo_cuerpo_rest_max_bytes",
+    // Oleada 5-C: el modo menor tampoco se apaga por API.
+    "security.modo_menor",
+    "defense.aviso_webhook_activo",
 ];
 
 pub fn schema_field(key: &str) -> Option<&'static SchemaField> {
@@ -333,6 +362,18 @@ pub fn redact_secrets(value: &mut serde_json::Value) {
         for field in ["tokens", "token_agent_bindings"] {
             if let Some(map) = acl.remove(field).and_then(|v| v.as_object().cloned()) {
                 acl.insert(format!("{field}_count"), json!(map.len()));
+            }
+        }
+    }
+    // Oleada 5 D: destino/secreto del webhook de defensa. El secreto ni
+    // se serializa; la URL puede llevar token en la ruta y se enmascara.
+    if let Some(defense) = value
+        .get_mut("defense")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for field in ["aviso_webhook_url", "aviso_webhook_secreto"] {
+            if defense.get(field).map(|v| v.is_string()).unwrap_or(false) {
+                defense[field] = json!(REDACTED);
             }
         }
     }
@@ -1226,9 +1267,6 @@ env = { API_KEY = "secreto" }
 
 [security.external_acl]
 enabled = false
-
-[wake]
-command = "opencode"
 "#
         .to_string()
     }
@@ -1454,6 +1492,65 @@ env = { API_TOKEN = "vault:github-env" }
         assert_eq!(model["requires_restart"], true);
         let dims = fields.iter().find(|f| f["key"] == "memory.vector_dimensions").expect("dims");
         assert_eq!(dims["editable_via_api"], false);
+    }
+
+    /// Oleada 4: los interruptores [defense] se exponen en el esquema (diff
+    /// real del panel de modos) pero son sensibles solo-TOML: ni encender el
+    /// espejo ni apagar la defensa pasa por la API.
+    #[test]
+    fn defensa_expuesta_en_esquema_pero_solo_toml() {
+        let schema = schema_json();
+        let fields = schema["fields"].as_array().expect("fields");
+        for (key, options) in [
+            ("defense.engano", vec!["apagado", "solo-avisar", "espejo"]),
+            (
+                "defense.perimetro",
+                vec!["solo-esta-maquina", "mis-agentes", "mi-red-hasta-router", "mi-circulo"],
+            ),
+            ("defense.equipo", vec!["apagado", "solo-avisar", "coordinarse"]),
+            (
+                "defense.contencion_automatica",
+                vec!["nunca-sin-mi", "solo-aislar-sesion", "aislar-y-congelar"],
+            ),
+            (
+                "defense.a_quien_despertar",
+                vec!["solo-a-mi", "mi-circulo", "persona-de-guardia"],
+            ),
+        ] {
+            let f = fields.iter().find(|f| f["key"] == key).unwrap_or_else(|| panic!("{key} en el esquema"));
+            assert_eq!(f["editable_via_api"], false, "{key}");
+            assert_eq!(f["sensitive"], true, "{key}");
+            assert_eq!(f["requires_restart"], true, "{key}");
+            let got: Vec<&str> = f["options"]
+                .as_array()
+                .expect("options")
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert_eq!(got, options, "{key}: opciones del esquema != enum real");
+            // Y la puerta de escritura lo rechaza nombrando lo sensible.
+            let err = validate_edit(&ConfigEdit {
+                key: key.to_string(),
+                value: json!(options[0]),
+            })
+            .expect_err("defensa no se escribe por API");
+            assert!(err.contains("sensible"), "{key}: {err}");
+        }
+        // Oleada 5 D: el interruptor del webhook se lee en el esquema
+        // (apagado por defecto) pero tampoco se escribe por API, y el
+        // destino/secreto jamás salen en GET /config.
+        let f = fields.iter().find(|f| f["key"] == "defense.aviso_webhook_activo")
+            .expect("interruptor webhook en el esquema");
+        assert_eq!(f["editable_via_api"], false);
+        assert_eq!(f["sensitive"], true);
+        assert_eq!(f["default"], false);
+        let mut cfg = crate::config::TylluanConfig::default();
+        cfg.defense.aviso_webhook_activo = true;
+        cfg.defense.aviso_webhook_url = Some("https://ejemplo.com/a?token=TOKEN-SINTETICO".into());
+        cfg.defense.aviso_webhook_secreto = Some("secreto-sintetico-largo-123".into());
+        let redacted = redacted_config_json(&cfg).to_string();
+        assert!(!redacted.contains("TOKEN-SINTETICO") && !redacted.contains("secreto-sintetico"),
+            "GET /config filtró el webhook: {redacted}");
     }
 
     #[test]
@@ -1750,14 +1847,15 @@ token_agent_bindings = { "TOKEN_SECRETO_123" = "a1" }
         }
     }
 
-    /// Tamano y unicidad: 40-66 campos (T4771 pedia ~40-50; el tope subio a 56 con
+    /// Tamano y unicidad: 40-74 campos (74 al integrar la oleada 5: [defense] solo-TOML,
+    /// modo_menor, escaneo REST y aviso del webhook); antes 40-66 campos (T4771 pedia ~40-50; el tope subio a 56 con
     /// U-PANEL-PERMISOS-OPE y a 64 en E2.2 con los 8 interruptores workflows.*
     /// que Jose exige con control en pantalla; a 66 en E3.1 con los 2
     /// interruptores de entrega del perfil) y sin repetidas.
     #[test]
     fn d227_esquema_en_rango_y_sin_claves_repetidas() {
         assert!(
-            (40..=66).contains(&SCHEMA.len()),
+            (40..=74).contains(&SCHEMA.len()),
             "SCHEMA tiene {} campos; el contrato pide ~40-50",
             SCHEMA.len()
         );
@@ -1816,6 +1914,23 @@ token_agent_bindings = { "TOKEN_SECRETO_123" = "a1" }
 
     /// Resuelve `a.b.c` sobre el JSON del config.
     fn valor_en_config(config: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+        // K: `defense.proteger_agente_stdio` no se serializa en su defecto
+        // (true) para que un snapshot firmado anterior siga verificando;
+        // ausente en el JSON = true, y el defecto real se comprueba aqui.
+        if key == "defense.proteger_agente_stdio"
+            && config.pointer("/defense/proteger_agente_stdio").is_none()
+        {
+            assert!(crate::security::defense_shell::DefenseConfig::default()
+                .proteger_agente_stdio);
+            return Some(serde_json::Value::Bool(true));
+        }
+        // Oleada 5-C: igual con el límite de escaneo REST (1 MiB).
+        if key == "defense.escaneo_cuerpo_rest_max_bytes"
+            && config.pointer("/defense/escaneo_cuerpo_rest_max_bytes").is_none()
+        {
+            return Some(json!(crate::security::defense_shell::DefenseConfig::default()
+                .escaneo_cuerpo_rest_max_bytes));
+        }
         let mut actual = config;
         for parte in key.split('.') {
             actual = actual.get(parte)?;

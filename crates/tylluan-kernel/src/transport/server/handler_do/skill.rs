@@ -31,7 +31,9 @@ pub(crate) async fn handle_skill_prefix(
     // Guardar/borrar es clase operador (igual que REST skills);
     // listar/leer exige reader+.
     {
-        use crate::transport::http::auth::decide::{decide, CanonicalRequest, Decision, DenyReason, Surface};
+        use crate::transport::http::auth::decide::{
+            decide_with_minor, CanonicalRequest, Decision, DenyReason, MinorGate, Surface,
+        };
         use crate::transport::http::auth::principal::load_acl;
         let principal = crate::transport::http::auth::Principal::capture();
         let is_mutation = after_prefix.starts_with(":save:")
@@ -39,9 +41,13 @@ pub(crate) async fn handle_skill_prefix(
             || after_prefix.starts_with(":delete:")
             || after_prefix.starts_with("delete:");
         let acl = load_acl().await;
-        let decision = decide(
+        let decision = decide_with_minor(
             &CanonicalRequest::new(principal, Surface::do_prefix("skill", is_mutation), None),
             &acl,
+            MinorGate {
+                enabled: crate::security::minor_mode::enabled(),
+                ..MinorGate::default()
+            },
         );
         if let Decision::Deny(DenyReason::InsufficientClass { min }) = decision {
             return Some(Ok(error_result(&format!(

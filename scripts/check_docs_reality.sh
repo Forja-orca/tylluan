@@ -141,7 +141,7 @@ hist_regex='antes|historico|hist[oó]rico|migro|migr[oó]|previously|was port|ol
 # the same module, so a doc citing `server.rs` for transport/server/mod.rs or
 # `router/matcher/` for router/matcher.rs is not drift.
 c1_runtime_dirs='data target node_modules .venv venv'
-c1_runtime_files='.tylluan-token tylluan.toml .env registry.json backup-manifest.json claude_desktop_config.json mcp.json mcp_settings.json cline_mcp_settings.json'
+c1_runtime_files='.tylluan-token tylluan.toml .env registry.json backup-manifest.json claude_desktop_config.json mcp.json mcp_settings.json cline_mcp_settings.json defense-shell.json .tylluan-defense-key'
 c1_non_paths='tools/list tools/call resources/list resources/read resources/templates/list prompts/list prompts/get notifications/initialized'
 c1_runtime_exts='db sqlite db-wal db-shm'
 # Worked examples the docs say are intentionally NOT in the repo (exact

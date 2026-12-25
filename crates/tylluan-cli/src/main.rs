@@ -8,6 +8,7 @@ use sysinfo::System;
 use sha2::{Digest, Sha256};
 
 mod backup;
+mod db_key;
 mod recovery;
 mod repair_fts;
 // Todos sus llamadores están bajo #[cfg(not(windows))]; sin este gate el
@@ -170,6 +171,10 @@ enum Commands {
         /// Permitir volver a una version/secuencia anterior a proposito
         #[arg(long = "allow-downgrade")]
         allow_downgrade: bool,
+        /// Recuperacion guiada: el estado anti-rollback se perdio o se dano;
+        /// apartarlo en cuarentena y partir de cero solo en esta ejecucion
+        #[arg(long = "reset-update-state")]
+        reset_update_state: bool,
         /// No comprobar que el binario nuevo arranca (sin rollback automatico)
         #[arg(long = "no-health-check")]
         no_health_check: bool,
@@ -211,8 +216,10 @@ enum Commands {
         /// Extra database to include (file name relative to the data dir, or a full path)
         #[arg(long)]
         db: Vec<String>,
-        /// Include the sensitive files identity.key and oauth_jwt_secret
-        /// (only to a trusted destination; never a repo)
+        /// Include the sensitive files identity.key, oauth_jwt_secret and
+        /// the .tylluan-db-key seed (without it encrypted DBs cannot open
+        /// on another machine; the OS keychain key never travels).
+        /// Only to a trusted destination, preferably encrypted; never a repo
         #[arg(long = "with-secrets")]
         with_secrets: bool,
         /// Encrypt every backed-up file (XChaCha20-Poly1305). Requires
@@ -239,6 +246,10 @@ enum Commands {
         /// Keep the drill restore instead of deleting it
         #[arg(long)]
         keep: bool,
+        /// Acepto un manifiesto sin verificar (sin firma o firmado por otra
+        /// instalacion) tras revisar la preview; tu decision, con aviso
+        #[arg(long = "accept-unverified-manifest")]
+        accept_unverified_manifest: bool,
     },
     /// Restore hub databases from a directory produced by `tylluan-cli backup`
     /// (refuses to run while the kernel of the target is up; snapshots current state first)
@@ -251,6 +262,14 @@ enum Commands {
         /// Port of the kernel instance to check for restore (default 47004)
         #[arg(long)]
         port: Option<u16>,
+        /// Restaurar a las rutas originales aunque esten fuera de la carpeta
+        /// de datos (por defecto todo queda confinado a esa carpeta)
+        #[arg(long = "allow-outside-data-dir")]
+        allow_outside_data_dir: bool,
+        /// Acepto un manifiesto sin verificar (sin firma o firmado por otra
+        /// instalacion) tras revisar la preview; tu decision, con aviso
+        #[arg(long = "accept-unverified-manifest")]
+        accept_unverified_manifest: bool,
     },
     /// Repair the SilvaDB FTS index, EXPLICITLY (T-DSH-171): backs up silva.db,
     /// rebuilds nodes_fts, verifies orphan=0/missing=0 and aborts untouched if
@@ -875,7 +894,12 @@ async fn main() -> Result<()> {
             match client.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let json: serde_json::Value = resp.json().await?;
-                    println!("✅ Hub is OPERATIONAL (v{})", json["version"]);
+                    // Oleada 4-D: /health público ya no lleva versión
+                    // salvo diagnóstico público u operador.
+                    match json["version"].as_str() {
+                        Some(v) => println!("✅ Hub is OPERATIONAL (v{v})"),
+                        None => println!("✅ Hub is OPERATIONAL"),
+                    }
                 }
                 _ => println!("❌ Hub is OFFLINE or unreachable (http://127.0.0.1:{inst_port})"),
             }
@@ -1346,7 +1370,7 @@ async fn main() -> Result<()> {
 
             let _ = std::env::set_current_dir(&original_dir);
         }
-        Commands::Update { check, install, update_pubkey, require_signature, no_require_signature, allow_downgrade, no_health_check } => {
+        Commands::Update { check, install, update_pubkey, require_signature, no_require_signature, allow_downgrade, reset_update_state, no_health_check } => {
             println!("🔍 Checking for updates...");
             let repo = "Forja-orca/tylluan";
             let current_ver = env!("CARGO_PKG_VERSION");
@@ -1460,6 +1484,7 @@ async fn main() -> Result<()> {
                 _ => None,
             };
             let mut verified_manifest: Option<update_manifest::UpdateManifest> = None;
+            let mut verified_state = update_manifest::UpdateState::default();
             match (&manifest_bytes, policy) {
                 (Some(bytes), _) => {
                     let decision = update_manifest::decide_signature(
@@ -1485,8 +1510,20 @@ async fn main() -> Result<()> {
                     let bin_dir = std::env::current_exe()?
                         .parent().map(|p| p.to_path_buf())
                         .unwrap_or_else(|| PathBuf::from("."));
-                    let state = update_manifest::load_state(&bin_dir);
+                    // B23: estado corrupto/borrado para con recuperacion
+                    // guiada; nunca secuencia 0 en silencio.
+                    let (state, cuarentena) = update_manifest::load_state_recovering(
+                        &bin_dir,
+                        reset_update_state,
+                    )?;
+                    if let Some(cuarentena) = cuarentena {
+                        println!(
+                            "⚠️ Estado anti-rollback apartado en cuarentena: {} (recuperacion guiada tuya, --reset-update-state; no se ha borrado)",
+                            cuarentena.display()
+                        );
+                    }
                     update_manifest::check_anti_rollback(&manifest, &state, allow_downgrade)?;
+                    verified_state = state;
                     verified_manifest = Some(manifest);
                 }
                 (None, update_manifest::SignaturePolicy::Default)
@@ -1546,7 +1583,7 @@ async fn main() -> Result<()> {
             let _ = std::fs::remove_dir_all(&stage);
             let installed = result?;
             if let Some(manifest) = &verified_manifest {
-                update_manifest::save_state(parent, manifest)?;
+                update_manifest::save_state_after_load(parent, manifest, &verified_state)?;
             }
             for path in &installed {
                 println!("✅ Installed {}", path.display());
@@ -1786,11 +1823,11 @@ def test_{snake}_tool_registered():
         Commands::Backup { dir, db, with_secrets, encrypt, require_all } => {
             backup::run_backup(&dir, &db, with_secrets, encrypt, require_all)?;
         }
-        Commands::VerifyBackup { dir, target_dir, keep } => {
-            backup::run_verify_backup(&dir, target_dir.as_deref(), keep)?;
+        Commands::VerifyBackup { dir, target_dir, keep, accept_unverified_manifest } => {
+            backup::run_verify_backup(&dir, target_dir.as_deref(), keep, accept_unverified_manifest)?;
         }
-        Commands::Restore { dir, target_dir, port } => {
-            backup::run_restore(&dir, port.unwrap_or(inst_port), target_dir.as_deref()).await?;
+        Commands::Restore { dir, target_dir, port, allow_outside_data_dir, accept_unverified_manifest } => {
+            backup::run_restore(&dir, port.unwrap_or(inst_port), target_dir.as_deref(), allow_outside_data_dir, accept_unverified_manifest).await?;
         }
         Commands::RepairFts { db, backup_dir, yes } => {
             repair_fts::run_repair_fts(&db, backup_dir.as_deref(), yes)?;
@@ -2371,7 +2408,7 @@ fn find_kernel_exe() -> Result<PathBuf> {
     Err(anyhow::anyhow!(
         "Could not find tylluan-nexus binary.\n\
          After installation: Make sure ~/.tylluan/bin/ is in your PATH and open a NEW terminal.\n\
-         Build from source: cargo build --release -p tylluan-kernel"
+         Build from source: cargo build --release -p tylluan-kernel --features encryption"
     ))
 }
 

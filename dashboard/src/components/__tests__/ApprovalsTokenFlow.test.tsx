@@ -18,6 +18,32 @@ const asContract = (impl: (url: string, init?: RequestInit) => Promise<FakeHttp>
   };
 
 
+// Oleada 5-D: la pestana monta tambien la pantalla de incidentes, que lee
+// rutas de operador reales. Sin token responden 401 como aprobaciones;
+// con token, lista vacia y webhook apagado (defecto del kernel).
+const incidentsOk = {
+  ok: true,
+  status: 200,
+  json: async () => ({ incidents: [], alerts: [] }),
+};
+const defenseOk = {
+  ok: true,
+  status: 200,
+  json: async () => ({
+    defense: {
+      aviso_webhook: {
+        activo: false,
+        configurado: false,
+        firmado: false,
+        permitir_loopback: false,
+        destino_tipo: 'sin-configurar',
+        ultimo_envio: null,
+        nota: 'Aviso externo apagado por defecto.',
+      },
+    },
+  }),
+};
+
 vi.mock('../TrustConsoleTab', () => ({ TrustConsoleTab: () => <div /> }));
 vi.mock('../QuarantinePanel', () => ({ QuarantinePanel: () => <div /> }));
 vi.mock('../AuditTrailPanel', () => ({ default: () => <div /> }));
@@ -60,6 +86,18 @@ describe('Flujo completo Aprobaciones + Token + Hold (T4368)', () => {
           }),
         };
       }
+      if (url === '/api/v1/security/defense/incidents') {
+        if (!token) {
+          return { ok: false, status: 401, json: async () => ({ code: 'missing_token' }) };
+        }
+        return incidentsOk;
+      }
+      if (url === '/api/v1/security/defense') {
+        if (!token) {
+          return { ok: false, status: 401, json: async () => ({ code: 'missing_token' }) };
+        }
+        return defenseOk;
+      }
       if (url === '/api/v1/approvals/p-flow-1/hold') {
         const parsed = init?.body ? (JSON.parse(String(init.body)) as { reason?: string }) : {};
         if (!parsed.reason || !parsed.reason.trim()) {
@@ -99,10 +137,12 @@ describe('Flujo completo Aprobaciones + Token + Hold (T4368)', () => {
     localStorage.removeItem('tylluan_token');
     render(<FlowHarness />);
 
-    // 1. Sin token -> banner 401
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(/HTTP 401/i);
-    });
+    // 1. Sin token -> banner 401 de aprobaciones y error de incidentes:
+    // dos alertas legitimas, cada una asertada por su texto.
+    expect(await screen.findByText(/Autenticación requerida \(HTTP 401\)/i)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/No se pudo leer la lista real de incidentes: Unauthorized/i),
+    ).toBeInTheDocument();
 
     // 2. Clic en Configurar Token -> abrir AuthModal y guardar token
     fireEvent.click(screen.getByRole('button', { name: /Configurar Token/i }));
@@ -115,6 +155,8 @@ describe('Flujo completo Aprobaciones + Token + Hold (T4368)', () => {
       expect(screen.getByText('p-flow-1')).toBeInTheDocument();
       expect(screen.getByText('pending')).toBeInTheDocument();
     });
+    // Con token, la pantalla de incidentes lee la lista real (vacia aqui).
+    expect(await screen.findByText(/Sin incidentes registrados/i)).toBeInTheDocument();
 
     // 4. Hold sin motivo bloqueado en UI (no envía POST vacío; simulamos también contrato 400)
     fireEvent.click(screen.getByRole('button', { name: /Poner en duda/i }));

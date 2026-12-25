@@ -20,10 +20,23 @@ All notable changes to Tylluan are documented here.
   false restores fail-open). promptfoo (MIT, pinned) measures the judge contract in CI with a local
   provider, no cloud or keys. Normal text is never blocked by either setting.
 - Nebula circles (MIT sidecar, operator-installed): Tylluan emits per-member YAML with a minimal firewall
-  and a `nebula-cert` plan (`tylluan-cli nebula check|emit`). The kernel authorization contract
-  (`federation::nebula::authorize`; dangerous dispatch needs `allow_dangerous_dispatch`) is unit-tested
-  but NOT yet wired into the live federation route — declared limit, not closed as live protection.
-  Circle off by default. No real tunnel tested yet; VM checklist declared.
+  and a `nebula-cert` plan (`tylluan-cli nebula check|emit`). Since oleada 3 the authorization contract
+  (`federation::nebula::authorize`; dangerous dispatch needs `allow_dangerous_dispatch`) is wired into the
+  live federation route (receive, send/export and P2P dispatch), with the member bound to the authenticated
+  peer — never self-declared — and `shared_spaces` intersected with per-peer permission and direction.
+  Circle off by default (`[federation.circle] enabled = false`); empty `shared_spaces` replicates nothing.
+  No real tunnel between two homes tested yet; VM checklist declared.
+- Guardian 12/12 (oleada 3): rules G-03..G-05 and G-08..G-11 now evaluate real sources (pending plans,
+  journal chain, tool consents, egress, destructions, federation peers and the Nebula circle, including
+  receive spaces and revoked/expired members). An unreadable source is a named G-07, never silently green.
+  Cedar cross-checks all 12; operator switch `[security.guardian_cedar] mode`.
+- SQLCipher in the official release binary (oleada 3): kernel and CLI ship with `--features encryption`,
+  `[security] encrypt_at_rest` defaults on there, plaintext databases migrate automatically and verified
+  on first open, wrong key or missing feature fails closed, and a backup of an encrypted database requires
+  a backup key — never a plaintext copy. Turning the switch off is the operator's declared decision and
+  does not decrypt anything. Plain-copy deletion after migration is unlink, not forensic erasure.
+- Recall truncation centers the window on the best lexical match (oleada 3) within the same character
+  budget, with honest `[+Nc]` counts on both sides; no lexical match keeps the previous head format.
 - Community kit (`kit/comunidad/`, never a finished product): QEMU/Lima/Windows Sandbox/ESP32
   (ESP-IDF/Embassy)/Tauri contracts, checklists and dry-run scripts with licenses declared and
   read-only/no-network defaults. Operator switches, including computer use, in

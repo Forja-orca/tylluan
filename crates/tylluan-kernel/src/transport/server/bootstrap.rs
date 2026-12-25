@@ -105,7 +105,15 @@ pub async fn build_agent_bootstrap(silva: Arc<SilvaDB>, agent_id: &str) -> serde
         }),
     ];
 
+    // Oleada 5-C: aviso de modo menor al conectar (bootstrap/resume).
+    let modo_menor = crate::security::minor_mode::enabled();
     serde_json::json!({
+        "modo_menor": modo_menor,
+        "operator_notice": if modo_menor {
+            serde_json::json!(crate::security::minor_mode::NOTICE_ES)
+        } else {
+            serde_json::Value::Null
+        },
         "agent_id": agent_id,
         "identity": {
             "registered": raw_identity.is_some(),

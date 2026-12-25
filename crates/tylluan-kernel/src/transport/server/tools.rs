@@ -418,7 +418,7 @@ impl super::TylluanServer {
                 concat!(
                     "Approve or reject a pending tool call from the queue. ",
                     "Use grant_level to escalate: 'this_time' (run once), ",
-                    "'this_session' (permissive for session), ",
+                    "'this_session' (solo este efecto exacto en esta guild para esta identidad, 15 minutos), ",
                     "'always_for_guild' (persist override).",
                 ),
                 serde_json::json!({
