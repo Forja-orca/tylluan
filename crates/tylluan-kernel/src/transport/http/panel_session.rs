@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use axum::{
     Json,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use sha2::{Digest, Sha256};
@@ -370,13 +370,19 @@ pub(crate) async fn start_operator_session(session: &Session, ttl_hours: u64) ->
             .into_response();
     }
     tracing::info!("panel session: sesion de operador (cookie HttpOnly emitida)");
-    Json(serde_json::json!({
-        "ok": true,
-        "auth_kind": "panel_session",
-        "csrf_token": csrf_token,
-        "ttl_hours": ttl_hours,
-    }))
-    .into_response()
+    // El cuerpo lleva el token CSRF: nunca cacheable por navegador/proxy.
+    // MUTACION-TARGET: quitar esta cabecera pone rojo
+    // panel_session_http::login_y_me_con_csrf_no_se_cachean.
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "ok": true,
+            "auth_kind": "panel_session",
+            "csrf_token": csrf_token,
+            "ttl_hours": ttl_hours,
+        })),
+    )
+        .into_response()
 }
 
 /// `GET /api/v1/panel/session/me` (autenticada): quien eres y, si la
@@ -391,17 +397,23 @@ pub async fn me_handler(State(state): State<Arc<HttpState>>, headers: HeaderMap)
     } else {
         None
     };
-    Json(serde_json::json!({
-        "authenticated": true,
-        "auth_kind": match kind {
-            Some(AclAuthKind::PanelSession) => "panel_session",
-            Some(AclAuthKind::MasterToken) => "master_token",
-            Some(AclAuthKind::DevBypass) => "dev_bypass",
-            _ => "authenticated",
-        },
-        "csrf_token": csrf_token,
-    }))
-    .into_response()
+    // Con cookie el cuerpo lleva el token CSRF: nunca cacheable.
+    // MUTACION-TARGET: quitar esta cabecera pone rojo
+    // panel_session_http::login_y_me_con_csrf_no_se_cachean.
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "authenticated": true,
+            "auth_kind": match kind {
+                Some(AclAuthKind::PanelSession) => "panel_session",
+                Some(AclAuthKind::MasterToken) => "master_token",
+                Some(AclAuthKind::DevBypass) => "dev_bypass",
+                _ => "authenticated",
+            },
+            "csrf_token": csrf_token,
+        })),
+    )
+        .into_response()
 }
 
 /// `POST /api/v1/panel/session/logout` (operador): revoca esta sesion

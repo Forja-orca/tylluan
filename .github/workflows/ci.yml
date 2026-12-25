@@ -587,6 +587,7 @@ jobs:
           cargo test -p tylluan-kernel --test coloquio_author_identity
           cargo test -p tylluan-kernel --test approvals_actions
           cargo test -p tylluan-kernel --test herdr_presence_http
+          cargo test -p tylluan-kernel --test runtime_me_cache_http
 
   integration-tests:
     name: Rust — integration test binaries (MD-10, TL T2626-2/T2627)

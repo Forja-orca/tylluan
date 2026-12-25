@@ -46,6 +46,7 @@ struct Resp {
     status: StatusCode,
     body: String,
     set_cookie: Option<String>,
+    cache_control: Option<String>,
 }
 
 async fn send(app: &axum::Router, req: Request<Body>) -> Resp {
@@ -56,10 +57,15 @@ async fn send(app: &axum::Router, req: Request<Body>) -> Resp {
         .get(axum::http::header::SET_COOKIE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let cache_control = res
+        .headers()
+        .get(axum::http::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let bytes = axum::body::to_bytes(res.into_body(), 4 << 20)
         .await
         .unwrap_or_default();
-    Resp { status, body: String::from_utf8_lossy(&bytes).to_string(), set_cookie }
+    Resp { status, body: String::from_utf8_lossy(&bytes).to_string(), set_cookie, cache_control }
 }
 
 fn req(method: &str, uri: &str) -> axum::http::request::Builder {
@@ -261,4 +267,38 @@ async fn interruptores_del_operador() {
     )
     .await;
     assert_eq!(resp.status, StatusCode::OK, "sin CSRF por decision del operador: {}", resp.body);
+}
+
+/// Ronda6-21: las respuestas con token CSRF (login/emision de sesion y
+/// /me por cookie) llevan Cache-Control: no-store; sin el, un
+/// navegador o proxy compartido podria cachear el token.
+/// MUTACION: quitar la cabecera en start_operator_session o en
+/// me_handler (cada sitio por separado) pone este test en rojo.
+#[tokio::test(flavor = "multi_thread")]
+async fn login_y_me_con_csrf_no_se_cachean() {
+    let (app, _state) = app_with(true, true).await;
+    let resp = send(
+        &app,
+        req("POST", "/api/v1/panel/session/login")
+            .header("content-type", "application/json")
+            .header("origin", "http://127.0.0.1:47004")
+            .body(json_body(serde_json::json!({ "token": MASTER })))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "login: {}", resp.body);
+    assert!(resp.body.contains("csrf_token"), "el login lleva CSRF: {}", resp.body);
+    assert_eq!(resp.cache_control.as_deref(), Some("no-store"),
+        "login con CSRF no cacheable");
+    let cookie = resp.set_cookie.expect("login emite cookie")
+        .split(';').next().unwrap().trim().to_string();
+    let resp = send(
+        &app,
+        req("GET", "/api/v1/panel/session/me").header("cookie", &cookie).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "me: {}", resp.body);
+    assert!(resp.body.contains("csrf_token"), "/me lleva CSRF: {}", resp.body);
+    assert_eq!(resp.cache_control.as_deref(), Some("no-store"),
+        "/me con CSRF no cacheable");
 }
