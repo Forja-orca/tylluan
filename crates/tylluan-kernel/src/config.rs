@@ -4073,17 +4073,31 @@ fn ensure_db_key(data_dir: &Path) -> anyhow::Result<String> {
                 // B33 ciclo2: sin entrada estable ni legada y con bases
                 // cifradas, generar aqui cementaba el lockout (carpeta
                 // copiada a otra maquina/usuario, entrada perdida).
-                bail_if_encrypted_dbs_without_key(
-                    data_dir,
-                    "el llavero no tiene ninguna clave para esta instalacion",
-                )?;
+                // Con semilla en disco la clave sale de ella (llavero
+                // inoperante, p. ej. keyring sin backend de sistema): se
+                // sigue al fallback por fichero, que valida la semilla.
+                if legacy_seed.is_none() {
+                    bail_if_encrypted_dbs_without_key(
+                        data_dir,
+                        "el llavero no tiene ninguna clave para esta instalacion",
+                    )?;
+                }
                 let mut raw = [0u8; 32];
                 OsRng.fill_bytes(&mut raw);
                 let key_hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
                 match entry.set_password(&key_hex) {
-                    Ok(()) => {
+                    Ok(()) if keychain_returns_key(&account, &key_hex) => {
                         tracing::info!("🔑 Generated DB encryption key, stored in OS keychain (never written to disk)");
                         return Ok(key_hex);
+                    }
+                    Ok(()) => {
+                        // El llavero acepto la clave pero no la devuelve a una
+                        // entrada nueva (sin backend de sistema, `keyring` cae en
+                        // un almacen en memoria que muere con el proceso). Fiarse
+                        // dejaria las bases cifradas con una clave perdida.
+                        tracing::warn!("OS keychain does not persist keys (read-back failed) — falling back to file-based key. \
+                             This does NOT protect against filesystem/disk access. \
+                             Set TYLLUAN_DB_KEY explicitly for real at-rest protection.");
                     }
                     Err(e) => {
                         tracing::warn!("Could not store key in OS keychain ({e}) — falling back to file-based key. \
@@ -4106,6 +4120,15 @@ fn ensure_db_key(data_dir: &Path) -> anyhow::Result<String> {
     }
 
     file_based_key_fallback(data_dir)
+}
+
+/// Comprueba con una entrada NUEVA que el llavero devuelve la clave recien
+/// guardada. Un backend en memoria (sin soporte de sistema compilado) acepta
+/// `set_password` y olvida la clave al crear otra entrada.
+fn keychain_returns_key(account: &str, key_hex: &str) -> bool {
+    keyring::Entry::new("tylluan-nexus-db", account)
+        .and_then(|e| e.get_password())
+        .is_ok_and(|k| k == key_hex)
 }
 
 /// Last-resort key storage for environments without an OS keychain (headless
@@ -8048,6 +8071,22 @@ mod b33_tests {
         assert!(!dir.join(INSTALL_ID_FILE).exists(), "sin identidad cementada");
         // El guardian del llavero comparte criterio.
         assert!(bail_if_encrypted_dbs_without_key(&dir, "falta la clave").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Llavero sin backend de sistema (el `keyring` del workspace no activa
+    /// ninguno): acepta la clave y no la devuelve. Dos arranques seguidos
+    /// sobre la misma carpeta, con una base cifrada ya creada entre medias,
+    /// deben dar la MISMA clave desde la semilla en disco, sin parada.
+    #[test]
+    fn llavero_sin_persistencia_cae_a_la_semilla_y_es_estable() {
+        if std::env::var("TYLLUAN_DB_KEY").is_ok() { return; }
+        let dir = temp_data_dir("llavero-mock");
+        let k1 = ensure_db_key(&dir).unwrap();
+        assert!(dir.join(".tylluan-db-key").exists(), "semilla creada");
+        base_cifrada_falsa(&dir);
+        let k2 = ensure_db_key(&dir).unwrap();
+        assert_eq!(k1, k2, "misma clave tras reabrir con una base cifrada");
         let _ = fs::remove_dir_all(&dir);
     }
 
