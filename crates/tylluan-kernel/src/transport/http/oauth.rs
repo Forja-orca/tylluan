@@ -54,6 +54,11 @@ pub struct OAuthState {
     /// el operador lo activo a proposito ([nexus] oauth_remembered_consent).
     /// Por defecto false: client_id+redirect conocidos no prueban identidad.
     remembered_consent: bool,
+    /// Oleada 4-D (pentest A:C06): tope de codes vivos (`0` = sin tope)
+    /// y vida de cada code. Interruptores del operador en
+    /// `[security] oauth_codes_max / oauth_code_ttl_secs`.
+    codes_max: usize,
+    code_ttl_secs: i64,
 }
 
 struct OAuthInner {
@@ -98,7 +103,16 @@ impl OAuthState {
             operator_credential: None,
             consents: Arc::new(super::oauth_consent::ConsentStore::in_memory()),
             remembered_consent: false,
+            codes_max: 128,
+            code_ttl_secs: 60,
         }
+    }
+
+    /// Oleada 4-D: límites de codes desde config del operador.
+    pub fn with_codes_limits(mut self, codes_max: usize, code_ttl_secs: u64) -> Self {
+        self.codes_max = codes_max;
+        self.code_ttl_secs = code_ttl_secs.clamp(10, 600) as i64;
+        self
     }
 
     /// A-12: opt-in explicito del operador al consentimiento recordado.
@@ -647,18 +661,42 @@ fn validate_authorization(
     })
 }
 
-/// Emite un code (60 s, un solo uso) y redirige con `state` + `iss`.
+/// Oleada 4-D (pentest A:C06): poda de codes. Fuera los caducados
+/// siempre; si hay tope (`max > 0`) y se llega a él, se desaloja el
+/// que antes caduca para hacer sitio al nuevo. Sin esto, un proceso
+/// local en dev_mode podía acumular codes sin límite en memoria.
+fn prune_codes(codes: &mut HashMap<String, PendingCode>, now: i64, max: usize) {
+    codes.retain(|_, c| c.expires_at > now);
+    if max == 0 {
+        return;
+    }
+    while codes.len() >= max {
+        let Some(oldest) = codes
+            .iter()
+            .min_by_key(|(_, c)| c.expires_at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        codes.remove(&oldest);
+    }
+}
+
+/// Emite un code (vida `oauth_code_ttl_secs`, un solo uso) y redirige
+/// con `state` + `iss`.
 fn issue_code(oauth: &OAuthState, headers: &HeaderMap, prepared: &PreparedAuth) -> Response {
     let code = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
 
     {
+        let now = chrono::Utc::now().timestamp();
         let mut codes = oauth.inner.codes.lock().unwrap_or_else(|e| e.into_inner());
+        prune_codes(&mut codes, now, oauth.codes_max);
         codes.insert(
             code.clone(),
             PendingCode {
                 code_challenge: prepared.code_challenge.clone(),
                 redirect_uri: prepared.redirect_uri.clone(),
-                expires_at: chrono::Utc::now().timestamp() + 60,
+                expires_at: now + oauth.code_ttl_secs,
                 resource: prepared.resource.clone(),
             },
         );
@@ -1027,7 +1065,10 @@ pub async fn token_handler(
 
     let pending = {
         let mut codes = oauth.inner.codes.lock().unwrap_or_else(|e| e.into_inner());
-        codes.remove(&form.code)
+        let pending = codes.remove(&form.code);
+        // Poda oportunista: el canje también limpia caducados ajenos.
+        prune_codes(&mut codes, chrono::Utc::now().timestamp(), 0);
+        pending
     };
 
     let Some(pending) = pending else {
@@ -1208,6 +1249,30 @@ mod fase1_tests {
             scope: None,
             response_type: None,
         }
+    }
+
+    /// Oleada 4-D (A:C06): la poda quita caducados y respeta el tope
+    /// desalojando el que antes caduca; el code legítimo nuevo entra.
+    #[test]
+    fn oleada4d_poda_codes_caducados_y_tope() {
+        let mut codes: HashMap<String, PendingCode> = HashMap::new();
+        let mk = |exp: i64| PendingCode {
+            code_challenge: "x".into(),
+            redirect_uri: "http://127.0.0.1/cb".into(),
+            expires_at: exp,
+            resource: None,
+        };
+        codes.insert("caducado".into(), mk(100));
+        codes.insert("viejo".into(), mk(200));
+        codes.insert("nuevo".into(), mk(300));
+        prune_codes(&mut codes, 150, 2);
+        assert!(!codes.contains_key("caducado"), "caducado podado");
+        assert!(!codes.contains_key("viejo"), "tope: desaloja el que antes caduca");
+        assert!(codes.contains_key("nuevo"), "el legítimo vivo se queda");
+        // Tope 0 = sin tope, pero la poda de caducados sigue.
+        codes.insert("caducado2".into(), mk(100));
+        prune_codes(&mut codes, 150, 0);
+        assert_eq!(codes.len(), 1);
     }
 
     /// R13: with dev_mode=false the authorize endpoint must REFUSE (Fase 1-a).

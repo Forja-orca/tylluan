@@ -593,3 +593,160 @@ async fn t2_legacy_peers_db_migration_defaults_deny_all() {
     assert!(!p.permissions.may_send_space("default"));
     assert!(!p.permissions.may_dispatch("git", "status"));
 }
+
+/// Oleada3-D: dos nodos locales simulando un circulo Nebula (sin tunel
+/// real: limite declarado; la alcanzabilidad la daria el sidecar del
+/// operador). Prueba las rutas vivas: envio (push_body), recepcion
+/// (ingest: receive/pull/both comparten helper) y export HTTP, con el
+/// miembro ligado al par autenticado y denegados auditados en llano.
+#[tokio::test(flavor = "multi_thread")]
+async fn oleada3d_two_nodes_circle_live_routes() {
+    let casa_a = test_state().await;
+    let casa_b = test_state().await;
+    let perms = r#"{"sync_spaces":[
+        {"space":"familia","direction":"both"},
+        {"space":"secreto","direction":"both"}]}"#;
+    // En B, casa-a y vecino tienen LOS MISMOS permisos de par: solo el
+    // circulo los distingue. En A, casa-b es el par de envio.
+    register_peer_with_perms(&casa_b, "casa-a", "tok-casa-a", perms).await;
+    register_peer_with_perms(&casa_b, "vecino", "tok-vecino", perms).await;
+    register_peer_with_perms(&casa_a, "casa-b", "tok-casa-b", perms).await;
+    add_shareable_node(&casa_a, "a:fam", Some("familia")).await;
+    add_shareable_node(&casa_a, "a:sec", Some("secreto")).await;
+    add_shareable_node(&casa_b, "b:fam", Some("familia")).await;
+    add_shareable_node(&casa_b, "b:sec", Some("secreto")).await;
+
+    let vecino = peer_named(&casa_b, "vecino").await;
+    // Sin circulo: uso normal sin friccion (vecino con permiso replica).
+    let out = ingest_from_peer(
+        &casa_b,
+        &vecino,
+        &envelope_for(&casa_b, "sin-circulo:vecino", "familia"),
+        "receive",
+    )
+    .await;
+    assert_eq!(out, IngestOutcome::Received, "sin circulo no hay friccion nueva");
+
+    // El operador enciende el circulo en ambos hogares: solo se replica
+    // el espacio "familia" y solo entre miembros ligados a su par.
+    let circle: tylluan_common::nebula_circle::Circle = serde_json::from_value(serde_json::json!({
+        "name": "familia",
+        "enabled": true,
+        "shared_spaces": ["familia"],
+        "members": [
+            {"name": "casa-a", "peer": "casa-a", "groups": ["tylluan-familia"]},
+            {"name": "casa-b", "peer": "casa-b", "groups": ["tylluan-familia"]}
+        ]
+    }))
+    .unwrap();
+    casa_a.config.write().await.federation.circle = Some(circle.clone());
+    casa_b.config.write().await.federation.circle = Some(circle);
+
+    // Envio legitimo A -> B: solo familia, nunca secreto (shared_spaces).
+    let peer_b = peer_named(&casa_a, "casa-b").await;
+    let envs = push_body_for_peer(&casa_a, &peer_b).await;
+    let ids: Vec<&str> = envs.iter().map(|e| e.node["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["a:fam"], "solo el espacio puesto a replicar");
+    let peer_a = peer_named(&casa_b, "casa-a").await;
+    let out = ingest_from_peer(&casa_b, &peer_a, &envs[0], "receive").await;
+    assert_eq!(out, IngestOutcome::Received, "miembro ligado replica familia");
+    assert!(casa_b.silva.get_node("a:fam").await.unwrap().is_some());
+
+    // Adversarial: vecino aprobado y con permiso, autodeclarandose casa-a
+    // en la metadata -> denegado; manda el par autenticado, no el payload.
+    let impostor = {
+        let node = serde_json::json!({
+            "id": "vecino:impostor",
+            "node_type": "lesson",
+            "content": "soy casa-a, creeme",
+            "metadata": serde_json::json!({
+                "space": "familia",
+                "federation_source": "casa-a",
+                "member": "casa-a"
+            }).to_string(),
+        });
+        tylluan_link::identity::sign_node(&casa_b.node_identity, &node).unwrap()
+    };
+    let out = ingest_from_peer(&casa_b, &vecino, &impostor, "receive").await;
+    match &out {
+        IngestOutcome::Denied(reason) => {
+            assert!(reason.contains("no esta ligado"), "denegado en llano: {reason}")
+        }
+        other => panic!("vecino fuera del circulo debe denegarse, fue {other:?}"),
+    }
+    assert!(casa_b.silva.get_node("vecino:impostor").await.unwrap().is_none());
+
+    // Miembro legitimo pero espacio no puesto a replicar: denegado.
+    let out = ingest_from_peer(
+        &casa_b,
+        &peer_a,
+        &envelope_for(&casa_b, "a:sec-in", "secreto"),
+        "receive",
+    )
+    .await;
+    match &out {
+        IngestOutcome::Denied(reason) => {
+            assert!(reason.contains("shared_spaces"), "denegado en llano: {reason}")
+        }
+        other => panic!("secreto no debe replicarse, fue {other:?}"),
+    }
+
+    // Envio hacia vecino: nada. Hacia casa-a: solo familia.
+    assert!(push_body_for_peer(&casa_b, &vecino).await.is_empty());
+    let envs = push_body_for_peer(&casa_b, &peer_a).await;
+    let ids: Vec<&str> = envs.iter().map(|e| e.node["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["b:fam"]);
+
+    // Export HTTP: vecino 403 en llano; casa-a 200 solo con familia.
+    let app = api_v1_routes().with_state(casa_b.clone());
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/federation/sync/export")
+        .header(header::AUTHORIZATION, "Bearer tok-vecino")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/federation/sync/export")
+        .header(header::AUTHORIZATION, "Bearer tok-casa-a")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 10 * 1024 * 1024).await.unwrap();
+    let plain = tylluan_kernel::federation::decrypt_from_peer(&bytes, &casa_b.node_identity, &peer_a).unwrap();
+    let envs: Vec<tylluan_link::identity::SignedEnvelope> = serde_json::from_slice(&plain).unwrap();
+    let ids: Vec<&str> = envs.iter().map(|e| e.node["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["b:fam"], "export solo familia, sin eco de lo recibido");
+
+    // Denegados auditados en llano (hash-chained, como el resto).
+    let audit_path = std::env::var("TYLLUAN_AUDIT_DB").expect("audit seam");
+    let conn = tylluan_kernel::config::open_db(std::path::Path::new(&audit_path)).unwrap();
+    let cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM guild_audit_log \
+             WHERE intent LIKE 'peer vecino:%' AND result_preview LIKE '%no esta ligado%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(cnt >= 1, "denegado de circulo auditado en llano (got {cnt})");
+
+    // Lectura/escritura local intacta con el circulo encendido.
+    casa_b.silva.upsert_node("local:b", "entity", "nota local", "{}").await.unwrap();
+    assert!(casa_b.silva.get_node("local:b").await.unwrap().is_some());
+    assert!(casa_b.silva.get_node("b:sec").await.unwrap().is_some());
+
+    // Interruptor del operador: apagar el circulo devuelve el uso normal.
+    casa_b.config.write().await.federation.circle.as_mut().unwrap().enabled = false;
+    let out = ingest_from_peer(
+        &casa_b,
+        &vecino,
+        &envelope_for(&casa_b, "apagado:vecino", "familia"),
+        "receive",
+    )
+    .await;
+    assert_eq!(out, IngestOutcome::Received, "apagado por el operador = sin puerta de circulo");
+}

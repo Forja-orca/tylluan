@@ -629,6 +629,51 @@ pub async fn hormones_handler(State(state): State<Arc<HttpState>>) -> impl IntoR
     })).into_response()
 }
 
+/// Revisión ciclo 2 (enumeración): `agent-profiles` devolvía los
+/// perfiles enteros a cualquier reader —`last_intent`, `persona` y
+/// `preferences` ajenos— saltándose la redacción de flota. Lo propio,
+/// el operador y el interruptor «flota visible» ven el perfil entero;
+/// el resto ve el roster (quién hay, rol, competencias) sin el detalle
+/// privado. Redactar, no ocultar que el agente existe: en casa ver la
+/// flota viva sigue siendo útil.
+fn redact_agent_profiles(
+    profiles: &[crate::memory::agent_profile::AgentProfile],
+    principal: &crate::transport::http::auth::Principal,
+    fleet_visible: bool,
+) -> Vec<serde_json::Value> {
+    use crate::transport::http::auth::principal::{
+        can_see_fleet_detail, same_agent_id, visible_last_intent,
+    };
+    let own = principal
+        .bound_canonical()
+        .unwrap_or_else(|| principal.canonical_agent_id());
+    let fleet = can_see_fleet_detail(principal, fleet_visible);
+    profiles
+        .iter()
+        .map(|profile| {
+            let mut value =
+                serde_json::to_value(profile).unwrap_or_else(|_| serde_json::json!({}));
+            if !fleet
+                && !same_agent_id(&profile.agent_id, &own)
+                && let Some(obj) = value.as_object_mut()
+            {
+                obj.insert(
+                    "last_intent".to_string(),
+                    serde_json::json!(visible_last_intent(
+                        principal,
+                        fleet_visible,
+                        Some(&profile.agent_id),
+                        &profile.last_intent,
+                    )),
+                );
+                obj.insert("persona".to_string(), serde_json::json!(""));
+                obj.insert("preferences".to_string(), serde_json::json!({}));
+            }
+            value
+        })
+        .collect()
+}
+
 // ── agent_profiles_handler ──────────────────────────────────────────────────
 pub async fn agent_profiles_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
     use axum::http::StatusCode;
@@ -653,6 +698,9 @@ pub async fn agent_profiles_handler(State(state): State<Arc<HttpState>>) -> impl
         });
     }
 
+    let principal = crate::transport::http::auth::Principal::capture();
+    let fleet_visible = state.config.read().await.security.fleet_visible_to_agents;
+    let profiles = redact_agent_profiles(&profiles, &principal, fleet_visible);
     (StatusCode::OK, Json(serde_json::json!({ "profiles": profiles }))).into_response()
 }
 
@@ -951,5 +999,48 @@ mod tests {
             "A2A Agent Card sovereign skills must match TylluanServer::kernel_tools()"
         );
     }
-}
 
+    #[test]
+    fn flota_agent_profiles_redacta_detalle_ajeno_y_respeta_propio_e_interruptor() {
+        use crate::memory::agent_profile::AgentProfile;
+        use crate::transport::http::auth::Principal;
+        let perfil = |id: &str| AgentProfile {
+            agent_id: id.to_string(),
+            first_seen: "2026-01-01".to_string(),
+            total_calls: 3,
+            competencies: serde_json::json!({"code": 0.9}),
+            last_intent: Some(format!("encargo privado de {id}")),
+            role: "generalist".to_string(),
+            reputation_score: 0.5,
+            domain_scores: Default::default(),
+            persona: format!("persona privada de {id}"),
+            preferences: serde_json::json!({"idioma": "es", "secreto": id}),
+        };
+        let profiles = vec![perfil("victima"), perfil("lector")];
+        let reader = Principal {
+            role: Some("reader".to_string()),
+            auth_kind: None,
+            bound_agent_id: Some("lector".to_string()),
+            principal_key: Some("token:r".to_string()),
+            context: None,
+        };
+        // Ataque: reader enumerando perfiles con el interruptor apagado.
+        let vistos = redact_agent_profiles(&profiles, &reader, false);
+        assert!(vistos[0]["last_intent"].is_null(), "intent ajeno redactado");
+        assert_eq!(vistos[0]["persona"], "");
+        assert_eq!(vistos[0]["preferences"], serde_json::json!({}));
+        // El roster sigue visible (quién hay y qué sabe hacer).
+        assert_eq!(vistos[0]["agent_id"], "victima");
+        assert_eq!(vistos[0]["competencies"]["code"], 0.9);
+        // Lo propio entero, sin fricción.
+        assert_eq!(vistos[1]["last_intent"], "encargo privado de lector");
+        assert_eq!(vistos[1]["persona"], "persona privada de lector");
+        // Interruptor del operador encendido: flota visible en casa.
+        let flota = redact_agent_profiles(&profiles, &reader, true);
+        assert_eq!(flota[0]["last_intent"], "encargo privado de victima");
+        assert_eq!(flota[0]["persona"], "persona privada de victima");
+        // Operador siempre entero aunque el interruptor esté apagado.
+        let op = redact_agent_profiles(&profiles, &Principal::internal(), false);
+        assert_eq!(op[0]["preferences"]["secreto"], "victima");
+    }
+}

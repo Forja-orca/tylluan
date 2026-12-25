@@ -3,13 +3,39 @@
 Licencia: **Nebula (slackhq/nebula) MIT**. Es un sidecar externo que
 instala el operador en cada hogar; Tylluan no lo enlaza, no lo empaqueta y
 no lo arranca solo. Tylluan emite el YAML por miembro y el plan de
-certificados (`nebula-cert`). LIMITE (F oleada2, bloque 9 NO cerrado):
-`federation::nebula::authorize` es el contrato de autorización testeado,
-pero HOY no está cableado en la ruta viva de recepción/dispatch de
-federación — ninguna petición real lo consulta todavía. No contar la
-autorización por círculo como protección activa hasta ese cableado
-(config del círculo en `tylluan.toml`, apagada por defecto, identidad del
-miembro ligada al par autenticado) con tests de ruta viva.
+certificados (`nebula-cert`). Desde oleada3-D la autorización está
+cableada en la ruta viva: recepción (receive/pull/both/auto-sync), envío
+(push/both/auto-sync), export HTTP y dispatch P2P consultan
+`federation::nebula::authorize_peer` antes de aceptar/enviar hechos o
+ejecutar una herramienta de otro hogar, con el miembro ligado al par
+autenticado (token o clave Noise), nunca a un nombre autodeclarado, y
+denegado auditado en lenguaje llano.
+
+## Encender la puerta en tylluan.toml
+
+Sin esta sección, o con `enabled = false`, la federación sigue como
+siempre con los permisos por par (sin fricción). Encendida, solo
+replican los miembros ligados a un par autenticado y solo los espacios
+de `shared_spaces` que además estén concedidos a ese par; un par
+aprobado que no sea miembro deja de replicar (puerta dura solo en el
+efecto externo; la lectura/escritura local no se toca). Apagarla
+devuelve el uso normal.
+
+```toml
+[federation.circle]
+enabled = true               # defecto: sin sección o false = no manda
+name = "familia"
+shared_spaces = ["familia"]  # qué puede replicarse; vacío = nada
+# allow_dangerous_dispatch = false  # puerta dura bash/filesystem/code
+[[federation.circle.members]]
+name = "casa-b"
+peer = "casa-b"              # par de federación autenticado ligado (defecto: name)
+groups = ["tylluan-familia"]
+# revoked = false            # true: deniega aunque el túnel siga llegando
+# cert_not_after_unix = 0    # caducidad del certificado, si la declaras
+[[federation.circle.members]]
+name = "casa-a"
+```
 
 **Alcanzable ≠ autorizado.** El túnel solo deja llegar al puerto de
 Tylluan (47004) entre miembros. Qué espacios se comparten y qué
@@ -20,7 +46,10 @@ operador (`federation::nebula::authorize`), con revocación y caducidad.
 
 | Puerta | Config | Defecto | Cómo cambiarlo | Efecto |
 |---|---|---|---|---|
-| Círculo | `enabled` en el JSON del círculo | `false` | `true` cuando quieras red | apagado = sin red nueva; el uso normal no cambia |
+| Círculo (puerta viva) | `[federation.circle] enabled` en tylluan.toml | sin sección / `false` | `true` cuando quieras la puerta | apagado = federación normal con permisos por par; encendido = solo miembros ligados replican |
+| Qué se replica | `shared_spaces` | vacío = nada | lista de espacios | intersección con el permiso del par y su dirección |
+| Miembro ↔ par | `peer` en cada miembro | el propio `name` | nombre del par autenticado | identidad desde token/Noise, nunca autodeclarada |
+| Círculo (emisión) | `enabled` en el JSON del círculo | `false` | `true` cuando quieras red | apagado = sin red nueva; el uso normal no cambia |
 | Puerto Nebula | `nebula_port` | 4242 | tu puerto UDP | escucha del sidecar en cada hogar |
 | Puerto Tylluan | `tylluan_port` | 47004 | si tu kernel usa otro | único puerto TCP que el firewall deja pasar |
 | Dispatch peligroso | `allow_dangerous_dispatch` | `false` | `true` a sabiendas | puerta dura: sin esto, bash/filesystem/code entre hogares se deniega aunque esté en la lista |
@@ -63,16 +92,22 @@ claves: solo rutas relativas y el plan de comandos.
 
 ## Qué está probado y qué no (límites)
 
-Probado en esta oleada (simulación local honesta, sin túnel real):
-validación del círculo, YAML determinista con firewall mínimo, plan de
-certificados CA+firma, matriz de alcanzabilidad de dos hogares y
-autorización (sin permiso deniega, revocado/caducado deniega, uso normal
-con permiso pasa, dispatch peligroso con puerta dura e interruptor).
+Probado (simulación local honesta, sin túnel real): validación del
+círculo, YAML determinista con firewall mínimo, plan de certificados
+CA+firma, matriz de alcanzabilidad de dos hogares, autorización (sin
+permiso deniega, revocado/caducado deniega, uso normal con permiso pasa,
+dispatch peligroso con puerta dura e interruptor) y, desde oleada3-D,
+la puerta en ruta viva con dos nodos locales: miembro ligado replica
+solo `shared_spaces`, par aprobado no miembro denegado y auditado en
+llano en recepción/envío/export/dispatch P2P, impostor que se
+autodeclara miembro denegado, sin círculo y con círculo apagado el uso
+normal sigue sin fricción, y la lectura local intacta.
 
-**No probado / no cableado**: túnel Nebula real entre dos hogares/VM,
-NAT traversal, `nebula -test` con el binario real y la consulta de
-`authorize` en la ruta viva de federación. El bloque 9 queda como
-emisión+contrato testeado, NO cerrado como protección en vivo.
+**No probado**: túnel Nebula real entre dos hogares/VM (ni loopback con
+sidecar: no había binario Nebula en la máquina de la oleada), NAT
+traversal y `nebula -test` con el binario real. La puerta de
+autorización sí está en vivo; la alcanzabilidad overlay sigue siendo
+del sidecar del operador y su checklist de abajo.
 
 Checklist VM declarada (dueño: quien tenga dos VM/hogares; evidencia:
 salida de comandos, no afirmaciones):

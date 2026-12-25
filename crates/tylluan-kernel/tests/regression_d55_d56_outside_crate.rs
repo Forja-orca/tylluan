@@ -181,7 +181,7 @@ fn victim_identity_app(state: std::sync::Arc<HttpState>, peer_name: &'static str
             async move {
                 let removed = state.peer_db.remove(peer_name).unwrap_or(false);
                 axum::response::Json(json!({
-                    "public_key": "mb8-pubkey-victim",
+                    "public_key": "abababababababababababababababababababababababababababababababab",
                     "removed_before_response": removed,
                 }))
             }
@@ -216,7 +216,7 @@ async fn d56_failed_pubkey_persist_never_leaves_an_approved_peer() {
     // Servidor de identidad sano (camino feliz).
     let happy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let happy_addr = happy_listener.local_addr().unwrap();
-    let happy_app = happy_identity_app("mb8-pubkey-happy");
+    let happy_app = happy_identity_app("cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd");
     tokio::spawn(async move { let _ = axum::serve(happy_listener, happy_app).await; });
 
     let app = build_router(state.clone());

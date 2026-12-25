@@ -155,6 +155,7 @@ async fn test_split_brain_partition_then_heal() {
         clock: 5,
         hardware: HardwareCaps::default(),
         ed25519_pubkey: None,
+        signature: None,
     };
     let entry_x_fresh = GossipEntry {
         node_id: "node-x".to_string(),
@@ -163,6 +164,7 @@ async fn test_split_brain_partition_then_heal() {
         clock: 10,
         hardware: HardwareCaps::default(),
         ed25519_pubkey: None,
+        signature: None,
     };
 
     engine_a.store_entries(&[entry_x_stale]);

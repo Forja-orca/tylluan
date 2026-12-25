@@ -21,8 +21,8 @@ pub struct DiagnosticReport {
     pub system: SystemHealth,
     pub config_valid: bool,
     pub suggestions: Vec<String>,
-    /// 1.2: informe del guardian determinista (G-01/G-02/G-06/G-07/G-12
-    /// evaluadas; el resto del catalogo se nombra no evaluado).
+    /// 1.2: informe del guardian determinista (oleada 3: las 12 reglas
+    /// evaluadas sobre hechos reales; lo que no corra se nombra).
     #[serde(default)]
     pub guardian: Option<crate::security::guardian::GuardianReport>,
 }
@@ -154,14 +154,106 @@ impl Doctor {
         self.silva.set_op_label("doctor");
         let config_valid = self.check_config_valid(&mut issues, &mut suggestions);
 
-        // 1.2: guardian determinista sobre inventario real + config.
-        // Observa y degrada con mensaje en llano; no borra ni se auto-cura.
-        let guardian = crate::security::guardian::kernel_report(
-            crate::config::TylluanConfig::load().ok().as_ref(),
-        );
+        // 1.2: guardian determinista sobre inventario real + config +
+        // estado en disco. Observa y degrada con mensaje en llano; no
+        // borra, no bloquea y no se auto-cura: sus textos son aviso +
+        // accion recomendada. G-08 en vivo sale del registro: huella
+        // actual de cada herramienta externa activa frente a la
+        // consentida (las guilds Python no llevan ese consentimiento).
+        //
+        // Coste: la foto lee disco y verifica la cadena del diario
+        // (incremental, con cache por max id/conteo), asi que va en
+        // spawn_blocking: en el executor async bloqueaba el diagnose
+        // entero (y todo lo demas) con diarios grandes. Solo la
+        // lectura del registro (async, con timeout) va fuera.
+        let mut live_consents: Vec<crate::security::guardian::ToolConsentFact> = Vec::new();
+        let mut live_unreadable: Vec<String> = Vec::new();
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.registry.read(),
+        )
+        .await
+        {
+            Ok(reg) => {
+                use crate::registry::guild_process::GuildLauncher;
+                for guild in reg.guilds.values() {
+                    let external = matches!(
+                        guild.launcher,
+                        GuildLauncher::External { .. }
+                            | GuildLauncher::Http { .. }
+                            | GuildLauncher::Sse { .. }
+                    );
+                    if !external {
+                        continue;
+                    }
+                    for tool in &guild.tools {
+                        live_consents.push(
+                            crate::security::guardian::ToolConsentFact {
+                                subject: format!("{}.{}", guild.name, tool.name),
+                                approved_fingerprint: guild
+                                    .tool_integrity
+                                    .approved_fingerprint(&tool.name)
+                                    .map(str::to_string),
+                                current_fingerprint:
+                                    crate::registry::tool_integrity::fingerprint(tool),
+                                active: true,
+                            },
+                        );
+                    }
+                }
+            }
+            Err(_) => live_unreadable
+                .push("registro de guilds (timeout al leerlo para el guardian)".into()),
+        }
+        let guardian = match tokio::task::spawn_blocking(move || {
+            let config = crate::config::TylluanConfig::load().ok();
+            let mut snapshot =
+                crate::security::guardian::kernel_snapshot(config.as_ref());
+            snapshot.tool_consents.extend(live_consents);
+            snapshot.unreadable_sources.extend(live_unreadable);
+            crate::security::guardian::evaluate(&snapshot)
+        })
+        .await
+        {
+            Ok(report) => report,
+            Err(e) => {
+                // Ni verde en silencio ni panic del doctor: G-07
+                // nombrado con las 12 reglas no evaluadas.
+                crate::security::guardian::GuardianReport {
+                    catalog_version: crate::security::guardian::GUARDIAN_CATALOG_VERSION,
+                    findings: vec![crate::security::guardian::GuardianFinding {
+                        rule: "G-07".into(),
+                        severity: "critica".into(),
+                        subject: "guardian del doctor".into(),
+                        detail: format!("la foto del guardian no se pudo construir: {e}"),
+                        auto_action:
+                            "revisar el log del kernel y repetir el diagnostico".into(),
+                        escalate: true,
+                        plain: "Aviso: no he podido construir la foto del guardian para revisarla; la trato como sospechosa en vez de darla por buena. Accion recomendada: revisar el log del kernel y repetir el diagnostico.".into(),
+                    }],
+                    evaluated_rules: Vec::new(),
+                    not_evaluated_rules: crate::security::guardian::GUARDIAN_CATALOG
+                        .iter()
+                        .map(|r| r.id.to_string())
+                        .collect(),
+                    not_evaluated_details: vec![format!("guardian no evaluado: {e}")],
+                    cedar_mode: "enforce".into(),
+                    cedar_audit: vec![format!("guardian no evaluado: {e}")],
+                }
+            }
+        };
+        // Evaluacion parcial nombrada (p. ej. G-04 en filas viejas sin
+        // resumen de argumentos): se dice en llano como sugerencia, no
+        // degrada el doctor para siempre por historia anterior.
+        for detail in &guardian.not_evaluated_details {
+            suggestions.push(format!("Guardian: {detail}"));
+        }
         for f in &guardian.findings {
             issues.push(format!("[{} {}] {}", f.rule, f.severity, f.plain));
-            suggestions.push(format!("Guardian {}: {}", f.rule, f.auto_action));
+            suggestions.push(format!(
+                "Guardian {} (accion recomendada; el doctor solo observa, no la ha ejecutado): {}",
+                f.rule, f.auto_action
+            ));
         }
 
         // 2. Check Guilds

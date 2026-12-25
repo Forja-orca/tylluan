@@ -561,7 +561,10 @@ export class NexusBridge {
         
         if (!resp.ok) {
           const errBody = await resp.json().catch(() => ({}));
-          throw new Error(errBody.message || `HTTP Error: ${resp.status}`);
+          // El kernel nombra el fallo en `error` (defensa) o `message`:
+          // el panel debe mostrar el error real, no solo el código.
+          const detail = errBody.error || errBody.message;
+          throw new Error(detail ? `HTTP Error: ${resp.status}: ${detail}` : `HTTP Error: ${resp.status}`);
         }
         
         return await resp.json();

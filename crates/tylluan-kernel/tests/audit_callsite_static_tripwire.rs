@@ -19,6 +19,11 @@
 //!   fila 5 silva/edge D-34 ...... row5_silva_edge_audit_call_is_live
 //!                                 (+ conductora existente: cola_d34_acceptance)
 //!
+//! Oleada 5-A/G: las filas 3 y 4 llaman a `audit_or_warn_with_args`
+//! (resumen redactado de argumentos, G-04/M-4); el patron exige la
+//! llamada real completa, con sus argumentos, en linea viva: si
+//! desaparece, se comenta o se le quita el resumen, esto falla igual.
+//!
 //! Run: cargo test -p tylluan-kernel --test audit_callsite_static_tripwire
 
 const HANDLERS_RS: &str = include_str!("../src/transport/server/handlers.rs");
@@ -60,7 +65,7 @@ fn row2_kernel_tool_audit_call_is_live() {
 #[test]
 fn row3_outcome_audit_call_is_live() {
     assert!(
-        live_line(OUTCOME_RS, "audit_or_warn(&audit_intent, &audit_guild"),
+        live_line(OUTCOME_RS, "audit_or_warn_with_args(&audit_intent, &audit_guild, &audit_tool, &audit_agent, audit_success, &audit_preview, audit_latency_ms, audit_hitl, Some(&audit_args))"),
         "M-BUFFY-7: la fila 3 de T-DSH-67 (audit de dispatch de tylluan_do en \
          post_process_outcome, outcome.rs) desapareció o quedó comentada. El \
          test D-28 de lib la verifica por conducto; si retiras la llamada, \
@@ -71,7 +76,7 @@ fn row3_outcome_audit_call_is_live() {
 #[test]
 fn row4_external_mcp_audit_call_is_live() {
     assert!(
-        live_line(EXTERNAL_MCP_RS, "audit_or_warn(&audit_intent, &audit_guild"),
+        live_line(EXTERNAL_MCP_RS, "audit_or_warn_with_args(&audit_intent, &audit_guild, &audit_tool, &audit_agent, audit_success, &audit_preview, 0, false, audit_args.as_ref())"),
         "M-BUFFY-7: la fila 4 de T-DSH-67 (audit de llamadas a MCP externos, \
          external_mcp.rs) desapareció o quedó comentada. Si el cambio es \
          intencional, elimina/ajusta este tripwire JUNTO con la llamada."

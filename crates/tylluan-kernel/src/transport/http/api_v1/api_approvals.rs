@@ -15,17 +15,35 @@ use std::sync::Arc;
 use crate::transport::http::auth::{current_auth_kind, current_bound_agent_id, operator_gate_allows};
 use crate::transport::http::HttpState;
 
+/// Quien mira la lista de juicios pendientes: identidad y clases de
+/// la credencial autenticada, nunca del payload. Agrupado para que
+/// `unify_approvals` no reciba ocho argumentos sueltos (clippy) y
+/// para que cada booleano lleve su nombre en el sitio de llamada.
+pub(crate) struct ApprovalViewer<'a> {
+    pub requester: &'a str,
+    pub operator: bool,
+    pub requester_principal: Option<&'a str>,
+    pub peer_writer: bool,
+    pub human_operator: bool,
+    pub minor_enabled: bool,
+}
+
 /// Marca cada entrada con `kind`, `can_*` y el estado, **en el servidor**.
 ///
 /// Puro: el cliente no decide permisos y el test no necesita HTTP.
 pub(crate) fn unify_approvals(
     grants: Vec<serde_json::Value>,
     plans: Vec<serde_json::Value>,
-    requester: &str,
-    operator: bool,
-    requester_principal: Option<&str>,
-    peer_writer: bool,
+    viewer: ApprovalViewer<'_>,
 ) -> Vec<serde_json::Value> {
+    let ApprovalViewer {
+        requester,
+        operator,
+        requester_principal,
+        peer_writer,
+        human_operator,
+        minor_enabled,
+    } = viewer;
     // A-10: sin clase operador solo se ven los juicios propios (por
     // credencial o binding). Antes reader veía grants y planes ajenos
     // con su intent. `author_principal` se usa para filtrar y no sale.
@@ -55,8 +73,9 @@ pub(crate) fn unify_approvals(
             }
             obj.insert("kind".into(), serde_json::json!("grant"));
             obj.insert("state".into(), serde_json::json!("pending"));
-            // K-01: un grant solo lo aprueba el operador.
-            obj.insert("can_approve".into(), serde_json::json!(operator));
+            // K-01 + A-1: un grant solo lo aprueba el operador REAL
+            // humano (panel/maestro); stdio/dev-bypass no.
+            obj.insert("can_approve".into(), serde_json::json!(human_operator));
             obj.insert("can_hold".into(), serde_json::json!(false));
             obj.insert("can_withdraw".into(), serde_json::json!(false));
         }
@@ -73,8 +92,14 @@ pub(crate) fn unify_approvals(
         let low_risk = crate::registry::tools::TOOL_METADATA
             .get(tool.as_str())
             .is_some_and(|m| m.risk_level == crate::registry::tools::RiskLevel::Low);
-        let can_approve = operator
-            || (peer_writer && low_risk && puede_aprobar(&autor, requester, false));
+        // A-1: en modo menor solo aprueba el operador real humano;
+        // fuera, clase operador o par writer+ de riesgo bajo no autor.
+        let can_approve = if minor_enabled {
+            human_operator
+        } else {
+            operator
+                || (peer_writer && low_risk && puede_aprobar(&autor, requester, false))
+        };
         if let Some(obj) = item.as_object_mut() {
             obj.remove("author_principal");
             // K-03: los valores (redactados) solo los ve quien puede
@@ -445,10 +470,14 @@ pub async fn list_approvals_handler(State(_state): State<Arc<HttpState>>) -> imp
     let approvals = unify_approvals(
         grants,
         plans,
-        &requester,
-        operator,
-        principal.principal_key.as_deref(),
-        peer_writer,
+        ApprovalViewer {
+            requester: &requester,
+            operator,
+            requester_principal: principal.principal_key.as_deref(),
+            peer_writer,
+            human_operator: principal.is_human_operator(),
+            minor_enabled: crate::security::minor_mode::enabled(),
+        },
     );
     Json(serde_json::json!({
         "approvals": approvals,
@@ -465,6 +494,23 @@ mod tests {
         serde_json::json!({"id": "g1", "guild": "fs", "tool_name": "write", "agent_id": agent})
     }
 
+    fn viewer<'a>(
+        requester: &'a str,
+        operator: bool,
+        peer_writer: bool,
+        human_operator: bool,
+        minor_enabled: bool,
+    ) -> ApprovalViewer<'a> {
+        ApprovalViewer {
+            requester,
+            operator,
+            requester_principal: None,
+            peer_writer,
+            human_operator,
+            minor_enabled,
+        }
+    }
+
     fn plan(agent: &str) -> serde_json::Value {
         serde_json::json!({"id": "p1", "guild": "bash", "tool_name": "run", "agent_id": agent, "state": "pending"})
     }
@@ -472,7 +518,7 @@ mod tests {
     /// Los dos almacenes salen en la misma lista, cada uno con su `kind`.
     #[test]
     fn une_grants_y_planes_con_su_kind() {
-        let out = unify_approvals(vec![grant("a")], vec![plan("a")], "b", true, None, false);
+        let out = unify_approvals(vec![grant("a")], vec![plan("a")], viewer("b", true, false, true, false));
         assert_eq!(out.len(), 2);
         assert_eq!(out[0]["kind"], "grant");
         assert_eq!(out[1]["kind"], "plan");
@@ -484,7 +530,7 @@ mod tests {
     /// D-13 en la respuesta: el autor de un plan no puede aprobarlo…
     #[test]
     fn el_autor_no_puede_aprobar_su_plan() {
-        let out = unify_approvals(vec![], vec![plan("deep")], "deep", false, None, true);
+        let out = unify_approvals(vec![], vec![plan("deep")], viewer("deep", false, true, false, false));
         assert_eq!(out[0]["can_approve"], false);
         // …pero sí puede ponerlo en duda y retirarlo.
         assert_eq!(out[0]["can_hold"], true);
@@ -494,21 +540,33 @@ mod tests {
     /// …ni un agente anónimo sobre otro anónimo (misma regla que aprobar).
     #[test]
     fn anonimo_sobre_anonimo_tampoco() {
-        let out = unify_approvals(vec![], vec![plan("anonymous")], "anonymous", false, None, true);
+        let out = unify_approvals(vec![], vec![plan("anonymous")], viewer("anonymous", false, true, false, false));
         assert_eq!(out[0]["can_approve"], false);
     }
 
     /// El operador sí puede aprobar lo suyo.
     #[test]
     fn el_operador_puede_aprobar_lo_suyo() {
-        let out = unify_approvals(vec![], vec![plan("deep")], "deep", true, None, false);
+        let out = unify_approvals(vec![], vec![plan("deep")], viewer("deep", true, false, true, false));
         assert_eq!(out[0]["can_approve"], true);
+    }
+
+    /// A-1: stdio/dev (operator=true, human=false) no ve can_approve
+    /// en grants ni en planes con modo menor; el humano sí.
+    #[test]
+    fn a1_stdio_no_puede_aprobar_en_modo_menor_ni_grants() {
+        let out = unify_approvals(vec![grant("a")], vec![plan("a")], viewer("b", true, true, false, true));
+        assert_eq!(out[0]["can_approve"], false, "grant: stdio/dev no concede");
+        assert_eq!(out[1]["can_approve"], false, "plan en modo menor: solo humano");
+        let out = unify_approvals(vec![grant("a")], vec![plan("a")], viewer("b", true, false, true, true));
+        assert_eq!(out[0]["can_approve"], true);
+        assert_eq!(out[1]["can_approve"], true);
     }
 
     /// `withdraw` es solo para el autor (un tercero ve false).
     #[test]
     fn withdraw_solo_para_el_autor() {
-        let out = unify_approvals(vec![], vec![plan("deep")], "buffy", true, None, false);
+        let out = unify_approvals(vec![], vec![plan("deep")], viewer("buffy", true, false, true, false));
         assert_eq!(out[0]["can_withdraw"], false);
         assert_eq!(out[0]["can_approve"], true, "un plan ajeno sí se puede aprobar");
     }

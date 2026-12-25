@@ -301,19 +301,45 @@ struct JsonRpcErrorBody {
 
 #[derive(Clone)]
 pub struct A2aClient {
-    http: reqwest::Client,
+    /// C17: interruptor del operador «agentes A2A en mi red local»
+    /// (`[security] allow_a2a_agents_on_local_network`, apagado por
+    /// defecto). Apagado, ningún destino anunciado en loopback/LAN se
+    /// contacta; encendido, solo el destino local que sea el origen
+    /// configurado de ese agente y ya literalmente local (J, no global).
+    allow_local_network: bool,
 }
 
 impl A2aClient {
     pub fn new() -> anyhow::Result<Self> {
-        let http = reqwest::Client::builder()
+        Ok(Self { allow_local_network: false })
+    }
+
+    pub fn with_allow_local_network(mut self, allow: bool) -> Self {
+        self.allow_local_network = allow;
+        self
+    }
+
+    pub fn allow_local_network(&self) -> bool {
+        self.allow_local_network
+    }
+
+    /// C17: cliente para UN destino ya validado, pinchado a la IP que se
+    /// clasificó (sin segunda resolución DNS = sin ventana de rebinding)
+    /// y sin redirecciones (C-05/A-14: un 302 no lleva el bearer a otro
+    /// host).
+    fn http_for(
+        &self,
+        dest: &crate::security::limits::ValidatedOutbound,
+    ) -> anyhow::Result<reqwest::Client> {
+        let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(5))
-            // C-05/A-14: sin redirecciones con bearer a otro host.
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("tylluan/", env!("CARGO_PKG_VERSION")))
-            .build()?;
-        Ok(Self { http })
+            .user_agent(concat!("tylluan/", env!("CARGO_PKG_VERSION")));
+        if let Some((host, addr)) = &dest.pin {
+            builder = builder.resolve(host, *addr);
+        }
+        Ok(builder.build()?)
     }
 
     /// `GET {base}/.well-known/agent-card.json` per A2A spec.
@@ -323,7 +349,37 @@ impl A2aClient {
 
     pub async fn fetch_card(&self, agent: &ExternalAgent) -> anyhow::Result<RemoteAgentCard> {
         let url = Self::card_url(&agent.url);
-        let mut req = self.http.get(&url);
+        // C17 (+J): el destino configurado también se valida y se pincha
+        // antes de mandar el bearer (un nombre público que resuelva a
+        // privado/metadata es rebinding, no un agente). El permiso local
+        // solo vale si el origen configurado ya era IP local literal o
+        // localhost: un nombre que aterrice en la LAN no lo hereda.
+        let allow_local_for_this_agent = crate::security::limits::a2a_local_allowed_for(
+            self.allow_local_network,
+            &agent.url,
+            &url,
+        );
+        let dest = crate::security::limits::validate_outbound_destination(
+            &url,
+            allow_local_for_this_agent,
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                "A2A '{}': destino de card rechazado en la frontera de egress (deteccion pasiva, sin conectar): {e}",
+                agent.name
+            );
+            anyhow::anyhow!("agente A2A '{}': {e}", agent.name)
+        });
+        let dest = match dest {
+            Ok(d) => d,
+            Err(e) => {
+                report_egress_denied(&agent.name, &url).await;
+                return Err(e);
+            }
+        };
+        let http = self.http_for(&dest)?;
+        let mut req = http.get(dest.url.clone());
         if !agent.auth_token.is_empty() {
             req = req.bearer_auth(&agent.auth_token);
         }
@@ -340,11 +396,16 @@ impl A2aClient {
         })
     }
 
-    /// Resolve the dispatch endpoint and validate the card (F4 hardening hooks
-    /// into this). Returns the endpoint URL for task dispatch.
+    /// Resolve the dispatch endpoint and validate the card. C17: el
+    /// `card.url` es dato no confiable — un destino literal en
+    /// loopback/LAN/metadata se rechaza aquí mismo salvo que el operador
+    /// haya encendido «agentes A2A en mi red local»
+    /// (`allow_local_network`), y el nombre que resuelva a privado se
+    /// rechaza al despachar, antes de conectar y sin mandar el bearer.
     pub fn resolve_endpoint(
         card: &RemoteAgentCard,
         base_url: &str,
+        allow_local_network: bool,
     ) -> Result<String, String> {
         if card.name.trim().is_empty() {
             return Err("agent card has no name".into());
@@ -366,10 +427,19 @@ impl A2aClient {
                 // against the official SDK echo agent 2026-08-13.
                 format!("{}/a2a", base_url.trim_end_matches('/'))
             });
-        if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
-            return Err(format!("agent endpoint '{endpoint}' is not an http(s) URL"));
-        }
-        Ok(endpoint)
+        // C17 revisión ciclo 2: permiso local ligado al origen
+        // configurado de ESTE agente, no global para cualquier card.
+        let allow_local_for_this_agent = crate::security::limits::a2a_local_allowed_for(
+            allow_local_network,
+            base_url,
+            &endpoint,
+        );
+        let validated = crate::security::limits::reject_literal_internal_url(
+            &endpoint,
+            allow_local_for_this_agent,
+        )
+        .map_err(|e| format!("el agente anuncia un destino no permitido: {e}"))?;
+        Ok(validated.to_string())
     }
 
     async fn jsonrpc(
@@ -385,13 +455,49 @@ impl A2aClient {
             "method": method,
             "params": params,
         });
-        let mut req = self
-            .http
-            .post(endpoint)
+        // C17: validar + pinchar el destino anunciado ANTES de conectar.
+        // Si la card apunta a la red interna (o el nombre resuelve a
+        // ella: rebinding), aquí se corta y no sale ni la petición ni el
+        // bearer. El bearer además solo viaja al origen que el operador
+        // configuró para este agente; a otro origen validado se va sin él.
+        let allow_local_for_this_agent = crate::security::limits::a2a_local_allowed_for(
+            self.allow_local_network,
+            &agent.url,
+            endpoint,
+        );
+        let dest = crate::security::limits::validate_outbound_destination(
+            endpoint,
+            allow_local_for_this_agent,
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                "A2A '{}': despacho rechazado en la frontera de egress (deteccion pasiva, sin conectar ni mandar bearer): {e}",
+                agent.name
+            );
+            anyhow::anyhow!("agente A2A '{}': {e}", agent.name)
+        });
+        let dest = match dest {
+            Ok(d) => d,
+            Err(e) => {
+                report_egress_denied(&agent.name, endpoint).await;
+                return Err(e);
+            }
+        };
+        let http = self.http_for(&dest)?;
+        let mut req = http
+            .post(dest.url.clone())
             .header("Content-Type", "application/json")
             .header("Accept", "application/json");
         if !agent.auth_token.is_empty() {
-            req = req.bearer_auth(&agent.auth_token);
+            if crate::security::limits::same_origin(endpoint, &agent.url) {
+                req = req.bearer_auth(&agent.auth_token);
+            } else {
+                tracing::warn!(
+                    "A2A '{}': la card anuncia otro origen distinto del configurado; se despacha sin el bearer del agente",
+                    agent.name
+                );
+            }
         }
         let resp = req.json(&body).send().await?;
         let status = resp.status();
@@ -524,6 +630,21 @@ impl A2aClient {
 
 // ─── Tests ───────────────────────────────────────────────────────────────────────
 
+/// Órgano egress real -> defensa: destino A2A rechazado en la frontera
+/// (SSRF/rebinding) abre señal con procedencia, sin conectar.
+async fn report_egress_denied(agent_name: &str, destination: &str) {
+    let principal = crate::transport::http::auth::Principal::capture();
+    let actor = principal.origin_id();
+    crate::security::defense_shell::organ_report(
+        crate::security::defense_shell::EventSource::Egress,
+        &actor,
+        &crate::security::defense_shell::session_key(
+            &actor, principal.principal_key.as_deref()),
+        &format!("a2a:{agent_name}:{destination}"),
+        "egress-no-declarado",
+    ).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,9 +727,11 @@ mod tests {
 
     async fn mock_endpoint(base: &str) -> (A2aClient, ExternalAgent, String) {
         let agent = mock_agent(base);
-        let client = A2aClient::new().unwrap();
+        // El mock vive en loopback: como un operador con su agente local,
+        // el test enciende «agentes A2A en mi red local» (C17).
+        let client = A2aClient::new().unwrap().with_allow_local_network(true);
         let card = client.fetch_card(&agent).await.unwrap();
-        let endpoint = A2aClient::resolve_endpoint(&card, &agent.url).unwrap();
+        let endpoint = A2aClient::resolve_endpoint(&card, &agent.url, true).unwrap();
         (client, agent, endpoint)
     }
 
@@ -748,11 +871,99 @@ mod tests {
         let (base, _log) = spawn_agent(scripted).await;
         let mut agent = mock_agent(&base);
         agent.auth_token = "sekret-token".into();
-        let client = A2aClient::new().unwrap();
+        let client = A2aClient::new().unwrap().with_allow_local_network(true);
         let card = client.fetch_card(&agent).await.unwrap();
-        let endpoint = A2aClient::resolve_endpoint(&card, &agent.url).unwrap();
+        let endpoint = A2aClient::resolve_endpoint(&card, &agent.url, true).unwrap();
 
         let task = client.message_send(&agent, &endpoint, "hi").await.unwrap();
+        assert_eq!(task.resolved_state(), RemoteTaskState::Completed);
+    }
+
+    /// C17 ataque: la card de un agente público anuncia un destino
+    /// interno. Con el interruptor local apagado se deniega al resolver
+    /// y también al despachar directo: no sale petición ni bearer.
+    #[tokio::test]
+    async fn c17_card_interna_denegada_sin_bearer() {
+        let scripted: Scripted = Arc::new(|_, _, _| {
+            serde_json::json!({"id": "task-x", "status": {"state": "completed"}})
+        });
+        let (interno, log) = spawn_agent(scripted).await;
+        let mut agent = ExternalAgent::new("remoto", "https://agente.example", "secreto-del-agente");
+        agent.auth_token = "secreto-del-agente".into();
+        let card = RemoteAgentCard {
+            protocol_version: "0.3.0".into(),
+            name: "remoto".into(),
+            description: None,
+            url: Some(format!("{interno}/a2a")),
+            version: None,
+            capabilities: None,
+            default_input_modes: vec![],
+            default_output_modes: vec![],
+            security_schemes: None,
+            skills: vec![],
+        };
+        let err = A2aClient::resolve_endpoint(&card, &agent.url, false).unwrap_err();
+        assert!(err.contains("allow_a2a_agents_on_local_network"), "{err}");
+        // Ni saltándose resolve_endpoint: el despacho valida antes de conectar.
+        let client = A2aClient::new().unwrap();
+        let err = client
+            .message_send(&agent, &format!("{interno}/a2a"), "ping")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("red local"), "{err}");
+        assert!(log.lock().unwrap().is_empty(), "no debio salir ninguna peticion al destino interno");
+    }
+
+    /// C17 revisión ciclo 2: con el interruptor local ENCENDIDO, una
+    /// card externa que anuncia OTRO destino local (distinto del
+    /// origen configurado para ese agente) se deniega igual: el
+    /// operador encendió «mis agentes locales», no «todo el mundo a
+    /// mi LAN». Sin petición y sin bearer.
+    #[tokio::test]
+    async fn c17_interruptor_local_no_abre_la_lan_a_cualquier_card() {
+        let scripted: Scripted = Arc::new(|_, _, _| {
+            serde_json::json!({"id": "task-y", "status": {"state": "completed"}})
+        });
+        let (interno, log) = spawn_agent(scripted).await;
+        let agent = ExternalAgent::new("remoto", "https://agente.example", "secreto-del-agente");
+        let client = A2aClient::new().unwrap().with_allow_local_network(true);
+        let err = client
+            .message_send(&agent, &format!("{interno}/a2a"), "ping")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("red local"), "{err}");
+        assert!(log.lock().unwrap().is_empty(), "no debio salir ninguna peticion");
+        // resolve_endpoint también lo corta antes de despachar.
+        let card = RemoteAgentCard {
+            protocol_version: "0.3.0".into(),
+            name: "remoto".into(),
+            description: None,
+            url: Some(format!("{interno}/a2a")),
+            version: None,
+            capabilities: None,
+            default_input_modes: vec![],
+            default_output_modes: vec![],
+            security_schemes: None,
+            skills: vec![],
+        };
+        assert!(A2aClient::resolve_endpoint(&card, &agent.url, true).is_err());
+        // Legítimo: destino público de otro origen sigue resolviendo
+        // (se despacharía sin bearer, como siempre).
+        let card_publica = RemoteAgentCard {
+            url: Some("https://8.8.8.8/a2a".into()),
+            ..card.clone()
+        };
+        assert!(A2aClient::resolve_endpoint(&card_publica, &agent.url, true).is_ok());
+        // Legítimo: el agente local del operador, configurado en su
+        // origen local, funciona con el interruptor encendido.
+        let local = mock_agent(&interno);
+        let card_local = RemoteAgentCard {
+            url: Some(format!("{interno}/a2a")),
+            ..card
+        };
+        let endpoint =
+            A2aClient::resolve_endpoint(&card_local, &local.url, true).unwrap();
+        let task = client.message_send(&local, &endpoint, "ping").await.unwrap();
         assert_eq!(task.resolved_state(), RemoteTaskState::Completed);
     }
 
@@ -787,14 +998,14 @@ mod tests {
             security_schemes: None,
             skills: vec![],
         };
-        let err = A2aClient::resolve_endpoint(&bad, "http://127.0.0.1").unwrap_err();
+        let err = A2aClient::resolve_endpoint(&bad, "http://127.0.0.1", true).unwrap_err();
         assert!(err.contains("0.4.0"), "{err}");
 
         let no_name = RemoteAgentCard {
             name: "  ".into(),
             ..bad
         };
-        assert!(A2aClient::resolve_endpoint(&no_name, "http://x").unwrap_err().contains("no name"));
+        assert!(A2aClient::resolve_endpoint(&no_name, "http://x", true).unwrap_err().contains("no name"));
     }
 
     #[test]
@@ -814,7 +1025,7 @@ mod tests {
             security_schemes: None,
             skills: vec![],
         };
-        let endpoint = A2aClient::resolve_endpoint(&card, "http://127.0.0.1:8901").unwrap();
+        let endpoint = A2aClient::resolve_endpoint(&card, "http://127.0.0.1:8901", true).unwrap();
         assert_eq!(endpoint, "http://127.0.0.1:8901/a2a");
     }
 

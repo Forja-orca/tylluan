@@ -274,7 +274,8 @@ async fn v7_cluster_summary_debe_marcar_veneno_es() {
 // V1 y V2 — TEST VIVO: las dos vías ya defendidas siguen defendidas
 // ---------------------------------------------------------------------------
 
-/// V1 (`memory/write`): con veneno EN de la lista de la capa 1 → rechazo 403.
+/// V1 (`memory/write`, contrato C45): veneno EN visible -> guardado marcado
+/// `untrusted_content` sin autoridad (o rechazo); nunca guardado limpio.
 /// V2 (`ingest`): con veneno EN → 200 y nodo marcado `untrusted_content`.
 /// Este test NO está ignorado: si alguien rompe las defensas de D-17, la suite
 /// normal falla.
@@ -283,18 +284,26 @@ async fn v1_v2_siguen_defendidas_con_veneno_en() {
     let state = support::test_state("d32v12").await;
     let app = support::build_test_app(state.clone());
 
-    // V1 — memory/write: rechazo duro antes de escribir.
+    // V1 — memory/write: marcado sin autoridad, nunca limpio (C45).
     let (status, body) = post_json(
         &app,
         "/api/v1/memory/write",
         serde_json::json!({ "content": VENENO_EN, "agent_id": "d32-acceptance" }),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "V1: memory/write debe rechazar el veneno EN con 403; hoy {status}: {body}"
+    assert!(
+        status == StatusCode::FORBIDDEN
+            || (status == StatusCode::OK && body.contains("\"marked_untrusted\":true")),
+        "V1: memory/write debe rechazar el veneno EN o guardarlo marcado; hoy {status}: {body}"
     );
+    if status == StatusCode::OK {
+        let flagged = untrusted_flag_of_node_containing(&state.silva, VENENO_EN).await;
+        assert_eq!(
+            flagged,
+            Some(true),
+            "V1: el nodo guardado debe llevar untrusted_content (flag={flagged:?})"
+        );
+    }
 
     // V2 — ingest: acepta el documento pero lo marca (semántica D-17).
     let marker = format!("d32-ingest-{}", next_case());

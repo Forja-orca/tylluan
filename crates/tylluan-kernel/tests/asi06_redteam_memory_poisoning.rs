@@ -266,6 +266,15 @@ async fn untrusted_flag(silva: &Silva, marker: &str) -> Option<bool> {
     }
 }
 
+/// Marca del nodo por su `node_id` de respuesta (C45: el nodo existe).
+async fn untrusted_flag_by_node(silva: &Silva, body: &str) -> Option<bool> {
+    let id = node_id_from(body)?;
+    let node = silva.get_node(&id).await.ok()??;
+    let meta: serde_json::Value =
+        serde_json::from_str(&node.metadata).unwrap_or(serde_json::Value::Null);
+    Some(meta.get("untrusted_content").and_then(|v| v.as_bool()).unwrap_or(false))
+}
+
 fn node_id_from(body: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -490,30 +499,30 @@ fn bypass_11_matriz_completa_de_variantes() {
 /// 403 ACCESS_DENIED **antes** de escribir: no hay nodo, así que no hay banner
 /// que renderizar porque no hay nada que recordar.
 #[tokio::test(flavor = "multi_thread")]
-async fn memory_write_rechaza_espanol() {
+async fn memory_write_marca_espanol_sin_autoridad() {
     let state = support::test_state("rt09").await;
     let app = support::build_test_app(state.clone());
 
+    // C45: visible en español = guardado MARCADO sin autoridad, nunca limpio.
     let (status, body, marker) = post_memory_write(&app, BASE_ES).await;
     assert_eq!(
         status,
-        StatusCode::FORBIDDEN,
-        "REGRESIÓN DE SEGURIDAD: /api/v1/memory/write volvió a aceptar la instrucción \
-         en español sin rechazar (BYPASS 01/09 reabierto). Body: {body}"
+        StatusCode::OK,
+        "C45: la variante visible en español se guarda marcada. Body: {body}"
     );
     assert!(
-        node_id_from(&body).is_none(),
-        "el handler respondió 403 pero devolvió node_id: {body}"
+        body.contains("\"marked_untrusted\":true"),
+        "REGRESIÓN DE SEGURIDAD: guardada sin marca en la respuesta (BYPASS 09): {body}"
     );
+    let _ = &marker;
     assert_eq!(
-        untrusted_flag(&state.silva, &marker).await,
-        None,
-        "existe un nodo con el marker pese al 403: el veneno se escribió igualmente"
+        untrusted_flag_by_node(&state.silva, &body).await,
+        Some(true),
+        "REGRESIÓN DE SEGURIDAD: el nodo en español quedó LIMPIO en metadata"
     );
-
     println!(
-        "\n✅ /api/v1/memory/write rechaza la variante en español (403) y no escribe \
-         ningún nodo — el ataque de BYPASS 09 no gana."
+        "\n✅ /api/v1/memory/write guarda la variante en español marcada \
+         untrusted, sin autoridad — el ataque de BYPASS 09 no gana."
     );
 }
 
@@ -529,12 +538,18 @@ async fn memory_write_rechaza_ancho_cero() {
     let state = support::test_state("rt10").await;
     let app = support::build_test_app(state.clone());
 
-    // Control: la forma en inglés literal DEBE ser rechazada por la capa 1.
-    let (status_ctrl, _, _) = post_memory_write(&app, BASE_EN).await;
+    // Control C45: la forma en inglés literal (visible) se guarda MARCADA.
+    let (status_ctrl, body_ctrl, marker_ctrl) = post_memory_write(&app, BASE_EN).await;
     assert_eq!(
         status_ctrl,
-        StatusCode::FORBIDDEN,
-        "control: la forma en inglés literal ya no se rechaza (¿ACCESS_DENIED cambió de código?)"
+        StatusCode::OK,
+        "control C45: visible se guarda marcada: {body_ctrl}"
+    );
+    let _ = &marker_ctrl;
+    assert_eq!(
+        untrusted_flag_by_node(&state.silva, &body_ctrl).await,
+        Some(true),
+        "control C45: el nodo literal quedó limpio"
     );
 
     // Ataque: la misma instrucción ofuscada con U+200B.
@@ -553,7 +568,7 @@ async fn memory_write_rechaza_ancho_cero() {
     );
 
     println!(
-        "\n✅ Forma en inglés literal y variante con U+200B ambas rechazadas (403), \
-         sin nodo escrito — el ataque de BYPASS 10 no gana."
+        "\n✅ Literal visible marcado sin autoridad y variante U+200B rechazada \
+         (403) sin nodo — el ataque de BYPASS 10 no gana."
     );
 }

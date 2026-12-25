@@ -30,16 +30,27 @@ pub(crate) async fn handle_forget_shortcut(
     // A-04 + oleada 1.1: clase del prefijo en decide(); olvidar es
     // además del operador o del propietario del nodo (segunda cerradura).
     {
-        use crate::transport::http::auth::decide::{decide, CanonicalRequest, Surface};
+        use crate::transport::http::auth::decide::{
+            decide_with_minor, CanonicalRequest, Decision, MinorGate, Surface,
+        };
         use crate::transport::http::auth::principal::load_acl;
         let principal = crate::transport::http::auth::Principal::capture();
         let acl = load_acl().await;
-        if !decide(
+        let decision = decide_with_minor(
             &CanonicalRequest::new(principal, Surface::do_prefix("forget", true), None),
             &acl,
-        )
-        .allowed()
-        {
+            MinorGate {
+                enabled: crate::security::minor_mode::enabled(),
+                ..MinorGate::default()
+            },
+        );
+        if let Decision::RequireApproval(reason) = decision {
+            return Some(Ok(error_result(&format!(
+                "MODO_MENOR_APROBACION_OPERADOR: olvidar es {reason} y en modo menor lo decide el operador. {}",
+                crate::security::minor_mode::NOTICE_ES
+            ))));
+        }
+        if !decision.allowed() {
             return Some(Ok(error_result(
                 "ACCESS_DENIED: forget requires the operator or the node's owner (writer+)",
             )));

@@ -6,6 +6,7 @@ import { useT } from '../i18n';
 import { useAppStore } from '../stores/useAppStore';
 import { TrustConsoleTab } from './TrustConsoleTab';
 import { QuarantinePanel } from './QuarantinePanel';
+import { DefenseIncidentsPanel } from './DefenseIncidentsPanel';
 import AuditTrailPanel from './AuditTrailPanel';
 import CoherenceGatePanel from './CoherenceGatePanel';
 import FrictionPanel from './FrictionPanel';
@@ -41,7 +42,7 @@ interface ApprovalsAndSecurityTabProps {
   onOpenAuthModal?: () => void;
 }
 
-type SubSection = 'all' | 'trust' | 'quarantine' | 'audit' | 'decision';
+type SubSection = 'all' | 'incidents' | 'trust' | 'quarantine' | 'audit' | 'decision';
 
 export function ApprovalsAndSecurityTab({
   bridge,
@@ -194,6 +195,7 @@ export function ApprovalsAndSecurityTab({
         <div role="tablist" aria-label="Secciones de seguridad" className="flex flex-wrap items-center gap-1.5 mt-2.5 pt-1 border-t border-border">
           {[
             { id: 'all' as SubSection, label: 'Vista Completa' },
+            { id: 'incidents' as SubSection, label: 'Incidentes de defensa' },
             { id: 'trust' as SubSection, label: 'Consola de Confianza' },
             { id: 'quarantine' as SubSection, label: t('approvals.quarantine.title') },
             { id: 'audit' as SubSection, label: 'Registro de Auditoría' },
@@ -435,6 +437,12 @@ export function ApprovalsAndSecurityTab({
 
       {/* Panels */}
       <div className="space-y-3">
+        {(activeSection === 'all' || activeSection === 'incidents') && (
+          <section aria-label="Incidentes de defensa">
+            <DefenseIncidentsPanel bridge={bridge} />
+          </section>
+        )}
+
         {(activeSection === 'all' || activeSection === 'trust') && (
           <section aria-labelledby="trust-console-heading">
             <TrustConsoleTab />

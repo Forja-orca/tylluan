@@ -561,21 +561,39 @@ fn replace_python_literals(block: &str) -> String {
 ///
 /// U96: tolera coma final antes de `]`/`}` (con whitespace intermedio) y
 /// comentarios en la linea inicial; si la declaracion existe y no se puede
-/// leer, falla en voz alta (`tracing::error!`) antes de devolver None — nunca
-/// None silencioso, que es como se perdio el control de exec_tools de browser.
+/// leer, falla en voz alta (`tracing::error!`) y devuelve el marcador
+/// fail-closed [`CAPABILITIES_UNREADABLE_KEY`] — nunca None, que es como se
+/// perdio el control de exec_tools de browser. Sin declaracion, None
+/// (comportamiento historico: guild sin CAPABILITIES no se enforce).
 ///
 /// U96b (REV-U96 F1/F2): la conversion de literales Python a JSON es ahora
 /// sensible a cadenas (los valores de texto con True/False/None ya no se
 /// corrompen) y se retiran los reemplazos legado de coma-llave, redundantes
 /// con drop_trailing_commas y corruptores de cadenas.
+/// B13 (revisión ciclo 2): marcador de declaración presente pero
+/// ilegible. Viaja como capabilities PRESENTES y `enforce_capabilities`
+/// bloquea la guild con error en llano: una errata en la declaración de
+/// seguridad ya no se convierte en ausencia de declaración (permiso
+/// total). El operador puede arreglar la declaración, quitarla si la
+/// guild no declara nada, o apagar el enforcement entero con
+/// `[security] capabilities_enforce = false`.
+pub const CAPABILITIES_UNREADABLE_KEY: &str = "__unreadable_declaration__";
+
+/// B13: `CAPABILITIES = {}` declara «nada»: presente y restrictivo
+/// (sin ejecución y sin rutas), no «sin capabilities». Las
+/// herramientas sin ejecución ni argumentos de ruta siguen trabajando.
+fn empty_capabilities() -> serde_json::Value {
+    serde_json::json!({"process_execution": false, "filesystem_scope": []})
+}
+
 pub fn extract_capabilities(content: &str) -> Option<serde_json::Value> {
     match extract_capabilities_checked(content) {
         Ok(v) => v,
         Err(detail) => {
             tracing::error!(
-                "CAPABILITIES declarado pero ilegible: la guild queda SIN capabilities. {detail}"
+                "CAPABILITIES declarado pero ilegible: la guild queda BLOQUEADA por                  capabilities (fail-closed), no sin enforcement. {detail}"
             );
-            None
+            Some(serde_json::json!({CAPABILITIES_UNREADABLE_KEY: true}))
         }
     }
 }
@@ -596,13 +614,38 @@ fn extract_capabilities_checked(content: &str) -> Result<Option<serde_json::Valu
             let Some(pos) = trimmed.find("CAPABILITIES") else {
                 continue;
             };
-            let after_keyword = trimmed[pos + 12..].trim();
-            let Some(rest) = after_keyword.strip_prefix('=') else {
+            // Declaración a nivel de módulo: la línea empieza por
+            // CAPABILITIES. Un comentario o una cadena que la mencione
+            // (`# CAPABILITIES = {}` de ejemplo) no es declaración y no
+            // debe bloquear/restringir la guild.
+            let before_ok = pos == 0;
+            let after_keyword = &trimmed[pos + 12..];
+            let after_ok = !after_keyword
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !before_ok || !after_ok {
+                continue;
+            }
+            let after_keyword = after_keyword.trim();
+            // `CAPABILITIES = ...` o con anotación `CAPABILITIES: dict = ...`.
+            let rest = if let Some(rest) = after_keyword.strip_prefix('=') {
+                rest
+            } else if after_keyword.starts_with(':') {
+                match after_keyword.find('=') {
+                    Some(eq) => &after_keyword[eq + 1..],
+                    None => continue,
+                }
+            } else {
                 continue;
             };
             let rest = rest.trim();
             let Some(body) = rest.strip_prefix('{') else {
-                continue;
+                // B13: declaración presente pero no-dict (`None`, lista,
+                // string, errata): ilegible, nunca «sin declaración».
+                return Err(format!(
+                    "CAPABILITIES no es un dict: {rest:?}; declara un dict                      (process_execution/filesystem_scope/exec_tools) o quita la línea"
+                ));
             };
             // U96: comentario tras la coma en la linea inicial (`CAPABILITIES = {  # ...`)
             let body = strip_python_comment(body);
@@ -623,8 +666,12 @@ fn extract_capabilities_checked(content: &str) -> Result<Option<serde_json::Valu
         }
     }
 
-    if json.is_empty() || json == "{}" {
+    if json.is_empty() {
         return Ok(None);
+    }
+    if json.chars().filter(|c| !c.is_whitespace()).collect::<String>() == "{}" {
+        // B13: `{}` es declaración presente y restrictiva.
+        return Ok(Some(empty_capabilities()));
     }
 
     // U96b: conversion unica sensible a cadenas. F1: True/False/None solo
@@ -817,6 +864,21 @@ pub fn builtin_catalog() -> Vec<GuildDescriptor> {
     }).clone()
 }
 
+/// Capacidades declaradas por guild (solo las que declaran), cacheadas
+/// una vez: el guardián del doctor las consulta por foto y clonar el
+/// catálogo entero de descriptores en cada diagnose era coste puro.
+pub fn builtin_capabilities(
+) -> &'static std::collections::BTreeMap<String, serde_json::Value> {
+    static CAPS_CACHE: OnceLock<std::collections::BTreeMap<String, serde_json::Value>> =
+        OnceLock::new();
+    CAPS_CACHE.get_or_init(|| {
+        builtin_catalog()
+            .into_iter()
+            .filter_map(|d| d.capabilities.map(|caps| (d.name, caps)))
+            .collect()
+    })
+}
+
 /// Roots to probe, in priority order, for a directory containing `guilds/`:
 ///
 /// 1. `TYLLUAN_REPO_ROOT` when the env var is set — explicit override; an
@@ -998,7 +1060,8 @@ mod tests {
         assert_eq!(parsed["network_hosts"][0], serde_json::json!("127.0.0.1:32700"));
 
         assert!(extract_capabilities("OTRA_COSA = 1").is_none());
-        assert!(extract_capabilities("CAPABILITIES = {}").is_none());
+        // B13: {} ya no es «sin capabilities» (ver test b13 de abajo).
+        assert!(extract_capabilities("CAPABILITIES = {}").is_some());
     }
 
     // U96 (ROJO antes del fix): coma final antes de `]` en una lista, vista en
@@ -1059,7 +1122,11 @@ mod tests {
         assert!(extract_capabilities_checked(broken).is_err());
         assert!(extract_capabilities_checked("OTRA_COSA = 1").unwrap().is_none());
         let r = tracing::subscriber::with_default(subscriber, || extract_capabilities(broken));
-        assert!(r.is_none());
+        // B13: ilegible = marcador fail-closed presente, nunca None.
+        assert_eq!(
+            r.as_ref().and_then(|v| v.get(CAPABILITIES_UNREADABLE_KEY)),
+            Some(&serde_json::json!(true))
+        );
         let logged = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
         assert!(
             logged.contains("CAPABILITIES declarado pero ilegible"),
@@ -1100,6 +1167,45 @@ mod tests {
         assert_eq!(parsed["a"], serde_json::json!(true));
         assert_eq!(parsed["b"], serde_json::json!(false));
         assert!(parsed["c"].is_null(), "None -> null; obtener: {}", parsed["c"]);
+    }
+
+    #[test]
+    fn b13_catalogo_vacio_o_ilegible_no_es_sin_capabilities() {
+        // {} en sus grafías: presente y restrictivo, no None.
+        for src in [
+            "CAPABILITIES = {}\n",
+            "CAPABILITIES = { }\n",
+            "CAPABILITIES = {\n}\n",
+            "CAPABILITIES: dict = {}\n",
+        ] {
+            let caps = extract_capabilities(src).expect("{} debe dar capabilities presentes");
+            assert_eq!(caps["process_execution"], serde_json::json!(false), "{src:?}");
+            assert_eq!(caps["filesystem_scope"], serde_json::json!([]), "{src:?}");
+        }
+        // Ilegible/no-dict: marcador fail-closed presente, nunca None.
+        for src in [
+            "CAPABILITIES = None\n",
+            "CAPABILITIES = []\n",
+            "CAPABILITIES = \"ninguna\"\n",
+            "CAPABILITIES = {\"process_execution\": Verdadero}\n",
+            "CAPABILITIES = {\"process_execution\": False\n", // sin cerrar
+        ] {
+            let caps = extract_capabilities(src).expect("ilegible debe dar marcador presente");
+            assert_eq!(
+                caps[CAPABILITIES_UNREADABLE_KEY],
+                serde_json::json!(true),
+                "{src:?}"
+            );
+        }
+        // Legítimo intacto: sin declaración sigue None (histórico) y la
+        // declaración válida parsea igual; un uso no es declaración.
+        assert!(extract_capabilities("OTRA_COSA = 1\n").is_none());
+        assert!(extract_capabilities("x = CAPABILITIES\n").is_none());
+        assert!(extract_capabilities("MY_CAPABILITIES = {}\n").is_none());
+        assert!(extract_capabilities("# CAPABILITIES = {}\n").is_none());
+        let ok = extract_capabilities("CAPABILITIES = {\"process_execution\": True}\n")
+            .expect("válida");
+        assert_eq!(ok["process_execution"], serde_json::json!(true));
     }
 
     #[test]

@@ -220,22 +220,44 @@ repeat_penalty = 1.1
 # whole tylluan_do dispatch path. Defaults to true -- leave commented out
 # to inherit that safe default, or set explicitly to false to opt out.
 # intent_filter = true
+# Agentes A2A en mi red local (C17): apagado por defecto, un agente A2A
+# externo no puede anunciar en su tarjeta un destino en tu loopback/LAN
+# y recibir ahi el mensaje con su bearer (SSRF interno). Si tus agentes
+# A2A viven en tu propia red local, enciendelo: funcionaran como siempre,
+# pero solo si el destino local es el origen que configuraste para ese
+# agente (no abre tu LAN a cualquier tarjeta externa). Las direcciones de
+# metadata de nube siguen bloqueadas tambien encendido, y el bearer solo
+# viaja al origen configurado.
+# allow_a2a_agents_on_local_network = false
+# Modo menor: enciendelo si un menor usa los agentes en casa. Lo seguro
+# (dibujar, recordar, buscar) fluye; lo peligroso o irreversible de un
+# agente nunca se ejecuta directo: sandbox estricto real o plan que solo
+# tu apruebas. Aviso automatico a los agentes al conectar. Apagado por
+# defecto (dev/Code sin friccion); solo tu mano aqui lo cambia y apagarlo
+# queda auditado. Recarga la config o reinicia al cambiarlo.
+# modo_menor = false
 # Juez determinista local de la capa 2 (reglas, sin modelo ni red): responde
 # cuando el juez llama.cpp opcional esta apagado. Defecto seguro: true.
 # Ponlo a false si prefieres que sin modelo solo actue la capa 1; el texto
 # normal pasa igual con true o con false. Es tu decision, no una jaula.
 # deterministic_judge_fallback = true
-# Encrypt SQLite databases at rest using SQLCipher (AES-256). Defaults to
-# true only on binaries built with `--features encryption` (not in the
-# default feature set -- bundles SQLCipher+OpenSSL, unsupported on Windows
-# native). Leave commented out to inherit that default; only set this key
-# explicitly if you need to override it, since setting `false` here
-# disables encryption even on a binary that supports it.
-# Requires the TYLLUAN_DB_KEY environment variable (a 64-character hex key
-# you generate yourself, e.g. `openssl rand -hex 32`) or the OS keychain.
-# There is deliberately NO key option in this file: a key pasted here would
-# be copied, committed and shared (C-11).
-# WARNING: If you enable this on an existing database, you must migrate it first.
+# Cifrado en reposo de las bases SQLite con SQLCipher (AES-256).
+# Interruptor tuyo, en llano:
+# - Sin tocar nada: el binario oficial de release ya lleva SQLCipher y
+#   cifra por defecto (true). Si tus bases vienen de una version anterior
+#   en claro, se migran solas al arrancar, verificadas y sin perder datos;
+#   la copia en claro se borra tras verificar la cifrada.
+# - encrypt_at_rest = false: decision consciente tuya, bases en claro
+#   legibles por quien tenga el fichero. Apagarlo NO descifra bases ya
+#   cifradas (esas siguen necesitando su clave).
+# - encrypt_at_rest = true en un binario compilado a mano sin
+#   --features encryption: error duro al arrancar, nunca un "cifrado" de
+#   mentira siguiendo en claro.
+# La clave nunca va en este fichero (se copiaría y compartiría, C-11):
+# TYLLUAN_DB_KEY (64 hex, p. ej. `openssl rand -hex 32`) > llavero del
+# sistema > semilla .tylluan-db-key junto a las bases (solo sin llavero;
+# esa semilla no protege contra quien ya tiene tu disco). Si pierdes la
+# clave, la base cifrada no se puede recuperar: guarda copia de seguridad.
 # encrypt_at_rest = true
 # U67f: accept auth tokens in the query string (?token= / ?Authorization=).
 # Off by default: a token in a URL leaks into reverse-proxy access logs and
@@ -277,10 +299,63 @@ repeat_penalty = 1.1
 # (scripts/provision_pinned_models.sh protectai); sin él, sin señal.
 # injection_classifier_mode = "off"
 # injection_classifier_threshold = 0.5
+# Ciclo 2, interruptores tuyos en llano:
+# - fleet_visible_to_agents = false (defecto): cada agente solo ve su
+#   propio last_intent, persona/preferencias de su perfil y sus nodos
+#   recientes, y solo reanuda su sesion; el roster (quien hay) sigue
+#   visible y tu panel de operador lo ve todo igual. Ponlo a true si en
+#   casa quieres la flota visible entre agentes (sesiones, perfiles y
+#   silva/recent colectivos).
+# fleet_visible_to_agents = false
+# - show_full_args_on_approval = false (defecto): al aprobar, los
+#   valores con pinta de secreto (x-api-key, auth, private_key, passwd...)
+#   salen redactados. Ponlo a true solo si necesitas ver el valor exacto
+#   para aprobar; quien no aprueba nunca ve la vista previa.
+# show_full_args_on_approval = false
+# - allow_injection_examples_in_notes = true (defecto): una nota visible
+#   que cita un ejemplo de inyeccion (clase de seguridad) se guarda
+#   marcada como no confiable, sin autoridad ni efecto, en vez de
+#   rechazarse. Lo oculto se rechaza siempre. Ponlo a false si prefieres
+#   el rechazo duro de cualquier patron conocido.
+# allow_injection_examples_in_notes = true
+# - journal_args_summary = true (defecto): el diario guarda el hash de
+#   los argumentos reales de cada tool y solo campos seguros (comando,
+#   url, ruta...) redactados por patrones, para que el doctor juzgue
+#   la allowlist con evidencia real (G-04). Ponlo a false si no quieres
+#   ni ese resumen: el doctor nombrara esas filas como G-04 no
+#   evaluado y nada se bloquea.
+# journal_args_summary = true
+# - audit_chain_cache_ttl_secs = 60 (defecto): segundos que el doctor
+#   reutiliza el veredicto de la cadena del diario antes de
+#   reverificarla entera. Una edicion de fila ya verificada se detecta
+#   al momento por huella del fichero; este TTL acota el caso de
+#   edicion con filas nuevas a la vez. 0 = verificar entera en cada
+#   diagnose.
+# audit_chain_cache_ttl_secs = 60
+# Ojo: una errata en [security] (encrypt_at_restt) ya no se ignora en
+# silencio: el arranque falla nombrando la clave para que la corrijas.
+# Diagnostico publico (oleada 4-D): apagado por defecto, /health y
+# /discovery sin credencial solo dicen estado/protocolo (sin version,
+# commit, guilds caidas ni catalogo) y un guest no enumera tools/list.
+# Ponlo a true solo si quieres ese detalle visible en tu red; el
+# operador siempre tiene /health?verbose=true en loopback/con token.
+# public_diagnostics = false
+# Codes OAuth en memoria: poda de caducados siempre y tope de vivos
+# (0 = sin tope). Un login legitimo usa 1 code de 60 s.
+# oauth_codes_max = 128
+# oauth_code_ttl_secs = 60
 
 # Docker sandbox for bash/code guilds (opt-in, disabled by default)
 # When enabled, bash and code guilds run in an isolated Docker container
 # instead of directly on the host system.
+# Limites de recursos de guilds en el host sin sandbox (oleada 4-D).
+# Generosos por defecto; 0 apaga ese limite. En Windows no se pueden
+# aplicar (quedan los timeouts por llamada) y el kernel avisa en llano
+# si el sandbox esta apagado.
+[security.guild_limits]
+# cpu_seconds = 86400  # CPU acumulada por proceso guild (no reloj)
+# memory_mb = 8192     # memoria virtual maxima por proceso guild
+
 [security.sandbox]
 enabled = false
 # Sandbox profile: strict | balanced | permissive
@@ -440,8 +515,10 @@ admin = ["*"]
 # enabled = true       # false: sin login por cookie (el panel solo
 #                      # entra en modo dev loopback; agentes sin cambio)
 # ttl_hours = 12       # horas SIN actividad antes de caducar (1..720);
-#                      # el uso renueva: NO hay caducidad absoluta.
-#                      # Cambiarlo pide reiniciar el kernel.
+#                      # el uso renueva. Cambiarlo pide reiniciar.
+# absolute_ttl_hours = 168 # tope ABSOLUTO desde el login (7 dias):
+#                      # aunque uses el panel a diario pedira login de
+#                      # nuevo. 0 = sin tope absoluto (tu decision).
 # cookie_secure = false # true solo si sirves el panel por HTTPS;
 #                      # en http local dejalo false o no podras entrar.
 #                      # Cambiarlo pide reiniciar el kernel.
@@ -479,6 +556,93 @@ shutdown_timeout_ms = 5000
 # secuencia ordenada si el runtime seguiria esperando hilos (ONNX/SQLite).
 # Apagado por defecto: activarlo es decision del operador tras medir.
 shutdown_force_exit = false
+
+# [federation]
+# Permitir replicacion transitiva (B28): apagado por defecto, lo que un
+# par te replico no se reenvia a otro par aunque este lo pida. Encendido,
+# tu nodo hace de puente entre tus pares (siempre dentro de los permisos
+# por espacio de cada par). Es tu decision, no la del par que pide.
+# allow_transitive_replication = false
+#
+# [federation.circle]
+# Circulo Nebula entre hogares (oleada3-D): puerta de autorizacion de la
+# replicacion/dispatch entre hogares. Sin esta seccion, o con
+# enabled = false, la federacion sigue como siempre (permisos por par,
+# sin friccion). Encendido, solo replican los miembros ligados a un par
+# autenticado y solo los shared_spaces tambien concedidos a ese par; un
+# par aprobado no miembro deja de replicar. La lectura local no se toca.
+# enabled = true               # defecto: apagado
+# name = "familia"
+# shared_spaces = ["familia"]  # que puede replicarse; vacio = nada
+# allow_dangerous_dispatch = false  # puerta dura bash/filesystem/code
+# [[federation.circle.members]]
+# name = "casa-b"
+# peer = "casa-b"              # par autenticado ligado (defecto: name)
+# groups = ["tylluan-familia"]
+# revoked = false
+
+[defense]
+# Oleada 4 (E/F/G): la lechuza vigila tu territorio sin atar a tu agente.
+# Todo interruptor es tuyo, en lenguaje llano, y apagarlo no rompe nada.
+# engano: "apagado" | "solo-avisar" (defecto: canarios detectan y avisan,
+#   sin laberinto) | "espejo" (ademas, la sesion sospechosa entra en un
+#   espejismo efimero sin datos reales ni salida a la red, que se esfuma).
+# engano = "solo-avisar"
+# perimetro: hasta donde proteges, declarado por ti. Nunca fuera de tu red,
+#   nunca escaneo intrusivo. "solo-esta-maquina" (defecto) | "mis-agentes" |
+#   "mi-red-hasta-router" (solo eventos pasivos que tu conectes) | "mi-circulo".
+# perimetro = "solo-esta-maquina"
+# equipo: "apagado" | "solo-avisar" (defecto) | "coordinarse" (roles
+#   vigia/evidencia/aviso/contencion con claim entre tus agentes declarados).
+# equipo = "solo-avisar"
+# contencion_automatica: solo medidas reversibles con expiracion.
+#   "nunca-sin-mi" | "solo-aislar-sesion" (defecto) | "aislar-y-congelar".
+# contencion_automatica = "solo-aislar-sesion"
+# a_quien_despertar: "solo-a-mi" (defecto) | "mi-circulo" |
+#   "persona-de-guardia" (exige persona_de_guardia).
+# a_quien_despertar = "solo-a-mi"
+# persona_de_guardia = ""
+# proteger_agente_stdio: true (defecto) = el agente de tu IDE por MCP
+#   stdio pasa por la puerta de canarios/contencion como cualquier
+#   agente. false lo exime de la defensa (decision tuya).
+# proteger_agente_stdio = true
+# escaneo_cuerpo_rest_max_bytes: bytes de cuerpo JSON REST de un
+#   agente que escanea la puerta de defensa (canarios/contencion),
+#   incluido chunked/sin longitud, leido en streaming con ese cap.
+#   Defecto 1048576 (1 MiB); rango 65536..=16777216 (cota dura).
+#   Por encima: 413 en llano, sin acumular memoria. No-JSON
+#   (subidas) no se toca; el operador maestro/panel esta exento.
+# escaneo_cuerpo_rest_max_bytes = 1048576
+# Aviso externo al operador por webhook (oleada 5 D): apagado por
+# defecto. Encendido, un incidente de defensa manda un aviso minimo
+# firmado a TU destino (https publico, o http a loopback solo si lo
+# permites abajo); nunca datos del agente ni de la sesion.
+# aviso_webhook_activo = false
+# aviso_webhook_url = "https://tu-destino.example/aviso"
+# aviso_webhook_secreto = "un-secreto-largo-tuyo"  # opcional: firma HMAC-SHA256 (cabecera X-Tylluan-Firma)
+# aviso_webhook_permitir_loopback = false  # true solo si tu receptor vive en esta misma maquina (http a 127.0.0.1)
+# Tu equipo declarado (sin alta del operador nadie reporta ni reclama):
+# [[defense.agentes]]
+# id = "agente-del-portatil"
+# nombre = "Agente del portatil"
+# oficina = "casa"
+# modos = ["codigo"]
+# [[defense.dispositivos]]
+# nombre = "camara del patio"
+# tipo = "camara"
+
+[security.guardian_watch]
+# Vigia firmado + autocuracion acotada del guardian (oleada 5 bloque B).
+# Tu mandas: valores desconocidos caen al default seguro y se nombran.
+# vigia_firmado = "encendido"  # exporta guardian+diario firmado (HMAC,
+#                      # clave de instalacion) y lo verifica en asincrono;
+#                      # firma invalida = hallazgo y evidencia intacta.
+#                      # "apagado": no exporta ni verifica (nombrado).
+# autocuracion = "preguntar"   # defecto: solo propone reparaciones de
+#                      # la lista blanca derivada reversible; repara
+#                      # solo si confirmas. "apagado": ni propone.
+#                      # "automatica": aplica solo esa lista blanca
+#                      # con snapshot, verificacion y rollback.
 
 [workflows]
 # E2.1 Runtime: equipos de agentes completos con su propio arnes

@@ -42,7 +42,19 @@ if "%REBUILD_KERNEL%"=="0" (
 )
 if "%REBUILD_KERNEL%"=="1" (
     echo [Tylluan] Codigo del kernel cambiado o binario ausente - compilando release...
-    cargo build --release -p tylluan-kernel
+    rem Oleada3-C: como la release oficial, con SQLCipher. En Windows el
+    rem OpenSSL vendored necesita nasm: si falta, se dice en llano y no se
+    rem compila en claro en silencio.
+    where nasm >nul 2>nul
+    if errorlevel 1 (
+        echo [Tylluan] ERROR: falta nasm, necesario para compilar el cifrado SQLCipher en Windows.
+        echo [Tylluan] Instala nasm ^(choco install nasm -y, o https://www.nasm.us^) y repite.
+        echo [Tylluan] Alternativa consciente: cargo build --release -p tylluan-kernel sin cifrado
+        echo [Tylluan] y [security] encrypt_at_rest = false en tylluan.toml ^(bases en claro^).
+        pause
+        exit /b 1
+    )
+    cargo build --release -p tylluan-kernel --features encryption
 )
 REM BEGIN U-BAT-UICORE
 REM ---- UI-core staleness check: the dashboard build needs

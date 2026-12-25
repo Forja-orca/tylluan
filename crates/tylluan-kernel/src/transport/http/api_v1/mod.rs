@@ -741,11 +741,17 @@ async fn silva_recent_handler(State(state): State<Arc<HttpState>>, Query(q): Que
     let limit = q.limit.unwrap_or(20);
     let mut nodes = state.silva.get_recent_nodes(limit).await.unwrap_or_default();
     // A-11: owner_scope visible para esta credencial.
+    // Ciclo 2: además, por identidad — sin operador ni interruptor
+    // «flota visible para agentes», recent solo devuelve nodos propios
+    // (metadata agent_id canónico = identidad de la credencial). El
+    // aislamiento de recall ya existía; esta lectura colectiva no.
     let principal = crate::transport::http::auth::Principal::capture();
-    if !principal.is_operator() {
+    let fleet_visible = state.config.read().await.security.fleet_visible_to_agents;
+    if !crate::transport::http::auth::principal::can_see_fleet_detail(
+        &principal, fleet_visible,
+    ) {
         let own_id = principal
-            .bound_agent_id
-            .clone()
+            .bound_canonical()
             .unwrap_or_else(|| principal.canonical_agent_id());
         let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let scopes = state.silva.node_owner_scopes(&ids).await;
@@ -754,7 +760,16 @@ async fn silva_recent_handler(State(state): State<Arc<HttpState>>, Query(q): Que
                 scopes.get(&n.id).and_then(|s| s.as_deref()),
                 &principal,
                 &own_id,
-            )
+            ) && serde_json::from_str::<serde_json::Value>(&n.metadata)
+                .ok()
+                .and_then(|m| {
+                    m.get("agent_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .is_some_and(|owner| {
+                    crate::transport::http::auth::principal::same_agent_id(&owner, &own_id)
+                })
         });
     }
     Json(nodes)
@@ -1361,7 +1376,9 @@ async fn capabilities_handler(State(state): State<Arc<HttpState>>) -> Response {
         (registry_guard.all_tools(), registry_guard.tool_collisions())
     };
 
-    // 4. Get active sessions
+    // 4. Get active sessions (last_intent ajeno redactado: ciclo 2)
+    let principal = crate::transport::http::auth::Principal::capture();
+    let fleet_visible = state.config.read().await.security.fleet_visible_to_agents;
     let sessions = state.sessions.read().await;
     let sessions_list: Vec<serde_json::Value> = sessions.values().map(|s| {
         serde_json::json!({
@@ -1369,7 +1386,8 @@ async fn capabilities_handler(State(state): State<Arc<HttpState>>) -> Response {
             "client_name": s.client_name,
             "agent_id": s.agent_id,
             "tool_count": s.tool_count,
-            "last_intent": s.last_intent,
+            "last_intent": crate::transport::http::auth::principal::visible_last_intent(
+                &principal, fleet_visible, s.agent_id.as_deref(), &s.last_intent),
             "last_guild": s.last_guild,
             "last_active_unix": s.last_active_unix,
             "created_unix": s.created_unix,
@@ -2175,13 +2193,10 @@ async fn gossip_handler(
         &seed_nodes,
     );
     let filter_entries = |mut parsed: Vec<tylluan_link::gossip::GossipEntry>| {
+        // B30: pubkey anunciada exige prueba de posesion; la direccion
+        // privada solo vale configurada o firmada por par aprobado.
         parsed.retain(|e| {
-            crate::transport::http::gossip_addr_allowed(
-                &e.addr,
-                e.ed25519_pubkey.as_deref(),
-                &approved_pubkeys,
-                &configured_addrs,
-            )
+            crate::transport::http::gossip_entry_allowed(e, &approved_pubkeys, &configured_addrs)
         });
         parsed
     };

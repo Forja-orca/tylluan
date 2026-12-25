@@ -71,18 +71,100 @@ risk class, and the self-approval ban.
 
 `security::guardian` evaluates versioned rules G-01..G-12 as pure
 functions over a data snapshot (no clock, no network, no LLM): the same
-snapshot yields the same report byte for byte. Evaluated today against
-the real route inventory and loaded config: G-01 (header-identity
-opt-in), G-02 (mutating routes without a sufficient class or a named
-inner gate/own auth), G-06 (duplicate routes), G-07 (malformed
-snapshot/config) and G-12 (config drift: `dev_mode`,
-`oauth_remembered_consent`, `capabilities_enforce=false`,
-`allow_query_token`, `expose_guild_tools`). Findings appear in
-`doctor_diagnose` / `GET /api/v1/doctor` in plain language and degrade
-the status; nothing is deleted and nothing self-heals. The remaining
-rules (G-03, G-04, G-05, G-08..G-11) are listed in every report as
-`not_evaluated_rules` — named, never silently green. The signed shadow
-watcher and bounded self-healing are the next 1.2 sub-block.
+snapshot yields the same report byte for byte. Since oleada 3 all 12
+rules evaluate real sources: route inventory and loaded config
+(G-01, G-02, G-06, G-07, G-12), pending plans (G-03), journal tool
+uses and hash chain (G-04, G-05), tool consents (G-08), egress
+(G-09), recent destructions (G-10) and federation peers plus the
+Nebula circle, including receive spaces and revoked/expired members
+(G-11). An unreadable source is a named G-07 finding, never silently
+green; a rule that cannot run (Cedar error) is listed in
+`not_evaluated_rules` by name. Findings appear in `doctor_diagnose` /
+`GET /api/v1/doctor` in plain language and degrade the status; the
+guardian itself deletes nothing. Bounded self-healing exists, but
+only as the separate, operator-switched whitelist described below --
+never as a silent side effect of a finding.
+
+Since oleada 5-A the journal stores a redacted summary of the real
+tool arguments (`args_summary`: SHA-256 of the arguments plus safe
+fields only, 2 KiB cap), chained into the row hash (chain v3), and
+G-04 judges the binary allowlist from that evidence instead of the
+intent alone; operator switch `[security] journal_args_summary`
+(default on). The summary does not store the arguments themselves:
+a command field is reduced to its binary token, a URL to its scheme
+(`stdio://` to its binary), argument names outside the safe list are
+counted, not kept, and booleans are kept only for the declared
+allowlist flag. Honest limit: a secret that is itself the binary
+token would be stored as that token; that is the G-04 evidence, and
+it is why the switch exists. Every guild execution leaves a journal
+row: `tylluan_do`, approved plans, direct MCP guild calls, direct
+REST guild calls (`/api/v1/guilds/{guild}/tools/{tool}`,
+`/api/v1/guilds/{guild}/call/{tool}` and dispatch execute) and
+external MCP calls. Rows without a usable summary (older rows, the
+switch off, a command field that was not extractable text) are
+counted and named in the report as G-04 not evaluated for those
+rows -- never silently green, never an invented violation, and
+never a permanent degradation. The chain cache is invalidated by a
+file fingerprint (size/mtime of the database and its WAL plus the
+SQLite header change counter), so editing an already-verified row
+is seen at the next diagnose; editing an old row while appending a
+new one is bounded by the operator TTL
+`[security] audit_chain_cache_ttl_secs` (default 60 s, 0 = always
+verify in full; the endpoint verifies without cache). Limits: the
+fingerprint is not cryptographic (restoring mtime/size/counter
+defeats it until the TTL), and G-04 still follows the declared
+capability semantics (a declared exec tool under
+`process_execution=false` is not by itself outside its declaration).
+
+Since oleada 5 (block B) the signed watcher and bounded self-healing
+are wired in `security::guardian_watch`, with operator switches in
+`[security.guardian_watch]`. The watcher (`vigia_firmado =
+"encendido"` by default; `"apagado"` stops it and is named, never
+sold as verified) exports the guardian state plus a journal summary
+read-only, signed with HMAC-SHA256 under a domain-separated subkey
+of the existing installation key, to the guardian export file in the data directory; an
+async cycle every 15 min verifies the previous export **before**
+regenerating it, and an invalid signature (tampering or key
+rotation) is a plain-language finding: the file is preserved
+untouched as evidence, never overwritten and never reported green.
+With no export on disk the status endpoint answers `ok: false`
+with state `sin-exportacion` -- no silent green without
+verification. Bounded self-healing (`autocuracion = "preguntar"`
+by default: it only proposes and repairs on operator confirmation;
+`"apagado"` neither proposes nor repairs, not even confirmed;
+`"automatica"` is the operator's explicit choice) covers a
+reversible whitelist of malformed **derived** state only -- over-open
+key-file permissions (Unix 600, mode snapshot masked to `0o777`, the
+key itself is never copied and a forged bytes snapshot never
+overwrites it), a malformed model-fingerprint cache, and an invalid
+signed export (original preserved as evidence) -- each with
+snapshot, post-repair verification, exact rollback and a plain
+audit log. Real data is never a candidate: memory/databases
+(`silva.db`, `peers.db`, the journal, pending plans), orphan rows
+inside them, `defense-shell.json` (real incidents/quarantines),
+orphan temp files (may be a live write) and Windows ACLs (no exact
+rollback with std) are excluded on purpose, because repairing them
+would not be safe or reversible.
+
+The operator actions around incidents and the guardian require the
+**human** operator (master token in the header or panel session),
+not just the operator ACL class: releasing a containment or a
+canary quarantine, acknowledging an operator alert, applying or
+rolling back self-healing, testing the external alert webhook, and
+exporting or verifying the signed guardian export
+(`POST /api/v1/security/defense/release`,
+`POST /api/v1/security/defense/quarantine/lift`,
+`POST /api/v1/security/defense/alerts/ack`,
+`POST /api/v1/security/guardian-heal/apply`,
+`POST /api/v1/security/guardian-heal/rollback`,
+`POST /api/v1/security/defense/webhook/test`,
+`GET /api/v1/security/guardian-export`,
+`POST /api/v1/security/guardian-export/verify`). The dev bypass and
+the IDE stdio agent are operator-class for ACL but they are agents,
+so they are denied on those routes even in dev mode; the read-only
+status endpoints (`GET /api/v1/security/guardian-watch`,
+`GET /api/v1/security/guardian-heal`,
+`GET /api/v1/security/defense/incidents`) stay operator-class.
 
 Since oleada 2 the evaluated rules are cross-checked by a second
 engine, Cedar (Apache-2.0, `security::cedar_guardian`): the same facts
@@ -208,7 +290,7 @@ added to it afterwards (BUF-D4, 2026-11-07) without revisiting the loopback gate
 | Input validation | ✅ | Intent strings sanitized before guild routing |
 | Docker Sandbox | ✅ Active | Windows UNC path prefix (`\\?`) is automatically stripped for cross-platform support. |
 | ACL Check | ✅ Active | Full role-based validation applied to both `tylluan_do` and direct guild tool routes. |
-| Encryption at Rest | ✅ Active (opt-in) | Corrected 2026-08-12 (external audit found the code before believing this stale row): every real database goes through `config::open_db()` (verified — zero direct `rusqlite::Connection::open` calls elsewhere in the crate, 19 call sites use `open_db()`), which applies SQLCipher `PRAGMA hexkey` when `[security] encrypt_at_rest = true`. Defaults to `true` only on binaries built with `--features encryption` (`cfg!(feature = "encryption")`); off on the default build. Key resolution: `TYLLUAN_DB_KEY` env var → `.tylluan-db-key` file → auto-generated. |
+| Encryption at Rest | ✅ Active (on by default in the official release) | Since oleada 3 the official release binary (kernel and CLI) ships with `--features encryption` (SQLCipher) and `[security] encrypt_at_rest` defaults to `true` there; a hand-built binary without the feature defaults to `false` and asking for `true` is a hard error, never fake encryption. Every real database goes through `config::open_db()`; plaintext databases migrate automatically and verified on first open, wrong key fails closed, and turning the switch off (operator decision) does not decrypt anything. Key resolution: `TYLLUAN_DB_KEY` env var → OS keychain → `.tylluan-db-key` seed file (Argon2id, cached per process). Plain-copy deletion after migration is unlink, not forensic erasure. |
 
 ## Reporting Vulnerabilities
 
@@ -225,7 +307,7 @@ Tylluan's posture against [OWASP ASI 2026](https://genai.owasp.org/resource/owas
 | ASI03 | Identity Abuse | ⚠️ agent_id is self-reported |
 | ASI04 | Supply Chain | ⚠️ **Partial**: Python guilds are loaded from local disk only, but the registry also accepts **external MCP servers over HTTP/SSE** (`GuildLauncher::Http` / `GuildLauncher::Sse`, persisted as `is_remote` in `registry/guild_process.rs`), configured by the operator. An external guild is a remote code and data surface, not a local one |
 | ASI05 | Code Execution | ✅ Optional Docker sandbox for bash/code guilds |
-| ASI06 | Memory Poisoning | ⚠️ **Partial**: both directions are wired — `tylluan_recall` goes through the Coherence Gate (`handler_recall.rs`, `filter_with_scope`) and `tylluan_remember` has a **2-layer** write gate: layer 1 is deterministic and synchronous (hard reject, always runs) and layer 2 is an ephemeral grammar judge that runs *after* the write and quarantines the node on rejection (`security/write_gate.rs`). **But layer 2 fails open**: when the judge is unavailable it bumps `judge_unavailable_count` and returns without blocking. On a box where that judge never loads (see ASI01), only layer 1 is in force |
+| ASI06 | Memory Poisoning | ⚠️ **Partial**: both directions are wired — `tylluan_recall` goes through the Coherence Gate (`handler_recall.rs`, `filter_with_scope`) and `tylluan_remember` has a **2-layer** write gate: layer 1 is deterministic and synchronous (C45: visible injection examples are stored marked `untrusted_content` without authority -- operator switch `[security] allow_injection_examples_in_notes = false` restores hard reject -- and hidden payloads are always hard-rejected; never stored clean) and layer 2 is an ephemeral grammar judge that runs *after* the write and quarantines the node on rejection (`security/write_gate.rs`). **But layer 2 fails open**: when the judge is unavailable it bumps `judge_unavailable_count` and returns without blocking. On a box where that judge never loads (see ASI01), only layer 1 is in force |
 | ASI07 | Insecure Inter-Agent | ⚠️ **Partial**: the HTTP surface binds `127.0.0.1` by default (`config.rs`, `default_host`), and `host = "0.0.0.0"` together with `dev_mode` is forbidden by the project rules — but that is a **default, not a guarantee**. Federation (SQLite peers), the P2P TCP dispatch listener (`[p2p]`, off by default) and mDNS (opt-in) are separate network surfaces with their own trust model |
 | ASI08 | Cascading Failures | ✅ Supervisor with crash loop detection |
 | ASI09 | Trust Exploitation | ⚠️ **Partial**: the synthesis from `tylluan_think` carries **no confidence estimate** — `handler_think` returns a single text block and nothing else. It does, however, **banner-mark untrusted content** before it reaches the model: every memory node that was flagged as untrusted goes through `security/trust::mark_text` (`handler_think.rs::trust_text`, T-DSH-11), the same contract used by recall and bootstrap |

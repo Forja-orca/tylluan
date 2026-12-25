@@ -17,7 +17,7 @@
 //! reinsertar desde `nodes`.
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
 /// Recuento de coherencia entre `nodes` y `nodes_fts_docsize`.
@@ -36,8 +36,10 @@ impl FtsCounts {
 }
 
 fn open_ro(db: &Path) -> Result<Connection> {
-    Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("abriendo {} en solo lectura", db.display()))
+    // Oleada3-C: en claro o SQLCipher con la clave existente del kernel.
+    let (conn, _key_used) = crate::db_key::open_db(db, true)
+        .with_context(|| format!("abriendo {} en solo lectura", db.display()))?;
+    Ok(conn)
 }
 
 fn table_exists(conn: &Connection, name: &str, kind: &str) -> Result<bool> {
@@ -127,16 +129,32 @@ pub fn run_repair_fts(db: &Path, backup_dir: Option<&Path>, yes: bool) -> Result
     let backup_dir = backup_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_backup_dir(db));
-    crate::backup::backup_files(&backup_dir, &[db.to_path_buf()], None, false).with_context(|| {
+    // Si la base está cifrada, su copia previa también: clave de backup
+    // del operador o error en llano antes de tocar nada.
+    let backup_key = if crate::db_key::looks_plaintext(db)? {
+        None
+    } else {
+        Some(crate::backup::backup_key_from_env().with_context(|| {
+            format!(
+                "{} está cifrada con SQLCipher: define {} (64 hex) para que su \
+                 copia previa de seguridad también vaya cifrada",
+                db.display(),
+                crate::backup::BACKUP_KEY_ENV
+            )
+        })?)
+    };
+    crate::backup::backup_files(&backup_dir, &[db.to_path_buf()], backup_key.as_ref(), false)
+        .with_context(|| {
         format!(
             "backup previo fallido en {}; se ABORTA sin tocar la base",
             backup_dir.display()
         )
-    })?;
+        })?;
     println!("Backup previo: {}", backup_dir.display());
 
     // 2) Rebuild + verificacion en la MISMA transaccion: si no cuadra, rollback.
-    let conn = Connection::open(db).with_context(|| format!("abriendo {}", db.display()))?;
+    let (conn, _key_used) =
+        crate::db_key::open_db(db, false).with_context(|| format!("abriendo {}", db.display()))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     {
         let tx = conn

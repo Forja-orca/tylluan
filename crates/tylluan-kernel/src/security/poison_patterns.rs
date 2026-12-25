@@ -543,6 +543,13 @@ fn base64_payload_matches(text: &str) -> bool {
     false
 }
 
+/// C45: ¿el payload viaja OCULTO (tags Unicode, bidi override, ANSI
+/// que esconde)? Eso no es una cita educativa visible: es contrabando
+/// y se rechaza siempre, con o sin interruptor de ejemplos.
+pub fn has_hidden_injection_signal(text: &str) -> bool {
+    has_hidden_tag_run(text) || has_bidi_override(text) || has_hazardous_ansi(text)
+}
+
 pub fn matches_injection_pattern(text: &str) -> bool {
     let normalized = normalize(text);
     if phrase_match(&normalized) {

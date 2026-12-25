@@ -51,6 +51,28 @@ impl KBucket {
     fn insert_internal(&mut self, entry: KBucketEntry) {
         self.remove_dead();
         if let Some(pos) = self.entries.iter().position(|e| e.node_id == entry.node_id) {
+            // Revisión ciclo 2: una entrada sin pubkey (o con otra) no
+            // pisa la addr de una identidad ya ligada a una pubkey.
+            // Quitar pubkey+signature de una entrada firmada y cambiar
+            // su addr secuestraba la ruta aunque el gossip state lo
+            // rechazara, porque la routing table se insertaba aparte.
+            // Misma pubkey = el dueño mueve su addr; pubkey nueva sobre
+            // entrada sin pubkey = mejora de identidad, pasa.
+            let existing_pk = self.entries[pos]
+                .ed25519_pubkey
+                .as_deref()
+                .map(str::trim)
+                .filter(|pk| !pk.is_empty());
+            if let Some(existing_pk) = existing_pk {
+                let incoming_pk = entry
+                    .ed25519_pubkey
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|pk| !pk.is_empty());
+                if incoming_pk != Some(existing_pk) {
+                    return;
+                }
+            }
             self.entries[pos].addr = entry.addr;
             self.entries[pos].capabilities = entry.capabilities;
             self.entries[pos].last_seen = Instant::now();
@@ -239,6 +261,56 @@ mod tests {
         rt.insert(&pid, "192.168.1.1:3000".parse().unwrap(), vec!["a".into()], None);
         rt.insert(&pid, "192.168.1.1:3000".parse().unwrap(), vec!["a".into(), "b".into()], None);
         assert_eq!(rt.all_peers().len(), 1);
+    }
+
+    #[test]
+    fn b30_sin_pubkey_no_pisa_addr_de_identidad_con_pubkey() {
+        let local = node_id_from_hex("local");
+        let mut rt = RoutingTable::new(local);
+        let pid = node_id_from_hex("victima");
+        rt.insert(
+            &pid,
+            "192.168.1.50:47004".parse().unwrap(),
+            vec!["mesh".into()],
+            Some("pk-victima".into()),
+        );
+        // Ataque: misma node_id sin pubkey y otra addr.
+        rt.insert(
+            &pid,
+            "8.8.8.8:47004".parse().unwrap(),
+            vec!["mesh".into()],
+            None,
+        );
+        // Ataque: otra pubkey tampoco mueve la addr.
+        rt.insert(
+            &pid,
+            "8.8.4.4:47004".parse().unwrap(),
+            vec!["mesh".into()],
+            Some("pk-atacante".into()),
+        );
+        let peer = &rt.all_peers()[0];
+        assert_eq!(peer.addr.to_string(), "192.168.1.50:47004");
+        assert_eq!(peer.ed25519_pubkey.as_deref(), Some("pk-victima"));
+        // Legitimo: el dueno (misma pubkey) mueve su addr.
+        rt.insert(
+            &pid,
+            "192.168.1.51:47004".parse().unwrap(),
+            vec!["mesh".into()],
+            Some("pk-victima".into()),
+        );
+        assert_eq!(rt.all_peers()[0].addr.to_string(), "192.168.1.51:47004");
+        // Legitimo: entrada sin pubkey se mejora al llegar su pubkey.
+        let pid2 = node_id_from_hex("nuevo");
+        rt.insert(&pid2, "192.168.1.60:47004".parse().unwrap(), vec![], None);
+        rt.insert(
+            &pid2,
+            "192.168.1.61:47004".parse().unwrap(),
+            vec![],
+            Some("pk-nuevo".into()),
+        );
+        let peer2 = rt.all_peers().into_iter().find(|e| e.node_id == pid2).unwrap();
+        assert_eq!(peer2.addr.to_string(), "192.168.1.61:47004");
+        assert_eq!(peer2.ed25519_pubkey.as_deref(), Some("pk-nuevo"));
     }
 
     #[test]

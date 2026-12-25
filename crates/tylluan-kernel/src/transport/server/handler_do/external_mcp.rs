@@ -5,7 +5,7 @@ use crate::config::TylluanConfig;
 use super::TylluanServer;
 use crate::router::matcher::{tokenize, keyword_score};
 use super::routing::record_activity_trace;
-use super::audit_or_warn;
+use super::audit_or_warn_with_args;
 
 /// Snapshot de la config que necesita el dispatch externo. Se inyecta
 /// como parametro (produccion lo lee de la config cacheada con
@@ -552,7 +552,7 @@ async fn dispatch_to_external(
                  Tools available: {}. Rephrase naming the action, e.g. '{server_name} <action> …'.",
                 names.join(", ")
             ));
-            finalize_external_call(server, server_name, "<none>", intent, agent_id, &result);
+            finalize_external_call(server, server_name, "<none>", intent, agent_id, &result, None);
             return Some(result);
         }
     };
@@ -564,7 +564,7 @@ async fn dispatch_to_external(
     // A4: mismo rate limiter de guild que la via interna.
     if let Some(msg) = external_rate_limit_error(&server.guild_rate_limiter, server_name) {
         let result = error_result(&msg);
-        finalize_external_call(server, server_name, &tool_name, intent, agent_id, &result);
+        finalize_external_call(server, server_name, &tool_name, intent, agent_id, &result, None);
         return Some(result);
     }
     Some(do_external_call(server, server_name, &tool_name, intent, agent_id, explicit_args).await)
@@ -772,7 +772,7 @@ async fn deny_external_call(
          Ask the operator to add it to [security.external_acl] in tylluan.toml.",
         agent_id.unwrap_or("anonymous")
     ));
-    finalize_external_call(server, server_name, tool_name, intent, agent_id, &result);
+    finalize_external_call(server, server_name, tool_name, intent, agent_id, &result, None);
     result
 }
 
@@ -787,6 +787,11 @@ fn finalize_external_call(
     intent: &str,
     agent_id: Option<&str>,
     result: &CallToolResult,
+    // Oleada 5-G (M-4): argumentos reales si ya se construyeron; la
+    // fila lleva su resumen redactado y G-04 juzga evidencia, no el
+    // intent. Sin argumentos (denegada antes) la fila queda sin
+    // resumen y el guardian la nombra no evaluada.
+    args: Option<&serde_json::Value>,
 ) {
     // ─── M32-P1: Audit trail for external MCP calls ────────────────
     let is_error = result.is_error.unwrap_or(false);
@@ -808,8 +813,9 @@ fn finalize_external_call(
     let audit_agent = agent_id.unwrap_or("anonymous").to_string();
     let audit_success = !is_error;
     let audit_preview = result_text.chars().take(200).collect::<String>();
+    let audit_args = args.cloned();
     tokio::task::spawn_blocking(move || {
-        audit_or_warn(&audit_intent, &audit_guild, &audit_tool, &audit_agent, audit_success, &audit_preview, 0, false);
+        audit_or_warn_with_args(&audit_intent, &audit_guild, &audit_tool, &audit_agent, audit_success, &audit_preview, 0, false, audit_args.as_ref());
     });
 
     // Notify dashboard about external routing
@@ -850,7 +856,7 @@ async fn do_external_call(
                 let result = error_result(&format!(
                     "External MCP server '{server_name}' was removed before the call completed."
                 ));
-                finalize_external_call(server, server_name, tool_name, intent, agent_id, &result);
+                finalize_external_call(server, server_name, tool_name, intent, agent_id, &result, None);
                 return result;
             }
         }
@@ -866,7 +872,7 @@ async fn do_external_call(
         Err(msg) => {
             // Still a dispatch attempt: audit it with the error status.
             let result = error_result(&format!("{server_name}/{tool_name}: {msg}"));
-            finalize_external_call(server, server_name, tool_name, intent, agent_id, &result);
+            finalize_external_call(server, server_name, tool_name, intent, agent_id, &result, None);
             return result;
         }
     };
@@ -885,13 +891,13 @@ async fn do_external_call(
                 let result = error_result(&format!(
                     "External MCP server '{server_name}' was removed before the call completed."
                 ));
-                finalize_external_call(server, server_name, tool_name, intent, agent_id, &result);
+                finalize_external_call(server, server_name, tool_name, intent, agent_id, &result, None);
                 return result;
             }
         }
     };
 
-    finalize_external_call(server, server_name, tool_name, intent, agent_id, &result);
+    finalize_external_call(server, server_name, tool_name, intent, agent_id, &result, Some(&tool_args));
     result
 }
 

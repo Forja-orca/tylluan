@@ -86,10 +86,14 @@ impl CapabilityRegistry {
         trusted_pubkeys: &std::collections::HashSet<String>,
     ) {
         for entry in engine.state.all_entries() {
-            let is_trusted = entry
-                .ed25519_pubkey
-                .as_deref()
-                .is_some_and(|pk| trusted_pubkeys.contains(pk));
+            // B30: confianza = pubkey aprobada Y prueba de posesion.
+            let is_trusted = entry.has_valid_possession_proof()
+                && entry
+                    .ed25519_pubkey
+                    .as_deref()
+                    .is_some_and(|pk| {
+                        trusted_pubkeys.contains(&pk.trim().to_ascii_lowercase())
+                    });
             if !is_trusted {
                 continue;
             }
@@ -208,33 +212,48 @@ mod tests {
 
         let mut engine = GossipEngine::new("local".into(), GossipConfig::default());
         let hw = HardwareCaps { ram_mb: 32768, has_gpu: true, load_avg: 0.1, supports_p2p: false, tcp_port: None };
-        engine.store_entries(&[
-            GossipEntry {
-                node_id: "trusted-peer".into(),
-                addr: "10.0.0.1:9000".into(),
-                capabilities: vec!["inference:llama-3-8b-q4".into()],
-                hardware: hw.clone(),
-                clock: 1,
-                ed25519_pubkey: Some("aaaa".into()),
-            },
-            GossipEntry {
-                node_id: "unapproved-stranger".into(),
-                addr: "203.0.113.9:9000".into(),
-                capabilities: vec!["inference:llama-3-8b-q4".into()],
-                hardware: hw,
-                clock: 1,
-                ed25519_pubkey: Some("bbbb".into()),
-            },
-        ]);
+        // B30: las entradas que anuncian pubkey llevan prueba de posesion
+        // (firma del dueno); el par de confianza y el extrano firman con
+        // sus identidades reales, como en produccion.
+        let dir = std::env::temp_dir().join(format!("tylluan_cap_sig_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let trusted_id =
+            crate::identity::NodeIdentity::load_or_create(&dir.join("trusted.key")).unwrap();
+        let stranger_id =
+            crate::identity::NodeIdentity::load_or_create(&dir.join("stranger.key")).unwrap();
+        let mut trusted_entry = GossipEntry {
+            node_id: String::new(),
+            addr: "10.0.0.1:9000".into(),
+            capabilities: vec!["inference:llama-3-8b-q4".into()],
+            hardware: hw.clone(),
+            clock: 1,
+            ed25519_pubkey: None,
+            signature: None,
+        };
+        trusted_entry.sign(&trusted_id);
+        let trusted_node = trusted_entry.node_id.clone();
+        let mut stranger_entry = GossipEntry {
+            node_id: String::new(),
+            addr: "203.0.113.9:9000".into(),
+            capabilities: vec!["inference:llama-3-8b-q4".into()],
+            hardware: hw,
+            clock: 1,
+            ed25519_pubkey: None,
+            signature: None,
+        };
+        stranger_entry.sign(&stranger_id);
+        let stranger_node = stranger_entry.node_id.clone();
+        engine.store_entries(&[trusted_entry, stranger_entry]);
 
-        let trusted: HashSet<String> = ["aaaa".to_string()].into_iter().collect();
+        let trusted: HashSet<String> =
+            [trusted_id.public_key_hex().to_string()].into_iter().collect();
         let mut reg = CapabilityRegistry::new(Duration::from_secs(300));
         reg.ingest_from_engine_trusted(&engine, &trusted);
 
         assert_eq!(reg.len(), 1, "only the trusted peer's capabilities should be ingested");
-        assert!(reg.get_peer("trusted-peer").is_some());
+        assert!(reg.get_peer(&trusted_node).is_some());
         assert!(
-            reg.get_peer("unapproved-stranger").is_none(),
+            reg.get_peer(&stranger_node).is_none(),
             "an approved-less peer's capabilities must never reach the registry the router reads from"
         );
     }
@@ -253,6 +272,7 @@ mod tests {
             hardware: hw,
             clock: 1,
             ed25519_pubkey: None,
+            signature: None,
         }]);
 
         // Even if this exact address string were (implausibly) in the trusted set,

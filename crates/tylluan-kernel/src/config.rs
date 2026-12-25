@@ -104,10 +104,33 @@ pub fn load_guild_config(config: &TylluanConfig) -> Vec<GremioDiscovery> {
 
 use crate::router::decision::api_types::DecisionMode;
 
+/// Sección legada documentada en el ejemplo (`[performance]`): se
+/// conserva sin romper configs viejas, pero sus claves también son
+/// cerradas — una errata ahí tampoco arranca en silencio.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyPerformanceConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reindex_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decay_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_interval_secs: Option<u64>,
+}
+
 /// Root configuration structure, parsed from `tylluan.toml`.
+///
+/// C34 (revisión ciclo 2): raíz cerrada — `[securty]` ya no arranca en
+/// silencio con la seguridad que el operador creía puesta apagada. La
+/// única legada documentada, `[performance]`, tiene su campo y sigue
+/// pasando; el resto de secciones del ejemplo ya eran campos.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[derive(Default)]
+#[serde(deny_unknown_fields)]
 pub struct TylluanConfig {
+    /// Legada documentada: ver [`LegacyPerformanceConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performance: Option<LegacyPerformanceConfig>,
     #[serde(default)]
     pub nexus: NexusConfig,
 
@@ -229,6 +252,12 @@ pub struct TylluanConfig {
     /// del socket local en nombre del operador (ver `crate::herdr`).
     #[serde(default)]
     pub herdr: HerdrConfig,
+
+    /// Oleada 4 E/F/G: engaño defensivo, shell-red y equipo-incidente.
+    /// Interruptores en lenguaje llano; defectos prudentes (solo avisar,
+    /// solo esta máquina). Ver security::defense_shell.
+    #[serde(default)]
+    pub defense: crate::security::defense_shell::DefenseConfig,
 }
 
 /// HERDR-F1: interruptor y socket de Herdr. Todo apagado de serie y con
@@ -592,6 +621,7 @@ fn default_deep_eval_interval_hours() -> u64 { 24 }
 fn default_slm_society_eval_interval_hours() -> u64 { 24 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FederationConfig {
     #[serde(default = "default_auto_sync_mode")]
     pub auto_sync_mode: String,
@@ -608,6 +638,41 @@ pub struct FederationConfig {
     /// convergence on a beefy deployment.
     #[serde(default = "default_sync_interval")]
     pub sync_interval_ms: u64,
+    /// Circulo Nebula entre hogares (oleada3-D): puerta de autorizacion de
+    /// la replicacion/dispatch entre hogares. Interruptores del operador
+    /// en llano, en `tylluan.toml`:
+    ///
+    /// ```toml
+    /// [federation.circle]
+    /// enabled = true              # defecto: sin seccion o false = no manda
+    /// shared_spaces = ["familia"] # que puede replicarse; vacio = nada
+    /// # allow_dangerous_dispatch = false  # puerta dura bash/filesystem/code
+    /// [[federation.circle.members]]
+    /// name = "casa-b"             # miembro; groups/revoked/cert_not_after_unix opcionales
+    /// peer = "casa-b"             # par de federacion autenticado ligado (defecto: name)
+    /// ```
+    ///
+    /// Sin seccion o con `enabled = false` la federacion sigue como
+    /// siempre (permisos por par, sin friccion). Encendido, solo replican
+    /// los miembros ligados a un par autenticado, solo los
+    /// `shared_spaces` tambien concedidos a ese par, y el dispatch remoto
+    /// exige la lista del par (peligroso: ademas
+    /// `allow_dangerous_dispatch`). La lectura/escritura local no se toca.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circle: Option<tylluan_common::nebula_circle::Circle>,
+    /// B28 (pentest oleada 3) — interruptor del operador «permitir
+    /// replicación transitiva». El circulo de pares aprobados es el
+    /// territorio; reenviar lo recibido a otro par es cruzar de un
+    /// territorio a otro y solo lo decide el operador. Apagado por
+    /// defecto: lo que un par te
+    /// replicó no se reenvía a otro par aunque este lo pida con
+    /// `include_received=true` (esa petición es del par, no tuya).
+    /// Encendido (`[federation] allow_transitive_replication = true`),
+    /// tu nodo actúa de puente entre tus pares y lo recibido puede
+    /// seguir viajando, siempre dentro de los permisos por espacio de
+    /// cada par.
+    #[serde(default)]
+    pub allow_transitive_replication: bool,
 }
 fn default_auto_sync_mode() -> String { "push".to_string() }
 
@@ -616,6 +681,8 @@ impl Default for FederationConfig {
         Self {
             auto_sync_mode: "push".to_string(),
             sync_interval_ms: default_sync_interval(),
+            circle: None,
+            allow_transitive_replication: false,
         }
     }
 }
@@ -2043,6 +2110,11 @@ pub struct WorkspaceConfig {
 // ─── Security Configuration (Sandbox + ACL) ─────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+// C34 (ciclo 2 + revisión): una errata en [security] o en cualquiera
+// de sus subsecciones ya no arranca en silencio dejando la protección
+// apagada: es error duro y en llano al cargar. La raíz también está
+// cerrada, con la legada documentada [performance] conservada.
+#[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
     /// Blocks destructive intents (rm -rf /, DROP TABLE, fork bombs, etc.)
     /// across the whole tylluan_do dispatch path, not just the bash guild.
@@ -2099,13 +2171,17 @@ pub struct SecurityConfig {
     /// palanca de enrutado.
     #[serde(default)]
     pub external_mcp: ExternalMcpSecurityConfig,
-    /// Enable SQLCipher encryption at rest. Defaults to true ONLY when the binary
-    /// was compiled with the `encryption` feature — that feature is not in the
-    /// default feature set (bundles SQLCipher+OpenSSL from source; Windows
-    /// native supported with nasm, CI job sqlcipher-vendored oleada2-C).
-    /// Defaulting this to true unconditionally would silently
-    /// report "encrypted" on standard builds that cannot actually encrypt.
-    /// Key resolved from: TYLLUAN_DB_KEY env var > OS keychain > file fallback.
+    /// Interruptor del operador: cifrado en reposo SQLCipher (AES-256).
+    /// Defecto: `true` en el binario oficial de release, que desde
+    /// oleada3-C se compila siempre con la feature `encryption`
+    /// (SQLCipher+OpenSSL vendored; Windows con nasm en CI). En un
+    /// binario compilado a mano sin esa feature el defecto es `false`
+    /// (no puede cifrar) y pedir `true` es error duro, nunca un
+    /// «cifrado» de mentira. Poner `false` es decisión consciente del
+    /// operador: bases en claro, declaradas. Al activar el cifrado sobre
+    /// bases en claro existentes, `open_db` las migra de forma segura
+    /// (ver `ensure_db_encrypted`); apagarlo no descifra nada.
+    /// Clave: TYLLUAN_DB_KEY > llavero del sistema > fichero semilla.
     #[serde(default = "default_encrypt_at_rest")]
     pub encrypt_at_rest: bool,
     /// Opt-in gate for CoherenceGate Layer 4 (hybrid_classify) actually
@@ -2225,12 +2301,142 @@ pub struct SecurityConfig {
     /// (`[security.panel_session]`). Interruptores del operador, ver
     /// [`PanelSessionConfig`]: default seguro, nada bloquea el uso normal
     /// de agentes (el bearer por cabecera sigue valiendo siempre).
+    /// Oleada 4-D (pentest C43/A34/A60/A61): «diagnóstico público».
+    /// Apagado por defecto: `/health` y `/discovery` sin credencial solo
+    /// dicen estado/protocolo, sin versión, commit, guilds caídas por
+    /// nombre ni catálogo de herramientas; y un guest no enumera
+    /// `tools/list`. Encenderlo (`public_diagnostics = true`) restaura
+    /// el detalle público anterior para quien lo quiera en su red.
+    /// El detalle completo sigue disponible para el operador
+    /// (`/health?verbose=true` loopback/token maestro) sin este interruptor.
+    /// Oleada 4-D (pentest A:C06): tope de codes OAuth vivos en memoria.
+    /// Al emitir se podan los caducados y, si se llega al tope, se
+    /// desaloja el que antes caduca. `0` = sin tope (la poda de
+    /// caducados sigue). Default 128: un login legítimo usa 1.
+    #[serde(default = "default_oauth_codes_max")]
+    pub oauth_codes_max: usize,
+    /// Vida de un code OAuth en segundos (default 60, se acota 10..=600).
+    #[serde(default = "default_oauth_code_ttl_secs")]
+    pub oauth_code_ttl_secs: u64,
+    #[serde(default)]
+    pub public_diagnostics: bool,
+    /// Oleada 4-D (pentest C28/C29): límites de recursos de guilds en el
+    /// host, ver [`GuildLimitsConfig`].
+    #[serde(default)]
+    pub guild_limits: GuildLimitsConfig,
+    /// Oleada 2 bloque 1: sesion del panel con cookie HttpOnly
+    /// (`[security.panel_session]`). Interruptores del operador, ver
+    /// [`PanelSessionConfig`]: default seguro, nada bloquea el uso normal
+    /// de agentes (el bearer <redacted> cabecera sigue valiendo siempre).
     #[serde(default)]
     pub panel_session: PanelSessionConfig,
     /// Oleada 2 bloque 3: guardian Cedar (`[security.guardian_cedar]`).
     /// Interruptor del operador, ver [`GuardianCedarConfig`].
     #[serde(default)]
     pub guardian_cedar: GuardianCedarConfig,
+    /// Oleada 5 bloque B: vigia firmado + autocuracion acotada del
+    /// guardian (`[security.guardian_watch]`), ver [`GuardianWatchConfig`].
+    #[serde(default)]
+    pub guardian_watch: GuardianWatchConfig,
+    /// Ciclo 2 (enumeración de flota): «flota visible para agentes».
+    /// Apagado por defecto: un agente solo ve su propio `last_intent` y
+    /// sus nodos recientes; el operador siempre ve todo. Encenderlo
+    /// (`fleet_visible_to_agents = true`) devuelve la vista colectiva
+    /// en casa (sesiones, agentes y silva/recent) sin tocar el
+    /// aislamiento de recall, que sigue mandando aparte.
+    #[serde(default)]
+    pub fleet_visible_to_agents: bool,
+    /// Ciclo 2 (B05): «mostrar argumentos completos al aprobar».
+    /// Apagado por defecto: la vista previa de aprobación redacta
+    /// cualquier clave que huela a secreto. Solo el operador puede
+    /// encenderlo en tylluan.toml si necesita ver el valor exacto para
+    /// aprobar; quien no aprueba nunca recibe la vista previa.
+    #[serde(default)]
+    pub show_full_args_on_approval: bool,
+    /// Ciclo 2 (C45): «permitir ejemplos de inyección en notas».
+    /// Encendido por defecto: una nota visible que cita un ejemplo de
+    /// inyección (clase de seguridad) se guarda MARCADA como no
+    /// confiable, sin autoridad ni efecto, en vez de rechazarse. Lo
+    /// oculto (caracteres invisibles/bidi que esconden el payload) se
+    /// rechaza siempre. Apagarlo (`= false`) vuelve al rechazo duro de
+    /// cualquier patrón conocido, para el operador que lo prefiera.
+    #[serde(default = "default_allow_injection_examples_in_notes")]
+    pub allow_injection_examples_in_notes: bool,
+    /// C17 (pentest oleada 3) — interruptor del operador «agentes A2A en
+    /// mi red local». La red local es el territorio del operador (su
+    /// maquina, su router, su circulo): dentro, el agente se mueve libre;
+    /// la friccion esta solo en cruzar la frontera de egress hacia ese
+    /// territorio desde una card externa. Apagado por defecto: un agente
+    /// A2A externo no puede
+    /// anunciar en su card un destino en loopback/LAN y recibir ahí el
+    /// POST con el bearer configurado (SSRF interno). Encendido
+    /// (`[security] allow_a2a_agents_on_local_network = true`), los
+    /// agentes A2A que el operador tiene en su propia red local funcionan
+    /// como siempre; las direcciones de metadata/link-local siguen
+    /// bloqueadas también encendido, y el bearer solo viaja al origen
+    /// que el operador configuró para ese agente.
+    #[serde(default)]
+    pub allow_a2a_agents_on_local_network: bool,
+    /// Oleada 5-A (hueco guardian G-04): «guardar resumen de argumentos
+    /// en el diario». Encendido por defecto: cada ejecucion de tool deja
+    /// en `guild_audit_log.args_summary` el hash de los argumentos reales
+    /// y solo campos seguros (comando/binario y booleanos) con secretos
+    /// redactados (B05), para que el guardian juzgue la allowlist con
+    /// evidencia real y no solo con el intent. Apagarlo
+    /// (`journal_args_summary = false`) deja la columna vacia y el
+    /// doctor nombra esas filas como G-04 no evaluado; no bloquea nada.
+    #[serde(default = "default_journal_args_summary")]
+    pub journal_args_summary: bool,
+    /// Oleada 5-A (hueco TTL cadena): segundos que el doctor reutiliza
+    /// el veredicto de la cadena de auditoria antes de reverificarla
+    /// entera. Defecto 60 (antes 3600 fijo). Una edicion de fila ya
+    /// verificada sin filas nuevas se detecta al momento por huella del
+    /// fichero, sin esperar este TTL; el TTL acota el caso edicion+alta
+    /// simultaneas. `0` = verificar entera en cada diagnose.
+    #[serde(default = "default_audit_chain_cache_ttl_secs")]
+    pub audit_chain_cache_ttl_secs: u64,
+    /// Oleada 5-C — «modo menor» (interruptor del operador, en llano):
+    /// `[security] modo_menor = true` cuando un menor usa los agentes.
+    /// Lo seguro fluye sin friccion; lo peligroso o irreversible nunca
+    /// se ejecuta directo para un agente: sandbox estricto real de
+    /// Tylluan o aprobacion del operador (plan pendiente). El aviso a
+    /// los agentes conectados va en initialize/bootstrap. Apagado por
+    /// defecto (dev/Code sin friccion). Sensible solo-TOML: la API no
+    /// lo escribe ni para apagarlo; la transicion queda auditada en el
+    /// log de la puerta. Ver `security::minor_mode`.
+    #[serde(default)]
+    pub modo_menor: bool,
+}
+
+fn default_allow_injection_examples_in_notes() -> bool { true }
+fn default_journal_args_summary() -> bool { true }
+fn default_audit_chain_cache_ttl_secs() -> u64 { 60 }
+/// Oleada 4-D — límites de recursos de una guild que corre en el host
+/// (sin sandbox Docker). Interruptores del operador en llano
+/// (`[security.guild_limits]`), generosos por defecto para no crear
+/// fricción a guilds legítimas; `0` apaga ese límite:
+///
+/// | Interruptor | Default | Efecto |
+/// |---|---|---|
+/// | `cpu_seconds` | `86400` (24 h de CPU acumulada) | Tiempo de CPU total del proceso guild (Linux `RLIMIT_CPU`); al pasarlo el sistema lo para. No es tiempo de reloj: una guild dormida no gasta. |
+/// | `memory_mb` | `8192` (8 GiB) | Memoria virtual máxima del proceso guild (Linux `RLIMIT_AS`). |
+///
+/// En Windows no hay rlimits: el kernel avisa en llano al arrancar la
+/// guild si el sandbox está apagado y estos límites no se pueden aplicar
+/// (quedan los timeouts por llamada). Con sandbox Docker mandan los
+/// límites del contenedor (`[security.sandbox] memory/cpus/timeout_secs`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(deny_unknown_fields)]
+pub struct GuildLimitsConfig {
+    pub cpu_seconds: u64,
+    pub memory_mb: u64,
+}
+
+impl Default for GuildLimitsConfig {
+    fn default() -> Self {
+        Self { cpu_seconds: 86_400, memory_mb: 8_192 }
+    }
 }
 
 /// Oleada 2 bloque 1 — sesion del panel (cookie HttpOnly emitida por el
@@ -2242,21 +2448,27 @@ pub struct SecurityConfig {
 /// | Interruptor | Default | Como cambiarlo | Efecto |
 /// |---|---|---|---|
 /// | `enabled` | `true` | `[security.panel_session] enabled = false` + reiniciar | Apaga el login por cookie del panel. El bearer por cabecera (agentes, curl, MCP) NO se toca; el panel solo entrara en dev_mode loopback. |
-/// | `ttl_hours` | `12` | `ttl_hours = 168` (1 semana) | TTL de INACTIVIDAD (Expiry::OnInactivity): cada uso renueva. NO hay TTL absoluto: una sesion usada a diario puede vivir indefinidamente hasta logout/revoke-all. Se acota a 1..=720. Cambiarlo pide reiniciar. |
+/// | `ttl_hours` | `12` | `ttl_hours = 168` (1 semana) | TTL de INACTIVIDAD: cada uso renueva. Se acota a 1..=720. Cambiarlo pide reiniciar. |
+/// | `absolute_ttl_hours` | `168` (7 días) | `absolute_ttl_hours = 720` o `0` | TTL ABSOLUTO desde el login (oleada 4-D, pentest A:C05): aunque se use a diario, la sesión caduca y pide login de nuevo. `0` = sin tope absoluto (decisión del operador). Se acota a 1..=8760. Cambiarlo pide reiniciar. |
 /// | `cookie_secure` | `false` | `cookie_secure = true` | Marca la cookie `Secure` (solo HTTPS). Default `false` porque el panel local va por `http://127.0.0.1`; activalo si sirves el panel tras HTTPS. |
 /// | `csrf_protection` | `true` | `csrf_protection = false` | Exige cabecera `X-CSRF-Token` en peticiones mutantes autenticadas SOLO por cookie. El Origin se valida aparte y solo SI la peticion lo trae (presente y no permitido = 403; sin Origin pasa, no se exige). Apagarlo deja cookie+SameSite=Strict+guard de Origin. El bearer nunca lleva CSRF: no es ambiente. |
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct PanelSessionConfig {
     pub enabled: bool,
     pub ttl_hours: u64,
+    #[serde(default = "default_panel_absolute_ttl_hours")]
+    pub absolute_ttl_hours: u64,
     pub cookie_secure: bool,
     pub csrf_protection: bool,
 }
 
+fn default_panel_absolute_ttl_hours() -> u64 { 168 }
+
 impl Default for PanelSessionConfig {
     fn default() -> Self {
-        Self { enabled: true, ttl_hours: 12, cookie_secure: false, csrf_protection: true }
+        Self { enabled: true, ttl_hours: 12, absolute_ttl_hours: 168, cookie_secure: false, csrf_protection: true }
     }
 }
 
@@ -2265,6 +2477,16 @@ impl PanelSessionConfig {
     /// de un minuto; se acota y el doctor/log lo puede nombrar.
     pub fn ttl_hours_clamped(&self) -> u64 {
         self.ttl_hours.clamp(1, 720)
+    }
+
+    /// TTL absoluto acotado; `0` en config = sin tope absoluto
+    /// (interruptor del operador), `None` aquí.
+    pub fn absolute_ttl_hours_clamped(&self) -> Option<u64> {
+        if self.absolute_ttl_hours == 0 {
+            None
+        } else {
+            Some(self.absolute_ttl_hours.clamp(1, 8760))
+        }
     }
 }
 
@@ -2284,6 +2506,7 @@ impl PanelSessionConfig {
 /// nombra en el informe como modo efectivo, nunca se acepta en silencio.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct GuardianCedarConfig {
     pub mode: String,
 }
@@ -2291,6 +2514,33 @@ pub struct GuardianCedarConfig {
 impl Default for GuardianCedarConfig {
     fn default() -> Self {
         Self { mode: "enforce".to_string() }
+    }
+}
+
+/// Oleada 5 bloque B — vigia firmado y autocuracion acotada del
+/// guardian (huecos 3 y 4 de 1.2). Interruptores del operador en
+/// lenguaje llano (`[security.guardian_watch]`); el operador manda y
+/// ningun valor desconocido enciende nada peligroso en silencio: se
+/// nombra en el informe del vigia y cae al default seguro.
+///
+/// | Interruptor | Default | Efecto |
+/// |---|---|---|
+/// | `vigia_firmado = "encendido"` | si | Exporta el estado del guardian + resumen del diario firmado (HMAC, clave de instalacion) a `guardian-export.json` y lo verifica en asincrono antes de regenerarlo; firma invalida = hallazgo, evidencia preservada. `"apagado"` no exporta ni verifica y lo nombra. |
+/// | `autocuracion = "preguntar"` | si | Solo propone reparaciones de la lista blanca derivada reversible; repara unicamente si el operador confirma por endpoint. `"apagado"` ni propone. `"automatica"` aplica solo esa lista blanca con snapshot + verificacion + rollback. Nunca borra datos reales ni memoria. |
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(deny_unknown_fields)]
+pub struct GuardianWatchConfig {
+    pub vigia_firmado: String,
+    pub autocuracion: String,
+}
+
+impl Default for GuardianWatchConfig {
+    fn default() -> Self {
+        Self {
+            vigia_firmado: "encendido".to_string(),
+            autocuracion: "preguntar".to_string(),
+        }
     }
 }
 
@@ -2303,6 +2553,7 @@ impl Default for GuardianCedarConfig {
 /// el servidor tras ese tiempo sin veredictos.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct SentinelConfig {
     /// T-DSH-113: `off` | `observe` | `enforce`. `None` = compatibilidad:
     /// `enabled = true` → enforce, `enabled = false` → off.
@@ -2342,6 +2593,8 @@ fn default_encrypt_at_rest() -> bool {
 }
 
 fn default_intent_filter() -> bool { true }
+fn default_oauth_codes_max() -> usize { 128 }
+fn default_oauth_code_ttl_secs() -> u64 { 60 }
 // K-06 (D8): enforcement de capacidades ENCENDIDO por defecto. La matriz
 // T-DSH-32 midio que encenderlo no bloquea llamadas legitimas de las
 // guilds con CAPABILITIES declaradas; apagarlo es opt-out explicito del
@@ -2382,8 +2635,20 @@ impl Default for SecurityConfig {
             deterministic_judge_fallback: default_deterministic_judge_fallback(),
             injection_classifier_mode: default_injection_classifier_mode(),
             injection_classifier_threshold: default_injection_classifier_threshold(),
+            oauth_codes_max: default_oauth_codes_max(),
+            oauth_code_ttl_secs: default_oauth_code_ttl_secs(),
+            public_diagnostics: false,
+            guild_limits: GuildLimitsConfig::default(),
             panel_session: PanelSessionConfig::default(),
             guardian_cedar: GuardianCedarConfig::default(),
+            guardian_watch: GuardianWatchConfig::default(),
+            fleet_visible_to_agents: false,
+            show_full_args_on_approval: false,
+            allow_injection_examples_in_notes: default_allow_injection_examples_in_notes(),
+            allow_a2a_agents_on_local_network: false,
+            journal_args_summary: default_journal_args_summary(),
+            audit_chain_cache_ttl_secs: default_audit_chain_cache_ttl_secs(),
+            modo_menor: false,
         }
     }
 }
@@ -2657,44 +2922,268 @@ pub async fn encrypt_at_rest_requested() -> anyhow::Result<bool> {
     Ok(cfg.security.encrypt_at_rest)
 }
 
-pub fn open_db(path: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
-    let conn = rusqlite::Connection::open(path)?;
+/// Cabecera de un SQLite en claro. Una base SQLCipher no la lleva: es la
+/// forma barata y segura de distinguir «en claro» de «cifrada o corrupta»
+/// sin abrirla (abrir una cifrada sin clave solo da un error ambiguo).
+pub const SQLITE_PLAINTEXT_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
-    // Encryption key MUST be the very first operation on the connection.
-    // Applying PRAGMA journal_mode=WAL before the key would fail on an
-    // already-encrypted database.
-    if let Ok(cfg_lock) = TylluanConfig::load_cached()
-        && let Ok(cfg) = cfg_lock.try_read()
-            && cfg.security.encrypt_at_rest {
-                let data_dir = path.parent().unwrap_or(Path::new("."));
-                let key_hex = ensure_db_key(data_dir)?;
+/// Estado de un fichero de base antes de abrirlo (oleada3-C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbFileState {
+    /// No existe (o el directorio padre tampoco): se creará.
+    Missing,
+    /// Existe con 0 bytes: SQLite lo trata como base vacía nueva.
+    Empty,
+    /// SQLite en claro (cabecera estándar).
+    Plaintext,
+    /// Ni vacío ni SQLite en claro: cifrada con SQLCipher o corrupta.
+    NotPlaintext,
+}
 
-                #[cfg(feature = "encryption")]
-                {
-                    conn.pragma_update(None, "hexkey", &key_hex)?;
-                    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
-                        .map_err(|_| anyhow::anyhow!(
-                            "Encryption key rejected for {}: wrong key or \
-                             database was not encrypted with SQLCipher",
-                            path.display()
-                        ))?;
-                    tracing::info!("🔒 SQLCipher encryption active: {}", path.display());
-                }
-                #[cfg(not(feature = "encryption"))]
-                {
-                    // P0 seguridad pasiva: fail-closed. Pedir cifrado y seguir
-                    // en claro es peor que no arrancar: el operador cree que
-                    // sus bases están cifradas y no lo están.
-                    let _ = key_hex;
+pub fn db_file_state(path: &Path) -> anyhow::Result<DbFileState> {
+    use std::io::Read;
+    // Cabecera parcial (1-15 bytes), a ceros o fichero menor que una
+    // pagina: otro hilo/proceso puede estar creando la base en este
+    // instante (SQLite crea el fichero y luego escribe la primera
+    // pagina; en WAL la cabecera puede tardar en aterrizar). Juzgarla
+    // "cifrada o corrupta" en ese instante es un falso rojo de
+    // concurrencia que ademas tira filas de auditoria: se reintenta un
+    // rato breve y solo si sigue asi se declara NotPlaintext. Una base
+    // cifrada real ocupa al menos una pagina y su cabecera no es cero:
+    // esa se declara NotPlaintext al instante, fail-closed igual.
+    for attempt in 0..50 {
+        let mut f = match fs::File::open(path) {
+            Ok(f) => f,
+            // `:memory:` no es un fichero: en Windows abrirlo da "nombre de
+            // fichero no valido" (os error 123), no NotFound. Es una base en
+            // memoria, sin nada en disco que cifrar (H-O5-01).
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || path == Path::new(":memory:") =>
+            {
+                return Ok(DbFileState::Missing)
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "no se pudo leer {} para saber si está cifrada: {e}. \
+                     Revisa permisos y que el disco esté montado; no se ha tocado nada",
+                    path.display()
+                ))
+            }
+        };
+        let mut buf = [0u8; 16];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match f.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => {
                     return Err(anyhow::anyhow!(
-                        "encrypt_at_rest=true pero este binario no se compiló con soporte de cifrado; \
-                         se rechaza abrir {} en claro. Recompila con: cargo build --features encryption, \
-                         o pon [security] encrypt_at_rest = false asumiendo bases sin cifrar",
+                        "no se pudo leer la cabecera de {}: {e}; no se ha tocado nada",
                         path.display()
-                    ));
+                    ))
                 }
             }
+        }
+        match filled {
+            // 0 bytes tambien puede ser creacion en curso (fichero creado
+            // o truncado antes de que aterrice la cabecera): esperar igual
+            // que con cabecera parcial; solo tras el reintento es Empty.
+            0 if attempt + 1 < 50 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            0 => return Ok(DbFileState::Empty),
+            16 if &buf == SQLITE_PLAINTEXT_MAGIC => return Ok(DbFileState::Plaintext),
+            16 if attempt + 1 < 50
+                && (buf.iter().all(|b| *b == 0)
+                    || f.metadata().map(|m| m.len() < 512).unwrap_or(false)) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            16 => return Ok(DbFileState::NotPlaintext),
+            _ if attempt + 1 < 50 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => return Ok(DbFileState::NotPlaintext),
+        }
+    }
+    Ok(DbFileState::NotPlaintext)
+}
 
+/// ¿Se pide cifrado según la configuración viva? Fail-closed, igual que
+/// `encrypt_at_rest_requested`: si la configuración no se puede leer
+/// (fichero ilegible o recarga en curso sujetando el escritor) se
+/// reintenta un rato breve y, si sigue sin leerse, es error en llano —
+/// nunca un `false` silencioso que abriría en claro una base que el
+/// operador pidió cifrada.
+fn encrypt_at_rest_configured() -> anyhow::Result<bool> {
+    read_encrypt_at_rest_with_retry(
+        || {
+            let cfg_lock = TylluanConfig::load_cached().map_err(|e| e.to_string())?;
+            cfg_lock
+                .try_read()
+                .map(|cfg| cfg.security.encrypt_at_rest)
+                .map_err(|e| e.to_string())
+        },
+        50,
+        std::time::Duration::from_millis(10),
+    )
+}
+
+/// Reintento breve de la lectura anterior, separado para poder testearlo
+/// sin tocar la configuración global del proceso.
+fn read_encrypt_at_rest_with_retry<F>(
+    mut read: F,
+    attempts: u32,
+    delay: std::time::Duration,
+) -> anyhow::Result<bool>
+where
+    F: FnMut() -> Result<bool, String>,
+{
+    let mut last_err = String::new();
+    for attempt in 0..attempts.max(1) {
+        match read() {
+            Ok(value) => return Ok(value),
+            Err(e) => last_err = e,
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(delay);
+        }
+    }
+    Err(anyhow::anyhow!(
+        "no se pudo leer la configuración para saber si las bases deben ir \
+         cifradas ({last_err}); no se abre ninguna base en claro por si acaso. \
+         Revisa que tylluan.toml exista, se pueda leer y sea válido, y \
+         arranca de nuevo. No se ha tocado ningún fichero"
+    ))
+}
+
+/// Ficheros hermanos deterministas de la migración a cifrado. Nombres fijos
+/// (no aleatorios) a propósito: si el proceso muere a mitad del intercambio,
+/// el siguiente arranque reconoce exactamente en qué punto quedó y lo
+/// termina o lo deshace, sin adivinar ni perder la única copia.
+#[cfg(feature = "encryption")]
+fn encryption_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tylluan.db".to_string());
+    path.with_file_name(format!(".{name}{suffix}"))
+}
+
+#[cfg(feature = "encryption")]
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_owned();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+#[cfg(feature = "encryption")]
+fn remove_if_exists(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+#[cfg(feature = "encryption")]
+fn remove_sidecars(path: &Path) {
+    remove_if_exists(&sidecar(path, "-wal"));
+    remove_if_exists(&sidecar(path, "-shm"));
+    remove_if_exists(&sidecar(path, "-journal"));
+}
+
+#[cfg(all(unix, feature = "encryption"))]
+fn fsync_dir(path: &Path) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(all(not(unix), feature = "encryption"))]
+fn fsync_dir(_path: &Path) {}
+
+pub fn open_db(path: &Path) -> anyhow::Result<rusqlite::Connection> {
+    open_db_inner(path, false)
+}
+
+/// Como `open_db`, pero la conexión es de solo lectura de verdad
+/// (SQLITE_OPEN_READ_ONLY): endpoints de auditoría que no deben poder
+/// mutar el almacén ni por accidente. Si la base aún está en claro y el
+/// operador pide cifrado, primero se migra igual que en `open_db` (es la
+/// única escritura, declarada) y después se abre en solo lectura.
+pub fn open_db_readonly(path: &Path) -> anyhow::Result<rusqlite::Connection> {
+    open_db_inner(path, true)
+}
+
+fn open_db_inner(path: &Path, readonly: bool) -> anyhow::Result<rusqlite::Connection> {
+    if encrypt_at_rest_configured()? {
+        let data_dir = path.parent().unwrap_or(Path::new("."));
+        #[cfg(feature = "encryption")]
+        {
+            let key_hex = ensure_db_key(data_dir)?;
+            // Migración automática y segura de bases en claro existentes
+            // (oleada3-C): el binario release ya lleva SQLCipher y el
+            // defecto es cifrar; una instalación anterior no debe quedarse
+            // sin arrancar ni perder datos por actualizar.
+            ensure_db_encrypted(path, &key_hex)?;
+            let conn = open_connection(path, readonly)?;
+            apply_hexkey_and_verify(&conn, path, &key_hex)?;
+            tracing::info!("🔒 SQLCipher encryption active: {}", path.display());
+            return finish_open(conn, path, readonly);
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            // P0 seguridad pasiva: fail-closed. Pedir cifrado y seguir en
+            // claro es peor que no arrancar: el operador cree que sus
+            // bases están cifradas y no lo están. Se rechaza ANTES de
+            // abrir para no crear siquiera un fichero vacío en claro.
+            let _ = data_dir;
+            return Err(anyhow::anyhow!(
+                "encrypt_at_rest=true pero este binario no se compiló con soporte de cifrado; \
+                 se rechaza abrir {} en claro. Usa el binario oficial de release (ya lleva \
+                 SQLCipher), recompila con: cargo build --release -p tylluan-kernel \
+                 --features encryption, o pon [security] encrypt_at_rest = false en \
+                 tylluan.toml asumiendo bases sin cifrar (decisión tuya, declarada)",
+                path.display()
+            ));
+        }
+    }
+
+    // Interruptor apagado = decisión consciente del operador: bases en
+    // claro. Pero si el fichero está cifrado, abrirlo «en claro» solo
+    // daría errores crípticos en cada consulta; se dice en llano y no se
+    // toca el fichero.
+    if db_file_state(path)? == DbFileState::NotPlaintext {
+        return Err(anyhow::anyhow!(
+            "{} no es un SQLite en claro: parece cifrada con SQLCipher (o está corrupta) \
+             y [security] encrypt_at_rest está apagado, así que no se abre. Si es tu base \
+             cifrada, pon [security] encrypt_at_rest = true en tylluan.toml (es el defecto \
+             del binario oficial) y arranca de nuevo. Si está corrupta, restaura tu copia \
+             de seguridad. No se ha tocado el fichero",
+            path.display()
+        ));
+    }
+    let conn = open_connection(path, readonly)?;
+    finish_open(conn, path, readonly)
+}
+
+fn open_connection(path: &Path, readonly: bool) -> anyhow::Result<rusqlite::Connection> {
+    if readonly {
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        rusqlite::Connection::open_with_flags(path, flags)
+            .map_err(|e| anyhow::anyhow!("no se pudo abrir {} en solo lectura: {e}", path.display()))
+    } else {
+        rusqlite::Connection::open(path)
+            .map_err(|e| anyhow::anyhow!("no se pudo abrir {}: {e}", path.display()))
+    }
+}
+
+fn finish_open(
+    conn: rusqlite::Connection,
+    path: &Path,
+    readonly: bool,
+) -> anyhow::Result<rusqlite::Connection> {
     // M21-P1: cache_size/mmap_size/synchronous tuning applied here so every
     // caller of open_db() benefits uniformly (15+ call sites: jobs, mailbox,
     // agent_profiles, curriculum, federation peers, coloquio, registry,
@@ -2720,8 +3209,396 @@ pub fn open_db(path: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
          PRAGMA cache_size=-65536; \
          PRAGMA mmap_size=268435456;"
     )?;
-    enable_wal_best_effort(&conn, Some(path));
+    // En solo lectura no se cambia el journal_mode: sería escribir.
+    if !readonly {
+        enable_wal_best_effort(&conn, Some(path));
+    }
     Ok(conn)
+}
+
+/// Aplica la clave y comprueba que abre de verdad. Clave errónea =
+/// fail-closed con pasos en llano; jamás se sigue con la base «a medias»
+/// ni se crea una nueva encima.
+#[cfg(feature = "encryption")]
+fn apply_hexkey_and_verify(
+    conn: &rusqlite::Connection,
+    path: &Path,
+    key_hex: &str,
+) -> anyhow::Result<()> {
+    conn.pragma_update(None, "hexkey", key_hex)?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "la clave de cifrado no abre {}: clave errónea o fichero corrupto. \
+                 No se ha tocado nada y Tylluan no sigue con esta base. Revisa, en orden: \
+                 1) si defines TYLLUAN_DB_KEY, que sea la misma clave con la que se cifró \
+                 (64 caracteres hexadecimales); 2) que arrancas como el mismo usuario del \
+                 sistema (la clave puede vivir en su llavero); 3) que la carpeta de datos \
+                 es la misma (la clave de fichero se deriva de su ruta). Si perdiste la \
+                 clave, la base cifrada no se puede recuperar: restaura tu copia de \
+                 seguridad. Apagar [security] encrypt_at_rest no descifra nada",
+                path.display()
+            )
+        })
+}
+
+/// Serializa la comprobación/migración dentro del proceso: al arrancar,
+/// varias bases (y la misma base desde varios hilos) se abren a la vez y
+/// solo una debe migrar cada fichero. Es un cerrojo breve (leer una
+/// cabecera); la migración en sí solo ocurre una vez en la vida de la base.
+#[cfg(feature = "encryption")]
+static ENCRYPTION_MIGRATION_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+
+/// Garantiza que `path` queda cifrada con `key_hex` (oleada3-C):
+///
+/// - no existe / vacía: no hace nada; se creará ya cifrada al abrirla.
+/// - ya cifrada: verifica que la clave la abre; si quedó una copia en
+///   claro de una migración interrumpida justo tras el intercambio, la
+///   borra solo tras esa verificación.
+/// - en claro: la migra con `sqlcipher_export` a un temporal cifrado,
+///   verifica integridad y contenido, intercambia los ficheros y borra
+///   la copia en claro. Cualquier fallo deja el original intacto.
+/// - interrupción a mitad del intercambio: el siguiente arranque lo
+///   termina o lo deshace según los ficheros deterministas presentes.
+///
+/// Devuelve `true` si migró en esta llamada.
+#[cfg(feature = "encryption")]
+pub fn ensure_db_encrypted(path: &Path, key_hex: &str) -> anyhow::Result<bool> {
+    if key_hex.len() != 64 || !key_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        anyhow::bail!(
+            "clave de cifrado inválida para {}: deben ser 64 caracteres hexadecimales; \
+             no se ha tocado nada",
+            path.display()
+        );
+    }
+    let lock = ENCRYPTION_MIGRATION_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let _guard = lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("cerrojo de migración de cifrado envenenado; reinicia Tylluan"))?;
+
+    let tmp = encryption_sibling(path, ".encrypting.tmp");
+    let pre = encryption_sibling(path, ".pre-encryption.bak");
+    let state = db_file_state(path)?;
+
+    match state {
+        DbFileState::Missing | DbFileState::Empty => {
+            if pre.exists() && tmp.exists() {
+                // Corte entre renombrar el original y poner el cifrado:
+                // se termina el intercambio si el cifrado verifica; si no,
+                // se restaura el original en claro y se migra de nuevo.
+                if verify_encrypted_file(&tmp, key_hex).is_ok() {
+                    if state == DbFileState::Empty {
+                        remove_if_exists(path);
+                    }
+                    fs::rename(&tmp, path).map_err(|e| {
+                        anyhow::anyhow!(
+                            "migración a cifrado de {} interrumpida y no se pudo completar \
+                             el intercambio: {e}. Tu copia en claro sigue en {} y la cifrada \
+                             en {}; no borres ninguna y revisa permisos de la carpeta",
+                            path.display(),
+                            pre.display(),
+                            tmp.display()
+                        )
+                    })?;
+                    remove_if_exists(&pre);
+                    remove_sidecars(path);
+                    remove_sidecars(&pre);
+                    fsync_dir(path);
+                    warn!(
+                        "🔒 Migración a cifrado de {} completada tras una interrupción; \
+                         copia en claro borrada",
+                        path.display()
+                    );
+                    return Ok(true);
+                }
+                remove_if_exists(&tmp);
+                remove_sidecars(&tmp);
+                if state == DbFileState::Empty {
+                    remove_if_exists(path);
+                }
+                fs::rename(&pre, path).map_err(|e| {
+                    anyhow::anyhow!(
+                        "no se pudo restaurar {} desde {} tras una migración interrumpida: {e}; \
+                         no borres {}",
+                        path.display(),
+                        pre.display(),
+                        pre.display()
+                    )
+                })?;
+                remove_sidecars(path);
+                return migrate_plaintext_db(path, key_hex, &tmp, &pre).map(|()| true);
+            }
+            if pre.exists() {
+                // Corte antes de producir el cifrado: el original vuelve
+                // a su sitio y se migra desde cero.
+                if state == DbFileState::Empty {
+                    remove_if_exists(path);
+                }
+                fs::rename(&pre, path).map_err(|e| {
+                    anyhow::anyhow!(
+                        "no se pudo restaurar {} desde {} tras una migración interrumpida: {e}; \
+                         no borres {}",
+                        path.display(),
+                        pre.display(),
+                        pre.display()
+                    )
+                })?;
+                remove_sidecars(path);
+                return migrate_plaintext_db(path, key_hex, &tmp, &pre).map(|()| true);
+            }
+            if tmp.exists() {
+                // Temporal cifrado sin original ni copia previa: no se
+                // adivina si es tu única copia. Error duro en llano.
+                anyhow::bail!(
+                    "{} no existe pero quedó un temporal de migración {}: podría ser tu \
+                     única copia, así que no se toca ni se borra. Si tienes copia de \
+                     seguridad, restaura la base y borra el temporal; si no, conserva el \
+                     temporal y pide ayuda antes de seguir",
+                    path.display(),
+                    tmp.display()
+                );
+            }
+            Ok(false)
+        }
+        DbFileState::Plaintext => {
+            if pre.exists() {
+                anyhow::bail!(
+                    "hay dos copias en claro de {}: la base y {} (resto de una migración \
+                     interrumpida o de una restauración manual). No se toca ninguna para \
+                     no perder datos: deja solo la que quieras conservar con el nombre {} \
+                     (mueve la otra a otra carpeta) y arranca de nuevo",
+                    path.display(),
+                    pre.display(),
+                    path.display()
+                );
+            }
+            // Temporal de una exportación interrumpida: el original está
+            // intacto en su sitio, el temporal sobra.
+            remove_if_exists(&tmp);
+            remove_sidecars(&tmp);
+            migrate_plaintext_db(path, key_hex, &tmp, &pre).map(|()| true)
+        }
+        DbFileState::NotPlaintext => {
+            remove_if_exists(&tmp);
+            remove_sidecars(&tmp);
+            if pre.exists() {
+                // Corte justo tras el intercambio: la cifrada ya manda,
+                // pero la copia en claro solo se borra si la clave abre
+                // la cifrada de verdad (si no, es tu vía de rescate).
+                verify_encrypted_file(path, key_hex).map_err(|e| {
+                    anyhow::anyhow!(
+                        "{e}. Además quedó tu copia en claro previa en {}: no la borres, \
+                         es tu vía de rescate si la clave no aparece",
+                        pre.display()
+                    )
+                })?;
+                remove_if_exists(&pre);
+                remove_sidecars(&pre);
+                remove_sidecars(path);
+                fsync_dir(path);
+                warn!(
+                    "🔒 {} ya estaba cifrada; copia en claro de la migración interrumpida borrada",
+                    path.display()
+                );
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Abre un fichero cifrado con la clave y comprueba integridad real.
+#[cfg(feature = "encryption")]
+fn verify_encrypted_file(path: &Path, key_hex: &str) -> anyhow::Result<()> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| anyhow::anyhow!("no se pudo abrir {} para verificarla: {e}", path.display()))?;
+    apply_hexkey_and_verify(&conn, path, key_hex)?;
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .map_err(|e| anyhow::anyhow!("integrity_check falló en {}: {e}", path.display()))?;
+    if integrity != "ok" {
+        anyhow::bail!(
+            "{} no pasa integrity_check ({integrity}): no se da por buena",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Migra una base en claro a SQLCipher sin perderla si algo falla:
+/// exportar a temporal cifrado → verificar → intercambiar → borrar el
+/// claro. El original no se mueve hasta que el cifrado está verificado.
+#[cfg(feature = "encryption")]
+fn migrate_plaintext_db(path: &Path, key_hex: &str, tmp: &Path, pre: &Path) -> anyhow::Result<()> {
+    warn!(
+        "🔒 {} está en claro y el cifrado en reposo está activado: migrándola a \
+         SQLCipher ahora (una sola vez). Si otro Tylluan está usando esta misma \
+         carpeta de datos, páralo antes de seguir",
+        path.display()
+    );
+    let export = (|| -> anyhow::Result<(i64, i64, i64)> {
+        let conn = rusqlite::Connection::open(path)
+            .map_err(|e| anyhow::anyhow!("no se pudo abrir {} para migrarla: {e}", path.display()))?;
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+        // Vuelca el WAL al fichero principal antes de exportar: el
+        // intercambio de ficheros no debe dejar transacciones en un
+        // -wal en claro que luego se borra.
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, i64>(0)
+        });
+        // Cerrojo exclusivo SIN transacción abierta: sqlcipher_export no
+        // puede correr dentro de una transacción («database
+        // tylluan_encrypted is locked» con BEGIN EXCLUSIVE e IMMEDIATE,
+        // medido en test). locking_mode=EXCLUSIVE retiene el cerrojo tras
+        // el COMMIT hasta cerrar la conexión, así ningún otro proceso
+        // escribe en claro mientras se exporta e intercambia. Si otro
+        // proceso ya está escribiendo, se espera el busy_timeout y luego
+        // se falla en llano sin tocar nada.
+        conn.execute_batch(
+            "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;",
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no se pudo bloquear {} para migrarla a cifrado ({e}): probablemente otro \
+                 Tylluan está usando esta carpeta de datos. Páralo y arranca de nuevo; \
+                 tu base en claro no se ha tocado",
+                path.display()
+            )
+        })?;
+        let result = (|| -> anyhow::Result<(i64, i64, i64)> {
+            let quick: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+            if quick != "ok" {
+                anyhow::bail!(
+                    "{} no pasa quick_check ({quick}): no se migra una base dañada ni se \
+                     borra nada. Restaura tu copia de seguridad o repara la base y \
+                     arranca de nuevo",
+                    path.display()
+                );
+            }
+            let objects: i64 =
+                conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+            let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let application_id: i64 =
+                conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+            remove_if_exists(tmp);
+            remove_sidecars(tmp);
+            let tmp_sql = tmp.to_string_lossy().replace('\'', "''");
+            // KEY como literal blob x'<hex>': es la forma que luego abre
+            // PRAGMA hexkey (medido en test: KEY "x'<hex>'" entre comillas
+            // y KEY '<hex>' como passphrase producen temporales que
+            // hexkey no abre). key_hex ya está validado (64 hex): la
+            // interpolación no puede inyectar SQL.
+            conn.execute_batch(&format!(
+                "ATTACH DATABASE '{tmp_sql}' AS tylluan_encrypted KEY x'{key_hex}'"
+            ))?;
+            let exported = (|| -> anyhow::Result<()> {
+                conn.query_row("SELECT sqlcipher_export('tylluan_encrypted')", [], |_| Ok(()))?;
+                // sqlcipher_export copia esquema y datos, no estos dos
+                // pragmas de cabecera que el kernel usa para versionar.
+                conn.execute_batch(&format!(
+                    "PRAGMA tylluan_encrypted.user_version={user_version}; \
+                     PRAGMA tylluan_encrypted.application_id={application_id};"
+                ))?;
+                Ok(())
+            })();
+            let detached = conn.execute_batch("DETACH DATABASE tylluan_encrypted");
+            exported?;
+            detached?;
+            Ok((objects, user_version, application_id))
+        })();
+        // Sin transacción abierta (ver locking_mode arriba): el cerrojo
+        // se suelta al cerrar la conexión, justo antes del intercambio.
+        result
+    })();
+    let (objects, user_version, _application_id) = match export {
+        Ok(v) => v,
+        Err(e) => {
+            remove_if_exists(tmp);
+            remove_sidecars(tmp);
+            return Err(e);
+        }
+    };
+
+    // Verificar el temporal cifrado ANTES de tocar el original:
+    // integridad, mismo número de objetos y misma user_version.
+    let verify = (|| -> anyhow::Result<()> {
+        verify_encrypted_file(tmp, key_hex)?;
+        let conn = rusqlite::Connection::open_with_flags(
+            tmp,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.pragma_update(None, "hexkey", key_hex)?;
+        let tmp_objects: i64 =
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+        if tmp_objects != objects {
+            anyhow::bail!(
+                "la copia cifrada de {} tiene {tmp_objects} objetos y el original {objects}: \
+                 no se intercambia nada",
+                path.display()
+            );
+        }
+        let tmp_user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if tmp_user_version != user_version {
+            anyhow::bail!(
+                "la copia cifrada de {} perdió user_version ({tmp_user_version} != \
+                 {user_version}): no se intercambia nada",
+                path.display()
+            );
+        }
+        Ok(())
+    })();
+    if let Err(e) = verify {
+        remove_if_exists(tmp);
+        remove_sidecars(tmp);
+        return Err(anyhow::anyhow!(
+            "migración a cifrado de {} abortada sin tocar tu base en claro: {e}",
+            path.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(tmp, fs::Permissions::from_mode(0o600));
+    }
+    if let Ok(f) = fs::File::open(tmp) {
+        let _ = f.sync_all();
+    }
+
+    // Intercambio: original -> copia previa, cifrado -> sitio. Si el
+    // segundo renombrado falla se deshace el primero. Un corte entre
+    // ambos lo resuelve `ensure_db_encrypted` en el siguiente arranque.
+    fs::rename(path, pre).map_err(|e| {
+        anyhow::anyhow!(
+            "no se pudo apartar {} para poner la copia cifrada ({e}); tu base sigue en \
+             su sitio y el temporal cifrado en {}",
+            path.display(),
+            tmp.display()
+        )
+    })?;
+    if let Err(e) = fs::rename(tmp, path) {
+        let restored = fs::rename(pre, path);
+        return Err(anyhow::anyhow!(
+            "no se pudo poner la copia cifrada en {} ({e}); original restaurado: {}. \
+             No se ha perdido nada",
+            path.display(),
+            if restored.is_ok() { "sí" } else { "NO, está en la copia previa" }
+        ));
+    }
+    // La copia en claro y sus sidecars se borran solo ahora, con la
+    // cifrada verificada ya en su sitio: dejarlos sería dejar la base
+    // legible junto a la cifrada.
+    remove_if_exists(pre);
+    remove_sidecars(pre);
+    remove_sidecars(path);
+    fsync_dir(path);
+    warn!(
+        "🔒 {} migrada a SQLCipher y verificada; copia en claro borrada",
+        path.display()
+    );
+    Ok(())
 }
 
 /// T-DSH-81: activa WAL solo si la conexión no está ya en WAL, y hace
@@ -2821,6 +3698,288 @@ pub fn db_key_hex(data_dir: &Path) -> anyhow::Result<String> {
     ensure_db_key(data_dir)
 }
 
+/// B33 (ciclo2): identidad estable de la instalacion. La clave de las
+/// bases ya no depende de como se escriba la ruta de la carpeta de
+/// datos (`data`, `./data`, absoluta, con symlink): depende de este id,
+/// que vive DENTRO de la carpeta y viaja con ella. La cuenta del
+/// llavero es `install:<id>` y la sal de Argon2 es `salt_domain`.
+/// Migracion sin cambiar el valor de la clave (las bases cifradas y la
+/// boveda de secretos siguen abriendo igual):
+/// - Llavero: si la cuenta nueva no existe, se busca la clave en las
+///   cuentas legadas por grafia de ruta y se copia a la nueva.
+/// - Semilla de fichero legada: `salt_domain` guarda la grafia exacta
+///   con la que se derivo (la que abre una base cifrada existente, si
+///   la hay); desde entonces la derivacion usa ese dominio guardado,
+///   no la ruta actual.
+pub(crate) const INSTALL_ID_FILE: &str = ".tylluan-install-id";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstallIdentity {
+    pub id: String,
+    pub salt_domain: String,
+}
+
+fn parse_install_identity(text: &str) -> Option<InstallIdentity> {
+    let mut id: Option<String> = None;
+    let mut salt_domain: Option<String> = None;
+    let mut salt_domain_hex: Option<String> = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("id=") {
+            id = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("salt_domain_hex=") {
+            salt_domain_hex = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("salt_domain=") {
+            // Sin trim: los espacios finales de una grafia de ruta son
+            // parte del dominio; recortarlos cambiaba la clave en
+            // silencio al re-leer (B33 ciclo2). `lines()` ya quita el
+            // salto de linea y un \r final de CRLF.
+            salt_domain = Some(v.to_string());
+        }
+    }
+    let id = id?;
+    // El hex es la copia exacta (saltos de linea incluidos); manda
+    // sobre la linea legible cuando esta presente.
+    let salt_domain = match salt_domain_hex {
+        Some(hex_domain) => {
+            let bytes = (0..hex_domain.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(hex_domain.get(i..i + 2)?, 16).ok())
+                .collect::<Option<Vec<u8>>>()?;
+            String::from_utf8(bytes).ok()?
+        }
+        None => salt_domain?,
+    };
+    if id.len() != 32 || !id.chars().all(|c| c.is_ascii_hexdigit()) || salt_domain.is_empty() {
+        return None;
+    }
+    Some(InstallIdentity { id, salt_domain })
+}
+
+/// Lee la identidad si existe. Corrupta = error en llano y NO se
+/// regenera: regenerarla cambiaria la clave y dejaria las bases
+/// inabribles en silencio.
+pub(crate) fn read_install_identity(data_dir: &Path) -> anyhow::Result<Option<InstallIdentity>> {
+    let path = data_dir.join(INSTALL_ID_FILE);
+    match fs::read_to_string(&path) {
+        Ok(text) => parse_install_identity(&text).map(Some).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} esta corrupto y no lo regenero: hacerlo cambiaria la clave de \
+                 las bases. Restauralo de tu copia de seguridad o, si es una \
+                 instalacion nueva sin bases cifradas, borralo tu mismo y arranca \
+                 de nuevo. No se ha tocado nada",
+                path.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::anyhow!("no se pudo leer {}: {e}", path.display())),
+    }
+}
+
+fn write_install_identity(data_dir: &Path, identity: &InstallIdentity) -> anyhow::Result<InstallIdentity> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| anyhow::anyhow!("no se pudo crear {}: {e}", data_dir.display()))?;
+    let path = data_dir.join(INSTALL_ID_FILE);
+    if let Some(existing) = read_install_identity(data_dir)? {
+        return Ok(existing);
+    }
+    let tmp = data_dir.join(format!(".tylluan-install-id.tmp-{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| anyhow::anyhow!("no se pudo escribir {}: {e}", tmp.display()))?;
+        let salt_hex: String = identity
+            .salt_domain
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        writeln!(f, "v=1")
+            .and_then(|()| writeln!(f, "id={}", identity.id))
+            .and_then(|()| writeln!(f, "salt_domain={}", identity.salt_domain))
+            .and_then(|()| writeln!(f, "salt_domain_hex={salt_hex}"))
+        .map_err(|e| anyhow::anyhow!("no se pudo escribir {}: {e}", tmp.display()))?;
+        f.sync_all().ok();
+    }
+    // B33 ciclo2: publicar con hard_link, que NO pisa un destino
+    // existente en ningun sistema (el rename de Unix si pisaba la
+    // identidad del proceso que gano la carrera y devolvia la propia:
+    // dos arranques simultaneos derivaban claves distintas). Si otro
+    // proceso gano, manda la identidad que quedo en disco y se devuelve
+    // esa, no la nuestra.
+    match fs::hard_link(&tmp, &path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            harden_new_secret(&path);
+            Ok(identity.clone())
+        }
+        Err(_) => {
+            let _ = fs::remove_file(&tmp);
+            if let Some(existing) = read_install_identity(data_dir)? {
+                return Ok(existing);
+            }
+            // Sin identidad en disco el hard_link fallo por el sistema
+            // de ficheros (p. ej. sin hard links): reintento clasico
+            // tmp+rename, re-leyendo al final lo que quedo publicado.
+            let tmp2 = data_dir.join(format!(".tylluan-install-id.tmp-{}", std::process::id()));
+            fs::write(
+                &tmp2,
+                format!(
+                    "v=1\nid={}\nsalt_domain={}\nsalt_domain_hex={}\n",
+                    identity.id,
+                    identity.salt_domain,
+                    identity
+                        .salt_domain
+                        .bytes()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                ),
+            )
+            .map_err(|e| anyhow::anyhow!("no se pudo escribir {}: {e}", tmp2.display()))?;
+            if let Some(existing) = read_install_identity(data_dir)? {
+                let _ = fs::remove_file(&tmp2);
+                return Ok(existing);
+            }
+            fs::rename(&tmp2, &path).map_err(|e| {
+                anyhow::anyhow!(
+                    "no se pudo guardar la identidad de instalacion en {}: {e}",
+                    path.display()
+                )
+            })?;
+            harden_new_secret(&path);
+            read_install_identity(data_dir)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no se pudo guardar la identidad de instalacion en {}",
+                    path.display()
+                )
+            })
+        }
+    }
+}
+
+/// Grafias equivalentes de la carpeta que el codigo legado pudo usar
+/// como cuenta del llavero / sal de Argon2.
+fn data_dir_spelling_variants(data_dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |v: String| {
+        if !v.is_empty() && !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    let raw = data_dir.to_string_lossy().into_owned();
+    push(raw.clone());
+    if let Ok(canon) = fs::canonicalize(data_dir) {
+        push(canon.to_string_lossy().into_owned());
+    }
+    if let Some(stripped) = raw.strip_prefix("./") {
+        push(stripped.to_string());
+    } else if !data_dir.is_absolute() {
+        push(format!("./{raw}"));
+    }
+    out
+}
+
+fn encrypted_db_in(data_dir: &Path) -> Option<PathBuf> {
+    let mut dbs: Vec<PathBuf> = fs::read_dir(data_dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().is_some_and(|x| x.eq_ignore_ascii_case("db"))
+                && matches!(db_file_state(p), Ok(DbFileState::NotPlaintext))
+        })
+        .collect();
+    dbs.sort();
+    dbs.into_iter().next()
+}
+
+/// Resuelve (creando si hace falta) la identidad estable. Con semilla
+/// legada, el dominio de sal es la grafia que de verdad deriva la clave
+/// actual; si hay una base cifrada y ninguna grafia equivalente la
+/// abre, para en llano sin cementar un dominio equivocado.
+fn resolve_install_identity(
+    data_dir: &Path,
+    legacy_seed: Option<&[u8]>,
+) -> anyhow::Result<InstallIdentity> {
+    if let Some(existing) = read_install_identity(data_dir)? {
+        return Ok(existing);
+    }
+    let mut raw = [0u8; 16];
+    OsRng.fill_bytes(&mut raw);
+    let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let salt_domain = match legacy_seed {
+        Some(seed) => {
+            if let Some(db) = encrypted_db_in(data_dir) {
+                let mut winner: Option<String> = None;
+                for variant in data_dir_spelling_variants(data_dir) {
+                    let Ok(key_hex) = derive_key_with_domain(seed, &variant) else {
+                        continue;
+                    };
+                    // Sin feature encryption esto no abre una base
+                    // SQLCipher y la migracion para en llano abajo.
+                    let abre = open_connection(&db, true)
+                        .and_then(|conn| {
+                            conn.pragma_update(None, "hexkey", &key_hex)?;
+                            conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+                                .map_err(anyhow::Error::from)
+                        })
+                        .is_ok();
+                    if abre {
+                        winner = Some(variant);
+                        break;
+                    }
+                }
+                match winner {
+                    Some(domain) => domain,
+                    None => anyhow::bail!(
+                        "hay bases cifradas en {} pero la clave derivada de la semilla \
+                         no las abre con ninguna grafia equivalente de la ruta: la \
+                         instalacion se creo con otra escritura de la carpeta. No \
+                         cemento una identidad nueva que dejaria las bases inabribles. \
+                         Arranca una vez con la grafia original de la carpeta de datos \
+                         (la de cuando se cifro) para migrar, o define TYLLUAN_DB_KEY \
+                         con la clave correcta. No se ha tocado nada",
+                        data_dir.display()
+                    ),
+                }
+            } else {
+                // Sin bases cifradas todavia: se fija la grafia actual y
+                // desde ahora manda el dominio guardado, no la ruta.
+                data_dir.to_string_lossy().into_owned()
+            }
+        }
+        None => format!("tylluan-install:{id}"),
+    };
+    write_install_identity(data_dir, &InstallIdentity { id, salt_domain })
+}
+
+/// B33 ciclo2 fail-closed: con bases cifradas presentes, una clave o
+/// semilla NUEVA no abre nada y cementarla solo convierte una perdida
+/// recuperable (llavero de otro usuario/maquina, semilla borrada) en
+/// lockout permanente con pinta de exito. Se para en llano con la
+/// resolucion guiada y no se escribe nada.
+fn bail_if_encrypted_dbs_without_key(data_dir: &Path, que_falta: &str) -> anyhow::Result<()> {
+    if encrypted_db_in(data_dir).is_some() {
+        anyhow::bail!(
+            "hay bases cifradas en {} pero {que_falta}: la clave vivia en el \
+             llavero de otro usuario/maquina, en la semilla .tylluan-db-key \
+             perdida o en TYLLUAN_DB_KEY. No genero ni guardo una clave nueva \
+             que no abriria nada. Resolucion guiada: arranca como el usuario \
+             de siempre, restaura la semilla/identidad de tu copia de \
+             seguridad (backup --with-secrets la incluye), o define \
+             TYLLUAN_DB_KEY con la clave correcta. No se ha tocado nada",
+            data_dir.display()
+        );
+    }
+    Ok(())
+}
+
 fn ensure_db_key(data_dir: &Path) -> anyhow::Result<String> {
     if let Ok(key_hex) = std::env::var("TYLLUAN_DB_KEY") {
         if key_hex.chars().all(|c| c.is_ascii_hexdigit()) && key_hex.len() == 64 {
@@ -2842,17 +4001,82 @@ fn ensure_db_key(data_dir: &Path) -> anyhow::Result<String> {
         return file_based_key_fallback(data_dir);
     }
 
-    let account = data_dir.to_string_lossy().to_string();
+    // B33: la cuenta del llavero es la identidad estable de la
+    // instalacion, no la grafia de la ruta. La semilla legada (si la
+    // hay) se pasa para que el dominio de sal nazca migrado.
+    let legacy_seed = fs::read(data_dir.join(".tylluan-db-key"))
+        .ok()
+        .filter(|seed| seed.len() == 32);
+    // B33 ciclo2: sin identidad, sin semilla y con bases cifradas no se
+    // crea identidad nueva a ciegas: su dominio de sal cementaria una
+    // derivacion que no abre nada aunque luego vuelva la semilla. Solo
+    // se sigue si la clave legada del llavero aparece (migracion); si
+    // no, parada guiada sin escribir nada.
+    if legacy_seed.is_none()
+        && read_install_identity(data_dir)?.is_none()
+        && encrypted_db_in(data_dir).is_some()
+    {
+        let valid = |k: &str| k.len() == 64 && k.chars().all(|c| c.is_ascii_hexdigit());
+        let hay_legada = data_dir_spelling_variants(data_dir).iter().any(|variant| {
+            keyring::Entry::new("tylluan-nexus-db", variant)
+                .and_then(|e| e.get_password())
+                .is_ok_and(|k| valid(&k))
+        });
+        if !hay_legada {
+            bail_if_encrypted_dbs_without_key(
+                data_dir,
+                "no esta la identidad de la instalacion ni ninguna clave en el llavero",
+            )?;
+        }
+    }
+    let identity = resolve_install_identity(data_dir, legacy_seed.as_deref())?;
+    let account = format!("install:{}", identity.id);
+    let valid_key = |k: &str| k.len() == 64 && k.chars().all(|c| c.is_ascii_hexdigit());
     match keyring::Entry::new("tylluan-nexus-db", &account) {
         Ok(entry) => match entry.get_password() {
-            Ok(key_hex) if key_hex.chars().all(|c| c.is_ascii_hexdigit()) && key_hex.len() == 64 => {
+            Ok(key_hex) if valid_key(&key_hex) => {
                 tracing::info!("🔒 DB encryption key loaded from OS keychain");
                 return Ok(key_hex);
             }
             Ok(_) => {
-                tracing::warn!("OS keychain entry for tylluan-nexus-db is corrupt — regenerating");
+                // B33 fail-closed: una entrada corrupta no se regenera
+                // en silencio (eso cambiaria la clave y dejaria las
+                // bases inabribles sin decir por que).
+                anyhow::bail!(
+                    "la entrada del llavero para esta instalacion esta corrupta y no \
+                     la regenero en silencio: hacerlo cambiaria la clave de las \
+                     bases. Restaura la clave correcta en el llavero, define \
+                     TYLLUAN_DB_KEY con ella, o borra la entrada tu mismo si es una \
+                     instalacion nueva sin bases cifradas. No se ha tocado nada"
+                );
             }
             Err(keyring::Error::NoEntry) => {
+                // Migracion B33: buscar la clave en las cuentas legadas
+                // por grafia de ruta y copiarla a la cuenta estable,
+                // sin cambiar su valor.
+                for variant in data_dir_spelling_variants(data_dir) {
+                    if let Ok(legacy) = keyring::Entry::new("tylluan-nexus-db", &variant)
+                        && let Ok(key_hex) = legacy.get_password()
+                        && valid_key(&key_hex)
+                    {
+                        match entry.set_password(&key_hex) {
+                            Ok(()) => tracing::info!(
+                                "🔑 Clave de bases migrada a la identidad estable de la instalacion (mismo valor)"
+                            ),
+                            Err(e) => tracing::warn!(
+                                "No pude copiar la clave a la cuenta estable del llavero ({e}); se usa la legada y se reintentara al arrancar"
+                            ),
+                        }
+                        return Ok(key_hex);
+                    }
+                }
+                // B33 ciclo2: sin entrada estable ni legada y con bases
+                // cifradas, generar aqui cementaba el lockout (carpeta
+                // copiada a otra maquina/usuario, entrada perdida).
+                bail_if_encrypted_dbs_without_key(
+                    data_dir,
+                    "el llavero no tiene ninguna clave para esta instalacion",
+                )?;
                 let mut raw = [0u8; 32];
                 OsRng.fill_bytes(&mut raw);
                 let key_hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -2902,8 +4126,16 @@ fn file_based_key_fallback(data_dir: &Path) -> anyhow::Result<String> {
                 seed.len()
             );
         }
-        return derive_key_argon2(&seed, data_dir);
+        // B33: dominio guardado en la identidad, no la ruta actual.
+        let identity = resolve_install_identity(data_dir, Some(&seed))?;
+        return derive_key_with_domain(&seed, &identity.salt_domain);
     }
+
+    // B33 ciclo2 fail-closed: bases cifradas sin semilla = la clave
+    // vivia en el llavero (u otro sitio) y generar una semilla nueva
+    // aqui solo cementaria el lockout, haya identidad o no (con
+    // identidad presente y semilla borrada tambien se generaba).
+    bail_if_encrypted_dbs_without_key(data_dir, "no esta la semilla .tylluan-db-key")?;
 
     let mut seed = [0u8; 32];
     OsRng.fill_bytes(&mut seed);
@@ -2936,16 +4168,39 @@ fn file_based_key_fallback(data_dir: &Path) -> anyhow::Result<String> {
     }
     tracing::info!("🔑 Generated file-based DB encryption key at {} (no keychain available)", key_path.display());
 
-    derive_key_argon2(&seed, data_dir)
+    let identity = resolve_install_identity(data_dir, None)?;
+    derive_key_with_domain(&seed, &identity.salt_domain)
 }
 
 /// Derive a 64-char hex SQLCipher key from a 32-byte seed using Argon2id.
-/// Uses SHA-256(seed + data_dir) as the deterministic salt (16 bytes).
-fn derive_key_argon2(seed: &[u8], data_dir: &Path) -> anyhow::Result<String> {
+/// Uses SHA-256(seed + salt_domain) as the deterministic salt (16 bytes).
+/// B33: el dominio es el guardado en la identidad de la instalacion,
+/// no la grafia actual de la ruta.
+///
+/// Cacheada por huella de (semilla, dominio) en el proceso: con
+/// cifrado por defecto, `open_db` se llama por apertura (el diario de
+/// auditoria abre por entrada) y sin cache cada apertura pagaba un
+/// Argon2id completo. La clave ya vive en memoria del proceso mientras
+/// las bases estan abiertas; la cache no la escribe a disco y una
+/// semilla distinta deriva otra clave (huella distinta).
+fn derive_key_with_domain(seed: &[u8], salt_domain: &str) -> anyhow::Result<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
     let mut hasher = sha2::Sha256::new();
     hasher.update(seed);
-    hasher.update(data_dir.to_string_lossy().as_bytes());
+    hasher.update(salt_domain.as_bytes());
     let hash = hasher.finalize();
+    let fingerprint: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(cached) = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&fingerprint)
+    {
+        return Ok(cached.clone());
+    }
 
     let mut salt = [0u8; 16];
     salt.copy_from_slice(&hash[..16]);
@@ -2956,7 +4211,13 @@ fn derive_key_argon2(seed: &[u8], data_dir: &Path) -> anyhow::Result<String> {
         .hash_password_into(seed, &salt, &mut key)
         .map_err(|e| anyhow::anyhow!("Argon2id key derivation failed: {e}"))?;
 
-    Ok(key.iter().map(|b| format!("{b:02x}")).collect())
+    let key_hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(fingerprint, key_hex.clone());
+    Ok(key_hex)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2984,6 +4245,7 @@ impl SandboxProfile {
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SandboxConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -3067,6 +4329,7 @@ impl Default for ExternalMcpSecurityConfig {
 /// servers, and turning a deny-by-default matrix on without the operator
 /// declaring the agents would silently cut them off.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExternalAclConfig {
     /// Explicit operator switch. When false, every agent may use every active
     /// external server (the behaviour before D-96).
@@ -3109,6 +4372,7 @@ impl ExternalAclConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AclConfig {
     #[serde(default = "default_acl_default_role")]
     pub default_role: String,
@@ -3180,6 +4444,7 @@ pub struct BashConfig {
 
 /// M31-P1: Per-agent permission rules.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentPermission {
     #[serde(default = "default_agent_scope")]
     pub scope: String,
@@ -3191,6 +4456,15 @@ pub struct AgentPermission {
 
 fn default_agent_scope() -> String {
     "read-write".to_string()
+}
+
+/// Oleada 4-D: límites de recursos de guild en host
+/// (`[security.guild_limits]`), generosos por defecto, `0` apaga cada uno.
+pub fn load_guild_limits() -> GuildLimitsConfig {
+    TylluanConfig::load_cached()
+        .ok()
+        .and_then(|c| c.try_read().ok().map(|cfg| cfg.security.guild_limits.clone()))
+        .unwrap_or_default()
 }
 
 /// NOD-A: true when `[security.sandbox] enabled = true` in the cached config.
@@ -3262,22 +4536,93 @@ pub fn load_sandbox_profile() -> SandboxProfile {
 
 // ─── M30-P2: Hierarchical profile override (session > guild > global) ───
 
-/// In-memory session-level profile overrides, keyed by agent_id.
-/// NOT persisted — lives only while the kernel runs.
-static SESSION_OVERRIDES: OnceLock<RwLock<HashMap<String, SandboxProfile>>> = OnceLock::new();
+/// B27 (ciclo2) + corrección J: forma canónica de un agent_id para
+/// alcances de sesión. Es LA MISMA canonicalización única de B11
+/// (`security::identity`): espacios/invisibles no distinguen, mayúsculas
+/// tampoco y los acentos se pliegan (`José` = `jose`), nunca una
+/// identidad distinta que herede o reclame su override.
+pub fn canonical_agent_id(raw: &str) -> Option<String> {
+    crate::security::identity::canonical_agent_id(raw)
+}
 
-fn session_overrides() -> &'static RwLock<HashMap<String, SandboxProfile>> {
+/// B27: caducidad corta del override `this_session` de un grant: el
+/// operador aprobo UN efecto, no una sesion abierta sin fin.
+pub const THIS_SESSION_TTL_SECS: u64 = 15 * 60;
+
+#[derive(Debug, Clone)]
+struct SessionOverride {
+    profile: SandboxProfile,
+    /// None = override de sesion del operador (endpoint admin, alcance
+    /// declarado en su respuesta). Some(guild) = grant this_session,
+    /// ligado ademas al hash del efecto exacto aprobado.
+    guild: Option<String>,
+    effect_hash: Option<String>,
+    expires_at: Option<std::time::Instant>,
+}
+
+/// In-memory session-level profile overrides, keyed by canonical
+/// agent_id. NOT persisted — lives only while the kernel runs. Un
+/// agente puede tener varios: el del operador y los de grants por
+/// efecto; cada uno caduca por su cuenta si trae caducidad.
+static SESSION_OVERRIDES: OnceLock<RwLock<HashMap<String, Vec<SessionOverride>>>> = OnceLock::new();
+
+fn session_overrides() -> &'static RwLock<HashMap<String, Vec<SessionOverride>>> {
     SESSION_OVERRIDES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// Set a session-level override for a given agent_id.
-pub async fn set_session_override(agent_id: &str, profile: SandboxProfile) {
-    session_overrides().write().await.insert(agent_id.to_string(), profile);
+fn purge_expired(overrides: &mut HashMap<String, Vec<SessionOverride>>) {
+    let now = std::time::Instant::now();
+    overrides.retain(|_, list| {
+        list.retain(|o| o.expires_at.is_none_or(|exp| exp > now));
+        !list.is_empty()
+    });
 }
 
-/// Remove a session-level override for a given agent_id.
+/// Override de sesion del OPERADOR (endpoint admin): alcance sesion
+/// declarado, para la identidad canonica, sin caducidad mientras el
+/// kernel vive. No es el camino de un grant: ver
+/// `set_scoped_session_override`.
+pub async fn set_session_override(agent_id: &str, profile: SandboxProfile) {
+    let Some(canonical) = canonical_agent_id(agent_id) else { return };
+    let mut overrides = session_overrides().write().await;
+    purge_expired(&mut overrides);
+    let list = overrides.entry(canonical).or_default();
+    list.retain(|o| o.guild.is_some());
+    list.push(SessionOverride { profile, guild: None, effect_hash: None, expires_at: None });
+}
+
+/// B27: override de un grant `this_session`, ligado al hash del efecto
+/// exacto que el operador aprobo + guild + identidad canonica, con
+/// caducidad corta. Otro efecto, otra guild u otra identidad piden
+/// aprobacion nueva: el override ya no es permisivo para todo.
+pub async fn set_scoped_session_override(
+    agent_id: &str,
+    guild_name: &str,
+    effect_hash: &str,
+    profile: SandboxProfile,
+    ttl: std::time::Duration,
+) {
+    let Some(canonical) = canonical_agent_id(agent_id) else { return };
+    let mut overrides = session_overrides().write().await;
+    purge_expired(&mut overrides);
+    let list = overrides.entry(canonical).or_default();
+    list.retain(|o| {
+        !(o.guild.as_deref() == Some(guild_name)
+            && o.effect_hash.as_deref() == Some(effect_hash))
+    });
+    list.push(SessionOverride {
+        profile,
+        guild: Some(guild_name.to_string()),
+        effect_hash: Some(effect_hash.to_string()),
+        expires_at: Some(std::time::Instant::now() + ttl),
+    });
+}
+
+/// Remove every session override for a given agent_id (canonical).
 pub async fn clear_session_override(agent_id: &str) {
-    session_overrides().write().await.remove(agent_id);
+    if let Some(canonical) = canonical_agent_id(agent_id) {
+        session_overrides().write().await.remove(&canonical);
+    }
 }
 
 /// Load the effective guild-level override from TOML config.
@@ -3293,11 +4638,35 @@ fn load_guild_override(guild_name: &str) -> Option<SandboxProfile> {
     None
 }
 
+async fn session_profile_for(
+    guild_name: &str,
+    agent_id: &str,
+    effect_hash: Option<&str>,
+) -> Option<SandboxProfile> {
+    let canonical = canonical_agent_id(agent_id)?;
+    let mut overrides = session_overrides().write().await;
+    purge_expired(&mut overrides);
+    let list = overrides.get(&canonical)?;
+    // El grant acotado manda sobre el override general del operador
+    // solo para su efecto exacto; sin efecto (o con otro) no aplica.
+    if let Some(hash) = effect_hash
+        && let Some(scoped) = list.iter().find(|o| {
+            o.guild.as_deref() == Some(guild_name)
+                && o.effect_hash.as_deref() == Some(hash)
+        })
+    {
+        return Some(scoped.profile);
+    }
+    list.iter().find(|o| o.guild.is_none()).map(|o| o.profile)
+}
+
 /// Resolve the effective sandbox profile using the hierarchical cascade:
 ///   session (agent_id) > guild > global
 ///
 /// Returns `(SandboxProfile, origin)` where origin is one of
-/// `"session"`, `"guild"`, or `"global"`.
+/// `"session"`, `"guild"`, or `"global"`. Sin hash de efecto solo
+/// aplica el override de sesion del operador: un grant `this_session`
+/// acotado (B27) NO se filtra a esta resolucion general.
 ///
 /// ## Asymmetry (documented):
 /// Session-level overrides only affect enforcement (check_capabilities)
@@ -3305,20 +4674,24 @@ fn load_guild_override(guild_name: &str) -> Option<SandboxProfile> {
 /// a guild is launched once per kernel start, not per-agent, so the guild
 /// and global levels are the only ones that can decide Docker isolation.
 pub async fn resolve_effective_profile(guild_name: &str, agent_id: &str) -> (SandboxProfile, &'static str) {
-    // 1. Session override (highest precedence)
-    {
-        let overrides = session_overrides().read().await;
-        if let Some(profile) = overrides.get(agent_id) {
-            return (*profile, "session");
-        }
-    }
+    resolve_effective_profile_for_effect(guild_name, agent_id, None).await
+}
 
-    // 2. Guild override
+/// B27: como `resolve_effective_profile`, pero con el hash del efecto
+/// concreto: solo entonces puede aplicar el override acotado de un
+/// grant `this_session` (mismo efecto + guild + identidad canonica y
+/// sin caducar).
+pub async fn resolve_effective_profile_for_effect(
+    guild_name: &str,
+    agent_id: &str,
+    effect_hash: Option<&str>,
+) -> (SandboxProfile, &'static str) {
+    if let Some(profile) = session_profile_for(guild_name, agent_id, effect_hash).await {
+        return (profile, "session");
+    }
     if let Some(profile) = load_guild_override(guild_name) {
         return (profile, "guild");
     }
-
-    // 3. Global default
     let global = load_sandbox_profile();
     (global, "global")
 }
@@ -4070,11 +5443,28 @@ impl TylluanConfig {
         let mut config = if let Some(path) = &config_path {
             info!("📄 Loading config from: {}", path.display());
             let content = std::fs::read_to_string(path)?;
-            toml::from_str(&content)?
+            toml::from_str(&content).map_err(|e| {
+                anyhow::anyhow!(
+                    "tylluan.toml no es válido y no arranco con una configuración a medias: {e}. \
+                     Si es una errata en [security] (por ejemplo `encrypt_at_restt` en vez de \
+                     `encrypt_at_rest`), corrige el nombre: un interruptor de seguridad mal \
+                     escrito ya no se ignora en silencio."
+                )
+            })?
         } else {
             info!("📄 No tylluan.toml found, using defaults.");
             Self::default()
         };
+
+        // Corrección J: [defense] fuera de rango o con agentes inválidos
+        // es error ruidoso al arrancar, en llano. Antes el shell caía a
+        // la defensa por defecto en silencio y el operador creía tener
+        // espejo/perímetro/agentes que no tenía.
+        config.defense.validate().map_err(|e| {
+            anyhow::anyhow!(
+                "tylluan.toml [defense] no es válida y no arranco con la defensa por defecto en silencio: {e}. Corrige la sección [defense] (rangos e ids de agentes declarados) y reinicia."
+            )
+        })?;
 
         config.validate_security();
 
@@ -4758,6 +6148,148 @@ pub fn persist_inference_point(
 mod tests {
     use super::*;
 
+    #[test]
+    fn c34_errata_en_security_es_error_llano_y_config_valida_intacta() {
+        // Ataque/errata: la protección creída quedaba apagada en silencio.
+        let err = toml::from_str::<TylluanConfig>(
+            "[security]\nencrypt_at_restt = true\n",
+        )
+        .expect_err("encrypt_at_restt debe ser error, no silencio");
+        assert!(err.to_string().contains("encrypt_at_restt"), "{err}");
+        // Legítimo: la grafía correcta y los interruptores nuevos pasan.
+        let ok: TylluanConfig = toml::from_str(
+            "[security]\nencrypt_at_rest = true\nfleet_visible_to_agents = true\n\
+             show_full_args_on_approval = false\nallow_injection_examples_in_notes = false\n\
+             journal_args_summary = false\naudit_chain_cache_ttl_secs = 0\n",
+        )
+        .expect("config válida");
+        assert!(ok.security.encrypt_at_rest);
+        assert!(ok.security.fleet_visible_to_agents);
+        assert!(!ok.security.show_full_args_on_approval);
+        assert!(!ok.security.allow_injection_examples_in_notes);
+        assert!(!ok.security.journal_args_summary);
+        assert_eq!(ok.security.audit_chain_cache_ttl_secs, 0);
+        // Defectos anti-jaula: flota no visible, preview redactada,
+        // ejemplos en notas permitidos marcados.
+        let def = TylluanConfig::default();
+        assert!(!def.security.fleet_visible_to_agents);
+        assert!(!def.security.show_full_args_on_approval);
+        assert!(def.security.allow_injection_examples_in_notes);
+        assert!(def.security.journal_args_summary);
+        assert_eq!(def.security.audit_chain_cache_ttl_secs, 60);
+    }
+
+    /// M-8 (oleada 5): el ejemplo que el operador copia parsea tal
+    /// cual, y descomentar las claves oleada 5 en su sitio tambien:
+    /// journal/TTL bajo [security], webhook/escaneo bajo [defense],
+    /// vigia bajo [security.guardian_watch]. Antes el bloque cruzado
+    /// metia claves desconocidas en la seccion vecina y el kernel no
+    /// arrancaba al seguir el ejemplo.
+    #[test]
+    fn m8_ejemplo_toml_parsea_y_claves_oleada5_en_su_seccion() {
+        let ejemplo = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tylluan.example.toml"
+        ))
+        .expect("leer tylluan.example.toml de la raiz del repo");
+        let cfg: TylluanConfig = toml::from_str(&ejemplo)
+            .expect("tylluan.example.toml debe parsear como config de arranque");
+        assert!(!cfg.security.modo_menor);
+        assert!(!cfg.defense.aviso_webhook_activo);
+
+        // Descomentar solo las claves oleada 5, tal como haria el
+        // operador siguiendo el ejemplo.
+        let claves = [
+            "modo_menor",
+            "journal_args_summary",
+            "audit_chain_cache_ttl_secs",
+            "escaneo_cuerpo_rest_max_bytes",
+            "aviso_webhook_activo",
+            "aviso_webhook_url",
+            "aviso_webhook_secreto",
+            "aviso_webhook_permitir_loopback",
+            "vigia_firmado",
+            "autocuracion",
+        ];
+        let mut descomentadas = 0;
+        let activado: String = ejemplo
+            .lines()
+            .map(|linea| {
+                let t = linea.trim_start();
+                if let Some(resto) = t.strip_prefix("# ")
+                    && claves.iter().any(|k| {
+                        resto.starts_with(k)
+                            && resto[k.len()..].trim_start().starts_with('=')
+                    })
+                {
+                    descomentadas += 1;
+                    resto.to_string()
+                } else {
+                    linea.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(descomentadas, claves.len(),
+            "cada clave oleada 5 aparece una vez comentada en el ejemplo");
+        let cfg: TylluanConfig = toml::from_str(&activado).expect(
+            "descomentar las claves oleada 5 en su seccion debe parsear",
+        );
+        assert!(cfg.security.journal_args_summary);
+        assert_eq!(cfg.security.audit_chain_cache_ttl_secs, 60);
+        assert_eq!(cfg.security.guardian_watch.vigia_firmado, "encendido");
+        assert_eq!(cfg.security.guardian_watch.autocuracion, "preguntar");
+        assert!(!cfg.defense.aviso_webhook_activo);
+        assert_eq!(
+            cfg.defense.aviso_webhook_url.as_deref(),
+            Some("https://tu-destino.example/aviso")
+        );
+        assert!(cfg.defense.aviso_webhook_secreto.is_some());
+        assert!(!cfg.defense.aviso_webhook_permitir_loopback);
+    }
+
+    #[test]
+    fn c34_erratas_en_subsecciones_y_raiz_son_ruidosas_legadas_intactas() {
+        // Erratas de la revisión ciclo 2: ninguna arranca en silencio.
+        for (toml_src, errata) in [
+            ("[security.guild_limits]\nmemory_mbb = 1024\n", "memory_mbb"),
+            ("[security.panel_session]\nabsolute_ttl_hourss = 24\n", "absolute_ttl_hourss"),
+            ("[security.sandbox]\nenabledd = true\n", "enabledd"),
+            ("[security.acl]\ndefault_rolee = \"reader\"\n", "default_rolee"),
+            ("[security.external_acl]\nenabledd = true\n", "enabledd"),
+            ("[security.sentinel]\nenabledd = true\n", "enabledd"),
+            ("[security.guardian_cedar]\nmodee = \"off\"\n", "modee"),
+            ("[federation]\nallow_transitive_replicationn = true\n", "allow_transitive_replicationn"),
+            ("[federation.circle]\nenabledd = true\n", "enabledd"),
+            ("[[federation.circle.members]]\nname = \"casa-b\"\nrevokedd = true\n", "revokedd"),
+            ("[securty]\nencrypt_at_rest = true\n", "securty"),
+            ("[performance]\nreindex_interval_sec = 600\n", "reindex_interval_sec"),
+        ] {
+            let err = toml::from_str::<TylluanConfig>(toml_src)
+                .expect_err("errata debe ser error, no silencio");
+            assert!(
+                err.to_string().contains(errata),
+                "{errata} debe nombrarse: {err}"
+            );
+        }
+        // Legítimo: subsecciones correctas y la legada documentada
+        // [performance] del ejemplo pasan sin fricción.
+        let ok: TylluanConfig = toml::from_str(
+            "[performance]\nreindex_interval_secs = 600\ndecay_interval_secs = 300\n\
+             checkpoint_interval_secs = 300\n\
+             [security.guild_limits]\nmemory_mb = 4096\ncpu_seconds = 3600\n\
+             [security.panel_session]\nabsolute_ttl_hours = 24\n\
+             [security.sandbox]\nenabled = false\n\
+             [security.acl]\ndefault_role = \"reader\"\n\
+             [federation]\nallow_transitive_replication = true\n",
+        )
+        .expect("config válida con legada");
+        assert_eq!(ok.performance.unwrap().reindex_interval_secs, Some(600));
+        assert_eq!(ok.security.guild_limits.memory_mb, 4096);
+        assert_eq!(ok.security.panel_session.absolute_ttl_hours, 24);
+        assert!(ok.federation.allow_transitive_replication);
+    }
+
     /// K-06 (D8): capabilities_enforce encendido por defecto; solo un
     /// opt-out explicito del operador lo apaga.
     #[test]
@@ -4790,6 +6322,65 @@ mod tests {
         let disabled: TylluanConfig = toml::from_str("[logging]\nmax_file_size_mb = 0\n")
             .expect("zero parses");
         assert_eq!(disabled.logging.max_file_size_bytes(), 0, "0 disables rotation");
+    }
+
+    /// C17: «agentes A2A en mi red local» nace apagado; solo el operador
+    /// lo enciende en llano y el uso normal (agente público) no cambia.
+    #[test]
+    fn a2a_local_network_switch_defaults_off() {
+        let omitted: TylluanConfig = toml::from_str("").expect("empty config parses");
+        assert!(!omitted.security.allow_a2a_agents_on_local_network);
+        assert!(!SecurityConfig::default().allow_a2a_agents_on_local_network);
+        let on: TylluanConfig =
+            toml::from_str("[security]\nallow_a2a_agents_on_local_network = true\n")
+                .expect("explicit opt-in parses");
+        assert!(on.security.allow_a2a_agents_on_local_network);
+    }
+
+    /// B28: la replicación transitiva nace apagada; solo el operador la
+    /// enciende en llano.
+    #[test]
+    fn transitive_replication_switch_defaults_off() {
+        let omitted: TylluanConfig = toml::from_str("").expect("empty config parses");
+        assert!(!omitted.federation.allow_transitive_replication);
+        assert!(!FederationConfig::default().allow_transitive_replication);
+        let on: TylluanConfig =
+            toml::from_str("[federation]\nallow_transitive_replication = true\n")
+                .expect("explicit opt-in parses");
+        assert!(on.federation.allow_transitive_replication);
+    }
+
+    /// Oleada3-D: el circulo Nebula nace ausente (no manda); el operador lo
+    /// enciende en llano con miembros ligados a pares y espacios a replicar.
+    #[test]
+    fn federation_circle_defaults_off_and_parses_minimal_toml() {
+        let omitted: TylluanConfig = toml::from_str("").expect("empty config parses");
+        assert!(omitted.federation.circle.is_none(), "sin seccion no hay circulo");
+        assert!(FederationConfig::default().circle.is_none());
+
+        let cfg: TylluanConfig = toml::from_str(
+            "[federation.circle]\n\
+             enabled = true\n\
+             shared_spaces = [\"familia\"]\n\
+             [[federation.circle.members]]\n\
+             name = \"casa-b\"\n\
+             peer = \"hogar-b\"\n\
+             groups = [\"tylluan-familia\"]\n\
+             [[federation.circle.members]]\n\
+             name = \"casa-a\"\n",
+        )
+        .expect("minimal [federation.circle] parses");
+        let circle = cfg.federation.circle.expect("circulo presente");
+        assert!(circle.enabled);
+        assert_eq!(circle.shared_spaces, vec!["familia".to_string()]);
+        assert!(!circle.allow_dangerous_dispatch, "peligroso apagado por defecto");
+        assert_eq!(circle.members[0].peer_name(), "hogar-b");
+        assert_eq!(circle.members[1].peer_name(), "casa-a", "sin peer, el nombre");
+
+        // Presente pero apagado: el interruptor es del operador.
+        let off: TylluanConfig = toml::from_str("[federation.circle]\n")
+            .expect("circle section without enabled parses");
+        assert!(!off.federation.circle.expect("presente").enabled);
     }
 
     #[test]
@@ -5219,6 +6810,81 @@ code = "permissive"
         assert_eq!(origin, "global");
     }
 
+    /// B27 ataque: el operador aprueba un efecto con this_session y el
+    /// agente intenta otro efecto / otra guild / otra identidad con el
+    /// mismo nombre declarado. Solo el efecto exacto pasa.
+    #[tokio::test]
+    async fn b27_this_session_solo_el_efecto_aprobado() {
+        clear_session_override("b27-agent").await;
+        set_scoped_session_override(
+            "b27-agent",
+            "bash",
+            "hash-efecto-aprobado",
+            SandboxProfile::Permissive,
+            std::time::Duration::from_secs(THIS_SESSION_TTL_SECS),
+        )
+        .await;
+        // El efecto aprobado, con grafia equivalente: pasa.
+        let (profile, origin) = resolve_effective_profile_for_effect(
+            "bash",
+            " B27-Agent ",
+            Some("hash-efecto-aprobado"),
+        )
+        .await;
+        assert_eq!((profile, origin), (SandboxProfile::Permissive, "session"));
+        // Otro efecto en la misma guild: no.
+        let (_p, origin) = resolve_effective_profile_for_effect(
+            "bash",
+            "b27-agent",
+            Some("hash-otro-efecto"),
+        )
+        .await;
+        assert_eq!(origin, "global");
+        // Mismo hash en otra guild: no.
+        let (_p, origin) = resolve_effective_profile_for_effect(
+            "filesystem",
+            "b27-agent",
+            Some("hash-efecto-aprobado"),
+        )
+        .await;
+        assert_eq!(origin, "global");
+        // Sin hash (resolucion general/dry-run): no se filtra.
+        let (_p, origin) = resolve_effective_profile("bash", "b27-agent").await;
+        assert_eq!(origin, "global");
+        // Otra identidad declarando el hash: no.
+        let (_p, origin) = resolve_effective_profile_for_effect(
+            "bash",
+            "otro-agent",
+            Some("hash-efecto-aprobado"),
+        )
+        .await;
+        assert_eq!(origin, "global");
+        clear_session_override("b27-agent").await;
+    }
+
+    /// B27 caducidad: pasado el TTL corto, el mismo efecto vuelve a
+    /// pedir aprobacion. Y el override del operador (admin) sigue
+    /// siendo de sesion, como declara su endpoint.
+    #[tokio::test]
+    async fn b27_this_session_caduca_y_admin_sigue_sesion() {
+        clear_session_override("b27-ttl").await;
+        set_scoped_session_override(
+            "b27-ttl",
+            "bash",
+            "hash-x",
+            SandboxProfile::Permissive,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let (_p, origin) =
+            resolve_effective_profile_for_effect("bash", "b27-ttl", Some("hash-x")).await;
+        assert_eq!(origin, "global", "caducado al instante con TTL cero");
+        set_session_override("b27-ttl", SandboxProfile::Permissive).await;
+        let (profile, origin) = resolve_effective_profile("cualquier-guild", " B27-TTL").await;
+        assert_eq!((profile, origin), (SandboxProfile::Permissive, "session"));
+        clear_session_override("b27-ttl").await;
+    }
+
     // ─── External provider SSRF + env-var exfiltration tests ────────
 
     fn provider_with_url(url: &str) -> ExternalProvider {
@@ -5583,6 +7249,85 @@ code = "permissive"
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .expect("journal_mode");
         assert_eq!(journal_mode.to_lowercase(), "wal", "journal_mode debe ser WAL");
+    }
+
+    /// Oleada3-C (revisión F): si la configuración no se puede leer al
+    /// primer intento (recarga en curso), se reintenta y se usa el valor
+    /// real; si nunca se lee, error fail-closed — jamás un `false`
+    /// silencioso que abra en claro lo que el operador pidió cifrado.
+    /// H-O5-01: en Windows `File::open(":memory:")` da os error 123 (nombre
+    /// no valido), no NotFound; una base en memoria no tiene fichero que cifrar.
+    #[test]
+    fn db_file_state_memory_no_es_fichero_h_o5_01() {
+        assert_eq!(
+            db_file_state(Path::new(":memory:")).unwrap(),
+            DbFileState::Missing
+        );
+    }
+
+    #[test]
+    fn db_file_state_espera_cabecera_parcial_en_creacion() {
+        // Otro hilo crea la base: primero 8 bytes, luego el resto de la
+        // cabecera. Sin reintento, open_db la juzgaba cifrada/corrupta.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("creandose.db");
+        std::fs::write(&path, b"SQLite f").unwrap();
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::fs::write(&writer_path, b"SQLite format 3\0resto").unwrap();
+        });
+        assert_eq!(db_file_state(&path).unwrap(), DbFileState::Plaintext);
+        writer.join().unwrap();
+        // Cabecera a ceros en creacion (WAL aun sin aterrizar): espera.
+        let zero = dir.path().join("ceros.db");
+        std::fs::write(&zero, [0u8; 64]).unwrap();
+        let writer_path = zero.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::fs::write(&writer_path, b"SQLite format 3\0resto").unwrap();
+        });
+        assert_eq!(db_file_state(&zero).unwrap(), DbFileState::Plaintext);
+        writer.join().unwrap();
+        // Parcial que nunca se completa: NotPlaintext tras el reintento.
+        let stuck = dir.path().join("atascada.db");
+        std::fs::write(&stuck, b"SQLite f").unwrap();
+        assert_eq!(db_file_state(&stuck).unwrap(), DbFileState::NotPlaintext);
+    }
+
+    #[test]
+    fn encrypt_at_rest_read_retries_then_fails_closed() {
+        let mut calls = 0;
+        let value = read_encrypt_at_rest_with_retry(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err("configuración ocupada".to_string())
+                } else {
+                    Ok(true)
+                }
+            },
+            5,
+            std::time::Duration::ZERO,
+        )
+        .expect("debe leer tras reintentar");
+        assert!(value);
+        assert_eq!(calls, 3);
+
+        let mut calls = 0;
+        let err = read_encrypt_at_rest_with_retry(
+            || {
+                calls += 1;
+                Err::<bool, String>("tylluan.toml ilegible".to_string())
+            },
+            4,
+            std::time::Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(calls, 4, "agota los reintentos antes de fallar");
+        let msg = err.to_string();
+        assert!(msg.contains("no se abre ninguna base en claro"), "got: {msg}");
+        assert!(msg.contains("tylluan.toml"), "got: {msg}");
     }
 
     /// T-DSH-81: 16 hilos abriendo el MISMO fichero nuevo en paralelo no deben
@@ -6223,6 +7968,147 @@ mod y01_tests {
 }
 
 /// D5011b (T5230): una ruta con `'` o `;` no puede convertirse en codigo de PowerShell.
+#[cfg(test)]
+mod b33_tests {
+    use super::*;
+
+    fn temp_data_dir(nombre: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tylluan-b33-{nombre}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// B33 legitimo: rutas equivalentes de la misma carpeta dan la
+    /// misma clave (antes: lockout al cambiar la grafia).
+    #[test]
+    fn b33_rutas_equivalentes_misma_clave() {
+        let dir = temp_data_dir("equivalentes");
+        let clave1 = file_based_key_fallback(&dir).unwrap();
+        assert!(dir.join(INSTALL_ID_FILE).exists());
+        let clave2 = file_based_key_fallback(&dir.join(".")).unwrap();
+        let canon = fs::canonicalize(&dir).unwrap();
+        let clave3 = file_based_key_fallback(&canon).unwrap();
+        assert_eq!(clave1, clave2);
+        assert_eq!(clave1, clave3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// B33 migracion: semilla legada sin identidad conserva el valor
+    /// exacto de la clave derivada con la grafia original, y despues
+    /// otra grafia ya no cambia nada.
+    #[test]
+    fn b33_migracion_legada_conserva_la_clave() {
+        let dir = temp_data_dir("legada");
+        let seed = [7u8; 32];
+        fs::write(dir.join(".tylluan-db-key"), seed).unwrap();
+        let clave_legada = derive_key_with_domain(&seed, &dir.to_string_lossy()).unwrap();
+        let clave1 = file_based_key_fallback(&dir).unwrap();
+        assert_eq!(clave1, clave_legada, "mismo valor tras migrar");
+        let clave2 = file_based_key_fallback(&dir.join(".")).unwrap();
+        assert_eq!(clave2, clave_legada, "la grafia ya no manda");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn base_cifrada_falsa(dir: &Path) {
+        // Cabecera no-SQLite de una pagina: db_file_state la declara
+        // NotPlaintext (cifrada o corrupta), como una SQLCipher real.
+        fs::write(dir.join("silva.db"), vec![0xABu8; 4096]).unwrap();
+    }
+
+    /// B33 ciclo2 ataque/perdida: bases cifradas sin semilla, con
+    /// identidad presente (semilla borrada) o sin ella (carpeta copiada
+    /// a otra maquina). No se genera semilla ni identidad nueva que
+    /// cemente el lockout; parada guiada sin tocar nada.
+    #[test]
+    fn b33_sin_semilla_con_bases_cifradas_no_cementa_clave_nueva() {
+        let dir = temp_data_dir("sin-semilla-identidad");
+        base_cifrada_falsa(&dir);
+        let identidad = InstallIdentity {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            salt_domain: "tylluan-install:0123456789abcdef0123456789abcdef".into(),
+        };
+        write_install_identity(&dir, &identidad).unwrap();
+        let err = file_based_key_fallback(&dir).unwrap_err();
+        assert!(err.to_string().contains("TYLLUAN_DB_KEY"), "guiada: {err}");
+        assert!(!dir.join(".tylluan-db-key").exists(), "no se crea semilla nueva");
+        assert_eq!(read_install_identity(&dir).unwrap(), Some(identidad));
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_data_dir("sin-semilla-sin-identidad");
+        base_cifrada_falsa(&dir);
+        assert!(file_based_key_fallback(&dir).is_err());
+        assert!(!dir.join(".tylluan-db-key").exists(), "sin semilla cementada");
+        assert!(!dir.join(INSTALL_ID_FILE).exists(), "sin identidad cementada");
+        // El guardian del llavero comparte criterio.
+        assert!(bail_if_encrypted_dbs_without_key(&dir, "falta la clave").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// B33 ciclo2 legitimo: instalacion nueva sin bases cifradas crea
+    /// semilla e identidad sin friccion, y el guardian no bloquea.
+    #[test]
+    fn b33_instalacion_nueva_sin_bases_crea_clave() {
+        let dir = temp_data_dir("nueva");
+        assert!(bail_if_encrypted_dbs_without_key(&dir, "falta la clave").is_ok());
+        let clave = file_based_key_fallback(&dir).unwrap();
+        assert_eq!(clave.len(), 64);
+        assert!(dir.join(".tylluan-db-key").exists());
+        assert!(dir.join(INSTALL_ID_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// B33 ciclo2 carrera: si otro proceso ya publico su identidad,
+    /// manda la de disco y se devuelve esa (nunca la propia pisando).
+    /// Y el dominio de sal con espacios finales/salto de linea sobrevive
+    /// exacto a la re-lectura (antes cambiaba la clave en silencio).
+    #[test]
+    fn b33_carrera_identidad_manda_la_de_disco_y_dominio_exacto() {
+        let dir = temp_data_dir("carrera");
+        let ganadora = InstallIdentity {
+            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            salt_domain: " /ruta con espacios finales \nsegunda linea ".into(),
+        };
+        let publicada = write_install_identity(&dir, &ganadora).unwrap();
+        assert_eq!(publicada, ganadora);
+        assert_eq!(
+            read_install_identity(&dir).unwrap(),
+            Some(ganadora.clone()),
+            "dominio exacto al re-leer"
+        );
+        let perdedora = InstallIdentity {
+            id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            salt_domain: "tylluan-install:bbbb".into(),
+        };
+        let devuelta = write_install_identity(&dir, &perdedora).unwrap();
+        assert_eq!(devuelta, ganadora, "devuelve la que quedo en disco");
+        assert_eq!(read_install_identity(&dir).unwrap(), Some(ganadora));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// B33 fail-closed: identidad corrupta no se regenera en silencio.
+    #[test]
+    fn b33_identidad_corrupta_no_se_regenera() {
+        let dir = temp_data_dir("corrupta");
+        fs::write(dir.join(".tylluan-db-key"), [3u8; 32]).unwrap();
+        fs::write(dir.join(INSTALL_ID_FILE), "basura").unwrap();
+        let err = file_based_key_fallback(&dir).unwrap_err();
+        assert!(err.to_string().contains("corrupto"), "got: {err}");
+        assert_eq!(
+            fs::read_to_string(dir.join(INSTALL_ID_FILE)).unwrap(),
+            "basura",
+            "no se toca el fichero corrupto"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod d5011b_tests {
     use super::*;

@@ -174,7 +174,7 @@ describe('Dashboard Screens — Keyboard & Focus Accessibility (AG-27)', () => {
   });
 
   describe('SettingsTab Tablist Navigation', () => {
-    it('supports Arrow navigation and focus rings across the 5 settings tabs', () => {
+    it('supports Arrow navigation and focus rings across the settings tabs (human modes first)', () => {
       const mockOpenAuth = vi.fn();
       render(
         <SettingsTab
@@ -187,6 +187,7 @@ describe('Dashboard Screens — Keyboard & Focus Accessibility (AG-27)', () => {
       const tablist = screen.getByRole('tablist', { name: /secciones de ajustes/i });
       expect(tablist).toBeInTheDocument();
 
+      const modesTab = screen.getByRole('tab', { name: /^modos$/i });
       const generalTab = screen.getByRole('tab', { name: /^general$/i });
       const inferenceTab = screen.getByRole('tab', { name: /^inferencia$/i });
       const securityTab = screen.getByRole('tab', { name: /^seguridad$/i });
@@ -194,7 +195,14 @@ describe('Dashboard Screens — Keyboard & Focus Accessibility (AG-27)', () => {
       const connectorsTab = screen.getByRole('tab', { name: /^conectores$/i });
       const maintenanceTab = screen.getByRole('tab', { name: /^mantenimiento$/i });
 
+      // La capa humana manda: Modos es la pestana por defecto.
+      expect(modesTab).toHaveAttribute('aria-selected', 'true');
+
+      // ArrowRight switches to general (technical tabs stay reachable)
+      modesTab.focus();
+      fireEvent.keyDown(modesTab, { key: 'ArrowRight' });
       expect(generalTab).toHaveAttribute('aria-selected', 'true');
+      expect(document.activeElement).toBe(generalTab);
 
       // ArrowRight switches to inference
       generalTab.focus();
@@ -222,10 +230,10 @@ describe('Dashboard Screens — Keyboard & Focus Accessibility (AG-27)', () => {
       expect(maintenanceTab).toHaveAttribute('aria-selected', 'true');
       expect(document.activeElement).toBe(maintenanceTab);
 
-      // Home switches to general
+      // Home switches to modes (human layer first)
       fireEvent.keyDown(maintenanceTab, { key: 'Home' });
-      expect(generalTab).toHaveAttribute('aria-selected', 'true');
-      expect(document.activeElement).toBe(generalTab);
+      expect(modesTab).toHaveAttribute('aria-selected', 'true');
+      expect(document.activeElement).toBe(modesTab);
 
       // Configurar Token button has focus-visible ring
       const tokenBtn = screen.getByRole('button', { name: /configurar token/i });

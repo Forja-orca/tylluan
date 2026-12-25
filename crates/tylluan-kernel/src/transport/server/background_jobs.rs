@@ -163,6 +163,60 @@ pub async fn handle_bg_prefix(
         "timeout_secs": 3600,
     });
 
+    // Oleada 5-C (modo menor): encolar lo peligroso para ejecutarlo
+    // luego sin nadie mirando es ejecucion directa diferida: plan
+    // pendiente del operador en su lugar. Lo seguro encola igual.
+    if crate::security::minor_mode::enabled() && principal.defense_gate_applies() {
+        use crate::transport::http::auth::decide::{
+            decide_with_minor, CanonicalRequest, Decision, MinorGate, Surface,
+        };
+        use crate::transport::http::auth::principal::load_acl;
+        let risk = server.check_tool_risk(&tool_name).await;
+        let risk_high = risk == crate::registry::tools::RiskLevel::High;
+        let risk_medium = risk == crate::registry::tools::RiskLevel::Medium;
+        let sandbox = crate::security::minor_mode::sandbox_strict_real(
+            &server.registry, &guild_name,
+        )
+        .await;
+        let acl = load_acl().await;
+        let decision = decide_with_minor(
+            &CanonicalRequest::new(
+                principal.clone(),
+                Surface::guild_tool(&guild_name, &tool_name, false),
+                None,
+            ),
+            &acl,
+            MinorGate { enabled: true, sandbox_strict_real: sandbox, risk_high, risk_medium },
+        );
+        if let Decision::RequireApproval(reason) = decision {
+            return Some(Ok(match crate::security::minor_mode::store_approval_plan(
+                &guild_name,
+                &tool_name,
+                &tool_args,
+                &effective_agent,
+                &actual_intent,
+                principal.principal_key.as_deref(),
+            )
+            .await
+            {
+                Some((plan_id, hash)) => CallToolResult::success(vec![ContentBlock::text(
+                    serde_json::json!({
+                        "status": "approval_required",
+                        "modo_menor": true,
+                        "plan_id": plan_id,
+                        "content_hash": hash,
+                        "guild": guild_name,
+                        "tool": tool_name,
+                        "message": crate::security::minor_mode::approval_message(
+                            &guild_name, &tool_name, reason, &plan_id, &hash),
+                    })
+                    .to_string(),
+                )]),
+                None => error_result("plan_id collision: plan not stored, retry"),
+            }));
+        }
+    }
+
     let payload = serde_json::json!({
         "intent": actual_intent,
         "agent_id": effective_agent,
@@ -403,6 +457,59 @@ pub fn spawn_background_worker(state: BackgroundWorkerState) {
                     ).await;
                     let _ = state.jobs.mark_failed(&job.id);
                     emit_job_complete(&state.notifier, &job.id, &guild_name, "failed", &err_content);
+                    continue;
+                }
+            }
+
+            // Oleada 5-C: el modo menor pudo encenderse tras encolar.
+            // El worker re-juzga antes de ejecutar: peligroso sin
+            // sandbox estricto real -> plan del operador, no ejecucion.
+            if crate::security::minor_mode::enabled() && principal.defense_gate_applies() {
+                let sandbox = crate::security::minor_mode::sandbox_strict_real(
+                    &state.registry, &guild_name,
+                )
+                .await;
+                let metadata_risk = crate::registry::tools::TOOL_METADATA
+                    .get(&tool_name)
+                    .map(|m| &m.risk_level);
+                let risk_high =
+                    metadata_risk == Some(&crate::registry::tools::RiskLevel::High);
+                let risk_medium =
+                    metadata_risk == Some(&crate::registry::tools::RiskLevel::Medium);
+                if let Some(reason) = crate::security::minor_mode::guild_tool_danger(
+                    &guild_name, &tool_name, risk_high, risk_medium,
+                )
+                .filter(|_| !sandbox)
+                {
+                    let args_value = serde_json::Value::Object(tool_args.clone());
+                    let agent = agent_id.as_deref().unwrap_or("anonymous");
+                    let text = match crate::security::minor_mode::store_approval_plan(
+                        &guild_name,
+                        &tool_name,
+                        &args_value,
+                        agent,
+                        &job_intent,
+                        principal.principal_key.as_deref(),
+                    )
+                    .await
+                    {
+                        Some((plan_id, hash)) => crate::security::minor_mode::approval_message(
+                            &guild_name, &tool_name, reason, &plan_id, &hash,
+                        ),
+                        None => "plan_id collision: plan not stored, retry".to_string(),
+                    };
+                    let meta = serde_json::json!({
+                        "job_id": job.id, "intent": job_intent,
+                        "status": "approval_required", "modo_menor": true,
+                        "_owner_principal": owner_principal,
+                        "_owner_agent": owner_agent,
+                        "completed_at": chrono::Utc::now().to_rfc3339(),
+                    });
+                    let _ = state.silva.upsert_node(
+                        &format!("job:bg_guild_call:{short_id}"), "job_result", &text, &meta.to_string(),
+                    ).await;
+                    let _ = state.jobs.mark_done(&job.id);
+                    emit_job_complete(&state.notifier, &job.id, &guild_name, "approval_required", &text);
                     continue;
                 }
             }

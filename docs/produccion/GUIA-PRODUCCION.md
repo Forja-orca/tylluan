@@ -47,8 +47,11 @@ Desde fuente:
 ```bash
 git clone https://github.com/Forja-orca/tylluan.git && cd tylluan
 git checkout v0.17.4   # o el commit auditado que vayas a desplegar
-cargo build --release --locked -j 2 -p tylluan-kernel -p tylluan-cli
-# Panel web embebido: añadir --features bundled-dashboard (requiere Node)
+cargo build --release --locked -j 2 -p tylluan-kernel --features encryption
+cargo build --release --locked -j 2 -p tylluan-cli --features encryption
+# Como la release oficial: SQLCipher, cifrado en reposo por defecto
+# (interruptor [security] encrypt_at_rest; en Windows hace falta nasm).
+# Panel web embebido: añadir --features bundled-dashboard al kernel (requiere Node)
 ```
 
 ## 3. Configuración endurecida

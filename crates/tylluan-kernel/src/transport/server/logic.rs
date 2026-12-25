@@ -222,6 +222,111 @@ impl super::TylluanServer {
                 force_identity_fields(args, &effective);
             }
         }
+        // Puerta de defensa también en llamada directa a guild por MCP
+        // (la kernel se juzga además en handle_kernel_tool; si esta
+        // puerta contiene/espeja, nunca llega a la segunda).
+        if !is_kernel_tool {
+            let principal = crate::transport::http::auth::Principal::capture();
+            if principal.defense_gate_applies() && principal.is_present() {
+                use crate::security::defense_shell::{self, GateDecision};
+                // K: actor de la credencial, no el nombre declarado
+                // (encuadre); stdio también pasa por la puerta.
+                let actor = principal.defense_actor_id();
+                let session = defense_shell::session_key(
+                    &principal.origin_id(), principal.principal_key.as_deref());
+                let text: String = format!("{tool_name} {}",
+                    request.arguments.as_ref()
+                        .map(|a| serde_json::Value::Object(a.clone()).to_string())
+                        .unwrap_or_default())
+                    .chars().take(65_536).collect();
+                let verdict = defense_shell::gate_call(&actor, &session, true, &text).await;
+                match verdict {
+                    GateDecision::Allow => {}
+                    GateDecision::Mirror(r) => {
+                        return Ok(rmcp::model::CallToolResult::success(
+                            vec![rmcp::model::ContentBlock::text(r.body)]));
+                    }
+                    GateDecision::Denied(msg) => {
+                        return Ok(error_result(&format!("ACCESS_DENIED: {msg}")));
+                    }
+                }
+            }
+        }
+        // Oleada 5-C (modo menor): llamada directa a guild peligrosa
+        // sin sandbox estricto real -> plan pendiente del operador,
+        // nunca ejecucion directa. Lo seguro fluye.
+        if !is_kernel_tool
+            && crate::security::minor_mode::enabled()
+            && crate::transport::http::auth::Principal::capture().defense_gate_applies()
+        {
+            use crate::transport::http::auth::decide::{
+                decide_with_minor, CanonicalRequest, Decision, MinorGate, Surface,
+            };
+            let principal = crate::transport::http::auth::Principal::capture();
+            let guild_name = self
+                .registry
+                .read()
+                .await
+                .find_guild_for_tool(&tool_name)
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let sandbox = crate::security::minor_mode::sandbox_strict_real(
+                &self.registry, &guild_name,
+            )
+            .await;
+            let acl = crate::transport::http::auth::principal::load_acl().await;
+            let decision = decide_with_minor(
+                &CanonicalRequest::new(
+                    principal.clone(),
+                    Surface::guild_tool(&guild_name, &tool_name, true),
+                    None,
+                ),
+                &acl,
+                MinorGate {
+                    enabled: true,
+                    sandbox_strict_real: sandbox,
+                    risk_high: risk_level == RiskLevel::High,
+                    risk_medium: risk_level == RiskLevel::Medium,
+                },
+            );
+            if let Decision::RequireApproval(reason) = decision {
+                let args = request
+                    .arguments
+                    .as_ref()
+                    .map(|a| serde_json::Value::Object(a.clone()))
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let agent = args
+                    .get("agent_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("anonymous")
+                    .to_string();
+                return Ok(match crate::security::minor_mode::store_approval_plan(
+                    &guild_name,
+                    &tool_name,
+                    &args,
+                    &agent,
+                    &format!("direct:{tool_name}"),
+                    principal.principal_key.as_deref(),
+                )
+                .await
+                {
+                    Some((plan_id, hash)) => CallToolResult::success(vec![ContentBlock::text(
+                        serde_json::json!({
+                            "status": "approval_required",
+                            "modo_menor": true,
+                            "plan_id": plan_id,
+                            "content_hash": hash,
+                            "guild": guild_name,
+                            "tool": tool_name,
+                            "message": crate::security::minor_mode::approval_message(
+                                &guild_name, &tool_name, reason, &plan_id, &hash),
+                        })
+                        .to_string(),
+                    )]),
+                    None => error_result("plan_id collision: plan not stored, retry"),
+                });
+            }
+        }
         if is_kernel_tool {
             // T-DSH-165 (F1): registro fiel write-ahead de las 4 herramientas
             // soberanas. La peticion se escribe ANTES de ejecutar y la respuesta
@@ -286,6 +391,21 @@ impl super::TylluanServer {
                 if breaker_res.open { return Ok(CallToolResult::error(vec![ContentBlock::text("[Circuit Breaker OPEN]")])); }
 
                 let _tool_timeout = self.registry.read().await.guilds.get(&gname).and_then(|g| g.tool_timeout);
+                // Oleada 5-G (M-4): la ejecucion directa MCP deja fila
+                // de diario con resumen de argumentos, igual que
+                // tylluan_do; sin resumen utilizable el guardian la
+                // cuenta G-04 no evaluado nombrado. Agente efectivo
+                // de la credencial, nunca el declarado a secas.
+                let audit_started = std::time::Instant::now();
+                let audit_args = request.arguments.as_ref()
+                    .map(|a| serde_json::Value::Object(a.clone()));
+                let audit_agent = {
+                    let principal = crate::transport::http::auth::Principal::capture();
+                    let declared = request.arguments.as_ref()
+                        .and_then(|a| a.get("agent_id").or_else(|| a.get("author_id")))
+                        .and_then(|v| v.as_str());
+                    principal.effective_agent_id(declared)
+                };
                 let mut result = error_result("Execution failed");
                 let mut reg = self.registry.write().await;
                 if let Some(guild) = reg.guilds.get_mut(&gname) {
@@ -295,6 +415,26 @@ impl super::TylluanServer {
 
                 if result.is_error.unwrap_or(false) { self.breaker.record_error(&gname); }
                 else { self.breaker.record_success(&gname); }
+
+                {
+                    let audit_intent = format!("direct:{tool_name}");
+                    let audit_guild = gname.clone();
+                    let audit_tool = tool_name.clone();
+                    let audit_success = !result.is_error.unwrap_or(false);
+                    let audit_preview = result.content.iter()
+                        .filter_map(|c| c.as_text())
+                        .map(|t| t.text.clone())
+                        .next().unwrap_or_default()
+                        .chars().take(200).collect::<String>();
+                    let audit_latency_ms = audit_started.elapsed().as_millis() as u64;
+                    tokio::task::spawn_blocking(move || {
+                        crate::transport::server::handler_do::audit_or_warn_with_args(
+                            &audit_intent, &audit_guild, &audit_tool, &audit_agent,
+                            audit_success, &audit_preview, audit_latency_ms, false,
+                            audit_args.as_ref(),
+                        );
+                    });
+                }
 
                 {
                     if let Ok(mut h) = self.hormones.lock() {

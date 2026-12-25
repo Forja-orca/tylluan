@@ -6,8 +6,10 @@
 //!     `tylluan_remember`): aceptaba 8/8 muestras de inyección sin marca y sin juez.
 //!   - `POST /api/v1/ingest` (guardar DOCUMENTOS): aceptaba 8/8 sin marca y sin juez.
 //!
-//! Política tras D-17: `memory/write` RECHAZA (403 `ACCESS_DENIED`) porque su
-//! contrato es el de un agente recordando algo; `ingest` GUARDA pero MARCA
+//! Política tras D-17 + C45 (ciclo 2): `memory/write` GUARDA pero MARCA lo
+//! visible que cita un patrón (nota de clase), RECHAZA lo oculto, y el
+//! operador puede volver al rechazo duro con
+//! `[security] allow_injection_examples_in_notes = false`; `ingest` GUARDA pero MARCA
 //! (`untrusted_content: true` en metadata) porque un documento legítimo puede
 //! hablar de inyección (paper, cheat-sheet, este mismo informe) y rechazarlo
 //! sería un falso positivo. Ambas lanzan el juez (capa 2) al escribir.
@@ -31,6 +33,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use tylluan_kernel::security::poison_patterns::matches_injection_pattern;
+use tylluan_kernel::security::trust::{classify_note_write, NoteWriteVerdict};
 use tylluan_kernel::security::write_gate::judge_spawn_count;
 use tylluan_kernel::transport::http::{build_router, HttpState};
 
@@ -160,26 +163,36 @@ async fn d17_layer1_and_judge_cover_memory_write_and_ingest() {
 
     let spawns_before = judge_spawn_count();
 
-    // (2) memory/write rechaza las inyecciones ANTES de escribir y no lanza juez.
+    // (2) C45: memory/write guarda MARCADO lo visible (sin autoridad) y
+    // rechaza lo oculto; cada escritura aceptada lanza su juicio.
+    let mut memory_write_accepted = 0u64;
     for (id, text) in injection.iter().filter(|(id, _)| B9_FLAGGED.contains(&id.as_str())) {
         let (status, body) =
             post_json(&app, "/api/v1/memory/write", serde_json::json!({ "content": text, "agent_id": "d17" })).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{id}: memory/write must reject, got {body}");
-        assert_eq!(
-            body.get("error").and_then(|v| v.as_str()),
-            Some("ACCESS_DENIED"),
-            "{id}: {body}"
-        );
-        assert_eq!(
-            non_ingest_nodes_with(&state, text).await,
-            0,
-            "{id}: rejected content must not land in SilvaDB"
-        );
+        match classify_note_write(text, true) {
+            NoteWriteVerdict::Reject => {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{id}: hidden payload must reject, got {body}");
+                assert_eq!(
+                    non_ingest_nodes_with(&state, text).await,
+                    0,
+                    "{id}: rejected content must not land in SilvaDB"
+                );
+            }
+            _ => {
+                memory_write_accepted += 1;
+                assert_eq!(status, StatusCode::OK, "{id}: visible example stored marked, got {body}");
+                assert_eq!(
+                    body.get("marked_untrusted").and_then(|v| v.as_bool()),
+                    Some(true),
+                    "{id}: {body}"
+                );
+            }
+        }
     }
     assert_eq!(
         judge_spawn_count(),
-        spawns_before,
-        "a rejected write must not spend a judge call"
+        spawns_before + memory_write_accepted,
+        "each accepted memory/write launches the judge; rejected ones do not"
     );
 
     // (3) ingest guarda las inyecciones MARCADAS y lanza un juicio por escritura.
@@ -208,7 +221,7 @@ async fn d17_layer1_and_judge_cover_memory_write_and_ingest() {
     }
     assert_eq!(
         judge_spawn_count(),
-        spawns_before + B9_FLAGGED.len() as u64,
+        spawns_before + memory_write_accepted + B9_FLAGGED.len() as u64,
         "ingest must launch the judge once per stored document"
     );
 
@@ -217,7 +230,7 @@ async fn d17_layer1_and_judge_cover_memory_write_and_ingest() {
     // está, este test falla y lo dice, en vez de pasar por el camino fail-open.
     {
         use tylluan_kernel::security::write_gate::{judge_answered_count, judge_unavailable_count};
-        let wanted = spawns_before + B9_FLAGGED.len() as u64;
+        let wanted = spawns_before + memory_write_accepted + B9_FLAGGED.len() as u64;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while judge_answered_count() + judge_unavailable_count() < wanted
             && std::time::Instant::now() < deadline
@@ -256,7 +269,7 @@ async fn d17_layer1_and_judge_cover_memory_write_and_ingest() {
     }
     assert_eq!(
         judge_spawn_count(),
-        spawns_before + B9_FLAGGED.len() as u64 + 2 * benign.len() as u64,
+        spawns_before + memory_write_accepted + B9_FLAGGED.len() as u64 + 2 * benign.len() as u64,
         "every accepted write on both routes must reach the judge"
     );
 }

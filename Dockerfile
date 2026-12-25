@@ -32,7 +32,11 @@ RUN cd packages/tylluan-ui-core && npm ci --ignore-scripts && npm run build
 COPY dashboard/ ./dashboard/
 RUN cd dashboard && pnpm install --frozen-lockfile --ignore-scripts && pnpm run build
 
-RUN cargo build --release --locked -p tylluan-kernel -p tylluan-cli --features encryption,bundled-dashboard
+# Oleada3-C: kernel y CLI con SQLCipher (cifrado por defecto). Builds
+# separados: bundled-dashboard es solo del kernel y cargo rechaza pedirla
+# para el CLI.
+RUN cargo build --release --locked -p tylluan-kernel --features encryption,bundled-dashboard \
+ && cargo build --release --locked -p tylluan-cli --features encryption
 
 # ── Stage 2: Runtime ──────────────────────────────────────────────────────────
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e

@@ -40,8 +40,8 @@ check = "dynamic"
 script = "scripts/ci/claims/p2p_rejects_unapproved.sh"
 
 [[claim]]
-id = "write-gate-hard-rejects-known-patterns"
+id = "write-gate-marks-visible-rejects-hidden"
 doc_source = "docs/concepts/SECURITY.md:114"
-statement = "tylluan_remember hard-rejects known injection patterns -- the node is never created"
+statement = "tylluan_remember never stores a known injection pattern clean: visible examples are stored marked untrusted without authority (C45, operator can switch to hard reject), hidden payloads are hard-rejected"
 check = "dynamic"
 script = "scripts/ci/claims/write_gate_rejects.sh"

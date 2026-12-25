@@ -7,7 +7,7 @@
 //! respuestas con cota por chunks (C-05) y validación de URLs/direcciones
 //! de peer (A-14/A-15).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 /// C-01: prefijo de `s` de como mucho `max_bytes` bytes sin partir un
@@ -122,6 +122,218 @@ pub fn ip_is_non_public(ip: IpAddr) -> bool {
                 || seg[..2] == [0x2001, 0x0db8] // documentación
         }
     }
+}
+
+/// ¿Es una IP de la red local del operador (loopback, LAN privada o ULA)?
+/// Es la única clase no pública que un interruptor del operador puede
+/// permitir («agentes A2A en mi red local»): metadata/link-local, CGNAT,
+/// multicast, documentación y reservadas quedan bloqueadas siempre,
+/// también con el interruptor encendido.
+pub fn ip_is_local_network(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                return ip_is_local_network(IpAddr::V4(v4));
+            }
+            (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+        }
+    }
+}
+
+/// Nombre llano del interruptor que permite destinos A2A locales; va en
+/// cada error para que el operador sepa qué tocar sin leer código.
+pub const A2A_LOCAL_SWITCH_HINT: &str =
+    "si ese agente es tuyo y vive en tu red local, enciende el interruptor \
+     «agentes A2A en mi red local»: [security] allow_a2a_agents_on_local_network = true \
+     en tylluan.toml y reinicia (el destino local solo vale si configuraste \
+     ese agente con su IP local literal o localhost: un nombre publico que \
+     resuelva a tu LAN no cuenta)";
+
+fn host_is_localhost_name(host: &str) -> bool {
+    let bare = host.trim_end_matches('.').to_ascii_lowercase();
+    bare == "localhost" || bare.ends_with(".localhost")
+}
+
+/// C17 (pentest oleada 3): sintaxis de una URL saliente anunciada por un
+/// tercero (p. ej. `card.url` de un agente A2A). http(s), host presente,
+/// sin userinfo (truco `http://esperado@atacante/`) y sin fragmento.
+pub fn parse_outbound_url(url: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(url.trim())
+        .map_err(|e| format!("la dirección anunciada no es una URL válida: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "la dirección anunciada usa el esquema '{}' y solo se acepta http/https",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err("la dirección anunciada no tiene host".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("la dirección anunciada lleva usuario/contraseña incrustados: rechazada".to_string());
+    }
+    if parsed.fragment().is_some() {
+        return Err("la dirección anunciada lleva fragmento (#...): rechazada".to_string());
+    }
+    Ok(parsed)
+}
+
+/// C17: clasifica el conjunto COMPLETO de IPs que resolvió un host.
+/// Todas deben ser aceptables: una sola privada/metadata entre públicas
+/// es el patrón DNS-rebinding y rechaza el destino entero. Devuelve la
+/// IP a la que se pincha la conexión (sin segunda resolución, no hay
+/// ventana de rebinding entre validar y conectar).
+pub fn classify_resolved_ips(
+    host: &str,
+    ips: &[IpAddr],
+    allow_local_network: bool,
+) -> Result<IpAddr, String> {
+    if ips.is_empty() {
+        return Err(format!("el host '{host}' no resolvió a ninguna dirección"));
+    }
+    for ip in ips {
+        if ip_is_local_network(*ip) {
+            if !allow_local_network {
+                return Err(format!(
+                    "el destino '{host}' apunta a tu red local ({ip}) y ese interruptor está apagado; {A2A_LOCAL_SWITCH_HINT}"
+                ));
+            }
+        } else if ip_is_non_public(*ip) {
+            return Err(format!(
+                "el destino '{host}' apunta a una dirección interna no permitida ({ip}: metadata/link-local/reservada); se bloquea siempre, también con el interruptor de red local encendido"
+            ));
+        }
+    }
+    Ok(ips[0])
+}
+
+/// Destino saliente ya validado: URL normalizada y, si el host es un
+/// nombre, el pin DNS (host, IP validada) para construir el cliente.
+#[derive(Debug, Clone)]
+pub struct ValidatedOutbound {
+    pub url: reqwest::Url,
+    pub pin: Option<(String, SocketAddr)>,
+}
+
+/// C17: validación completa de un destino anunciado antes de conectar y
+/// antes de mandar ningún bearer: sintaxis, resolución DNS completa,
+/// clasificación de cada IP (privada/loopback solo con el interruptor
+/// del operador; metadata siempre fuera) y pin a la IP validada.
+pub async fn validate_outbound_destination(
+    url: &str,
+    allow_local_network: bool,
+) -> Result<ValidatedOutbound, String> {
+    let parsed = parse_outbound_url(url)?;
+    let host = parsed.host_str().unwrap_or_default().to_string();
+    let bare = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        classify_resolved_ips(&host, &[ip], allow_local_network)?;
+        return Ok(ValidatedOutbound { url: parsed, pin: None });
+    }
+    if host_is_localhost_name(&bare) && !allow_local_network {
+        return Err(format!(
+            "el destino '{host}' es esta misma máquina (localhost) y ese interruptor está apagado; {A2A_LOCAL_SWITCH_HINT}"
+        ));
+    }
+    let mut ips: Vec<IpAddr> = tokio::net::lookup_host((bare.as_str(), port))
+        .await
+        .map_err(|e| format!("no se pudo resolver el host '{host}': {e}"))?
+        .map(|a| a.ip())
+        .collect();
+    ips.sort();
+    ips.dedup();
+    let pinned = classify_resolved_ips(&host, &ips, allow_local_network)?;
+    Ok(ValidatedOutbound {
+        url: parsed,
+        pin: Some((bare, SocketAddr::new(pinned, port))),
+    })
+}
+
+/// C17, mitad síncrona: si la URL ya anuncia literalmente un destino
+/// local/interno (IP literal o localhost) se rechaza sin esperar a DNS.
+/// Un nombre público que resuelva a privado lo caza
+/// [`validate_outbound_destination`] antes de conectar.
+pub fn reject_literal_internal_url(url: &str, allow_local_network: bool) -> Result<reqwest::Url, String> {
+    let parsed = parse_outbound_url(url)?;
+    let host = parsed.host_str().unwrap_or_default();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if host_is_localhost_name(bare) {
+        if allow_local_network {
+            return Ok(parsed);
+        }
+        return Err(format!(
+            "el agente anuncia un destino en esta misma máquina ({host}) y ese interruptor está apagado; {A2A_LOCAL_SWITCH_HINT}"
+        ));
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        classify_resolved_ips(host, &[ip], allow_local_network)?;
+    }
+    Ok(parsed)
+}
+
+/// ¿Mismo origen (esquema+host+puerto) entre la URL que configuró el
+/// operador y el destino que anuncia la card? El bearer del agente solo
+/// viaja al origen configurado; a otro origen validado se va sin él.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (reqwest::Url::parse(a.trim()), reqwest::Url::parse(b.trim())) else {
+        return false;
+    };
+    // Punto final DNS (`agente.example.`) es el mismo host: sin
+    // plegarlo, el agente legítimo perdía el bearer (falso positivo).
+    let host = |u: &reqwest::Url| {
+        u.host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    };
+    a.scheme() == b.scheme()
+        && host(&a) == host(&b)
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// C17 (revisión ciclo 2 + corrección J): el interruptor «agentes A2A
+/// en mi red local» ya no es global para cualquier card. El operador
+/// encendió «MIS agentes locales», no «todo el mundo puede hablar con
+/// mi LAN»: el permiso local solo vale si el destino anunciado es el
+/// MISMO origen que el operador configuró para ese agente Y ese origen
+/// configurado ya era literalmente local (IP loopback/LAN/ULA o
+/// localhost). Un hostname público configurado que resuelva —DNS del
+/// atacante— a una IP de LAN NO hereda el permiso: el permiso se liga
+/// a la dirección declarada, no al nombre. Para un agente local con
+/// nombre (p. ej. mDNS), el operador lo configura por su IP local
+/// literal; es la declaración explícita que pide el interruptor. Una
+/// card externa que anuncia otro destino loopback/LAN se deniega
+/// aunque el interruptor esté encendido; un destino público de otro
+/// origen sigue pasando (sin bearer, como siempre).
+pub fn a2a_local_allowed_for(
+    switch_on: bool,
+    configured_url: &str,
+    destination_url: &str,
+) -> bool {
+    switch_on
+        && same_origin(configured_url, destination_url)
+        && configured_origin_is_literal_local(configured_url)
+}
+
+/// ¿El origen que escribió el operador ya era local a la vista (sin
+/// resolver DNS)? IP literal loopback/LAN/ULA o nombre localhost.
+fn configured_origin_is_literal_local(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if host_is_localhost_name(bare) {
+        return true;
+    }
+    bare.parse::<IpAddr>()
+        .map(ip_is_local_network)
+        .unwrap_or(false)
 }
 
 fn host_is_non_public(host: &str) -> bool {
@@ -299,6 +511,104 @@ mod tests {
         // Peer local explícito (operador lo configuró en LAN): se respeta.
         assert!(validate_external_address("192.168.1.50:47004", "http://192.168.1.50:47004").is_ok());
         assert!(validate_external_address("127.0.0.1:3040", "http://127.0.0.1:3040").is_ok());
+    }
+
+    #[test]
+    fn c17_classify_resolved_ips_rebinding_and_local_switch() {
+        let public: IpAddr = "8.8.8.8".parse().unwrap();
+        let lan: IpAddr = "192.168.1.50".parse().unwrap();
+        let metadata: IpAddr = "169.254.169.254".parse().unwrap();
+        // Legítimo público con el interruptor apagado: pasa y pincha.
+        assert_eq!(classify_resolved_ips("agente.example", &[public], false).unwrap(), public);
+        // Rebinding: una privada entre públicas envenena el conjunto.
+        let err = classify_resolved_ips("agente.example", &[public, lan], false).unwrap_err();
+        assert!(err.contains("allow_a2a_agents_on_local_network"), "error en llano con interruptor: {err}");
+        // Con el interruptor del operador, el agente de su LAN pasa.
+        assert!(classify_resolved_ips("agente.local", &[lan], true).is_ok());
+        assert!(classify_resolved_ips("agente.local", &["127.0.0.1".parse().unwrap()], true).is_ok());
+        // Metadata: bloqueada siempre, también con el interruptor encendido.
+        assert!(classify_resolved_ips("agente.example", &[metadata], true).is_err());
+        assert!(classify_resolved_ips("agente.example", &[public, metadata], true).is_err());
+        // Sin resolución no hay destino (fail-closed).
+        assert!(classify_resolved_ips("agente.example", &[], true).is_err());
+    }
+
+    #[test]
+    fn c17_literal_internal_url_rejected_without_dns() {
+        for evil in [
+            "http://127.0.0.1:47004/a2a",
+            "http://10.0.0.5/a2a",
+            "http://[::1]/a2a",
+            "http://[::ffff:127.0.0.1]/a2a",
+            "http://localhost:8901/a2a",
+            "http://algo.localhost/a2a",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://0.0.0.1/a2a",
+            "http://usuario@8.8.8.8/a2a",
+            "file:///etc/passwd",
+        ] {
+            assert!(reject_literal_internal_url(evil, false).is_err(), "{evil}");
+        }
+        // Metadata y userinfo no los salva ni el interruptor local.
+        assert!(reject_literal_internal_url("http://169.254.169.254/", true).is_err());
+        assert!(reject_literal_internal_url("http://usuario@127.0.0.1/", true).is_err());
+        // Legítimos: público sin interruptor; local con interruptor.
+        assert!(reject_literal_internal_url("https://agente.example/a2a", false).is_ok());
+        assert!(reject_literal_internal_url("http://127.0.0.1:8901/a2a", true).is_ok());
+        assert!(reject_literal_internal_url("http://192.168.1.50:8901/a2a", true).is_ok());
+        assert!(same_origin("https://agente.example", "https://agente.example:443/a2a"));
+        assert!(!same_origin("https://agente.example", "https://otro.example/a2a"));
+        assert!(!same_origin("https://agente.example", "http://agente.example/a2a"));
+        // Punto final DNS: mismo origen, el legitimo no pierde el bearer.
+        assert!(same_origin("https://agente.example.", "https://agente.example/a2a"));
+        // C17 por origen: interruptor encendido solo abre el origen
+        // configurado de ese agente.
+        assert!(a2a_local_allowed_for(
+            true,
+            "http://192.168.1.50:8901",
+            "http://192.168.1.50:8901/a2a"
+        ));
+        assert!(!a2a_local_allowed_for(
+            true,
+            "https://agente.example",
+            "http://192.168.1.50:8901/a2a"
+        ));
+        assert!(!a2a_local_allowed_for(
+            false,
+            "http://192.168.1.50:8901",
+            "http://192.168.1.50:8901/a2a"
+        ));
+        // C17 corrección J: nombre público configurado que resuelva a
+        // LAN (DNS del atacante) NO hereda el permiso aunque el destino
+        // anunciado sea el mismo origen por nombre.
+        assert!(!a2a_local_allowed_for(
+            true,
+            "https://agente.example",
+            "https://agente.example/a2a"
+        ));
+        assert!(!a2a_local_allowed_for(
+            true,
+            "http://agente.local:8901",
+            "http://agente.local:8901/a2a"
+        ));
+        // Legítimos locales declarados: localhost e IP literal LAN/ULA.
+        assert!(a2a_local_allowed_for(
+            true,
+            "http://localhost:8901",
+            "http://localhost:8901/a2a"
+        ));
+        assert!(a2a_local_allowed_for(
+            true,
+            "http://[fd00::50]:8901",
+            "http://[fd00::50]:8901/a2a"
+        ));
+        // IP pública literal configurada: no es permiso local (pasa por
+        // público en classify, no por el interruptor).
+        assert!(!a2a_local_allowed_for(
+            true,
+            "https://8.8.8.8",
+            "https://8.8.8.8/a2a"
+        ));
     }
 
     #[test]

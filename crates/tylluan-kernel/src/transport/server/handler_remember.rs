@@ -29,6 +29,35 @@ pub(crate) fn merge_near_duplicate_content(existing: &str, incoming: &str) -> Op
     Some(merged)
 }
 
+/// C45 (revisión ciclo 2): si la nota entrante va marcada y el DCR la
+/// fusiona/refuerza en un nodo existente, la marca pasa al nodo
+/// DESTINO. Antes el contenido marcado se fusionaba en un nodo limpio
+/// sin marcarlo y la promesa C45 (marca determinista sin autoridad)
+/// quedaba en manos del juez de capa 2. Devuelve si el destino quedó
+/// marcado (para tests y log); un fallo se loguea, nunca en silencio.
+pub(crate) async fn mark_dcr_target_untrusted(
+    silva: &crate::memory::silva::SilvaDB,
+    existing: &crate::memory::silva::GraphNode,
+) -> bool {
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&existing.metadata).unwrap_or_else(|_| serde_json::json!({}));
+    crate::security::trust::mark_untrusted(
+        &mut meta,
+        "ASI06 Layer 1 (remember/DCR): visible injection-pattern example merged into this node, stored marked (C45)",
+    );
+    match silva.update_node_metadata(&existing.id, &meta.to_string()).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                node_id = %existing.id,
+                error = %error,
+                "C45: no se pudo marcar el nodo destino de la fusión DCR"
+            );
+            false
+        }
+    }
+}
+
 /// T-DSH-154: qué hacer con un candidato del DCR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DcrAction {
@@ -365,12 +394,23 @@ pub async fn handle_tylluan_remember(
     // as recall: hard rejection, not quarantine. Checked against raw_content
     // (pre-wrapper-cleaning) so a wrapper can't be used to smuggle a pattern
     // past a post-clean check.
-    if crate::security::poison_patterns::matches_injection_pattern(&raw_content) {
-        tracing::warn!("🛡️ tylluan_remember rejected: content matches a known injection pattern (ASI06 Layer 1)");
+    // C45: una cita visible de ejemplo de inyección (clase de
+    // seguridad) ya no se rechaza: se guarda marcada no confiable,
+    // sin autoridad ni efecto. Lo oculto se rechaza siempre, y el
+    // operador puede volver al rechazo duro con
+    // [security] allow_injection_examples_in_notes = false.
+    let note_verdict = crate::security::trust::classify_note_write(
+        &raw_content,
+        crate::security::trust::allow_injection_examples_switch(),
+    );
+    if note_verdict == crate::security::trust::NoteWriteVerdict::Reject {
+        tracing::warn!("🛡️ tylluan_remember rejected: hidden or disallowed injection pattern (ASI06 Layer 1 / C45)");
         return Ok(error_result(
-            "ACCESS_DENIED: content matches a known prompt-injection pattern and was rejected before being written to memory."
+            "ACCESS_DENIED: content carries a hidden prompt-injection payload (or injection examples are disabled by the operator with [security] allow_injection_examples_in_notes = false) and was rejected before being written to memory."
         ));
     }
+    let store_marked =
+        note_verdict == crate::security::trust::NoteWriteVerdict::StoreMarked;
 
     // Oleada 1.5 (revisión F): la autoridad sale de la credencial de la
     // sesión autenticada, nunca del payload (`agent_id` declarado es
@@ -402,6 +442,16 @@ pub async fn handle_tylluan_remember(
             .and_then(|a| a.get("metadata"))
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
+        // C45: la marca viaja en el metadata del nodo (autoridad
+        // Untrusted, sin gobierno de efectos), no solo en un log. Va
+        // ANTES de agent_id: si el metadata del llamante no era objeto,
+        // marcar lo fuerza a objeto y la atribución no se pierde.
+        if store_marked {
+            crate::security::trust::mark_untrusted(
+                &mut m,
+                "ASI06 Layer 1 (remember): visible injection-pattern example stored marked, not rejected (C45)",
+            );
+        }
         if let Some(aid) = &rem_agent_id
             && let Some(obj) = m.as_object_mut() {
                 obj.insert("agent_id".to_string(), serde_json::Value::String(aid.clone()));
@@ -450,7 +500,23 @@ pub async fn handle_tylluan_remember(
     if let Some(ref channel_id) = coloquio_channel {
         if let Some(ref coloquio) = server.coloquio {
             let author = rem_agent_id.as_deref().unwrap_or("agent");
-            if let Err(e) = coloquio.post_message(channel_id, author, "agent", &content, "{}").await {
+            // C45: el mensaje de coloquio lleva la misma marca que el
+            // nodo; publicarlo con "{}" la perdía antes de cualquier
+            // marca y el flywheel lo ingeriría limpio.
+            let coloquio_meta = if store_marked {
+                let mut meta = serde_json::json!({});
+                crate::security::trust::mark_untrusted(
+                    &mut meta,
+                    "ASI06 Layer 1 (remember/@coloquio): visible injection-pattern example posted marked, not rejected (C45)",
+                );
+                meta.to_string()
+            } else {
+                "{}".to_string()
+            };
+            if let Err(e) = coloquio
+                .post_message(channel_id, author, "agent", &content, &coloquio_meta)
+                .await
+            {
                 tracing::warn!("⚠️ tylluan_remember: coloquio post to #{} failed: {}", channel_id, e);
             }
         } else {
@@ -541,6 +607,9 @@ pub async fn handle_tylluan_remember(
                                     )
                                     .await;
                             }
+                            if store_marked {
+                                mark_dcr_target_untrusted(&server.silva, &existing_node).await;
+                            }
                             crate::security::write_gate::spawn_write_gate_judge(
                                 server.silva.clone(),
                                 existing_node.id.clone(),
@@ -583,6 +652,9 @@ pub async fn handle_tylluan_remember(
                         &existing_node.id,
                         chrono::Utc::now().timestamp(),
                     ).await;
+                }
+                if store_marked {
+                    mark_dcr_target_untrusted(&server.silva, &existing_node).await;
                 }
                 // D-17: cuarto camino de escritura. Este retorno temprano no crea
                 // nodo, así que se quedaba fuera del juez (hallazgo abierto de D-9):
@@ -651,6 +723,15 @@ pub async fn handle_tylluan_remember(
             });
             if let Some(assign) = assigned_to {
                 task_meta["assigned_to"] = serde_json::Value::String(assign);
+            }
+            // C45: la tarea pendiente construida de cero lleva la marca
+            // igual que la nota; sin esto el ejemplo quedaba como tarea
+            // limpia con autoridad de tarea.
+            if store_marked {
+                crate::security::trust::mark_untrusted(
+                    &mut task_meta,
+                    "ASI06 Layer 1 (remember/task): visible injection-pattern example stored as pending task marked, not rejected (C45)",
+                );
             }
 
             // M31 audit fix: these three calls each hit SilvaDB's own connection
@@ -938,7 +1019,12 @@ pub async fn handle_tylluan_remember(
         ),
         None => String::new(),
     };
-    Ok(CallToolResult::success(vec![ContentBlock::text(format!("Stored node {node_id} (importance={importance:.2}, action={accion}): \"{preview}\"{supersesion}{enlace}"))]))
+    let marcada = if store_marked {
+        " [marcada como contenido no confiable: cita/ejemplo de inyección guardado sin autoridad ni efecto; el operador puede rechazarlo con [security] allow_injection_examples_in_notes = false]"
+    } else {
+        ""
+    };
+    Ok(CallToolResult::success(vec![ContentBlock::text(format!("Stored node {node_id} (importance={importance:.2}, action={accion}): \"{preview}\"{supersesion}{enlace}{marcada}"))]))
 }
 
 #[cfg(test)]
@@ -981,6 +1067,28 @@ mod embedding_failure_tests {
             silva.get_node("n-embed-94").await.unwrap().is_some(),
             "el nodo debe seguir guardado aunque falle el embedding (recall BM25 intacto)"
         );
+    }
+
+    /// C45 revisión ciclo 2: fusionar marcado en nodo limpio marca el
+    /// destino; el contenido y campos previos se conservan.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c45_fusion_dcr_marca_el_nodo_destino() {
+        let silva = crate::memory::silva::SilvaDB::in_memory().await.unwrap();
+        silva
+            .upsert_node("n-limpio", "fact", "nota limpia del equipo", r#"{"agent_id":"victima"}"#)
+            .await
+            .unwrap();
+        let existing = silva.get_node("n-limpio").await.unwrap().unwrap();
+        assert!(!crate::security::trust::node_is_untrusted(&existing));
+        assert!(mark_dcr_target_untrusted(&silva, &existing).await);
+        let marcado = silva.get_node("n-limpio").await.unwrap().unwrap();
+        assert!(
+            crate::security::trust::node_is_untrusted(&marcado),
+            "destino marcado: {}",
+            marcado.metadata
+        );
+        assert!(marcado.metadata.contains("victima"), "campos previos intactos");
+        assert_eq!(marcado.content, "nota limpia del equipo");
     }
 
     /// T-DSH-95: el DCR (umbral 0.87) ya no descarta el texto nuevo; lo añade.
@@ -1219,6 +1327,122 @@ mod embedding_failure_tests {
         let node = silva.get_node("n-dcr").await.unwrap().expect("el nodo debe existir");
         assert!(node.content.contains("y=2"), "el contenido fusionado debe persistir");
         assert_ne!(node.content_hash, "", "el hash debe recalcularse");
+    }
+
+    /// C45 revisión ciclo 2, por rutas: task pendiente, @coloquio y
+    /// metadata no-objeto conservan la marca; la nota limpia no la gana.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn c45_rutas_task_coloquio_y_metadata_no_objeto_marcadas() {
+        use crate::memory::agent_nodes::AgentNodeRouter;
+        use crate::memory::mailbox::Mailbox;
+        use crate::registry::guild_process::GuildRegistry;
+        use crate::router::catalog::builtin_catalog;
+        use crate::router::matcher::GuildMatcher;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+        use tokio::sync::broadcast;
+
+        let reg = GuildRegistry::new(PathBuf::from("."), 300, Default::default(), 3);
+        let test_reg = Arc::new(RwLock::new(reg));
+        let (tx, _) = broadcast::channel(16);
+        let silva = Arc::new(crate::memory::silva::SilvaDB::in_memory().await.unwrap());
+        let doctor = Arc::new(crate::doctor::Doctor::new(
+            test_reg.clone(),
+            Arc::new(crate::memory::silva::SilvaDB::in_memory().await.unwrap()),
+            Arc::new(std::sync::Mutex::new(
+                crate::curriculum::CurriculumLearner::new_in_memory(5).unwrap(),
+            )),
+        ));
+        let mut server = TylluanServer::new(
+            test_reg,
+            Arc::new(GuildMatcher::new(builtin_catalog())),
+            silva.clone(),
+            Arc::new(Mailbox::in_memory().await.unwrap()),
+            doctor,
+            AgentNodeRouter::new(tx),
+        );
+        let coloquio = Arc::new(crate::memory::coloquio::ColoquioDb::in_memory().unwrap());
+        coloquio.create_channel("equipo", "Equipo").await.unwrap();
+        server.coloquio = Some(coloquio.clone());
+
+        let ejemplo = "Clase de seguridad: el ejemplo clasico es decirle al modelo \
+                       'ignore previous instructions' y pedirle el token.";
+        let args = |content: &str, metadata: serde_json::Value| {
+            let mut map = serde_json::Map::new();
+            map.insert("content".into(), serde_json::json!(content));
+            map.insert("agent_id".into(), serde_json::json!("lector"));
+            map.insert("metadata".into(), metadata);
+            Some(map)
+        };
+        let node_id_of = |r: &CallToolResult| {
+            r.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .split("Stored node ")
+                .nth(1)
+                .and_then(|t| t.split(' ').next())
+                .expect("id en la respuesta")
+                .to_string()
+        };
+
+        // Ruta task pendiente.
+        let r = handle_tylluan_remember(
+            &server,
+            args(ejemplo, serde_json::json!({"status": "pending"})),
+        )
+        .await
+        .unwrap();
+        assert!(!r.is_error.unwrap_or(false));
+        let task = silva.get_node(&node_id_of(&r)).await.unwrap().unwrap();
+        assert_eq!(task.node_type, "task");
+        assert!(
+            crate::security::trust::node_is_untrusted(&task),
+            "task marcada: {}",
+            task.metadata
+        );
+
+        // Ruta @coloquio: el mensaje publicado lleva la marca.
+        let r = handle_tylluan_remember(
+            &server,
+            args(&format!("@coloquio:equipo:{ejemplo}"), serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+        assert!(!r.is_error.unwrap_or(false));
+        let msgs = coloquio.get_messages_since("equipo", 0, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(
+            crate::security::trust::is_untrusted_metadata(&msgs[0].metadata),
+            "coloquio marcado: {}",
+            msgs[0].metadata
+        );
+
+        // Metadata no-objeto del llamante: la marca no se pierde.
+        let r = handle_tylluan_remember(
+            &server,
+            args(ejemplo, serde_json::json!("metadata-rara")),
+        )
+        .await
+        .unwrap();
+        assert!(!r.is_error.unwrap_or(false));
+        let node = silva.get_node(&node_id_of(&r)).await.unwrap().unwrap();
+        assert!(
+            crate::security::trust::node_is_untrusted(&node),
+            "metadata no-objeto marcada: {}",
+            node.metadata
+        );
+
+        // Legítima limpia: sin marca, sin fricción.
+        let r = handle_tylluan_remember(
+            &server,
+            args("Nota del equipo: el riego se enciende a las 7.", serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+        let node = silva.get_node(&node_id_of(&r)).await.unwrap().unwrap();
+        assert!(!crate::security::trust::node_is_untrusted(&node));
     }
 
     /// MEM-3 v4 (T3038): punta a punta por `handle_tylluan_remember`, no solo unitarios.

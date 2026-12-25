@@ -7,10 +7,6 @@ FN="$(sed -n '/^# BEGIN verify_provenance_attestation/,/^# END verify_provenance
 [ -n "$FN" ] || { echo "FALLO: no encuentro la funcion en install.sh"; exit 2; }
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 FAILS=0
-# Senuelo: un `gh` "instalado en el sistema" (como en el runner de GitHub, /usr/bin/gh). El caso sin_gh debe
-# seguir viendolo AUSENTE aunque exista; si no, la prueba depende de la maquina donde corre.
-DECOY="$WORK/decoy"; mkdir -p "$DECOY"
-printf '#!/bin/sh\necho "gh senuelo del sistema: no deberia ejecutarse en sin_gh" >&2\nexit 4\n' > "$DECOY/gh"; chmod +x "$DECOY/gh"
 run_case() { # nombre auth_exit verify_exit esperado_exit esperado_texto [sin_gh]
   local name="$1" auth="$2" ver="$3" want="$4" text="$5" nogh="${6:-}"
   local bin="$WORK/bin_$name"; mkdir -p "$bin"
@@ -25,12 +21,16 @@ GH
     chmod +x "$bin/gh"
   fi
   : > "$WORK/tarball.tgz"
-  local out rc
-  local hide=""
-  [ -n "$nogh" ] && hide='command() { if [ "${1:-}" = "-v" ] && [ "${2:-}" = "gh" ]; then return 1; fi; builtin command "$@"; }'
-  out=$( PATH="$bin:$DECOY:/usr/bin:/bin" bash -c '
+  local out rc case_path="$bin:/usr/bin:/bin"
+  if [ -n "$nogh" ]; then
+    # Aislar de verdad: si el anfitrion tiene gh en /usr/bin, el caso
+    # "sin gh" debe seguir sin verlo. Solo rm (lo usa la funcion al abortar).
+    ln -s "$(command -v rm)" "$bin/rm"
+    ln -s "$(command -v bash)" "$bin/bash"
+    case_path="$bin"
+  fi
+  out=$( PATH="$case_path" bash -c '
     set -euo pipefail; REPO=Forja-orca/tylluan
-    '"$hide"'
     say() { printf "%s\n" "$*" >&2; }; warn() { printf "%s\n" "$*" >&2; }; err() { printf "%s\n" "$*" >&2; exit 1; }
     '"$FN"'
     verify_provenance_attestation "'"$WORK"'/tarball.tgz"; echo CONTINUA' 2>&1 ); rc=$?

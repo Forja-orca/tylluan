@@ -797,10 +797,13 @@ if let Some(cached) = cached_docs {
             statuses.push(crate::memory::silva::memory_status(d.conflicted, d.valid_until, confidence));
             source_infos.push((source, author, evidence_url));
         }
+        // Oleada 3-B: términos de la consulta ORIGINAL (no effective_query,
+        // que lleva el prefijo "agent: <id>" y centraría en el agente).
+        let recall_terms = query_terms(&query);
         let summary_body = scored.iter().zip(statuses.iter()).zip(source_infos.iter())
             .map(|(((d, score), status), (source, author, evidence_url))| {
                 let age = d.created_at.as_deref().unwrap_or("?");
-                let truncated_content = truncate_adaptive(&d.content, *score, compact);
+                let truncated_content = truncate_adaptive(&d.content, *score, compact, &recall_terms);
                 let mut tag = format!("- [score={:.2} weight={:.2} type={} age={} status={}", score, d.weight, d.node_type, age, status);
                 if let Some(s) = source.as_deref() {
                     tag.push_str(&format!(" source={s}"));
@@ -1151,10 +1154,12 @@ if let Some(cached) = cached_docs {
                 statuses.push(crate::memory::silva::memory_status(d.conflicted, d.valid_until, confidence));
                 source_infos.push((source, author, evidence_url));
             }
+            // Oleada 3-B: ver la ruta de caché; consulta original, sin prefijo.
+            let recall_terms = query_terms(&query);
             let summary_body = scored.iter().zip(statuses.iter()).zip(source_infos.iter())
                 .map(|(((d, score), status), (source, author, evidence_url))| {
                     let age = d.created_at.as_deref().unwrap_or("?");
-                    let truncated_content = truncate_adaptive(&d.content, *score, compact);
+                    let truncated_content = truncate_adaptive(&d.content, *score, compact, &recall_terms);
                     let mut tag = format!("- [score={:.2} weight={:.2} type={} age={} status={}", score, d.weight, d.node_type, age, status);
                     if let Some(s) = source.as_deref() {
                         tag.push_str(&format!(" source={s}"));
@@ -1208,7 +1213,9 @@ if let Some(cached) = cached_docs {
                     let related: String = neighbors.iter()
                         .filter(|n| n.id != *root_id)
                         .take(4)
-                        .map(|n| format!("- {}: {}", n.id, n.content.chars().take(80).collect::<String>()))
+                        // Oleada 3-B: mismo defecto con la consulta disponible;
+                        // preview de 80c centrado en la coincidencia.
+                        .map(|n| format!("- {}: {}", n.id, truncate_centered(&n.content, 80, &recall_terms)))
                         .collect::<Vec<_>>().join("\n");
                     if !related.is_empty() {
                         summary.push_str("\n\n### Conceptos relacionados\n");
@@ -1254,7 +1261,314 @@ fn sqlite_wait_delta(
     ((w1.saturating_sub(w0)) / 1_000_000, a1.saturating_sub(a0))
 }
 
-fn truncate_adaptive(content: &str, score: f32, compact: bool) -> String {
+/// Stopwords inglesas para centrar la ventana (las españolas ya las quita
+/// `normalize_es_token`). Negación fuera de la lista a propósito, como en
+/// el índice: "not/no" cargan significado. Se comprueban sobre el token
+/// crudo en minúsculas, antes del stemming español (this→thi si no).
+const STOPWORDS_EN: &[&str] = &[
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with",
+    "is", "are", "was", "were", "be", "been", "at", "by", "from", "as",
+    "it", "its", "this", "that", "these", "those", "i", "you", "he", "she",
+    "we", "they", "my", "your", "his", "her", "our", "their", "me", "him",
+    "us", "them", "what", "when", "where", "who", "how", "which", "do",
+    "does", "did", "have", "has", "had", "will", "would", "can", "could",
+    "should", "over", "under", "about", "into", "through", "after",
+    "before", "between",
+];
+
+/// Términos de consulta normalizados para centrar la ventana de recall
+/// (oleada 3-B). Misma normalización que el índice FTS
+/// (`tylluan_common::text_tokenizer`): minúsculas Unicode, tildes plegadas
+/// conservando la ñ (año≠ano), stemming ligero ES y stopwords ES/EN fuera.
+/// Tokens de 1 carácter fuera salvo CJK (un unigrama CJK sí es término):
+/// una letra suelta casaría en cualquier sitio y centraría al azar.
+fn query_terms(query: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for tok in tylluan_common::text_tokenizer::tokenize(query) {
+        if STOPWORDS_EN.contains(&tok.as_str()) {
+            continue;
+        }
+        let Some(term) = tylluan_common::text_tokenizer::normalize_es_token(&tok) else {
+            continue;
+        };
+        let n = term.chars().count();
+        let single_cjk = n == 1 && term.chars().next().is_some_and(tylluan_common::text_tokenizer::is_cjk);
+        if (n >= 2 || single_cjk) && !terms.contains(&term) {
+            terms.push(term);
+        }
+    }
+    terms
+}
+
+/// Coincidencias léxicas de los términos en el contenido:
+/// (inicio, fin, índice de término) en índices de carácter. El escaneo
+/// conserva la posición que `tokenize` pierde; cada token crudo se
+/// normaliza con la misma función que la consulta, así índice, consulta
+/// y ventana coinciden. CJK: unigramas y bigramas, como el tokenizador.
+fn content_matches(chars: &[char], terms: &[String]) -> Vec<(usize, usize, usize)> {
+    use tylluan_common::text_tokenizer::{is_cjk, is_combining_mark, normalize_es_token, tokenize};
+    let term_index: std::collections::HashMap<&str, usize> =
+        terms.iter().enumerate().map(|(i, t)| (t.as_str(), i)).collect();
+    let mut matches = Vec::new();
+    let push_token = |raw: String, start: usize, end: usize, matches: &mut Vec<(usize, usize, usize)>| {
+        // CJK ya viene como unigrama/bigrama exacto: pasarlo por
+        // `tokenize` devolvería primero el unigrama y el bigrama nunca
+        // casaría como término propio.
+        let norm = if raw.chars().next().is_some_and(is_cjk) {
+            normalize_es_token(&raw)
+        } else {
+            tokenize(&raw).first().and_then(|t| normalize_es_token(t))
+        };
+        if let Some(norm) = norm
+            && let Some(&idx) = term_index.get(norm.as_str())
+        {
+            matches.push((start, end, idx));
+        }
+    };
+    let n = chars.len();
+    let mut i = 0;
+    while i < n {
+        let c = chars[i];
+        if is_cjk(c) {
+            push_token(c.to_string(), i, i + 1, &mut matches);
+            if i + 1 < n && is_cjk(chars[i + 1]) {
+                push_token(chars[i..i + 2].iter().collect(), i, i + 2, &mut matches);
+            }
+            i += 1;
+        } else if c.is_alphanumeric() {
+            let start = i;
+            i += 1;
+            while i < n
+                && ((chars[i].is_alphanumeric() && !is_cjk(chars[i]))
+                    || is_combining_mark(chars[i])
+                    || matches!(chars[i], '\u{200C}' | '\u{200D}'))
+            {
+                i += 1;
+            }
+            push_token(chars[start..i].iter().collect(), start, i, &mut matches);
+        } else {
+            i += 1;
+        }
+    }
+    matches.sort_by_key(|&(start, end, _)| (start, end));
+    matches
+}
+
+/// ¿Se puede cortar entre `chars[i - 1]` y `chars[i]` sin partir un
+/// grafema? Aproximación UAX #29 espejo de
+/// `tylluan_common::text_tokenizer::grapheme_clusters` (marcas combinantes,
+/// modificadores de emoji, ZWJ, conjunto índico tras virama, indicadores
+/// regionales en pares, CRLF), pero por posiciones y sin asignar strings.
+fn grapheme_boundaries(chars: &[char]) -> Vec<bool> {
+    use tylluan_common::text_tokenizer::is_combining_mark;
+    fn is_virama(c: char) -> bool {
+        matches!(c,
+            '\u{094D}' | '\u{09CD}' | '\u{0A4D}' | '\u{0ACD}' | '\u{0B4D}'
+            | '\u{0BCD}' | '\u{0C4D}' | '\u{0CCD}' | '\u{0D4D}' | '\u{0DCA}'
+            | '\u{17D1}' | '\u{17D3}' | '\u{1B45}' | '\u{A98B}' | '\u{A9C0}'
+            | '\u{AAF6}' | '\u{EB9}' | '\u{1039}' | '\u{103A}')
+    }
+    let n = chars.len();
+    let mut boundary = vec![true; n + 1];
+    let mut regional_run = 0usize;
+    for i in 0..n {
+        let c = chars[i];
+        let regional = ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+        if i > 0 {
+            let p = chars[i - 1];
+            let join = is_combining_mark(c)
+                || ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+                || c == '\u{200D}'
+                || p == '\u{200D}'
+                || is_virama(p)
+                || (regional && regional_run % 2 == 1)
+                || (p == '\r' && c == '\n');
+            boundary[i] = !join;
+            if !regional {
+                regional_run = 0;
+            }
+        }
+        if regional {
+            regional_run += 1;
+        }
+    }
+    boundary
+}
+
+/// Trunca a `char_limit` caracteres de contenido centrando la ventana en
+/// la mejor coincidencia léxica con la consulta (oleada 3-B: antes se
+/// cortaba desde el inicio y un marcador al final de un nodo largo o
+/// fusionado desaparecía de la vista).
+///
+/// - Presupuesto intacto: como mucho `char_limit` caracteres de contenido
+///   (los marcadores `[+Nc]` van fuera, como antes el sufijo).
+/// - Mejor ventana = más términos distintos cubiertos, luego más
+///   coincidencias, luego la más centrada sobre ellas; si la cabeza ya
+///   cubre lo mejor, se queda la cabeza (formato idéntico al anterior).
+/// - Sin coincidencia léxica (paráfrasis/vector) se comporta como hoy:
+///   inicio + `...[+Nc]`, sin regresión.
+/// - Recorte indicado a ambos lados con conteos honestos de caracteres
+///   ocultos: `[+Nc]...ventana...[+Mc]` (cada lado solo si oculta algo).
+/// - Los cortes no parten grafemas (emoji ZWJ, banderas, acentos
+///   combinantes, conjuntos índicos); la ventana puede quedar unos
+///   caracteres por debajo del presupuesto por ese ajuste.
+fn truncate_centered(content: &str, char_limit: usize, terms: &[String]) -> String {
+    let chars: Vec<char> = content.chars().collect();
+    let total = chars.len();
+    if total <= char_limit {
+        return content.to_string();
+    }
+    let matches = if terms.is_empty() {
+        Vec::new()
+    } else {
+        content_matches(&chars, terms)
+    };
+    if matches.is_empty() {
+        // Comportamiento anterior exacto.
+        return format!(
+            "{}...[+{}c]",
+            chars[..char_limit].iter().collect::<String>(),
+            total - char_limit
+        );
+    }
+
+    let max_start = total - char_limit;
+    // Candidatas: la cabeza, y por coincidencia la ventana centrada en
+    // ella, la que empieza en ella y la que acaba en ella. El óptimo de
+    // cobertura se alcanza en una de esas posiciones (deslizar hasta que
+    // un borde toca una coincidencia no pierde cobertura).
+    let mut candidates: Vec<usize> = vec![0];
+    for &(start, end, _) in &matches {
+        let span = (end - start).min(char_limit);
+        candidates.push(start.saturating_sub((char_limit - span) / 2).min(max_start));
+        candidates.push(start.min(max_start));
+        candidates.push(end.saturating_sub(char_limit).min(max_start));
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+
+    // (distintos, coincidencias, es_cabeza, -descentrado, -inicio): mayor gana.
+    // Ventana deslizante sobre candidatas ordenadas: lo/hi solo avanzan,
+    // conteos por termino y maximo de fin con deque monotona. Lineal en
+    // coincidencias + candidatas; antes cada candidata reescaneaba su
+    // ventana (cuadratico en un nodo enorme con miles de coincidencias).
+    // (distintos, coincidencias, es_cabeza, -descentrado, -inicio,
+    // inicio, span_inicio, span_fin)
+    type WindowKey = (usize, usize, bool, i64, i64, usize, usize, usize);
+    let mut best: Option<WindowKey> = None;
+    let mut term_counts = vec![0usize; terms.len()];
+    let mut distinct = 0usize;
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+    let mut max_end_deque: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    for &s in &candidates {
+        while hi < matches.len() && matches[hi].0 < s + char_limit {
+            let idx = matches[hi].2;
+            if term_counts[idx] == 0 {
+                distinct += 1;
+            }
+            term_counts[idx] += 1;
+            while max_end_deque
+                .back()
+                .is_some_and(|&i| matches[i].1 <= matches[hi].1)
+            {
+                max_end_deque.pop_back();
+            }
+            max_end_deque.push_back(hi);
+            hi += 1;
+        }
+        while lo < hi && matches[lo].0 < s {
+            let idx = matches[lo].2;
+            term_counts[idx] -= 1;
+            if term_counts[idx] == 0 {
+                distinct -= 1;
+            }
+            if max_end_deque.front() == Some(&lo) {
+                max_end_deque.pop_front();
+            }
+            lo += 1;
+        }
+        if lo >= hi {
+            continue;
+        }
+        let span_start = matches[lo].0;
+        let span_end = max_end_deque
+            .front()
+            .map(|&i| matches[i].1)
+            .unwrap_or(s);
+        let off_center = ((2 * s + char_limit) as i64 - (span_start + span_end) as i64).abs();
+        let key = (
+            distinct,
+            hi - lo,
+            s == 0,
+            -off_center,
+            -(s as i64),
+            s,
+            span_start,
+            span_end,
+        );
+        if best.is_none_or(|b| key > b) {
+            best = Some(key);
+        }
+    }
+    let Some((_, _, _, _, _, chosen, _span_start, span_end)) = best else {
+        return format!(
+            "{}...[+{}c]",
+            chars[..char_limit].iter().collect::<String>(),
+            total - char_limit
+        );
+    };
+
+    // Ajuste a fronteras de grafema sin perder la coincidencia ni pasar
+    // el presupuesto: atrás el inicio y el fin; si eso recorta el span
+    // que la ventana elegida cubría, adelante el fin y se compensa
+    // adelantando el inicio.
+    let boundary = grapheme_boundaries(&chars);
+    let snap_back = |mut i: usize| {
+        while i > 0 && !boundary[i] {
+            i -= 1;
+        }
+        i
+    };
+    let snap_forward = |mut i: usize| {
+        while i < total && !boundary[i] {
+            i += 1;
+        }
+        i
+    };
+    let mut start = snap_back(chosen);
+    let mut end = snap_back((start + char_limit).min(total));
+    let covered_end = span_end.min(chosen + char_limit);
+    if end < covered_end {
+        end = snap_forward(covered_end);
+        if end - start > char_limit {
+            start = snap_forward(end - char_limit);
+        }
+    }
+    if end <= start {
+        // Un solo grafema más largo que el presupuesto (cadena ZWJ
+        // patológica): se muestra parcial antes que vacío. Límite escrito.
+        end = (start + char_limit).min(total);
+    }
+
+    let window: String = chars[start..end].iter().collect();
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str(&format!("[+{start}c]..."));
+    }
+    out.push_str(&window);
+    if end < total {
+        out.push_str(&format!("...[+{}c]", total - end));
+    }
+    out
+}
+
+/// Presupuesto por relevancia, como antes (score alto = más contexto).
+/// Interruptor del operador ya existente, sin config nueva (anti-jaula):
+/// `compact=false` en la llamada muestra el contenido entero; con
+/// `compact=true` (default) solo cambia QUÉ ventana se muestra, no cuánto
+/// ni se bloquea nada.
+fn truncate_adaptive(content: &str, score: f32, compact: bool, terms: &[String]) -> String {
     if !compact {
         return content.to_string();
     }
@@ -1265,12 +1579,7 @@ fn truncate_adaptive(content: &str, score: f32, compact: bool) -> String {
     } else {
         500
     };
-
-    if content.chars().count() > char_limit {
-        format!("{}...[+{}c]", content.chars().take(char_limit).collect::<String>(), content.chars().count() - char_limit)
-    } else {
-        content.to_string()
-    }
+    truncate_centered(content, char_limit, terms)
 }
 
 #[cfg(test)]
@@ -1290,25 +1599,197 @@ mod tests {
     #[test]
     fn test_truncate_adaptive() {
         let long_text = "a".repeat(1200);
-        
+        // Sin términos: comportamiento anterior exacto.
+        let sin_terminos: &[String] = &[];
+
         // High score (>= 0.85) -> 1000 char limit
-        let res_high = truncate_adaptive(&long_text, 0.90, true);
-        assert_eq!(res_high.chars().take(1000).count(), 1000);
-        assert!(res_high.contains("[+200c]"));
+        let res_high = truncate_adaptive(&long_text, 0.90, true, sin_terminos);
+        assert_eq!(res_high, format!("{}...[+200c]", "a".repeat(1000)));
 
         // Medium score -> 500 char limit
-        let res_med = truncate_adaptive(&long_text, 0.70, true);
-        assert_eq!(res_med.chars().take(500).count(), 500);
-        assert!(res_med.contains("[+700c]"));
+        let res_med = truncate_adaptive(&long_text, 0.70, true, sin_terminos);
+        assert_eq!(res_med, format!("{}...[+700c]", "a".repeat(500)));
 
         // Low score (< 0.50) -> 250 char limit
-        let res_low = truncate_adaptive(&long_text, 0.40, true);
-        assert_eq!(res_low.chars().take(250).count(), 250);
-        assert!(res_low.contains("[+950c]"));
+        let res_low = truncate_adaptive(&long_text, 0.40, true, sin_terminos);
+        assert_eq!(res_low, format!("{}...[+950c]", "a".repeat(250)));
 
-        // Compact false -> no truncation
-        let res_no_compact = truncate_adaptive(&long_text, 0.40, false);
+        // Compact false -> no truncation (interruptor del operador)
+        let res_no_compact = truncate_adaptive(&long_text, 0.40, false, &query_terms("a"));
         assert_eq!(res_no_compact.len(), 1200);
+    }
+
+    /// Extrae (ocultos_antes, ventana, ocultos_despues) del formato
+    /// `[+Nc]...ventana...[+Mc]` para verificar conteos honestos.
+    fn parse_ventana(out: &str) -> (usize, String, usize) {
+        let mut resto = out;
+        let mut antes = 0usize;
+        if let Some(r) = resto.strip_prefix("[+") {
+            let (num, r) = r.split_once("c]...").expect("prefijo [+Nc]...");
+            antes = num.parse().expect("conteo antes");
+            resto = r;
+        }
+        let mut despues = 0usize;
+        if let Some(pos) = resto.rfind("...[+") {
+            let cola = &resto[pos + 5..];
+            if let Some(num) = cola.strip_suffix("c]") {
+                despues = num.parse().expect("conteo despues");
+                resto = &resto[..pos];
+            }
+        }
+        (antes, resto.to_string(), despues)
+    }
+
+    #[test]
+    fn recall_ventana_marcador_unico_al_final_visible() {
+        // El defecto en vivo: marcador al final de un nodo largo/fusionado.
+        let content = format!("{} marcadorfinal", "relleno ".repeat(150));
+        let total = content.chars().count();
+        let out = truncate_adaptive(&content, 0.70, true, &query_terms("marcadorfinal"));
+        assert!(out.contains("marcadorfinal"), "marcador visible: {out}");
+        let (antes, ventana, despues) = parse_ventana(&out);
+        assert_eq!(despues, 0, "sin recorte tras el marcador");
+        assert_eq!(ventana.chars().count(), 500, "presupuesto exacto");
+        assert_eq!(antes + ventana.chars().count() + despues, total, "conteos honestos");
+        assert!(ventana.ends_with("marcadorfinal"));
+    }
+
+    #[test]
+    fn recall_ventana_coincidencia_en_medio_centrada() {
+        let content = format!("{} marcadorfinal {}", "a".repeat(600), "b".repeat(600));
+        let total = content.chars().count();
+        let out = truncate_adaptive(&content, 0.70, true, &query_terms("marcadorfinal"));
+        let (antes, ventana, despues) = parse_ventana(&out);
+        assert!(antes > 0 && despues > 0, "recorte a ambos lados: {out}");
+        assert_eq!(antes + ventana.chars().count() + despues, total);
+        assert_eq!(ventana.chars().count(), 500, "presupuesto exacto");
+        let pos = ventana.find("marcadorfinal").expect("visible");
+        assert!((200..300).contains(&pos), "centrado, pos={pos}");
+    }
+
+    #[test]
+    fn recall_ventana_sin_coincidencia_como_antes() {
+        // Paráfrasis/vector: ningún término léxico en el contenido.
+        let content = "a".repeat(1200);
+        let out = truncate_adaptive(&content, 0.70, true, &query_terms("parafrasis semantica"));
+        assert_eq!(out, format!("{}...[+700c]", "a".repeat(500)));
+        // Y con la coincidencia ya en la cabeza, tampoco se mueve.
+        let content = format!("marcadorfinal {}", "a".repeat(1200));
+        let out = truncate_adaptive(&content, 0.70, true, &query_terms("marcadorfinal"));
+        assert!(out.starts_with("marcadorfinal "), "cabeza intacta: {out:.60}");
+        assert!(!out.starts_with("[+"), "sin prefijo si no oculta antes");
+    }
+
+    #[test]
+    fn recall_ventana_contenido_corto_intacto() {
+        let terms = query_terms("marcadorfinal");
+        assert_eq!(truncate_adaptive("hola marcadorfinal", 0.40, true, &terms), "hola marcadorfinal");
+        assert_eq!(truncate_centered("corto", 80, &terms), "corto");
+    }
+
+    #[test]
+    fn recall_ventana_normalizacion_es_en_enye() {
+        // Tildes plegadas y mayúsculas: "revision" casa con "revisión".
+        let content = format!("{} revisión final", "relleno ".repeat(150));
+        let out = truncate_adaptive(&content, 0.70, true, &query_terms("REVISION"));
+        assert!(out.contains("revisión"), "tilde plegada: {out}");
+        // ñ≠n: "cumpleanos" NO casa con "cumpleaños" (comportamiento
+        // anterior); "cumpleaños" sí.
+        let content = format!("{} cumpleaños", "relleno ".repeat(150));
+        let out = truncate_adaptive(&content, 0.70, true, &query_terms("cumpleanos"));
+        assert!(!out.contains("cumpleaños"), "ñ no se pliega a n: {out}");
+        let out = truncate_adaptive(&content, 0.70, true, &query_terms("cumpleaños"));
+        assert!(out.contains("cumpleaños"), "ñ exacta visible: {out}");
+        // Stemming ES simétrico: medicinas/medicina.
+        let content = format!("{} la medicina diaria", "relleno ".repeat(150));
+        let out = truncate_adaptive(&content, 0.70, true, &query_terms("medicinas"));
+        assert!(out.contains("medicina"), "stem ES: {out}");
+        // Stopwords EN no centran: "the" está en todas partes, manda "owl".
+        let content = format!("{} the owl watches", "the ".repeat(300));
+        let out = truncate_adaptive(&content, 0.70, true, &query_terms("the owl"));
+        assert!(out.contains("owl"), "stopword EN fuera: {out}");
+    }
+
+    #[test]
+    fn recall_ventana_mejor_cobertura_distintos() {
+        // Repeticiones de un término al principio no ganan a la ventana
+        // que cubre los dos términos distintos al final.
+        let content = format!(
+            "{} {} lechuza memoria",
+            "lechuza ".repeat(20),
+            "relleno ".repeat(150)
+        );
+        let out = truncate_adaptive(&content, 0.70, true, &query_terms("lechuza memoria"));
+        assert!(out.contains("memoria"), "cubre ambos términos: {out}");
+        let (_, ventana, _) = parse_ventana(&out);
+        assert!(ventana.chars().count() <= 500, "presupuesto respetado");
+    }
+
+    #[test]
+    fn recall_ventana_unicode_emoji_sin_partir() {
+        // Familia ZWJ (7 caracteres) a caballo del inicio natural de la
+        // ventana (total-250 cae dentro del emoji): no se parte, el
+        // marcador sigue visible y el conteo de antes es honesto.
+        let familia = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
+        let content = format!("{}{}{} marcadorfinal", "a".repeat(600), familia, "b".repeat(233));
+        let total = content.chars().count();
+        let out = truncate_adaptive(&content, 0.40, true, &query_terms("marcadorfinal"));
+        assert!(out.contains("marcadorfinal"), "marcador visible: {out}");
+        assert!(
+            !out.contains('👨') || out.contains(familia),
+            "emoji entero o ausente, nunca partido: {out}"
+        );
+        let (antes, ventana, despues) = parse_ventana(&out);
+        assert_eq!(antes + ventana.chars().count() + despues, total, "conteos honestos");
+        assert!(ventana.chars().count() <= 250, "presupuesto respetado");
+
+        // Acento combinante y bandera (par regional) en el contenido:
+        // la ventana no empieza por una marca combinante suelta.
+        let content = format!(
+            "{} café cafe\u{301} 🇪🇸 marcadorfinal",
+            "relleno ".repeat(150)
+        );
+        let out = truncate_adaptive(&content, 0.40, true, &query_terms("marcadorfinal cafe"));
+        assert!(out.contains("marcadorfinal"), "visible: {out}");
+        let (_, ventana, _) = parse_ventana(&out);
+        assert!(
+            !ventana.chars().next().is_some_and(tylluan_common::text_tokenizer::is_combining_mark),
+            "sin marca suelta al inicio: {ventana}"
+        );
+        assert!(ventana.chars().count() <= 250, "presupuesto respetado");
+    }
+
+    #[test]
+    fn recall_ventana_cjk_bigrama_casa_como_termino() {
+        // El bigrama 猫头 debe casar como término propio, no solo sus
+        // unigramas: si no, la cobertura distinta se cuenta mal.
+        let terms = query_terms("猫头鹰");
+        let bigram_idx = terms.iter().position(|t| t == "猫头").expect("bigrama en términos");
+        let content = format!("{} 猫头鹰守", "relleno ".repeat(150));
+        let chars: Vec<char> = content.chars().collect();
+        let matches = content_matches(&chars, &terms);
+        assert!(
+            matches.iter().any(|&(_, _, idx)| idx == bigram_idx),
+            "bigrama casado: {matches:?} terms={terms:?}"
+        );
+        let out = truncate_adaptive(&content, 0.40, true, &terms);
+        assert!(out.contains("猫头鹰"), "visible: {out}");
+    }
+
+    #[test]
+    fn recall_ventana_presupuesto_por_relevancia() {
+        let content = format!("{} marcadorfinal {}", "a".repeat(900), "b".repeat(900));
+        for (score, limite) in [(0.90, 1000), (0.70, 500), (0.40, 250)] {
+            let out = truncate_adaptive(&content, score, true, &query_terms("marcadorfinal"));
+            let (antes, ventana, despues) = parse_ventana(&out);
+            assert_eq!(ventana.chars().count(), limite, "score={score}");
+            assert_eq!(
+                antes + ventana.chars().count() + despues,
+                content.chars().count(),
+                "conteos honestos score={score}"
+            );
+            assert!(ventana.contains("marcadorfinal"));
+        }
     }
 
     async fn test_server() -> TylluanServer {

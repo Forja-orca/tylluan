@@ -11,6 +11,7 @@ pub mod limits;
 pub mod circuit_breaker;
 pub mod grants;
 pub mod guardian;
+pub mod guardian_watch;
 pub mod cedar_guardian;
 pub mod hooks;
 pub mod coherence_gate;
@@ -34,6 +35,10 @@ pub mod guild_credential;
 pub mod secret_vault;
 pub mod provider_secrets;
 pub mod redaction;
+pub mod defense_shell;
+pub mod defense_webhook;
+pub mod identity;
+pub mod minor_mode;
 
 #[cfg(test)]
 mod integration_tests;

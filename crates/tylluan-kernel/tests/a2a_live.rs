@@ -56,7 +56,11 @@ async fn a2a_client_against_official_sdk() {
     }
 
     let agent = ExternalAgent::new("sdk-echo", &url, "");
-    let client = A2aClient::new().expect("client builds");
+    // El echo oficial vive en loopback: el operador de este test enciende
+    // «agentes A2A en mi red local» (C17, apagado por defecto en producto).
+    let client = A2aClient::new()
+        .expect("client builds")
+        .with_allow_local_network(true);
 
     // 1. Card discovery against the SDK's well-known endpoint.
     let card = client.fetch_card(&agent).await.expect("card fetch");
@@ -69,7 +73,7 @@ async fn a2a_client_against_official_sdk() {
     assert!(!card.skills.is_empty(), "SDK card must advertise skills");
 
     let endpoint =
-        A2aClient::resolve_endpoint(&card, &agent.url).expect("valid card endpoint");
+        A2aClient::resolve_endpoint(&card, &agent.url, true).expect("valid card endpoint");
     assert!(endpoint.ends_with("/a2a"), "SDK mounts JSON-RPC at /a2a: {endpoint}");
 
     // 2. message/send + tasks/get polling until terminal (echo completes instantly).

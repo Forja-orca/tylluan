@@ -52,16 +52,28 @@ pub(crate) async fn handle_a2a_agent_prefix(
     // además la ACL virtual "a2a" con principal presente: sin
     // contexto no hay paso (antes rol None = interno).
     {
-        use crate::transport::http::auth::decide::{decide, CanonicalRequest, Surface};
+        use crate::transport::http::auth::decide::{
+            decide_with_minor, CanonicalRequest, Decision, MinorGate, Surface,
+        };
         use crate::transport::http::auth::principal::{guild_intent_allowed, load_acl};
         let principal = crate::transport::http::auth::Principal::capture();
         let acl = load_acl().await;
         let effective = principal.effective_agent_id(agent_id.as_deref());
-        if !decide(
+        let decision = decide_with_minor(
             &CanonicalRequest::new(principal.clone(), Surface::do_prefix("agent", true), None),
             &acl,
-        )
-        .allowed()
+            MinorGate {
+                enabled: crate::security::minor_mode::enabled(),
+                ..MinorGate::default()
+            },
+        );
+        if let Decision::RequireApproval(reason) = decision {
+            return Some(Ok(error_result(&format!(
+                "MODO_MENOR_APROBACION_OPERADOR: despachar a un agente externo es {reason} y en modo menor lo decide el operador. {}",
+                crate::security::minor_mode::NOTICE_ES
+            ))));
+        }
+        if !decision.allowed()
             || guild_intent_allowed(&principal, "a2a", "send_message", &effective, &acl).is_err()
         {
             return Some(Ok(error_result(&format!(
@@ -92,15 +104,21 @@ pub(crate) async fn handle_a2a_agent_prefix(
         return Some(Ok(error_result(&format!("External agent '{}' is disabled.", agent.name))));
     }
 
+    // C17: interruptor del operador «agentes A2A en mi red local»
+    // (apagado por defecto; sin config legible, apagado).
+    let allow_local = match crate::config::TylluanConfig::load_cached() {
+        Ok(cfg) => cfg.read().await.security.allow_a2a_agents_on_local_network,
+        Err(_) => false,
+    };
     let client = match A2aClient::new() {
-        Ok(c) => c,
+        Ok(c) => c.with_allow_local_network(allow_local),
         Err(e) => return Some(Ok(error_result(&format!("A2A client init failed: {e}")))),
     };
 
     let started = std::time::Instant::now();
     let run = async {
         let card = client.fetch_card(&agent).await?;
-        let endpoint = A2aClient::resolve_endpoint(&card, &agent.url)
+        let endpoint = A2aClient::resolve_endpoint(&card, &agent.url, allow_local)
             .map_err(|m| anyhow::anyhow!(m))?;
         client.message_send(&agent, &endpoint, &message).await
     };

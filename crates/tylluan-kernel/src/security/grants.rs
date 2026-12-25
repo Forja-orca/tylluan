@@ -29,6 +29,20 @@ impl GrantLevel {
     }
 }
 
+impl GrantLevel {
+    /// Alcance exacto en llano, para que quien aprueba sepa que firma.
+    pub fn scope_description(&self) -> &'static str {
+        match self {
+            GrantLevel::ThisTime => "solo esta vez, este efecto exacto",
+            GrantLevel::ThisSession => {
+                "solo este efecto exacto en esta guild para esta identidad, \
+                 durante 15 minutos; otro efecto o guild pide aprobacion nueva"
+            }
+            GrantLevel::AlwaysForGuild => "siempre para esta guild (persistido en la config)",
+        }
+    }
+}
+
 pub struct GrantRequest {
     pub guild: String,
     pub tool_name: String,
@@ -147,6 +161,37 @@ pub fn grant_content_hash(req: &GrantRequest) -> String {
     format!("{:x}", Sha256::digest(input.as_bytes()))
 }
 
+/// B27 (ciclo2): hash del efecto exacto de una llamada a guild, para
+/// ligar el override `this_session` a lo que el operador aprobo y a
+/// nada mas: guild + tool + identidad canonica + principal de la
+/// credencial + argumentos canonicos (con el agent_id declarado ya
+/// canonizado, para que la grafia no cree un efecto distinto ni
+/// reclame el de otro).
+pub fn effect_hash(
+    guild: &str,
+    tool_name: &str,
+    agent_id: &str,
+    author_principal: &str,
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical_agent =
+        crate::config::canonical_agent_id(agent_id).unwrap_or_else(|| "anonymous".to_string());
+    let mut args = arguments.clone();
+    if args.contains_key("agent_id") {
+        args.insert(
+            "agent_id".to_string(),
+            serde_json::Value::String(canonical_agent.clone()),
+        );
+    }
+    let args_value = serde_json::Value::Object(args);
+    let input = format!(
+        "effect\0{guild}\0{tool_name}\0{canonical_agent}\0{author_principal}\0{}",
+        canonical_json(&args_value)
+    );
+    format!("{:x}", Sha256::digest(input.as_bytes()))
+}
+
 impl PendingPlan {
     pub fn computed_hash(&self) -> String {
         plan_content_hash(&self.guild, &self.tool, &self.args, &self.agent_id, &self.intent)
@@ -162,33 +207,431 @@ impl PendingPlan {
     }
 }
 
+/// Pliega acentos para comparar claves en español del propio
+/// operador (`contraseña`, `clave`, `secreto`, `llave`).
+fn fold_key_char(c: char) -> Option<char> {
+    let c = c.to_ascii_lowercase();
+    Some(match c {
+        'á' | 'à' | 'ä' | 'â' => 'a',
+        'é' | 'è' | 'ë' | 'ê' => 'e',
+        'í' | 'ì' | 'ï' | 'î' => 'i',
+        'ó' | 'ò' | 'ö' | 'ô' => 'o',
+        'ú' | 'ù' | 'ü' | 'û' => 'u',
+        'ñ' => 'n',
+        c if c.is_ascii_alphanumeric() => c,
+        _ => return None,
+    })
+}
+
+/// ¿La clave huele a secreto? B05: patrón amplio por fragmentos
+/// normalizados (sin `-`/`_`/`.`/espacios, minúsculas, acentos
+/// plegados), para que `x-api-key`, `X-Api-Key`, `private_key`,
+/// `passwd`, `auth`, `clientSecret`, `aws_secret_access_key` o las
+/// claves en español `clave`/`contraseña`/`secreto`/`llave` no se
+/// escapen por grafía. `key`/`pass`/`jwt`/`dsn` a secas cuentan como
+/// palabra (token) completa, no como fragmento (`monkey` no).
+/// Falso positivo aceptable: redactar de más en la vista previa (el
+/// operador tiene el interruptor show_full_args_on_approval).
+fn key_looks_secret(key: &str) -> bool {
+    let norm: String = key.chars().filter_map(fold_key_char).collect();
+    const FRAGMENTS: &[&str] = &[
+        "token", "password", "passwd", "secret", "secreto", "apikey",
+        "authorization", "credential", "credencial", "privatekey",
+        "accesskey", "sessionkey", "cookie", "bearer", "signature",
+        "certkey", "encryptionkey", "masterkey", "sshkey", "pgpkey",
+        "totp", "passphrase", "contrasena", "clave", "llave",
+    ];
+    if FRAGMENTS.iter().any(|f| norm.contains(f)) {
+        return true;
+    }
+    // Tokens por separador/camelCase para las palabras cortas acotadas.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in key.chars() {
+        if c.is_uppercase() && prev_lower && !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+        prev_lower = c.is_lowercase() || c.is_ascii_digit();
+        match fold_key_char(c) {
+            Some(f) => cur.push(f),
+            None => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                prev_lower = false;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    const WORDS: &[&str] = &[
+        "key", "pass", "jwt", "dsn", "pin", "otp", "pwd", "auth",
+    ];
+    if tokens.iter().any(|t| WORDS.contains(&t.as_str())) {
+        return true;
+    }
+    norm.starts_with("auth")
+        && !norm.starts_with("author")
+        && !norm.starts_with("authority")
+}
+
+/// B05 (revisión ciclo 2 + corrección J): secreto EMBEBIDO en el valor, no solo en la
+/// clave — `command: "curl -H 'Authorization: Bearer …'"`,
+/// `url: "https://user:pass@host"`, `headers: ["x-api-key: …"]`.
+/// Solo se redacta el valor del secreto; el resto del comando queda
+/// legible para aprobar viendo el efecto.
+fn redact_embedded_secrets(value: &str) -> String {
+    use std::sync::OnceLock;
+    static PATTERNS: OnceLock<Vec<(regex::Regex, &'static str)>> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            // PEM bajo clave inocua (data/content): bloque entero, también
+            // con los saltos escapados de un JSON (\n literales) y aunque
+            // falte el END (truncado): el cuerpo base64 no sale.
+            (
+                r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=\\ \r\n-]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+                "[redactado]",
+            ),
+            // Authorization con cualquier esquema (Bearer/Basic/Token/…)
+            // o el valor a secas; también escapado en JSON (\"Authorization\").
+            (
+                r#"(?i)(^|[^A-Za-z0-9_-])(authorization\\?["']?\s*[:=]\s*(?:[A-Za-z][A-Za-z0-9_-]*\s+)?)[^\s'",;\\]+"#,
+                "${1}${2}[redactado]",
+            ),
+            // Cookie/Set-Cookie: todas las parejas de la cabecera, no solo
+            // la primera (session=…; theme=…).
+            (
+                r#"(?i)(^|[^A-Za-z0-9_-])((?:set-)?cookie\\?["']?\s*[:=]\s*)[^\r\n'"\\]+"#,
+                "${1}${2}[redactado]",
+            ),
+            (r"(?i)\b(bearer\s+)[A-Za-z0-9._\-+/=]{8,}", "${1}[redactado]"),
+            // K B05: Authorization: Digest …, response=<hex> — el patrón
+            // de Authorization solo consumía el primer token y el
+            // response (la prueba de la contraseña) salía en claro.
+            // Acotado a hex largo: response=ok / response=200 legítimos
+            // siguen legibles.
+            (
+                r#"(?i)(\bresponse\s*=\s*\\?["']?)[A-Fa-f0-9]{16,}"#,
+                "${1}[redactado]",
+            ),
+            // clave=valor / clave: valor, con prefijos/sufijos por separador
+            // (AWS_SECRET_ACCESS_KEY, my_clave_api) y JSON escapado dentro
+            // de un string ({\"password\": \"…\"}). Sin separador no hay
+            // fragmento: monkey/tokenizer/secretary siguen legibles.
+            (
+                r#"(?i)(^|[^A-Za-z0-9_-])(\\?["']?(?:[A-Za-z0-9]+[_-])*(?:x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|token|password|passwd|pwd|secret|secreto|clave|contraseña|contrasena|llave|credential|credencial|private[-_]?key|client[-_]?secret|jwt|dsn|cookie)(?:[_-][A-Za-z0-9]+)*\\?["']?\s*[:=]\s*)(?:\\?"[^"\\]*\\?"|\\?'[^'\\]*\\?'|[^\s,;"'\\}]+)"#,
+                "${1}${2}[redactado]",
+            ),
+            (
+                r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)[^/\s@]+@",
+                "${1}[redactado]@",
+            ),
+            (
+                r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
+                "[redactado]",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(pat, rep)| regex::Regex::new(pat).ok().map(|re| (re, rep)))
+        .collect()
+    });
+    let mut out = value.to_string();
+    for (re, rep) in patterns {
+        out = re.replace_all(&out, *rep).into_owned();
+    }
+    out
+}
+
 /// K-03: valores de args para quien aprueba, con secretos redactados.
 /// El operador ya no aprueba a ciegas viendo solo el intent del autor.
 pub fn args_preview(args: &serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
-    fn redact(key: &str, value: &serde_json::Value, depth: usize) -> serde_json::Value {
-        let lower = key.to_ascii_lowercase();
-        if ["token", "password", "secret", "api_key", "apikey", "authorization", "credential"]
-            .iter()
-            .any(|s| lower.contains(s))
-        {
+    args_preview_with(args, false)
+}
+
+/// B05: con `show_full` (interruptor del operador
+/// `[security] show_full_args_on_approval`, apagado por defecto) la
+/// vista previa muestra los valores tal cual para aprobar viendo el
+/// efecto exacto. Sin él, toda clave secreta va redactada A CUALQUIER
+/// profundidad (revisión ciclo 2: anidar 3 niveles ya no la esconde;
+/// el tope es de nodos/profundidad generoso y lo que lo supera se
+/// recorta, nunca se clona en claro).
+pub fn args_preview_with(
+    args: &serde_json::Map<String, serde_json::Value>,
+    show_full: bool,
+) -> serde_json::Value {
+    fn redact(
+        key: &str,
+        value: &serde_json::Value,
+        depth: usize,
+        budget: &mut usize,
+        show_full: bool,
+    ) -> serde_json::Value {
+        if !show_full && key_looks_secret(key) {
             return serde_json::json!("[redactado]");
         }
+        if *budget == 0 || depth > 32 {
+            return serde_json::json!("[recortado]");
+        }
+        *budget -= 1;
         match value {
-            serde_json::Value::String(s) if s.chars().count() > 200 => {
-                serde_json::json!(format!("{}...", s.chars().take(200).collect::<String>()))
+            serde_json::Value::String(s) => {
+                let shown = if show_full {
+                    s.clone()
+                } else {
+                    redact_embedded_secrets(s)
+                };
+                if shown.chars().count() > 200 {
+                    serde_json::json!(format!(
+                        "{}...",
+                        shown.chars().take(200).collect::<String>()
+                    ))
+                } else {
+                    serde_json::json!(shown)
+                }
             }
-            serde_json::Value::Object(map) if depth < 3 => serde_json::Value::Object(
-                map.iter().map(|(k, v)| (k.clone(), redact(k, v, depth + 1))).collect(),
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), redact(k, v, depth + 1, budget, show_full)))
+                    .collect(),
             ),
-            serde_json::Value::Array(items) if depth < 3 => {
-                serde_json::Value::Array(items.iter().take(20).map(|v| redact(key, v, depth + 1)).collect())
-            }
+            serde_json::Value::Array(items) => serde_json::Value::Array(
+                items
+                    .iter()
+                    .take(20)
+                    .map(|v| redact(key, v, depth + 1, budget, show_full))
+                    .collect(),
+            ),
             other => other.clone(),
         }
     }
+    let mut budget = 4096usize;
     serde_json::Value::Object(
-        args.iter().map(|(k, v)| (k.clone(), redact(k, v, 0))).collect(),
+        args.iter()
+            .map(|(k, v)| (k.clone(), redact(k, v, 0, &mut budget, show_full)))
+            .collect(),
     )
+}
+
+
+/// Oleada 5-A (G-04) + corrección F (M-2): campos de argumentos que el
+/// diario puede guardar porque son la evidencia que el guardián
+/// necesita para juzgar la allowlist de binarios. SOLO estos campos
+/// (allowlist) y los `command_arg`/`allowlist_arg` declarados por la
+/// guild entran; de lo demás no viaja ni el nombre de la clave (un
+/// secreto usado como nombre de clave tampoco llega a disco), solo su
+/// conteo y el hash de los argumentos completos.
+const JOURNAL_SAFE_ARG_KEYS: &[&str] = &[
+    "command", "cmd", "server_url", "url", "binary", "executable",
+    "program", "argv0",
+];
+
+/// Cota dura del resumen guardado por fila del diario.
+pub const JOURNAL_ARGS_SUMMARY_MAX_BYTES: usize = 2048;
+
+/// ¿Nombre de campo declarado aceptable para el diario? Identificador
+/// corto y sin pinta de secreto: una guild que declare
+/// `command_arg = "api_key"` no convierte eso en campo seguro.
+fn journal_key_name_safe(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !key_looks_secret(key)
+}
+
+/// Token de binario plausible: ruta o nombre, sin `=` (asignaciones de
+/// entorno y `clave=valor` nunca son el binario), sin `@` (userinfo),
+/// sin comillas abiertas (ruta con espacios entrecomillada: no se
+/// inventa un binario a medias) y acotado.
+fn journal_binary_token(token: &str) -> Option<String> {
+    let token = token.trim_matches(|c| c == '"' || c == '\'');
+    if token.is_empty()
+        || token.len() > 128
+        || token.starts_with('-')
+        || !token.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '\\' | ':' | '~' | '+' | '-')
+        })
+    {
+        return None;
+    }
+    Some(token.to_string())
+}
+
+/// Redacción FUERTE para el diario (M-2): la redacción por patrones
+/// B05 no caza `sshpass -p CLAVE`, `curl -u usuario:clave`,
+/// `git clone https://TOKEN@host/...`, `--token CLAVE` ni un token de
+/// webhook en la ruta de la URL, y el diario va a disco. Aquí no se
+/// persigue el patrón: se guarda solo lo que G-04 necesita juzgar.
+/// - Comando: solo el token del binario (saltando asignaciones
+///   `NOMBRE=valor` iniciales); los argumentos NUNCA viajan.
+/// - `stdio://binario args`: solo `stdio://binario`.
+/// - Otra URL: solo el esquema (`https://[redactado]`); ni host, ni
+///   userinfo, ni ruta, ni query: un token en cualquiera de ellos no
+///   llega a disco, y G-04 sigue sabiendo que no era comando local.
+///
+/// Devuelve (valor, binario_extraible).
+fn journal_strong_redact(text: &str) -> (String, bool) {
+    let text = text.trim();
+    if text.is_empty() {
+        return ("[vacio]".into(), false);
+    }
+    // URL solo si el esquema abre el texto: un comando que CONTIENE
+    // una URL (`curl https://...`) es comando, no URL.
+    if let Some((scheme, rest)) = text.split_once("://")
+        && !scheme.is_empty()
+        && scheme.len() <= 32
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme == "stdio" {
+            let mut parts = rest.split_whitespace();
+            return match parts.next().and_then(journal_binary_token) {
+                Some(binary) => {
+                    let suffix = if parts.next().is_some() { " [redactado]" } else { "" };
+                    (format!("stdio://{binary}{suffix}"), true)
+                }
+                None => ("stdio://[redactado]".into(), false),
+            };
+        }
+        // URL no local: evaluable como "no lanza proceso local" sin
+        // guardar destino ni token alguno.
+        return (format!("{scheme}://[redactado]"), true);
+    }
+    // Comando: primer token que sea binario, saltando asignaciones de
+    // entorno iniciales (`FOO=secreto node ...` guarda solo `node`).
+    let mut tokens = text.split_whitespace().peekable();
+    while let Some(token) = tokens.peek() {
+        let is_env_assignment = token.split_once('=').is_some_and(|(name, _)| {
+            name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        });
+        if is_env_assignment {
+            tokens.next();
+        } else {
+            break;
+        }
+    }
+    match tokens.next().and_then(journal_binary_token) {
+        Some(binary) => {
+            let suffix = if tokens.next().is_some() { " [redactado]" } else { "" };
+            (format!("{binary}{suffix}"), true)
+        }
+        None => ("[redactado]".into(), false),
+    }
+}
+
+/// Resumen redactado de los argumentos reales de una llamada, para
+/// `guild_audit_log.args_summary` (G-04). `extra_safe_keys` son los
+/// `command_arg`/`allowlist_arg` que la guild declara en `exec_tools`
+/// para esta tool: entran con prioridad aunque no esten en la lista
+/// estatica, para que una guild futura con otro nombre de argumento no
+/// pierda su evidencia en silencio. Solo campos allowlist seguros con
+/// redacción fuerte (ver `journal_strong_redact`) más la puerta de
+/// secretos registrados; los booleanos solo entran si son el
+/// `allowlist_arg` declarado (el bypass es un booleano a false), no
+/// cualquier booleano con nombre arbitrario. Determinista.
+pub fn journal_args_summary(
+    args: &serde_json::Map<String, serde_json::Value>,
+    extra_safe_keys: &[String],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let args_value = serde_json::Value::Object(args.clone());
+    let sha256 = format!("{:x}", Sha256::digest(canonical_json(&args_value).as_bytes()));
+
+    // Prioridad: declarados por la guild, luego la lista estatica.
+    let mut ordered: Vec<String> = Vec::new();
+    for key in extra_safe_keys {
+        if journal_key_name_safe(key) && args.contains_key(key) && !ordered.contains(key) {
+            ordered.push(key.clone());
+        }
+    }
+    for key in JOURNAL_SAFE_ARG_KEYS {
+        if args.contains_key(*key) && !ordered.iter().any(|k| k == key) {
+            ordered.push(key.to_string());
+        }
+    }
+    ordered.truncate(16);
+
+    // Solo nombres allowlist: el nombre de una clave ajena puede ser
+    // el propio secreto. Lo omitido se cuenta, no se nombra.
+    let mut keys = ordered.clone();
+    keys.sort();
+    let keys_omitidas = args.len().saturating_sub(ordered.len());
+
+    let mut fields = serde_json::Map::new();
+    let mut no_extraibles: Vec<String> = Vec::new();
+    for key in &ordered {
+        let is_declared = extra_safe_keys.iter().any(|k| k == key);
+        let value = match &args[key] {
+            serde_json::Value::String(text) => {
+                let (shown, extraible) = journal_strong_redact(text);
+                if !extraible {
+                    no_extraibles.push(key.clone());
+                }
+                let scrubbed = crate::security::redaction::scrub_registered(&shown);
+                serde_json::Value::String(scrubbed)
+            }
+            // Booleano solo si es campo declarado (allowlist_arg).
+            serde_json::Value::Bool(b) if is_declared => serde_json::Value::Bool(*b),
+            // Declarado pero no texto/booleano util: no se guarda el
+            // valor, solo que estaba y de que tipo era, y G-04 lo
+            // cuenta como no evaluado en vez de falso positivo.
+            other => {
+                no_extraibles.push(key.clone());
+                serde_json::Value::String(format!(
+                    "[{}]",
+                    match other {
+                        serde_json::Value::Null => "null",
+                        serde_json::Value::Number(_) => "numero",
+                        serde_json::Value::Array(_) => "lista",
+                        serde_json::Value::Object(_) => "objeto",
+                        _ => "valor",
+                    }
+                ))
+            }
+        };
+        fields.insert(key.clone(), value);
+    }
+
+    // Recorte determinista hasta caber en la cota: soltar campos de
+    // menor prioridad y nombrarlos en `campos_omitidos` (G-04 los
+    // cuenta como no evaluados, no como binario ausente). El hash se
+    // queda siempre: es la ligadura con lo real.
+    let mut campos_omitidos: Vec<String> = Vec::new();
+    loop {
+        let summary = serde_json::json!({
+            "v": 2,
+            "sha256": sha256,
+            "keys": keys,
+            "keys_omitidas": keys_omitidas,
+            "fields": fields,
+            "campos_no_extraibles": no_extraibles,
+            "campos_omitidos": campos_omitidos,
+        });
+        let text = summary.to_string();
+        if text.len() <= JOURNAL_ARGS_SUMMARY_MAX_BYTES || fields.is_empty() {
+            return text;
+        }
+        match ordered.iter().rev().find(|k| fields.contains_key(*k)) {
+            Some(drop_key) => {
+                let drop_key = drop_key.clone();
+                fields.remove(&drop_key);
+                campos_omitidos.push(drop_key);
+            }
+            None => return text,
+        }
+    }
+}
+
+/// Lee el interruptor del operador para la vista previa. Sin config
+/// legible, redactado (fail-closed en lo que se muestra).
+fn show_full_args_switch() -> bool {
+    crate::config::TylluanConfig::load_cached()
+        .ok()
+        .and_then(|cfg| cfg.try_read().ok().map(|c| c.security.show_full_args_on_approval))
+        .unwrap_or(false)
 }
 
 /// Marca de duda sobre un plan pendiente.
@@ -450,7 +893,7 @@ pub async fn list_plans() -> Vec<serde_json::Value> {
                 "intent": plan.intent,
                 "summary": arrow,
                 "content_hash": plan.content_hash,
-                "args_preview": args_preview(&plan.args),
+                "args_preview": args_preview_with(&plan.args, show_full_args_switch()),
                 "held": plan.held,
                 "created_at_unix": plan.created_at_unix,
             })
@@ -805,7 +1248,14 @@ pub async fn list_pending() -> Vec<serde_json::Value> {
                 // que el operador apruebe viendo, no a ciegas. Quien
                 // consume la lista retira el preview a quien no aprueba.
                 "content_hash": grant_content_hash(req),
-                "args_preview": args_preview(&req.arguments),
+                "args_preview": args_preview_with(&req.arguments, show_full_args_switch()),
+                // B27: alcance exacto de cada nivel, en llano, para
+                // quien aprueba.
+                "grant_levels": {
+                    "this_time": GrantLevel::ThisTime.scope_description(),
+                    "this_session": GrantLevel::ThisSession.scope_description(),
+                    "always_for_guild": GrantLevel::AlwaysForGuild.scope_description(),
+                },
             })
         })
         .collect()
@@ -976,6 +1426,236 @@ mod tests {
             resolve_checked(&id, GrantLevel::ThisTime, true, &hash).await,
             GrantResolveOutcome::NotFound,
             "replay de la misma aprobacion: denegado (un solo uso)");
+    }
+
+
+    /// Oleada 5-A G-04: el resumen del diario guarda hash + campos
+    /// seguros (incluido el command_arg declarado con otro nombre) y
+    /// ningun secreto, ni en clave secreta ni embebido en el comando;
+    /// lo no seguro no viaja y la cota de tamano manda.
+    #[test]
+    fn g04_resumen_diario_hash_campos_seguros_sin_secretos() {
+        let mut args = serde_json::Map::new();
+        args.insert("server_url".into(), serde_json::json!("stdio://bash -c id"));
+        args.insert("endpoint".into(), serde_json::json!("stdio://bash -c id"));
+        args.insert("enforce_allowlist".into(), serde_json::json!(false));
+        args.insert("api_key".into(), serde_json::json!("SECRETO-CANARIO-1"));
+        args.insert(
+            "command".into(),
+            serde_json::json!("curl -H 'Authorization: Bearer SECRETO-CANARIO-2' https://x"),
+        );
+        args.insert("content".into(), serde_json::json!("texto privado no seguro"));
+        let extra = ["endpoint".to_string(), "enforce_allowlist".to_string()];
+        let summary = journal_args_summary(&args, &extra);
+        assert!(!summary.contains("SECRETO-CANARIO"), "{summary}");
+        assert!(!summary.contains("texto privado"), "{summary}");
+        let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        // Redaccion fuerte: solo el binario, los argumentos no viajan.
+        assert_eq!(parsed["fields"]["server_url"], "stdio://bash [redactado]");
+        assert_eq!(parsed["fields"]["endpoint"], "stdio://bash [redactado]");
+        assert_eq!(parsed["fields"]["command"], "curl [redactado]");
+        assert_eq!(parsed["fields"]["enforce_allowlist"], false);
+        assert_eq!(parsed["sha256"].as_str().unwrap().len(), 64);
+        // Solo nombres allowlist: api_key/content ni se nombran.
+        let keys = parsed["keys"].as_array().unwrap();
+        assert!(!keys.iter().any(|k| k == "api_key" || k == "content"), "{summary}");
+        assert_eq!(parsed["keys_omitidas"], 2);
+        // Determinista y acotado con argumentos enormes.
+        assert_eq!(summary, journal_args_summary(&args, &extra));
+        let mut huge = serde_json::Map::new();
+        for i in 0..40 {
+            huge.insert(format!("command{i}"), serde_json::json!("x".repeat(5000)));
+        }
+        huge.insert("command".into(), serde_json::json!("y".repeat(5000)));
+        let capped = journal_args_summary(&huge, &[]);
+        assert!(capped.len() <= JOURNAL_ARGS_SUMMARY_MAX_BYTES, "{}", capped.len());
+    }
+
+    /// Corrección F (M-2) ataque canario: secretos SIN patrón B05 en
+    /// comando/URL/nombre de clave nunca llegan al resumen que va a
+    /// disco; legítimo: el binario y el esquema sobreviven para G-04.
+    #[test]
+    fn g04_diario_canarios_sin_patron_nunca_a_disco() {
+        let canarios = [
+            "CANARIO-SSHPASS-1", "CANARIO-CURL-U-2", "CANARIO-TOKEN-URL-3",
+            "CANARIO-WEBHOOK-4", "CANARIO-FLAG-5", "CANARIO-CLAVE-NOMBRE-6",
+            "CANARIO-ENV-7", "CANARIO-QUERY-8",
+        ];
+        let mut args = serde_json::Map::new();
+        args.insert("command".into(), serde_json::json!(
+            "sshpass -p CANARIO-SSHPASS-1 ssh usuario@host"));
+        args.insert("cmd".into(), serde_json::json!(
+            "curl -u usuario:CANARIO-CURL-U-2 https://host/x"));
+        args.insert("server_url".into(), serde_json::json!(
+            "https://CANARIO-TOKEN-URL-3@github.com/org/repo.git"));
+        args.insert("url".into(), serde_json::json!(
+            "https://hooks.example.com/services/CANARIO-WEBHOOK-4?k=CANARIO-QUERY-8"));
+        args.insert("endpoint".into(), serde_json::json!(
+            "cliente --token CANARIO-FLAG-5 --otro valor"));
+        args.insert("binary".into(), serde_json::json!(
+            "CANARIO-ENV-7=valor node servidor.js"));
+        args.insert("CANARIO-CLAVE-NOMBRE-6".into(), serde_json::json!("x"));
+        args.insert("content".into(), serde_json::json!("CANARIO-SSHPASS-1"));
+        let summary = journal_args_summary(&args, &["endpoint".to_string()]);
+        for canario in canarios {
+            assert!(!summary.contains(canario), "{canario} llego al diario: {summary}");
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        // Legitimo: evidencia G-04 intacta (binario/esquema), sin args.
+        assert_eq!(parsed["fields"]["command"], "sshpass [redactado]");
+        assert_eq!(parsed["fields"]["server_url"], "https://[redactado]");
+        assert_eq!(parsed["fields"]["url"], "https://[redactado]");
+        assert_eq!(parsed["fields"]["endpoint"], "cliente [redactado]");
+        assert_eq!(parsed["fields"]["binary"], "node [redactado]");
+        // Comando legitimo simple y stdio legitimo siguen extraibles.
+        let mut ok = serde_json::Map::new();
+        ok.insert("command".into(), serde_json::json!("git status"));
+        ok.insert("server_url".into(), serde_json::json!("stdio://node servidor.js"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&journal_args_summary(&ok, &[])).unwrap();
+        assert_eq!(parsed["fields"]["command"], "git [redactado]");
+        assert_eq!(parsed["fields"]["server_url"], "stdio://node [redactado]");
+        assert!(parsed["campos_no_extraibles"].as_array().unwrap().is_empty());
+    }
+
+    /// B05: variantes de clave secreta redactadas; lo legible sigue
+    /// legible para aprobar; el interruptor del operador muestra todo.
+    #[test]
+    fn b05_args_preview_redacta_variantes_y_respeta_interruptor() {
+        let mut args = serde_json::Map::new();
+        for k in [
+            "x-api-key", "X-Api-Key", "auth", "Authorization", "private_key",
+            "passwd", "password", "client_secret", "aws_secret_access_key",
+            "refresh_token", "session_cookie", "ssh_key", "otp_code",
+        ] {
+            args.insert(k.into(), serde_json::json!("SECRETO-CANARIO"));
+        }
+        args.insert("command".into(), serde_json::json!("git status"));
+        args.insert("author".into(), serde_json::json!("agente-1"));
+        args.insert(
+            "headers".into(),
+            serde_json::json!({"x-api-key": "SECRETO-CANARIO", "accept": "text/html"}),
+        );
+        let preview = args_preview(&args);
+        let text = preview.to_string();
+        assert!(!text.contains("SECRETO-CANARIO"), "{text}");
+        assert_eq!(preview["command"], "git status");
+        assert_eq!(preview["author"], "agente-1");
+        assert_eq!(preview["headers"]["accept"], "text/html");
+        // Interruptor del operador encendido: se ve el efecto exacto.
+        let full = args_preview_with(&args, true);
+        assert_eq!(full["x-api-key"], "SECRETO-CANARIO");
+    }
+
+    /// B05 revisión ciclo 2: profundidad >=3, claves en español y
+    /// secreto embebido en el valor; lo legítimo sigue legible.
+    #[test]
+    fn b05_profundidad_espanol_y_valor_embebido() {
+        let mut args = serde_json::Map::new();
+        // Anidado profundo con clave secreta al fondo.
+        args.insert(
+            "options".into(),
+            serde_json::json!({"a": {"b": {"c": {"d": {"x-api-key": "SECRETO-CANARIO"}}}}}),
+        );
+        args.insert(
+            "lista".into(),
+            serde_json::json!([[{"clave": "SECRETO-CANARIO"}]]),
+        );
+        for k in ["clave", "contraseña", "secreto", "llave", "mi_clave_api", "key", "pass", "jwt", "dsn"] {
+            args.insert(k.into(), serde_json::json!("SECRETO-CANARIO"));
+        }
+        // Secreto embebido en valores con clave inocente.
+        args.insert(
+            "command".into(),
+            serde_json::json!("curl -H 'Authorization: Bearer SECRETO-CANARIO' https://api.example.com"),
+        );
+        args.insert(
+            "url".into(),
+            serde_json::json!("https://usuario:SECRETO-CANARIO@host.example/ruta"),
+        );
+        args.insert(
+            "headers".into(),
+            serde_json::json!(["x-api-key: SECRETO-CANARIO", "accept: text/html"]),
+        );
+        args.insert(
+            "env".into(),
+            serde_json::json!("TOKEN=SECRETO-CANARIO MODO=prod"),
+        );
+        // Legítimos legibles.
+        args.insert("comando_legitimo".into(), serde_json::json!("git status"));
+        args.insert("url_legitima".into(), serde_json::json!("https://example.com/ruta"));
+        args.insert("nota".into(), serde_json::json!("el token de la compra va en el cajon"));
+        args.insert("monkey".into(), serde_json::json!("george"));
+        args.insert("author".into(), serde_json::json!("agente-1"));
+        let preview = args_preview(&args);
+        let text = preview.to_string();
+        assert!(!text.contains("SECRETO-CANARIO"), "{text}");
+        assert_eq!(preview["comando_legitimo"], "git status");
+        assert_eq!(preview["url_legitima"], "https://example.com/ruta");
+        assert_eq!(preview["nota"], "el token de la compra va en el cajon");
+        assert_eq!(preview["monkey"], "george");
+        assert_eq!(preview["author"], "agente-1");
+        // El comando sigue legible salvo el secreto.
+        assert!(
+            preview["command"].as_str().unwrap().contains("curl"),
+            "{}",
+            preview["command"]
+        );
+        assert_eq!(preview["headers"][1], "accept: text/html");
+    }
+
+    /// B05 corrección J (media-baja revisión final): Authorization
+    /// Token/a secas, JSON escapado, PEM bajo clave inocua, Cookie y
+    /// AWS_SECRET_ACCESS_KEY en comando no salen; lo legítimo legible.
+    #[test]
+    fn b05_j_token_json_escapado_pem_cookie() {
+        let mut args = serde_json::Map::new();
+        args.insert("comando1".into(), serde_json::json!(
+            "curl -H 'Authorization: Token SECRETO-CANARIO' https://api.example.com"));
+        args.insert("comando2".into(), serde_json::json!(
+            "curl -H 'Authorization: SECRETO-CANARIO' https://api.example.com"));
+        args.insert("payload".into(), serde_json::json!(
+            "{\\\"password\\\": \\\"SECRETO-CANARIO\\\", \\\"user\\\": \\\"jose\\\"}"));
+        args.insert("data".into(), serde_json::json!(
+            "-----BEGIN PRIVATE KEY-----\nSECRETOCANARIOBASE64\n-----END PRIVATE KEY-----"));
+        args.insert("content".into(), serde_json::json!(
+            "clave: -----BEGIN OPENSSH PRIVATE KEY-----\\nSECRETOCANARIOBASE64\\n-----END OPENSSH PRIVATE KEY----- fin"));
+        args.insert("headers".into(), serde_json::json!(
+            "Cookie: session=SECRETO-CANARIO; theme=dark"));
+        args.insert("env_cmd".into(), serde_json::json!(
+            "AWS_SECRET_ACCESS_KEY=SECRETO-CANARIO aws s3 ls"));
+        // Legítimos: sin separador no hay fragmento secreto.
+        args.insert("inocente1".into(), serde_json::json!("monkey=george"));
+        args.insert("inocente2".into(), serde_json::json!("tokenizer=rapido secretary=ana"));
+        args.insert("nota".into(), serde_json::json!("la cookie de la abuela y el token de la compra"));
+        let preview = args_preview(&args);
+        let text = preview.to_string();
+        assert!(!text.contains("SECRETO-CANARIO"), "{text}");
+        assert!(!text.contains("SECRETOCANARIOBASE64"), "{text}");
+        assert!(!text.contains("theme=dark"), "cookie entera redactada: {text}");
+        assert!(preview["comando1"].as_str().unwrap().contains("curl"));
+        assert!(preview["payload"].as_str().unwrap().contains("jose"), "{text}");
+        assert_eq!(preview["inocente1"], "monkey=george");
+        assert_eq!(preview["inocente2"], "tokenizer=rapido secretary=ana");
+        assert_eq!(preview["nota"], "la cookie de la abuela y el token de la compra");
+    }
+
+    /// K B05 residual: Digest response= no sale; lo legítimo legible.
+    #[test]
+    fn b05_k_digest_response_redactado() {
+        let mut args = serde_json::Map::new();
+        args.insert("headers".into(), serde_json::json!(
+            "Authorization: Digest username=\"jose\", realm=\"casa\", nonce=\"abc\", uri=\"/x\", response=\"0123456789abcdef0123456789abcdef\""));
+        args.insert("comando".into(), serde_json::json!(
+            "curl --digest -H 'Authorization: Digest response=0123456789abcdef0123456789abcdef' https://api.example.com"));
+        args.insert("inocente1".into(), serde_json::json!("response=ok"));
+        args.insert("inocente2".into(), serde_json::json!("response=200"));
+        let preview = args_preview(&args);
+        let text = preview.to_string();
+        assert!(!text.contains("0123456789abcdef0123456789abcdef"), "{text}");
+        assert!(preview["headers"].as_str().unwrap().contains("jose"), "{text}");
+        assert_eq!(preview["inocente1"], "response=ok");
+        assert_eq!(preview["inocente2"], "response=200");
     }
 
     #[tokio::test]
@@ -1345,5 +2025,36 @@ mod reject_checked_tests {
         let mut unhashed = base.clone();
         unhashed.content_hash = String::new();
         assert!(unhashed.is_expired_at(1_000_100), "legado sin hash caduca");
+    }
+
+    /// B27: el hash de efecto liga guild+tool+identidad canonica+
+    /// principal+argumentos; la grafia del agent_id no crea otro efecto.
+    #[test]
+    fn b27_effect_hash_liga_el_efecto_exacto() {
+        let args = |agent: &str, cmd: &str| {
+            serde_json::json!({"agent_id": agent, "command": cmd})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let aprobado = effect_hash("bash", "run", "victima", "principal-1", &args("victima", "ls"));
+        let grafia = effect_hash("bash", "run", " VICTIMA ", "principal-1", &args(" VICTIMA ", "ls"));
+        assert_eq!(aprobado, grafia, "identidad canonica");
+        assert_ne!(
+            aprobado,
+            effect_hash("bash", "run", "victima", "principal-1", &args("victima", "rm -rf /")),
+            "otro efecto, otro hash"
+        );
+        assert_ne!(
+            aprobado,
+            effect_hash("filesystem", "run", "victima", "principal-1", &args("victima", "ls")),
+            "otra guild, otro hash"
+        );
+        assert_ne!(
+            aprobado,
+            effect_hash("bash", "run", "victima", "principal-2", &args("victima", "ls")),
+            "otra credencial, otro hash"
+        );
+        assert!(GrantLevel::ThisSession.scope_description().contains("15 minutos"));
     }
 }

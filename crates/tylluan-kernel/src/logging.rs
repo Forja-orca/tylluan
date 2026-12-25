@@ -483,6 +483,13 @@ pub fn scrub(text: &str) -> String {
     out
 }
 
+/// ¿`scrub` cambiaría este texto? Sin asignar la copia enmascarada: el
+/// guardián del doctor lo pregunta sobre miles de filas del diario y
+/// solo necesita el sí/no, no el texto limpio.
+pub fn contains_scrub_pattern(text: &str) -> bool {
+    scrub_patterns().iter().any(|re| re.is_match(text))
+}
+
 fn sha12(text: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(text.as_bytes());

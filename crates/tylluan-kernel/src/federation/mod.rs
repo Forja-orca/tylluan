@@ -71,7 +71,69 @@ fn is_duplicate_column_error(message: &str) -> bool {
     message.contains("duplicate column name")
 }
 
+/// B17/B29: pubkey canónica (recortada, minúsculas) para comparar y
+/// guardar; dos grafías de la misma clave son la misma clave.
+pub fn canonical_pubkey(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn duplicate_error(message: String) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(message.into())
+}
+
 impl PeerDb {
+    /// B17/B29 (pentest oleada 3): una pubkey o un token de par solo
+    /// pueden pertenecer a UN par. Antes la pubkey duplicada resolvía a
+    /// la primera fila (revocar una dejaba viva la otra) y el token
+    /// duplicado a la última. Devuelve el conflicto en llano si el
+    /// token/pubkey ya son de otro par distinto de `name`.
+    pub fn duplicate_conflict(
+        &self,
+        name: &str,
+        auth_token: Option<&str>,
+        ed25519_pubkey: Option<&str>,
+    ) -> rusqlite::Result<Option<String>> {
+        let token = auth_token.map(str::trim).filter(|t| !t.is_empty() && *t != "mdns-auto");
+        let pubkey = ed25519_pubkey.map(canonical_pubkey).filter(|k| !k.is_empty());
+        if token.is_none() && pubkey.is_none() {
+            return Ok(None);
+        }
+        for peer in self.load_all()? {
+            if peer.name == name {
+                continue;
+            }
+            if let Some(token) = token
+                && peer.auth_token.trim() == token
+            {
+                return Ok(Some(format!(
+                    "token de par duplicado: ya lo usa el par '{}'; cada par necesita su propio token, genera uno nuevo para '{name}'",
+                    peer.name
+                )));
+            }
+            if let Some(pubkey) = &pubkey
+                && canonical_pubkey(&peer.ed25519_pubkey) == *pubkey
+            {
+                return Ok(Some(format!(
+                    "pubkey duplicada: ya la usa el par '{}'; una clave solo puede ser de un par, revisa cuál es el bueno y borra el otro",
+                    peer.name
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    fn reject_duplicates(
+        &self,
+        name: &str,
+        auth_token: Option<&str>,
+        ed25519_pubkey: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        match self.duplicate_conflict(name, auth_token, ed25519_pubkey)? {
+            Some(conflict) => Err(duplicate_error(conflict)),
+            None => Ok(()),
+        }
+    }
+
     pub fn open(db_path: &str) -> anyhow::Result<Self> {
         let conn = crate::config::open_db(std::path::Path::new(db_path))?;
          conn.execute_batch(
@@ -114,6 +176,9 @@ impl PeerDb {
     }
 
     pub fn insert(&self, peer: &FederationPeer) -> rusqlite::Result<()> {
+        // B17/B29: ni token ni pubkey pueden ser de otro par.
+        self.reject_duplicates(&peer.name, Some(&peer.auth_token), Some(&peer.ed25519_pubkey))?;
+        let pubkey = canonical_pubkey(&peer.ed25519_pubkey);
         let added_at = if peer.added_at > 0 {
             peer.added_at as i64
         } else {
@@ -137,7 +202,7 @@ impl PeerDb {
                   external_address=excluded.external_address",
             params![
                 peer.name, peer.url, peer.auth_token, peer.shared_secret,
-                peer.approved as i64, peer.last_sync, added_at, peer.ed25519_pubkey,
+                peer.approved as i64, peer.last_sync, added_at, pubkey,
                 peer.external_address, permissions::permissions_to_json(&peer.permissions)
             ],
         )?;
@@ -147,9 +212,12 @@ impl PeerDb {
     /// ADR-019 step 2: persist the permissions JSON for a peer. Returns false
     /// when the peer does not exist.
     pub fn update_permissions(&self, name: &str, permissions_json: &str) -> rusqlite::Result<bool> {
+        // B16: a DB solo llega la forma canónica de los permisos.
+        let canonical =
+            permissions::permissions_to_json(&permissions::parse_permissions(permissions_json));
         let n = self.conn.lock().expect("peers db mutex").execute(
             "UPDATE federation_peers SET permissions=?2 WHERE name=?1",
-            params![name, permissions_json],
+            params![name, canonical],
         )?;
         Ok(n > 0)
     }
@@ -169,6 +237,8 @@ impl PeerDb {
         shared_secret: Option<&str>,
         approved: bool,
     ) -> rusqlite::Result<bool> {
+        // B29: aprobar con el token de otro par se rechaza.
+        self.reject_duplicates(name, Some(auth_token), None)?;
         let secret = shared_secret.unwrap_or("");
         let n = self.conn.lock().expect("peers db mutex").execute(
             "UPDATE federation_peers SET auth_token=?2, shared_secret=?3, approved=?4 WHERE name=?1",
@@ -196,6 +266,17 @@ impl PeerDb {
     }
 
     pub fn update_ed25519_pubkey(&self, name: &str, pubkey: &str) -> rusqlite::Result<bool> {
+        // B17: pubkey con formato válido, canónica y de un solo par. Una
+        // pubkey ilegible guardada dejaría al par sin verificación útil.
+        let pubkey = canonical_pubkey(pubkey);
+        if !pubkey.is_empty()
+            && (pubkey.len() != 64 || !pubkey.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(duplicate_error(format!(
+                "pubkey no válida para '{name}': se esperaban 64 caracteres hexadecimales"
+            )));
+        }
+        self.reject_duplicates(name, None, Some(&pubkey))?;
         let n = self.conn.lock().expect("peers db mutex").execute(
             "UPDATE federation_peers SET ed25519_pubkey=?2 WHERE name=?1",
             params![name, pubkey],
@@ -500,6 +581,53 @@ mod tests {
         db.update_last_sync("dave", 9999).expect("update_last_sync");
         let loaded = db.load_all().expect("load");
         assert_eq!(loaded[0].last_sync, Some(9999));
+    }
+
+    fn peer_fixture(name: &str, token: &str, pubkey: &str) -> FederationPeer {
+        FederationPeer {
+            name: name.into(),
+            url: format!("http://{name}:3000"),
+            auth_token: token.into(),
+            shared_secret: String::new(),
+            last_sync: None,
+            approved: true,
+            added_at: 0,
+            ed25519_pubkey: pubkey.into(),
+            external_address: String::new(),
+            permissions: PeerPermissions::default(),
+        }
+    }
+
+    #[test]
+    fn b17_b29_duplicados_pubkey_y_token_rechazados() {
+        let db = PeerDb::open(":memory:").expect("in-memory db");
+        let pubkey = "ab".repeat(32);
+        db.insert(&peer_fixture("casa-a", "token-a-0123456789abcdef01234567", &pubkey))
+            .expect("par legitimo");
+        // Mismo token, otro nombre: rechazado (antes ganaba el ultimo).
+        let err = db
+            .insert(&peer_fixture("impostor", "token-a-0123456789abcdef01234567", ""))
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicado"), "{err}");
+        // Misma pubkey con otra grafia: rechazada (antes ganaba el primero).
+        let err = db
+            .insert(&peer_fixture("clon", "token-b-0123456789abcdef01234567", &pubkey.to_uppercase()))
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicada"), "{err}");
+        // Aprobar otro par con el token ajeno: rechazado.
+        db.insert(&peer_fixture("casa-b", "token-b-0123456789abcdef01234567", ""))
+            .expect("segundo par legitimo con su token");
+        assert!(db
+            .update_approved("casa-b", "token-a-0123456789abcdef01234567", None, true)
+            .is_err());
+        // Fijar la pubkey ajena o una ilegible: rechazado.
+        assert!(db.update_ed25519_pubkey("casa-b", &pubkey).is_err());
+        assert!(db.update_ed25519_pubkey("casa-b", "no-es-hex").is_err());
+        // Legitimo: reinsertar el mismo par y darle su propia pubkey pasa.
+        db.insert(&peer_fixture("casa-a", "token-a-0123456789abcdef01234567", &pubkey))
+            .expect("mismo par, sin conflicto consigo mismo");
+        assert!(db.update_ed25519_pubkey("casa-b", &"cd".repeat(32)).unwrap());
+        assert_eq!(db.load_all().unwrap().len(), 2);
     }
 
     #[test]

@@ -46,6 +46,16 @@ pub fn current_principal_key() -> Option<String> {
         .flatten()
 }
 
+pub use crate::security::identity::canonical_agent_id;
+
+/// ¿Dos grafías nombran la misma identidad canónica?
+pub fn same_agent_id(a: &str, b: &str) -> bool {
+    match (canonical_agent_id(a), canonical_agent_id(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
 /// Foto completa de la autorización de la tarea actual.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
@@ -116,6 +126,37 @@ impl Principal {
                     | Some(AclContext::StdioLocalTrusted))
     }
 
+    /// Actor de la puerta de defensa (corrección K, bloqueante 1): sale
+    /// SIEMPRE de la credencial (`origin_id`: binding ACL si lo hay, si
+    /// no la identidad canónica del token/contexto). El nombre declarado
+    /// en el payload solo atribuye si está vinculado a esta credencial
+    /// — y entonces ya es el binding —; un nombre libre declarado en
+    /// `[defense]` sin binding NO es reclamable para encuadrar a otro:
+    /// tocar un canario declarando «victima» contiene a la credencial
+    /// atacante, nunca a la víctima con su credencial.
+    pub fn defense_actor_id(&self) -> String {
+        self.origin_id()
+    }
+
+    /// ¿Pasa esta llamada por la puerta de defensa (canarios +
+    /// contención)? Corrección K, bloqueante 2: el agente de un IDE por
+    /// MCP stdio y el dev-bypass son clase operador para ACL, pero NO
+    /// quedan fuera de la defensa: son la superficie principal de Jose
+    /// (agentes sueltos en su IDE vía MCP). Exentos solo el operador
+    /// humano con token maestro/sesión de panel (él libera) y lo
+    /// interno de proceso. El operador puede eximir su stdio con
+    /// `[defense] proteger_agente_stdio = false` (ver defense_shell).
+    pub fn defense_gate_applies(&self) -> bool {
+        match self.context {
+            Some(AclContext::StdioLocalTrusted) | Some(AclContext::DevBypass) => true,
+            Some(AclContext::InternalTrusted) => false,
+            _ => !matches!(
+                self.auth_kind,
+                Some(AclAuthKind::MasterToken) | Some(AclAuthKind::PanelSession)
+            ),
+        }
+    }
+
     pub fn tier(&self, acl: &AclConfig) -> RoleTier {
         if self.is_operator() {
             return RoleTier::Admin;
@@ -136,12 +177,20 @@ impl Principal {
             .and_then(|b| b.strip_prefix("guild:"))
     }
 
+    /// Binding en forma canónica (B11): la config puede traer grafías
+    /// con espacios/mayúsculas; la identidad que manda es la canónica.
+    pub fn bound_canonical(&self) -> Option<String> {
+        self.bound_agent_id
+            .as_deref()
+            .and_then(canonical_agent_id)
+    }
+
     /// Identidad canónica de la credencial sin binding: única por token,
     /// no elegible por el cliente. Es la identidad para recursos con
     /// propietario cuando no hay binding.
     pub fn canonical_agent_id(&self) -> String {
-        if let Some(bound) = &self.bound_agent_id {
-            return bound.clone();
+        if let Some(bound) = self.bound_canonical() {
+            return bound;
         }
         let short = self
             .principal_key
@@ -160,11 +209,15 @@ impl Principal {
     /// Reclamar una identidad vinculada ajena lo corta antes
     /// `handle_kernel_tool` (H-35); aquí no se revalida config.
     pub fn effective_agent_id(&self, declared: Option<&str>) -> String {
-        if let Some(bound) = &self.bound_agent_id {
-            return bound.clone();
+        if let Some(bound) = self.bound_canonical() {
+            return bound;
         }
-        if let Some(d) = declared.map(str::trim).filter(|d| !d.is_empty() && *d != "anonymous") {
-            return d.to_string();
+        // B11: lo declarado se guarda/audita SOLO en forma canónica.
+        if let Some(d) = declared
+            .and_then(canonical_agent_id)
+            .filter(|d| d != "anonymous")
+        {
+            return d;
         }
         if self.is_operator() {
             return "operator".to_string();
@@ -180,13 +233,17 @@ impl Principal {
         if self.is_operator() {
             return true;
         }
-        let owner = owner_agent_id.trim();
-        if owner.is_empty() || owner == "anonymous" {
+        let Some(owner) = canonical_agent_id(owner_agent_id) else {
+            return false;
+        };
+        if owner == "anonymous" {
             return false;
         }
-        if let Some(bound) = &self.bound_agent_id {
+        if let Some(bound) = self.bound_canonical() {
             return bound == owner
-                || bound.strip_prefix("guild:").is_some_and(|g| g == owner);
+                || bound
+                    .strip_prefix("guild:")
+                    .is_some_and(|g| g == owner);
         }
         self.canonical_agent_id() == owner
     }
@@ -195,8 +252,15 @@ impl Principal {
     /// clave de credencial > contexto local. Nunca un nombre declarado
     /// en el payload (eso sería suplantable y no revocable por fuente).
     pub fn origin_id(&self) -> String {
-        if let Some(bound) = &self.bound_agent_id {
-            return bound.clone();
+        if let Some(bound) = self.bound_canonical() {
+            return bound;
+        }
+        // K: dev-bypass es un actor local fijo de la puerta, no
+        // «agent:operator» (su principal_key es "operator").
+        if self.auth_kind == Some(AclAuthKind::DevBypass)
+            || self.context == Some(AclContext::DevBypass)
+        {
+            return "agent:dev-bypass".to_string();
         }
         if self.principal_key.is_some() {
             return self.canonical_agent_id();
@@ -213,7 +277,7 @@ impl Principal {
     /// Identidad del operador para confirmaciones (solo tiene sentido
     /// si `is_operator()`; el llamante lo exige antes).
     pub fn operator_id(&self) -> String {
-        if let Some(bound) = &self.bound_agent_id {
+        if let Some(bound) = self.bound_canonical() {
             return format!("operator:{bound}");
         }
         match self.context {
@@ -391,8 +455,84 @@ pub async fn load_acl() -> AclConfig {
 /// ¿La identidad declarada pertenece a otra credencial (binding o
 /// permisos por agente)? Reclamarla sin ser su dueño es suplantación.
 pub fn declared_identity_is_bound(declared: &str, acl: &AclConfig) -> bool {
-    acl.token_agent_bindings.values().any(|b| b == declared)
-        || acl.agent_permissions.contains_key(declared)
+    // B11: comparar en forma canónica en AMBOS lados. `" victima "`,
+    // `VICTIMA` o un confusable cirílico reclaman la misma identidad
+    // vinculada y se deniegan igual que la grafía exacta.
+    let Some(want) = canonical_agent_id(declared) else {
+        return false;
+    };
+    acl.token_agent_bindings
+        .values()
+        .any(|b| canonical_agent_id(b).as_deref() == Some(want.as_str()))
+        || acl
+            .agent_permissions
+            .keys()
+            .any(|k| canonical_agent_id(k).as_deref() == Some(want.as_str()))
+}
+
+/// Ciclo 2 (enumeración de flota): ¿puede este principal ver el
+/// detalle ajeno de la flota (`last_intent` de otros, nodos recientes
+/// de otros)? Operador siempre; agente solo si el operador encendió
+/// «flota visible para agentes» (`fleet_visible_to_agents`, apagado
+/// por defecto). Lo propio siempre se ve.
+pub fn can_see_fleet_detail(principal: &Principal, fleet_visible_switch: bool) -> bool {
+    // Defensa en profundidad (revisión ciclo 2): el interruptor abre la
+    // flota a los AGENTES de la casa, no a un guest que alcanzara un
+    // handler por otra vía. Operador siempre; guest/sin rol nunca.
+    principal.is_operator()
+        || (fleet_visible_switch
+            && principal
+                .role
+                .as_deref()
+                .map(|r| r.trim().to_ascii_lowercase())
+                .is_some_and(|r| !r.is_empty() && r != "guest"))
+}
+
+/// Revisión ciclo 2 (resume POST): ¿puede reanudarse este objetivo?
+/// Si la sesión existe manda su DUEÑO (`session_owner = Some(owner)`),
+/// nunca el `agent_id` que declare el llamante: mandar la sesión de la
+/// víctima con el `agent_id` propio no pasa. Sin sesión
+/// (`session_owner = None`) manda el agente pedido, y solo si es el
+/// propio. Una sesión sin dueño no es de nadie: solo operador o
+/// interruptor de flota. Se juzga ANTES de mutar o devolver snapshot.
+pub fn resume_target_allowed(
+    principal: &Principal,
+    fleet_visible_switch: bool,
+    session_owner: Option<Option<&str>>,
+    requested_agent_id: Option<&str>,
+) -> bool {
+    if can_see_fleet_detail(principal, fleet_visible_switch) {
+        return true;
+    }
+    let own = principal
+        .bound_canonical()
+        .unwrap_or_else(|| principal.canonical_agent_id());
+    match session_owner {
+        Some(Some(owner)) => same_agent_id(owner, &own),
+        Some(None) => false,
+        None => requested_agent_id.is_some_and(|id| same_agent_id(id, &own)),
+    }
+}
+
+/// `last_intent` visible para quien pregunta: el propio (o todo, si
+/// operador/interruptor) pasa; el ajeno se redacta a None sin ocultar
+/// que la sesión existe (ver la flota viva en casa sigue siendo útil).
+pub fn visible_last_intent(
+    principal: &Principal,
+    fleet_visible_switch: bool,
+    owner_agent_id: Option<&str>,
+    last_intent: &Option<String>,
+) -> Option<String> {
+    if can_see_fleet_detail(principal, fleet_visible_switch) {
+        return last_intent.clone();
+    }
+    let own = principal
+        .bound_canonical()
+        .unwrap_or_else(|| principal.canonical_agent_id());
+    match owner_agent_id {
+        Some(owner) if same_agent_id(owner, &own) => last_intent.clone(),
+        _ => None,
+    }
 }
 
 /// Clasificación lectura/escritura de una tool de guild por nombre.
@@ -493,6 +633,13 @@ fn guild_decision(
         )),
         Decision::Deny(DenyReason::AgentToolDenied(msg)) => Err(msg),
         Decision::Deny(other) => Err(format!("ACCESS_DENIED: {other:?}")),
+        // decide() sin MinorGate nunca lo produce; si un día se reutiliza
+        // esta vía con modo menor, jamás ejecutar directo.
+        Decision::RequireApproval(_) => Err(
+            "MODO_MENOR_APROBACION_OPERADOR: herramienta peligrosa con modo menor activo; \
+             necesita sandbox estricto o aprobación del operador"
+                .into(),
+        ),
     }
 }
 
@@ -506,11 +653,14 @@ pub fn force_identity_fields(
         "agent_id", "author_id", "author", "from", "sender_id", "created_by",
         "updated_by", "appended_by", "reader", "reader_id", "owner_id",
     ];
+    // B11: a la guild viaja solo la forma canónica.
+    let effective = canonical_agent_id(effective_agent_id)
+        .unwrap_or_else(|| effective_agent_id.to_string());
     for field in IDENTITY_FIELDS {
         if args.contains_key(*field) {
             args.insert(
                 (*field).to_string(),
-                serde_json::Value::String(effective_agent_id.to_string()),
+                serde_json::Value::String(effective.clone()),
             );
         }
     }
@@ -536,8 +686,10 @@ pub fn owner_scope_visible(
     for seg in &segments {
         if let Some(agent) = seg.strip_prefix("agent:") {
             has_agent_segment = true;
-            if agent == effective_agent_id
-                || principal.bound_agent_id.as_deref() == Some(agent)
+            if same_agent_id(agent, effective_agent_id)
+                || principal
+                    .bound_canonical()
+                    .is_some_and(|b| same_agent_id(agent, &b))
             {
                 return true;
             }
@@ -568,11 +720,13 @@ pub fn owner_scope_writable(
     let Some(scope) = scope.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    if scope == effective_agent_id {
+    if same_agent_id(scope, effective_agent_id) {
         return true;
     }
-    let own = format!("agent:{effective_agent_id}");
-    if scope.split('/').any(|seg| seg == own) {
+    if scope.split('/').any(|seg| {
+        seg.strip_prefix("agent:")
+            .is_some_and(|a| same_agent_id(a, effective_agent_id))
+    }) {
         return true;
     }
     // La guild coloquio_digest atribuye resúmenes al canal, no a un agente.
@@ -643,6 +797,142 @@ mod tests {
             vec!["knowledge".into(), "coloquio".into(), "filesystem".into(), "bash".into()],
         );
         acl
+    }
+
+    #[test]
+    fn b11_identidad_canonica_unica_espacios_tabs_mayusculas_confusables() {
+        for grafia in [
+            "victima", " victima ", "\tvictima\n", "VICTIMA", "VicTiMa",
+            "vic tima", "victima\u{200B}", "\u{00A0}victima\u{00A0}",
+            "victim\u{0430}", // а cirílica
+            "v\u{0456}ctima", // і cirílica
+            "\u{FF56}ictima", // ｖ fullwidth
+            "víctima", "vi\u{0301}ctima",
+        ] {
+            assert_eq!(
+                canonical_agent_id(grafia).as_deref(),
+                Some("victima"),
+                "{grafia:?}"
+            );
+        }
+        assert_eq!(canonical_agent_id("  \t "), None);
+        assert_eq!(canonical_agent_id(""), None);
+        // Legítimo intacto: ids normales no cambian salvo minúsculas.
+        assert_eq!(canonical_agent_id("muse-local").as_deref(), Some("muse-local"));
+        assert_eq!(canonical_agent_id("agent:abc123").as_deref(), Some("agent:abc123"));
+        assert_eq!(canonical_agent_id("guild:bash").as_deref(), Some("guild:bash"));
+        assert!(!same_agent_id("victima", "victima2"));
+    }
+
+    #[test]
+    fn b11_declarada_con_espacios_no_reclama_vinculada_y_efectiva_canonica() {
+        let mut acl = acl();
+        acl.token_agent_bindings.insert("sha256:x".into(), "victima".into());
+        for grafia in [" victima ", "\tVICTIMA", "victim\u{0430}"] {
+            assert!(declared_identity_is_bound(grafia, &acl), "{grafia:?}");
+        }
+        assert!(!declared_identity_is_bound("agente-libre", &acl));
+        // La efectiva de un nombre libre se guarda canónica; el binding manda.
+        let libre = principal("writer", AclAuthKind::AgentToken, None, "token:l");
+        assert_eq!(libre.effective_agent_id(Some(" Mi Agente ")), "miagente");
+        let bound = principal("writer", AclAuthKind::AgentToken, Some(" Victima "), "token:v");
+        assert_eq!(bound.effective_agent_id(Some("otro")), "victima");
+        assert!(bound.owns_agent_resource(" VICTIMA "));
+        assert!(!libre.owns_agent_resource(" victima "));
+    }
+
+    /// K bloqueantes 1+2: el actor de puerta es la credencial (el
+    /// nombre libre declarado no encuadra) y stdio/dev-bypass pasan
+    /// por la puerta aunque sean clase operador para ACL.
+    #[test]
+    fn k_actor_puerta_es_credencial_y_stdio_dentro() {
+        // Sin binding declarando «victima»: el actor NO es victima.
+        let atacante = principal("writer", AclAuthKind::AgentToken, None, "token:atk");
+        assert_ne!(atacante.defense_actor_id(), "victima");
+        assert_eq!(atacante.defense_actor_id(), atacante.origin_id());
+        assert!(atacante.defense_gate_applies());
+        // Con binding ACL a victima, el actor sí es victima (su token).
+        let victima = principal("writer", AclAuthKind::AgentToken, Some("victima"), "token:v");
+        assert_eq!(victima.defense_actor_id(), "victima");
+        // Stdio: clase operador pero dentro de la puerta, actor fijo.
+        let stdio = Principal {
+            role: Some("admin".into()), auth_kind: None, bound_agent_id: None,
+            principal_key: None, context: Some(AclContext::StdioLocalTrusted),
+        };
+        assert!(stdio.is_operator());
+        assert!(stdio.defense_gate_applies());
+        assert_eq!(stdio.defense_actor_id(), "agent:stdio-local");
+        // Dev-bypass dentro; maestro/panel e interno fuera (liberan).
+        let dev = principal("admin", AclAuthKind::DevBypass, None, "operator");
+        assert!(dev.defense_gate_applies());
+        let maestro = principal("admin", AclAuthKind::MasterToken, None, "operator");
+        assert!(!maestro.defense_gate_applies());
+        assert!(!Principal::internal().defense_gate_applies());
+        // A-1: operador REAL para aprobar = solo maestro/panel.
+        // Stdio, dev-bypass, interno y agente NO aprueban.
+        assert!(maestro.is_human_operator());
+        let panel = principal("admin", AclAuthKind::PanelSession, None, "operator");
+        assert!(panel.is_human_operator());
+        assert!(!stdio.is_human_operator(), "stdio es agente, no operador real");
+        assert!(!dev.is_human_operator(), "dev-bypass es agente, no operador real");
+        assert!(!Principal::internal().is_human_operator());
+        assert!(!atacante.is_human_operator());
+        // Ni con auth_kind maestro disfrazado en contexto stdio/dev.
+        let disfraz = Principal {
+            role: Some("admin".into()),
+            auth_kind: Some(AclAuthKind::MasterToken),
+            bound_agent_id: None,
+            principal_key: None,
+            context: Some(AclContext::StdioLocalTrusted),
+        };
+        assert!(!disfraz.is_human_operator());
+    }
+
+    #[test]
+    fn flota_last_intent_ajeno_redactado_salvo_operador_o_interruptor() {
+        let reader = principal("reader", AclAuthKind::AgentToken, Some("lector"), "token:r");
+        let intent = Some("encargo privado de la victima".to_string());
+        // Apagado por defecto: ajeno redactado, propio visible.
+        assert_eq!(visible_last_intent(&reader, false, Some("victima"), &intent), None);
+        assert_eq!(
+            visible_last_intent(&reader, false, Some(" LECTOR "), &intent),
+            intent
+        );
+        // Interruptor del operador encendido: flota visible en casa.
+        assert_eq!(visible_last_intent(&reader, true, Some("victima"), &intent), intent);
+        // Operador siempre.
+        let op = Principal::internal();
+        assert_eq!(visible_last_intent(&op, false, Some("victima"), &intent), intent);
+        // Guest con el interruptor encendido sigue sin ver detalle ajeno.
+        let guest = principal("guest", AclAuthKind::AgentToken, None, "token:g");
+        assert!(!can_see_fleet_detail(&guest, true));
+        assert_eq!(visible_last_intent(&guest, true, Some("victima"), &intent), None);
+    }
+
+    #[test]
+    fn flota_resume_se_juzga_por_dueno_de_sesion_no_por_agent_id_declarado() {
+        let writer = principal("writer", AclAuthKind::AgentToken, Some("lector"), "token:r");
+        // Ataque revisión ciclo 2: sesión de la víctima + agent_id propio.
+        assert!(!resume_target_allowed(
+            &writer, false, Some(Some("victima")), Some("lector")
+        ));
+        // Sin agent_id tampoco, y sesión sin dueño no es reclamable.
+        assert!(!resume_target_allowed(&writer, false, Some(Some("victima")), None));
+        assert!(!resume_target_allowed(&writer, false, Some(None), Some("lector")));
+        // Legítimo: su sesión (grafía variante incluida) y su contexto
+        // sin sesión viva pasan sin fricción.
+        assert!(resume_target_allowed(
+            &writer, false, Some(Some(" LECTOR ")), None
+        ));
+        assert!(resume_target_allowed(&writer, false, None, Some("lector")));
+        assert!(!resume_target_allowed(&writer, false, None, Some("victima")));
+        // Operador e interruptor de flota (agente) ven/reanudan la flota.
+        assert!(resume_target_allowed(
+            &writer, true, Some(Some("victima")), Some("lector")
+        ));
+        assert!(resume_target_allowed(
+            &Principal::internal(), false, Some(None), None
+        ));
     }
 
     #[test]

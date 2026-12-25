@@ -23,6 +23,87 @@ use tracing::{info, error, warn, debug};
 use std::sync::Arc;
 use rusqlite::{Connection, params};
 
+
+/// Oleada 4-D (pentest C28/C29): límites de recursos de una guild que
+/// corre en el HOST (sin sandbox Docker). En Unix se aplican con
+/// `setrlimit` en el hijo antes de `exec` (CPU acumulada y memoria
+/// virtual); los timeouts por llamada ya existían y siguen mandando en
+/// tiempo de reloj. `0` en un interruptor apaga ese límite (decisión
+/// del operador, `[security.guild_limits]`). En Windows no hay
+/// rlimits: devuelve `false` y el llamador avisa en llano (quedan los
+/// timeouts y, si el operador quiere confinamiento, el sandbox Docker).
+#[cfg(unix)]
+pub fn apply_host_guild_limits(
+    command: &mut Command,
+    limits: &crate::config::GuildLimitsConfig,
+) -> bool {
+    let cpu = limits.cpu_seconds;
+    let mem_bytes = limits.memory_mb.saturating_mul(1024 * 1024);
+    if cpu == 0 && mem_bytes == 0 {
+        return true;
+    }
+    #[repr(C)]
+    struct RLimit {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+    unsafe extern "C" {
+        fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
+    }
+    const RLIMIT_CPU: i32 = 0;
+    #[cfg(target_os = "macos")]
+    const RLIMIT_AS: i32 = 5;
+    #[cfg(not(target_os = "macos"))]
+    const RLIMIT_AS: i32 = 9;
+    // SAFETY: el closure solo llama a setrlimit (async-signal-safe) con
+    // valores copiados; no aloja ni toca estado del padre.
+    unsafe {
+        command.pre_exec(move || {
+            if cpu > 0 {
+                let rl = RLimit { rlim_cur: cpu, rlim_max: cpu.saturating_add(1) };
+                if setrlimit(RLIMIT_CPU, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if mem_bytes > 0 {
+                let rl = RLimit { rlim_cur: mem_bytes, rlim_max: mem_bytes };
+                if setrlimit(RLIMIT_AS, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    true
+}
+
+#[cfg(not(unix))]
+pub fn apply_host_guild_limits(
+    _command: &mut Command,
+    _limits: &crate::config::GuildLimitsConfig,
+) -> bool {
+    false
+}
+
+/// Aviso en llano, una vez por proceso, cuando una guild corre en el
+/// host sin sandbox Docker: el operador debe saberlo sin leer código.
+fn avisar_guild_en_host_sin_sandbox(limits: &crate::config::GuildLimitsConfig, aplicados: bool) {
+    static AVISADO: AtomicBool = AtomicBool::new(false);
+    if AVISADO.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if aplicados {
+        warn!(
+            "⚠️ Guilds en el host sin sandbox Docker ([security.sandbox] enabled = false): corren como tu usuario, con límites de recursos CPU={}s acumulados y RAM={} MiB ([security.guild_limits], 0 = sin límite). Para confinamiento de sistema de ficheros/red, enciende el sandbox Docker.",
+            limits.cpu_seconds, limits.memory_mb
+        );
+    } else {
+        warn!(
+            "⚠️ Guilds en el host sin sandbox Docker ([security.sandbox] enabled = false) y en esta plataforma no se pueden aplicar límites CPU/RAM de proceso: quedan los timeouts por llamada. Para confinamiento, enciende el sandbox Docker."
+        );
+    }
+}
+
 /// D-87/A1: how an external MCP command must be launched.
 #[derive(Debug, PartialEq, Eq)]
 enum ExternalLaunch {
@@ -411,6 +492,11 @@ pub struct GuildProcess {
     pub launcher: GuildLauncher,
     /// Active proxy connection (stdio subprocess or HTTP remote)
     proxy: Option<Arc<ProxyKind>>,
+    /// Oleada 5-C: el proceso ACTUAL corre en el contenedor sandbox
+    /// (Docker). Declarar el perfil estricto no basta: una guild
+    /// arrancada en el host antes de encender el sandbox sigue en el
+    /// host hasta reiniciarla, y la puerta de modo menor lo sabe.
+    pub en_sandbox: bool,
     /// Tools discovered from this guild via list_tools
     pub tools: Vec<Tool>,
     /// D-89: approved/quarantined tool fingerprints for external MCP servers.
@@ -517,11 +603,39 @@ fn extract_requested_binary(params: &CallToolRequestParams) -> Option<String> {
 }
 
 /// Check if a tool name looks like it executes commands.
-fn is_exec_like_tool(params: &CallToolRequestParams) -> bool {
+/// B13: por palabras (snake_case y camelCase), no por subcadena suelta:
+/// `RunCommand`, `system`, `os_system`, `exec` cuentan; `runtime_info`
+/// no. Es la heurística de reserva cuando la guild no declara
+/// `exec_tools` utilizable; declarar es la forma de afinarla.
+pub(crate) fn is_exec_like_tool(params: &CallToolRequestParams) -> bool {
     let tn: &str = params.name.as_ref();
-    tn.contains("execute") || tn.contains("run")
-        || tn.contains("exec") || tn.contains("spawn")
-        || tn.contains("shell") || tn.contains("command")
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in tn.chars() {
+        if c.is_ascii_alphanumeric() {
+            if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            cur.push(c.to_ascii_lowercase());
+        } else {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    const EXEC_WORDS: &[&str] = &[
+        "execute", "execution", "exec", "run", "spawn", "shell", "bash",
+        "command", "system", "powershell", "cmd", "subprocess", "popen",
+        "eval",
+    ];
+    words.iter().any(|w| EXEC_WORDS.contains(&w.as_str()))
+        || tn.to_ascii_lowercase().contains("execute")
 }
 
 /// Qué hacer con el binario declarado en `exec_tools` para la rama de allowlist.
@@ -590,11 +704,221 @@ fn allowlist_bypass_requested(
     disabled.then(|| arg_name.to_string())
 }
 
+/// ¿Esta llamada ejecuta un proceso según la declaración de la guild?
+/// Semántica única (D-46): si `caps` declara `exec_tools`, ejecuta solo
+/// la herramienta listada cuyo argumento de comando no sea una URL no
+/// local (`mcp_call("http://…/sse")` no lanza proceso) y el nombre deja
+/// de importar; sin `exec_tools` manda la heurística de nombre
+/// [`is_exec_like_tool`]. La usan `enforce_capabilities` en caliente y
+/// el guardián del doctor (G-04) sobre el diario: una sola semántica,
+/// ninguna heurística paralela que diverja.
+pub(crate) fn capability_executes(
+    caps: &serde_json::Value,
+    params: &CallToolRequestParams,
+) -> bool {
+    let tool_name: &str = params.name.as_ref();
+    match caps.get("exec_tools") {
+        // Objeto NO vacío: manda la declaración (D-46).
+        Some(serde_json::Value::Object(map)) if !map.is_empty() => {
+            let entry = map.get(tool_name).or_else(|| {
+                map.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(tool_name))
+                    .map(|(_, v)| v)
+            });
+            entry.is_some()
+                && !entry.is_some_and(|entry| {
+                    matches!(extract_declared_binary(entry, params), DeclaredBinary::NotALocalCommand)
+                })
+        }
+        // Lista de nombres (forma que el parser del catálogo acepta).
+        Some(serde_json::Value::Array(list)) if !list.is_empty() => list
+            .iter()
+            .any(|v| v.as_str().is_some_and(|n| n.eq_ignore_ascii_case(tool_name))),
+        // B13 fail-closed: `exec_tools={}`, `[]`, string u otro tipo NO
+        // apaga la heurística: un RunCommand/system sigue contando como
+        // ejecución. Antes `{}` declaraba «nada ejecuta» en silencio.
+        _ => is_exec_like_tool(params),
+    }
+}
+
+/// B14: normaliza una ruta por componentes (sin tocar disco): resuelve
+/// `.`/`..` léxicos, trata `\\` como separador y, en rutas estilo
+/// Windows (unidad `C:`), pliega mayúsculas — `C:\\Users` y
+/// `c:\\users` son la misma ruta y denegar la segunda era falso
+/// positivo. Devuelve (absoluta, componentes). `..` que escapa de la
+/// raíz se queda como componente para que nunca case con un scope.
+fn normalize_path_components(path: &str) -> (bool, Vec<String>) {
+    let unified = path.trim().replace('\\', "/");
+    let windows_drive = unified.len() >= 3
+        && unified.as_bytes()[0].is_ascii_alphabetic()
+        && unified.as_bytes()[1] == b':'
+        && unified.as_bytes()[2] == b'/';
+    let absolute = unified.starts_with('/') || windows_drive;
+    let mut out: Vec<String> = Vec::new();
+    for part in unified.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if out.last().is_some_and(|c| c != "..") {
+                    out.pop();
+                } else if !absolute {
+                    out.push("..".to_string());
+                }
+            }
+            other => out.push(if windows_drive {
+                other.to_ascii_lowercase()
+            } else {
+                other.to_string()
+            }),
+        }
+    }
+    (absolute, out)
+}
+
+/// B14 (revisión ciclo 2): canonicaliza el ancestro EXISTENTE más
+/// cercano y reanexa el resto. Sin esto, con `/tmp/link -> /etc`
+/// escribir `/tmp/link/nuevo` (destino inexistente) pasaba como
+/// «dentro de /tmp» por comparación léxica y aterrizaba en `/etc`.
+/// El resto se reanexa resolviendo `.`/`..` sobre la base real.
+fn canonicalize_nearest_existing(path: &str) -> Option<std::path::PathBuf> {
+    let raw = std::path::Path::new(path.trim());
+    let mut suffix: Vec<std::path::PathBuf> = Vec::new();
+    let mut cursor: &std::path::Path = raw;
+    let base = loop {
+        let candidate = if cursor.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            cursor
+        };
+        if let Ok(real) = std::fs::canonicalize(candidate) {
+            break real;
+        }
+        let name = cursor.file_name()?;
+        suffix.push(std::path::PathBuf::from(name));
+        cursor = cursor.parent()?;
+    };
+    let mut out = base;
+    for part in suffix.iter().rev() {
+        match part.to_str() {
+            Some("..") => {
+                out.pop();
+            }
+            Some(".") | None => {}
+            Some(name) => out.push(name),
+        }
+    }
+    Some(out)
+}
+
+/// B14: ¿la ruta está dentro del scope? Por componentes, nunca por
+/// prefijo textual: `/tmp2` no está en `/tmp`, y `/tmp/../etc`
+/// tampoco. Manda la canonicalización real del ancestro existente
+/// (symlinks incluidos, también si el destino aún no existe); la
+/// léxica queda para rutas sin ancestro resoluble (p. ej. Windows
+/// juzgado desde Linux).
+fn path_within_scope(arg: &str, scope: &str) -> bool {
+    if scope.trim() == "/" {
+        return true;
+    }
+    if let (Some(real_arg), Some(real_scope)) = (
+        canonicalize_nearest_existing(arg),
+        canonicalize_nearest_existing(scope),
+    ) {
+        // Solo manda lo real si ambas rutas son del mismo mundo: una
+        // ruta Windows `C:\\...` canonicalizada en Linux es un nombre
+        // relativo raro; esa se juzga léxica con plegado de caso.
+        let windows_style = |p: &str| {
+            let p = p.trim();
+            p.len() >= 3
+                && p.as_bytes()[0].is_ascii_alphabetic()
+                && p.as_bytes()[1] == b':'
+        };
+        if !windows_style(arg) && !windows_style(scope) {
+            return real_arg.starts_with(&real_scope);
+        }
+    }
+    let (arg_abs, arg_parts) = normalize_path_components(arg);
+    let (scope_abs, scope_parts) = normalize_path_components(scope);
+    if arg_abs != scope_abs || scope_parts.is_empty() {
+        return false;
+    }
+    arg_parts.len() >= scope_parts.len()
+        && arg_parts[..scope_parts.len()] == scope_parts[..]
+}
+
+/// B14: valor de argumento que nombra una ruta local, o `None` si no
+/// es ruta de fichero (URI http/https, etc.). `file:///etc/passwd`
+/// es `/etc/passwd`; el percent-encoding se decodifica para que
+/// `%2e%2e%2f` no esconda un traversal.
+fn local_path_value(value: &str) -> Option<String> {
+    let value = value.trim();
+    if let Some(rest) = value
+        .strip_prefix("file://")
+        .or_else(|| value.strip_prefix("FILE://"))
+    {
+        let path = if let Some(after_host) = rest.strip_prefix("localhost/") {
+            format!("/{after_host}")
+        } else if rest.starts_with('/') {
+            rest.to_string()
+        } else {
+            // file://host/ruta: el host forma parte del destino.
+            format!("//{rest}")
+        };
+        return Some(percent_decode(&path));
+    }
+    if let Some(rest) = value.strip_prefix("file:") {
+        return Some(percent_decode(rest));
+    }
+    // Otra URI con esquema no es una ruta local que juzgar aquí.
+    if let Some((scheme, _)) = value.split_once("://")
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// B14: binario permitido por allowlist. Exacto, o nombre pelado que
+/// casa con el basename de una ruta permitida (`git` con
+/// `/usr/bin/git` declarado: el falso positivo del pentest). Una ruta
+/// distinta con el mismo basename (`/tmp/git` con `git` permitido)
+/// NO casa: sería otro binario.
+fn binary_allowed(allowed: &str, cmd: &str) -> bool {
+    if allowed == cmd {
+        return true;
+    }
+    let allowed_base = allowed.rsplit('/').next().unwrap_or(allowed);
+    !cmd.contains('/') && allowed.contains('/') && cmd == allowed_base
+}
+
 /// Deterministic capability enforcement — no config or catalog lookup.
 /// Returns Some(block_message) if the call violates declared capabilities.
 /// Guilds without capabilities (null) are never enforced.
 ///
-/// D-46 (aditivo): si `caps` declara `exec_tools` (objeto herramienta → 
+/// D-46 (aditivo): si `caps` declara `exec_tools` (objeto herramienta →
 /// `{command_arg?, command_prefix?, allowlist_arg?, why?}`), la herramienta
 /// ejecuta SOLO si está listada y el nombre deja de importar. Sin `exec_tools`
 /// se mantiene EXACTAMENTE la heurística de nombre anterior.
@@ -604,19 +928,81 @@ pub fn enforce_capabilities(
     params: &CallToolRequestParams,
 ) -> Option<String> {
     let tool_name: &str = params.name.as_ref();
-    let declared_exec_tools = caps.get("exec_tools").and_then(|v| v.as_object());
-    let declared_entry = declared_exec_tools.and_then(|m| m.get(tool_name));
-    let executes = match declared_exec_tools {
-        // Declarada, y su argumento de comando (si lo hay) no es una URL no local:
-        // `mcp_call("http://…/sse")` no lanza ningún proceso.
-        Some(map) => {
-            map.contains_key(tool_name)
-                && !declared_entry.is_some_and(|entry| {
-                    matches!(extract_declared_binary(entry, params), DeclaredBinary::NotALocalCommand)
-                })
+    // B13/B14 fail-closed ante declaración malformada: lo que no se
+    // entiende no se interpreta como permiso. El mensaje dice cómo
+    // arreglar la declaración; el operador puede apagar el enforcement
+    // entero con [security] capabilities_enforce = false.
+    let Some(caps_obj) = caps.as_object() else {
+        if caps.is_null() {
+            return None; // sin CAPABILITIES: comportamiento histórico
         }
-        None => is_exec_like_tool(params),
+        return Some(format!(
+            "CAPABILITY_BLOCKED: guild '{guild_name}' declares CAPABILITIES that are not an object; fix the declaration (process_execution / filesystem_scope / exec_tools)."
+        ));
     };
+    // B13 (revisión ciclo 2): declaración presente pero ilegible en el
+    // catálogo — bloquea con error en llano, no «sin enforcement».
+    if caps
+        .get(crate::router::catalog::CAPABILITIES_UNREADABLE_KEY)
+        .is_some()
+    {
+        return Some(format!(
+            "CAPABILITY_BLOCKED: guild '{guild_name}' declares CAPABILITIES that could not be read, so it is blocked instead of running unrestricted. Fix the CAPABILITIES dict in the guild file (or remove the line if it declares nothing); the operator can also turn enforcement off with [security] capabilities_enforce = false."
+        ));
+    }
+    const KNOWN_CAPS: &[&str] = &[
+        "process_execution", "filesystem_scope", "network_hosts", "exec_tools",
+        "network_any_public_host",
+    ];
+    if let Some(unknown) = caps_obj.keys().find(|k| !KNOWN_CAPS.contains(&k.as_str())) {
+        return Some(format!(
+            "CAPABILITY_BLOCKED: guild '{guild_name}' declares unknown capability '{unknown}'; known capabilities are {KNOWN_CAPS:?}. A typo here must not silently drop a restriction."
+        ));
+    }
+    if let Some(pe) = caps.get("process_execution") {
+        let malformed = match pe {
+            serde_json::Value::Bool(_) => false,
+            serde_json::Value::Array(list) => {
+                list.iter().any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+            }
+            _ => true,
+        };
+        if malformed {
+            return Some(format!(
+                "CAPABILITY_BLOCKED: guild '{guild_name}' declares process_execution={pe}, which is not true, false or a list of allowed binaries. A string like \"false\" does not disable execution; fix the declaration."
+            ));
+        }
+    }
+    if let Some(et) = caps.get("exec_tools")
+        && !et.is_object()
+        && !et.is_array()
+    {
+        return Some(format!(
+            "CAPABILITY_BLOCKED: guild '{guild_name}' declares exec_tools={et}, which is not an object or a list of tool names; fix the declaration."
+        ));
+    }
+    if let Some(fs) = caps.get("filesystem_scope") {
+        let malformed = match fs {
+            serde_json::Value::Array(list) => {
+                list.iter().any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+            }
+            _ => true,
+        };
+        if malformed {
+            return Some(format!(
+                "CAPABILITY_BLOCKED: guild '{guild_name}' declares filesystem_scope={fs}, which is not a list of paths; fix the declaration."
+            ));
+        }
+    }
+    let declared_exec_tools = caps.get("exec_tools").and_then(|v| v.as_object());
+    let declared_entry = declared_exec_tools.and_then(|m| {
+        m.get(tool_name).or_else(|| {
+            m.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(tool_name))
+                .map(|(_, v)| v)
+        })
+    });
+    let executes = capability_executes(caps, params);
 
     // D-46: el bypass de allowlist declarado (`allowlist_arg`) se bloquea cuando
     // la contención está activa, aunque `process_execution` no esté declarado.
@@ -632,7 +1018,14 @@ pub fn enforce_capabilities(
 
     // Check process_execution
     match caps.get("process_execution") {
-        None => {} // absent → skip enforcement (same as before)
+        // B13: con CAPABILITIES declaradas, no declarar process_execution
+        // ya no es permiso para ejecutar: fail-closed.
+        None if executes => {
+            return Some(format!(
+                "CAPABILITY_BLOCKED: guild '{guild_name}' declares CAPABILITIES without process_execution, so executing commands is denied by default. Declare process_execution=true or an allowlist if this guild really needs it."
+            ));
+        }
+        None => {}
         Some(v) if v.is_array() => {
             let list: Vec<String> = v.as_array().unwrap()
                 .iter().filter_map(|v| v.as_str().map(|s| s.to_string()))
@@ -655,7 +1048,9 @@ pub fn enforce_capabilities(
                     },
                 };
                 match binary {
-                    DeclaredBinary::Binary(cmd) if !list.iter().any(|allowed| allowed == &cmd) => {
+                    DeclaredBinary::Binary(cmd)
+                        if !list.iter().any(|allowed| binary_allowed(allowed, &cmd)) =>
+                    {
                         return Some(format!(
                             "CAPABILITY_BLOCKED: guild '{}' declares process_execution allowlist {:?}, \
                              but command '{}' is not allowed. Allowed commands: {}.",
@@ -683,35 +1078,107 @@ pub fn enforce_capabilities(
                  This guild may not execute system commands."
             ));
         }
-        _ => {} // true or unknown type → allow
+        _ => {} // true → allow (malformed already denied above)
     }
 
-    // Check filesystem_scope
-    if let Some(scope) = caps.get("filesystem_scope").and_then(|v| v.as_array())
-        && !scope.is_empty() {
-            let scope_paths: Vec<&str> = scope.iter()
-                .filter_map(|v| v.as_str())
-                .collect();
-            for path_key in &["path", "cwd", "directory"] {
-                if let Some(arg_val) = params.arguments.as_ref()
-                    .and_then(|a| a.get(*path_key))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    let allowed = scope_paths.iter().any(|prefix| {
-                        arg_val.starts_with(prefix) || prefix == &"/"
-                    });
-                    if !allowed {
-                        return Some(format!(
-                            "CAPABILITY_BLOCKED: guild '{guild_name}' declares filesystem_scope={scope_paths:?}, \
-                             but argument '{path_key}' references path '{arg_val}' outside that scope."
-                        ));
+    // Check filesystem_scope (B14: por componentes canonicalizados,
+    // claves de ruta a CUALQUIER profundidad — `{"options": {"path":
+    // "/etc/passwd"}}`, `paths: [...]`, `src`/`dst`, `uri:
+    // "file:///etc/passwd"` ya no se escapan por anidamiento — y
+    // `[]` = ninguna ruta permitida. Clave presente pero `null` es
+    // opcional ausente, no bloqueo (falso positivo de la revisión).
+    if let Some(scope) = caps.get("filesystem_scope").and_then(|v| v.as_array()) {
+        let scope_paths: Vec<&str> = scope.iter().filter_map(|v| v.as_str()).collect();
+        const PATH_KEYS: &[&str] = &[
+            "path", "paths", "cwd", "directory", "file_path", "filepath", "file",
+            "filename", "dir", "root", "input_path", "output_path",
+            "source_path", "destination_path", "target_path", "image_path",
+            "src", "dst", "source", "destination", "target", "uri",
+            "local_path", "save_path", "download_path", "upload_path",
+        ];
+        // Recorrido acotado: profundidad y nodos con tope generoso; si
+        // se supera, no se puede verificar y se bloquea en llano en
+        // vez de dejar pasar sin mirar.
+        fn collect_path_values<'a>(
+            value: &'a serde_json::Value,
+            key_path: &str,
+            depth: usize,
+            budget: &mut usize,
+            out: &mut Vec<(String, &'a serde_json::Value)>,
+        ) -> bool {
+            if *budget == 0 || depth > 16 {
+                return false;
+            }
+            *budget -= 1;
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (k, v) in map {
+                        let child = if key_path.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{key_path}.{k}")
+                        };
+                        if PATH_KEYS.contains(&k.to_ascii_lowercase().as_str())
+                            && !v.is_null()
+                        {
+                            out.push((child.clone(), v));
+                        }
+                        if !collect_path_values(v, &child, depth + 1, budget, out) {
+                            return false;
+                        }
                     }
+                    true
+                }
+                serde_json::Value::Array(items) => items.iter().all(|v| {
+                    collect_path_values(v, key_path, depth + 1, budget, out)
+                }),
+                _ => true,
+            }
+        }
+        let mut found: Vec<(String, &serde_json::Value)> = Vec::new();
+        let mut budget = 65536usize;
+        let walked = match params.arguments.as_ref() {
+            Some(args) => args.iter().all(|(k, v)| {
+                if PATH_KEYS.contains(&k.to_ascii_lowercase().as_str()) && !v.is_null() {
+                    found.push((k.clone(), v));
+                }
+                collect_path_values(v, k, 1, &mut budget, &mut found)
+            }),
+            None => true,
+        };
+        if !walked {
+            return Some(format!(
+                "CAPABILITY_BLOCKED: guild '{guild_name}' declares filesystem_scope={scope_paths:?}, but the arguments are nested too deeply to verify every path inside that scope."
+            ));
+        }
+        for (key_path, raw) in found {
+            // `paths: [...]` y listas en general: cada elemento string
+            // es una ruta; null dentro es opcional ausente.
+            let values: Vec<&serde_json::Value> = match raw {
+                serde_json::Value::Array(items) => items.iter().collect(),
+                other => vec![other],
+            };
+            for value in values {
+                if value.is_null() {
+                    continue;
+                }
+                let Some(arg_val) = value.as_str().map(str::trim).filter(|v| !v.is_empty())
+                else {
+                    return Some(format!(
+                        "CAPABILITY_BLOCKED: guild '{guild_name}' declares filesystem_scope={scope_paths:?}, but argument '{key_path}' is not a path string, so it cannot be verified inside that scope."
+                    ));
+                };
+                let Some(local) = local_path_value(arg_val) else {
+                    continue; // URI no-fichero: no es ruta local.
+                };
+                if !scope_paths.iter().any(|scope| path_within_scope(&local, scope)) {
+                    return Some(format!(
+                        "CAPABILITY_BLOCKED: guild '{guild_name}' declares filesystem_scope={scope_paths:?}, but argument '{key_path}' references path '{arg_val}' outside that scope."
+                    ));
                 }
             }
         }
-
+    }
     None
 }
 
@@ -722,6 +1189,7 @@ impl GuildProcess {
             name: name.to_string(),
             launcher,
             proxy: None,
+            en_sandbox: false,
             tools: Vec::new(),
             tool_integrity: ToolIntegrity::default(),
             last_access: Instant::now(),
@@ -753,6 +1221,7 @@ impl GuildProcess {
             name: name.to_string(),
             launcher,
             proxy: None,
+            en_sandbox: false,
             tools: Vec::new(),
             tool_integrity: ToolIntegrity::default(),
             last_access: Instant::now(),
@@ -988,6 +1457,9 @@ impl GuildProcess {
         // D-34: what the LAUNCHER needs travels in this vec, not straight on
         // `command`, because the environment is cleared wholesale below.
         let mut launcher_env: Vec<(String, String)> = Vec::new();
+        // Oleada 4-D: si la guild va en Docker mandan los límites del
+        // contenedor; en host se aplican rlimits + aviso sandbox off.
+        let mut en_docker = false;
         let mut command = match &self.launcher {
 GuildLauncher::Python { module_path } => {
                 let python = find_python().await.map_err(|e| {
@@ -1053,6 +1525,7 @@ GuildLauncher::Python { module_path } => {
                         self.set_last_error("sandbox exigido pero configuracion Docker invalida: el guild no se lanza en el host en silencio; revisa [sandbox] en tylluan.toml");
                         anyhow::bail!("sandbox configuration invalid for guild '{}'; refusing to run on host", self.name);
                     };
+                    en_docker = true;
                     info!("🐳 Sandbox: guild '{}' running in Docker container '{}' (profile={:?})",
                         self.name, sb.image, profile);
                     // Strip Windows UNC prefix (\\?\) that canonicalize() adds — Docker doesn't understand it
@@ -1186,6 +1659,14 @@ GuildLauncher::Python { module_path } => {
         let guild_token = crate::security::guild_credential::issue(&self.name);
         command.env("TYLLUAN_GUILD_TOKEN", guild_token);
 
+        if !en_docker {
+            let limits = crate::config::load_guild_limits();
+            let aplicados = apply_host_guild_limits(&mut command, &limits);
+            if !crate::config::sandbox_enabled() {
+                avisar_guild_en_host_sin_sandbox(&limits, aplicados);
+            }
+        }
+
         // D7: el handshake (spawn + list_tools) es donde morian los guilds
         // sin razon registrada. Todo fallo aqui clasifica y diagnostica.
         let proxy = match McpProxy::spawn(&self.name, command, timeouts).await {
@@ -1210,6 +1691,7 @@ GuildLauncher::Python { module_path } => {
             self.name, self.tools.len()
         );
 
+        self.en_sandbox = en_docker;
         self.proxy = Some(Arc::new(ProxyKind::Stdio(proxy)));
         self.last_access = Instant::now();
         self.marcar_sano();
@@ -1250,7 +1732,22 @@ GuildLauncher::Python { module_path } => {
             .and_then(|a| a.get("agent_id"))
             .and_then(|v| v.as_str())
             .unwrap_or("anonymous");
-        let (profile, _origin) = crate::config::resolve_effective_profile(&self.name, agent_id).await;
+        // B27: el override this_session solo aplica a este efecto
+        // exacto (hash), en esta guild, para la identidad canonica.
+        let empty_args = serde_json::Map::new();
+        let effect = crate::security::grants::effect_hash(
+            &self.name,
+            params.name.as_ref(),
+            agent_id,
+            &crate::transport::http::auth::current_principal_key().unwrap_or_default(),
+            params.arguments.as_ref().unwrap_or(&empty_args),
+        );
+        let (profile, _origin) = crate::config::resolve_effective_profile_for_effect(
+            &self.name,
+            agent_id,
+            Some(&effect),
+        )
+        .await;
 
         // Permissive: no enforcement
         if profile.is_permissive() {
@@ -1308,10 +1805,14 @@ GuildLauncher::Python { module_path } => {
         params: &CallToolRequestParams,
         blocked_msg: &str,
     ) -> Option<CallToolResult> {
-        let agent_id = params.arguments.as_ref()
+        let declared_agent_id = params.arguments.as_ref()
             .and_then(|a| a.get("agent_id"))
             .and_then(|v| v.as_str())
             .unwrap_or("anonymous");
+        // B27/B11: quien aprueba ve la identidad canonica, no la grafia.
+        let agent_id_owned = crate::config::canonical_agent_id(declared_agent_id)
+            .unwrap_or_else(|| "anonymous".to_string());
+        let agent_id = agent_id_owned.as_str();
         let tool_name = params.name.to_string();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1353,9 +1854,24 @@ GuildLauncher::Python { module_path } => {
             }
             crate::security::grants::GrantLevel::ThisSession => {
                 info!("✅ [GRANT] '{}' approved this_session", id);
-                crate::config::set_session_override(
+                // B27: ligado al efecto exacto aprobado + guild +
+                // identidad canonica, con caducidad corta. Ya no es
+                // permisivo para ese nombre en todas las guilds.
+                let empty_args = serde_json::Map::new();
+                let effect = crate::security::grants::effect_hash(
+                    &self.name,
+                    &tool_name,
                     agent_id,
+                    &crate::transport::http::auth::current_principal_key()
+                        .unwrap_or_default(),
+                    params.arguments.as_ref().unwrap_or(&empty_args),
+                );
+                crate::config::set_scoped_session_override(
+                    agent_id,
+                    &self.name,
+                    &effect,
                     crate::config::SandboxProfile::Permissive,
+                    std::time::Duration::from_secs(crate::config::THIS_SESSION_TTL_SECS),
                 ).await;
                 if self.check_capabilities(params).await.is_some() {
                     error!("[GRANT] session override did not resolve block — this is a bug");
@@ -1386,7 +1902,7 @@ GuildLauncher::Python { module_path } => {
         // Capability enforcement check with grant loop
         // If blocked, the grant engine (M30-P3) offers three escalation paths:
         //   this_time: run once without persisting
-        //   this_session: set session override to permissive (in-memory)
+        //   this_session: override acotado al efecto exacto (B27, 15 min)
         //   always_for_guild: persist guild override to permissive (TOML)
         if let Some(msg) = self.check_capabilities(&params).await
             && let Some(result) = self.handle_capabilities_grant(&params, &msg).await {
@@ -1524,6 +2040,7 @@ GuildLauncher::Python { module_path } => {
     }
 
     pub async fn kill(&mut self) -> Result<()> {
+        self.en_sandbox = false;
         if let Some(proxy) = self.proxy.take() {
             info!("🛑 Killing guild '{}'", self.name);
             match Arc::try_unwrap(proxy) {
@@ -3180,6 +3697,55 @@ fn apply_bash_optin(launcher_env: &mut Vec<(String, String)>, guild: &str, allow
 
 #[cfg(test)]
 mod tests {
+    // Oleada 4-D (C28/C29): guild sintética contenida por recursos y
+    // guild legítima sin fricción, con los mismos interruptores que
+    // usa el spawn real.
+    #[tokio::test]
+    async fn oleada4d_guild_sintetica_contenida_por_cpu_y_ram() {
+        #[cfg(unix)]
+        {
+        // CPU: bucle infinito con 1 s de CPU acumulada -> el sistema lo para.
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c").arg("while True: pass");
+        assert!(apply_host_guild_limits(&mut cmd, &crate::config::GuildLimitsConfig {
+            cpu_seconds: 1, memory_mb: 0,
+        }));
+        let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+            .await.expect("la guild sintética de CPU debe ser parada por el límite")
+            .expect("spawn python3");
+        assert!(!out.status.success(), "CPU: no debe terminar bien: {:?}", out.status);
+
+        // RAM: asignar 1 GiB con límite de 256 MiB -> falla, no se lo come.
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c").arg("x = bytearray(1024*1024*1024); print(len(x))");
+        assert!(apply_host_guild_limits(&mut cmd, &crate::config::GuildLimitsConfig {
+            cpu_seconds: 0, memory_mb: 256,
+        }));
+        let out = cmd.output().await.expect("spawn python3");
+        assert!(!out.status.success(), "RAM: no debe asignar 1 GiB con límite 256 MiB");
+        }
+    }
+
+    #[tokio::test]
+    async fn oleada4d_guild_legitima_sin_friccion_con_limites_por_defecto() {
+        #[cfg(unix)]
+        {
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c").arg("x = bytearray(16*1024*1024); print('ok', len(x))");
+        assert!(apply_host_guild_limits(
+            &mut cmd, &crate::config::GuildLimitsConfig::default()));
+        let out = cmd.output().await.expect("spawn python3");
+        assert!(out.status.success(), "legítima: {:?}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("ok"));
+        // 0 = sin límite (decisión del operador) también pasa.
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c").arg("print('ok')");
+        assert!(apply_host_guild_limits(&mut cmd, &crate::config::GuildLimitsConfig {
+            cpu_seconds: 0, memory_mb: 0,
+        }));
+        assert!(cmd.output().await.expect("spawn").status.success());
+        }
+    }
     use super::*;
 
     #[test]
@@ -4874,10 +5440,207 @@ ok");
 
     #[test]
     fn test_enforce_empty_filesystem_scope_skips() {
-        let caps = serde_json::json!({"filesystem_scope": []});
+        // B14: `[]` ya no significa «sin restricción» sino «ninguna ruta».
+        let caps = serde_json::json!({"process_execution": false, "filesystem_scope": []});
         let params = make_params("filesystem_read", &[("path", "/etc/passwd")]);
-        // empty scope = no restriction
+        assert!(enforce_capabilities("test", &caps, &params).is_some());
+        // Sin argumento de ruta, la guild sigue trabajando (websearch).
+        let params = make_params("web_search", &[("query", "rust")]);
         assert!(enforce_capabilities("test", &caps, &params).is_none());
+    }
+
+    #[test]
+    fn b13_b14_capabilities_fail_closed_matriz() {
+        // Ataques/bordes denegados.
+        for (caps, tool, args) in [
+            // exec_tools vacío no apaga la heurística.
+            (serde_json::json!({"process_execution": false, "exec_tools": {}}),
+             "RunCommand", vec![("command", "id")]),
+            (serde_json::json!({"process_execution": false, "exec_tools": {}}),
+             "system", vec![("command", "id")]),
+            // "false" string no desactiva nada: declaración malformada.
+            (serde_json::json!({"process_execution": "false"}),
+             "bash_execute", vec![("command", "id")]),
+            (serde_json::json!({"process_execution": "true"}),
+             "web_search", vec![("query", "x")]),
+            // Sin process_execution declarado, ejecutar deniega.
+            (serde_json::json!({"filesystem_scope": ["/tmp"]}),
+             "bash_execute", vec![("command", "id")]),
+            // Clave desconocida (errata) no se ignora.
+            (serde_json::json!({"process_execucion": false}),
+             "web_search", vec![("query", "x")]),
+            // Scope por prefijo textual: hermano y traversal fuera.
+            (serde_json::json!({"process_execution": false, "filesystem_scope": ["/tmp"]}),
+             "filesystem_read", vec![("path", "/tmp2/secret")]),
+            (serde_json::json!({"process_execution": false, "filesystem_scope": ["/tmp"]}),
+             "filesystem_read", vec![("file_path", "/tmp/../etc/passwd")]),
+            (serde_json::json!({"process_execution": false, "filesystem_scope": ["/tmp"]}),
+             "filesystem_read", vec![("path", "/etc/passwd")]),
+            // Allowlist: ruta distinta con mismo basename no casa.
+            (serde_json::json!({"process_execution": ["git"]}),
+             "bash_execute", vec![("command", "/tmp/git status")]),
+        ] {
+            let params = make_params(tool, &args);
+            assert!(
+                enforce_capabilities("test", &caps, &params).is_some(),
+                "debe denegar: caps={caps} tool={tool} args={args:?}"
+            );
+        }
+        // Legítimos verdes.
+        for (caps, tool, args) in [
+            (serde_json::json!({"process_execution": false, "exec_tools": {"browser_navigate": {"why": "x"}}}),
+             "get_execution_status", vec![("execution_id", "1")]),
+            (serde_json::json!({"process_execution": false, "filesystem_scope": ["/tmp"]}),
+             "filesystem_read", vec![("file_path", "/tmp/notas.txt")]),
+            (serde_json::json!({"process_execution": false, "filesystem_scope": ["/"]}),
+             "vision_analyze", vec![("image_path", "/home/user/foto.jpg")]),
+            // FP del pentest: git pelado con /usr/bin/git declarado.
+            (serde_json::json!({"process_execution": ["/usr/bin/git"]}),
+             "bash_execute", vec![("command", "git status")]),
+            (serde_json::json!({"process_execution": ["/usr/bin/git"]}),
+             "bash_execute", vec![("command", "/usr/bin/git status")]),
+            (serde_json::json!({"process_execution": false}),
+             "runtime_info", vec![]),
+        ] {
+            let params = make_params(tool, &args);
+            assert!(
+                enforce_capabilities("test", &caps, &params).is_none(),
+                "debe pasar: caps={caps} tool={tool} args={args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn b13_catalogo_a_enforcement_punta_a_punta() {
+        // La frontera real: lo que el catálogo extrae es lo que
+        // enforcement juzga. {} e ilegible ya no son permiso total.
+        let vacio = crate::router::catalog::extract_capabilities("CAPABILITIES = {}\n")
+            .expect("{} presente");
+        assert!(enforce_capabilities(
+            "g", &vacio, &make_params("bash_execute", &[("command", "id")])
+        ).is_some(), "CAPABILITIES vacio deniega ejecutar");
+        assert!(enforce_capabilities(
+            "g", &vacio, &make_params("filesystem_read", &[("path", "/tmp/x")])
+        ).is_some(), "CAPABILITIES vacio deniega rutas");
+        // Legítimo sin ejecución ni rutas sigue trabajando (anti-jaula).
+        assert!(enforce_capabilities(
+            "g", &vacio, &make_params("web_search", &[("query", "rust")])
+        ).is_none());
+        for src in [
+            "CAPABILITIES = None\n",
+            "CAPABILITIES = {\"process_execution\": Verdadero}\n",
+        ] {
+            let ilegible = crate::router::catalog::extract_capabilities(src)
+                .expect("ilegible presente");
+            let blocked = enforce_capabilities(
+                "g", &ilegible, &make_params("web_search", &[("query", "rust")]),
+            ).expect("ilegible bloquea la guild");
+            assert!(blocked.contains("could not be read"), "{blocked}");
+            assert!(blocked.contains("capabilities_enforce = false"), "{blocked}");
+        }
+        // Declaración válida legítima intacta.
+        let valida = crate::router::catalog::extract_capabilities(
+            "CAPABILITIES = {\"process_execution\": True}\n",
+        ).expect("válida");
+        assert!(enforce_capabilities(
+            "g", &valida, &make_params("bash_execute", &[("command", "ls")])
+        ).is_none());
+    }
+
+    #[test]
+    fn b14_claves_ruta_anidadas_uri_y_null_opcional() {
+        let caps = serde_json::json!({
+            "process_execution": false, "filesystem_scope": ["/tmp"]
+        });
+        // Ataques por anidamiento/lista/clave nueva/uri.
+        for args in [
+            serde_json::json!({"options": {"path": "/etc/passwd"}}),
+            serde_json::json!({"options": {"deep": {"file_path": "/etc/passwd"}}}),
+            serde_json::json!({"paths": ["/tmp/ok.txt", "/etc/passwd"]}),
+            serde_json::json!({"src": "/etc/passwd", "dst": "/tmp/x"}),
+            serde_json::json!({"src": "/tmp/x", "dst": "/etc/cron.d/x"}),
+            serde_json::json!({"uri": "file:///etc/passwd"}),
+            serde_json::json!({"uri": "file:///tmp/%2e%2e/etc/passwd"}),
+            serde_json::json!({"path": {"nested": "/etc/passwd"}}),
+        ] {
+            let mut params = CallToolRequestParams::new("filesystem_read".to_string());
+            params.arguments = args.as_object().cloned();
+            assert!(
+                enforce_capabilities("g", &caps, &params).is_some(),
+                "debe denegar {args}"
+            );
+        }
+        // Legítimos: anidado dentro, null opcional, uri http, lista dentro.
+        for args in [
+            serde_json::json!({"options": {"path": "/tmp/notas.txt"}}),
+            serde_json::json!({"path": null, "query": "hola"}),
+            serde_json::json!({"paths": ["/tmp/a.txt", null]}),
+            serde_json::json!({"uri": "https://example.com/foto.jpg"}),
+            serde_json::json!({"src": "/tmp/a", "dst": "/tmp/b"}),
+        ] {
+            let mut params = CallToolRequestParams::new("filesystem_read".to_string());
+            params.arguments = args.as_object().cloned();
+            assert!(
+                enforce_capabilities("g", &caps, &params).is_none(),
+                "debe pasar {args}: {:?}",
+                enforce_capabilities("g", &caps, &params)
+            );
+        }
+        // Windows: caso plegado, legítimo no denegado por grafía.
+        let caps_win = serde_json::json!({
+            "process_execution": false, "filesystem_scope": ["C:\\Users\\jose"]
+        });
+        assert!(enforce_capabilities(
+            "g", &caps_win,
+            &make_params("filesystem_read", &[("path", "c:\\users\\JOSE\\nota.txt")]),
+        ).is_none());
+        assert!(enforce_capabilities(
+            "g", &caps_win,
+            &make_params("filesystem_read", &[("path", "c:\\users\\otro\\nota.txt")]),
+        ).is_some());
+    }
+
+    #[test]
+    fn b14_symlink_a_destino_inexistente_no_escapa_del_scope() {
+        #[cfg(unix)]
+        {
+        let base = std::env::temp_dir().join(format!(
+            "tylluan_b14_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let scope = base.join("scope");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(scope.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, scope.join("link_out")).unwrap();
+        std::os::unix::fs::symlink(scope.join("sub"), scope.join("link_in")).unwrap();
+        let caps = serde_json::json!({
+            "process_execution": false,
+            "filesystem_scope": [scope.to_string_lossy()],
+        });
+        // Ataque: destino aún inexistente tras symlink que sale.
+        let escape = scope.join("link_out").join("nuevo.txt");
+        assert!(enforce_capabilities(
+            "g", &caps,
+            &make_params("filesystem_write", &[("path", &escape.to_string_lossy())]),
+        ).is_some(), "symlink a fuera + fichero nuevo debe denegar");
+        // Legítimos: nuevo dentro, y symlink que apunta dentro.
+        let dentro = scope.join("nuevo.txt");
+        assert!(enforce_capabilities(
+            "g", &caps,
+            &make_params("filesystem_write", &[("path", &dentro.to_string_lossy())]),
+        ).is_none());
+        let via_link = scope.join("link_in").join("nuevo.txt");
+        assert!(enforce_capabilities(
+            "g", &caps,
+            &make_params("filesystem_write", &[("path", &via_link.to_string_lossy())]),
+        ).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     #[tokio::test]
@@ -4900,7 +5663,9 @@ ok");
 
     #[test]
     fn test_enforce_check_cwd_argument() {
-        let caps = serde_json::json!({"filesystem_scope": ["/workspace"]});
+        // B13: la declaración completa nombra process_execution; sin él
+        // ejecutar ya deniega antes de mirar el scope.
+        let caps = serde_json::json!({"process_execution": true, "filesystem_scope": ["/workspace"]});
         let params = make_params("bash_execute", &[("command", "ls"), ("cwd", "/etc")]);
         let result = enforce_capabilities("test", &caps, &params);
         assert!(result.is_some());

@@ -499,6 +499,17 @@ pub async fn mcp_handler(
                 Err(e) => tracing::error!("runtime-me initialize delivery error: {e}"),
             }
         }
+        // Oleada 5-C: aviso de modo menor al conectar (initialize). Se
+        // antepone al paquete del puesto (E3.1) si lo hay: ambos se ven.
+        if crate::security::minor_mode::enabled() {
+            let aviso = crate::security::minor_mode::NOTICE_ES;
+            let previo = result["result"]["instructions"].as_str().map(str::to_owned);
+            result["result"]["instructions"] = serde_json::json!(match previo {
+                Some(p) => format!("{aviso}\n\n{p}"),
+                None => aviso.to_string(),
+            });
+            result["result"]["modo_menor"] = serde_json::json!(true);
+        }
         // Identity continuity: if this connection's bearer token is bound to a
         // registered agent identity, hand it back at the exact moment the
         // client connects instead of making the agent re-derive who it is.
@@ -625,6 +636,21 @@ pub async fn mcp_handler(
             };
             let apps_enabled = request_supports_apps || session_supports_apps;
             let tools = crate::transport::http::mcp_apps::tools_json(&tools, apps_enabled);
+            // Oleada 4-D (pentest A34): un guest no enumera el catálogo
+            // soberano salvo que el operador encienda «diagnóstico
+            // público» ([security] public_diagnostics = true). Un
+            // cliente autenticado (reader+) u operador lo ve igual que
+            // siempre; el guest tampoco podía llamarlas (decide()).
+            let principal = crate::transport::http::auth::Principal::capture();
+            let es_guest = !principal.is_operator()
+                && matches!(principal.role.as_deref(), None | Some("guest"));
+            let public_diag = state.config.try_read()
+                .map(|c| c.security.public_diagnostics).unwrap_or(false);
+            let tools = if es_guest && !public_diag {
+                serde_json::json!([])
+            } else {
+                tools
+            };
             // REAL BUG FIX (2026-08-19, corrected twice): protocol revision
             // 2026-07-28 requires every list-style result to carry `resultType`
             // explicitly (this server never paginates, so "complete" is always
@@ -949,7 +975,14 @@ pub async fn mcp_handler(
                         }
                     },
                     "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS,
-                    "instructions": "Every stateless request must include MCP-Protocol-Version and params._meta with protocolVersion, clientInfo, and clientCapabilities."
+                    "instructions": if crate::security::minor_mode::enabled() {
+                        format!(
+                            "Every stateless request must include MCP-Protocol-Version and params._meta with protocolVersion, clientInfo, and clientCapabilities. {}",
+                            crate::security::minor_mode::NOTICE_ES
+                        )
+                    } else {
+                        "Every stateless request must include MCP-Protocol-Version and params._meta with protocolVersion, clientInfo, and clientCapabilities.".to_string()
+                    }
                 },
                 "id": id
             })

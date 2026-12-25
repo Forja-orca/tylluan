@@ -77,6 +77,8 @@ pub async fn agents_list_handler(State(state): State<Arc<HttpState>>) -> impl In
         }
     }
 
+    let principal = crate::transport::http::auth::Principal::capture();
+    let fleet_visible = state.config.read().await.security.fleet_visible_to_agents;
     let agents: Vec<serde_json::Value> = profiles.iter().map(|p| {
         let domains = domain_map.get(&p.agent_id).cloned().unwrap_or_default();
         let identity_node = format!("agent_identity_{}", p.agent_id);
@@ -85,7 +87,8 @@ pub async fn agents_list_handler(State(state): State<Arc<HttpState>>) -> impl In
             "role": p.role,
             "total_calls": p.total_calls,
             "first_seen": p.first_seen,
-            "last_intent": p.last_intent,
+            "last_intent": crate::transport::http::auth::principal::visible_last_intent(
+                &principal, fleet_visible, Some(&p.agent_id), &p.last_intent),
             "competencies": p.competencies,
             "identity_node": identity_node,
             "domains": domains
