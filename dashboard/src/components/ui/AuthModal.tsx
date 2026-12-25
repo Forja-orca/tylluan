@@ -8,6 +8,8 @@ interface AuthModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSave: (token: string) => void;
+  /** Emparejamiento por codigo de la consola del kernel (sin manejar el token maestro). */
+  onPair?: (code: string) => void;
   initialToken?: string;
 }
 
@@ -15,9 +17,12 @@ export function AuthModal({
   isOpen,
   onClose,
   onSave,
+  onPair,
   initialToken = '',
 }: AuthModalProps) {
   const [tokenInput, setTokenInput] = useState('');
+  const [codeInput, setCodeInput] = useState('');
+  const [codeError, setCodeError] = useState<string | null>(null);
   const [showToken, setShowToken] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -46,6 +51,8 @@ export function AuthModal({
       // Sin token guardado que precargar: el maestro no vive en el
       // navegador (cookie HttpOnly de sesion).
       setTokenInput(initialToken);
+      setCodeInput('');
+      setCodeError(null);
       setCopiedToken(false);
       setError(null);
     }
@@ -97,6 +104,17 @@ export function AuthModal({
     }
     setError(null);
     onSave(trimmed);
+  };
+
+  const handlePair = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const code = codeInput.trim().toUpperCase();
+    if (code.length !== 8) {
+      setCodeError('El código tiene 8 letras y números.');
+      return;
+    }
+    setCodeError(null);
+    onPair?.(code);
   };
 
   const handlePasteClipboard = async () => {
@@ -256,6 +274,51 @@ export function AuthModal({
             </button>
           </div>
         </form>
+
+        {onPair && (
+          <form
+            onSubmit={handlePair}
+            aria-label="Emparejar con el código de la consola"
+            className="border-t border-slate-800 pt-4 space-y-2"
+          >
+            <label htmlFor="pairing-code-input" className="text-xs font-medium text-slate-300">
+              ¿No tienes el token? Usa el código de la consola
+            </label>
+            <p className="text-[11px] text-slate-500">
+              En la ventana «Tylluan produccion» el kernel muestra un código de 8 letras y números
+              que caduca a los 5 minutos. Escríbelo aquí: no hace falta el token.
+            </p>
+            <div className="flex items-center gap-2">
+              <input
+                id="pairing-code-input"
+                type="text"
+                value={codeInput}
+                maxLength={8}
+                onChange={(e) => {
+                  setCodeInput(e.target.value.toUpperCase());
+                  if (codeError) setCodeError(null);
+                }}
+                placeholder="ABCD2345"
+                className="w-40 bg-slate-950 border border-slate-700 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 rounded px-3 py-2 text-sm font-mono tracking-widest text-slate-100 placeholder:text-slate-600 outline-none"
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <button
+                type="submit"
+                className="px-4 py-2 text-xs font-medium bg-teal-700 hover:bg-teal-600 text-white rounded flex items-center gap-1.5 transition-colors"
+              >
+                <Check className="w-3.5 h-3.5" />
+                Emparejar
+              </button>
+            </div>
+            {codeError && (
+              <p className="text-xs text-rose-400 flex items-center gap-1.5">
+                <ShieldAlert className="w-3.5 h-3.5" />
+                {codeError}
+              </p>
+            )}
+          </form>
+        )}
       </div>
     </div>
   );

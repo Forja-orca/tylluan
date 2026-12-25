@@ -63,7 +63,7 @@ function App() {
     error,
     goldenSignals, guildsUtilization, memoryRetention, sloSummary,
     healthDetailed, sysStatus, interoception,
-    bridge, refreshData, clearLogs
+    bridge, loginWithMasterToken, pairWithCode, refreshData, clearLogs
   } = useNexus();
 
   const [retrying, setRetrying] = useState(false);
@@ -138,7 +138,9 @@ function App() {
   const handleSaveToken = useCallback(async (token: string) => {
     // Oleada 2 bloque 1: login una vez, cookie HttpOnly; el token
     // maestro no se guarda en el navegador.
-    const ok = bridge ? await bridge.loginWithMasterToken(token) : false;
+    // El bridge del contexto es null en el primer render sin sesion: se usa
+    // la funcion del hook, que lee la referencia viva.
+    const ok = await loginWithMasterToken(token);
     if (!ok) {
       notify('Token rechazado: revisa tu .tylluan-token e inténtalo otra vez', 'error');
       return;
@@ -146,7 +148,18 @@ function App() {
     setAuthModalOpen(false);
     notify('Sesión del panel abierta (cookie HttpOnly)', 'info');
     refreshData();
-  }, [bridge, notify, refreshData]);
+  }, [loginWithMasterToken, notify, refreshData]);
+
+  const handlePair = useCallback(async (code: string) => {
+    const ok = await pairWithCode(code);
+    if (!ok) {
+      notify('Código rechazado o caducado: mira el código actual en la consola del kernel', 'error');
+      return;
+    }
+    setAuthModalOpen(false);
+    notify('Sesión del panel abierta con el código de la consola', 'info');
+    refreshData();
+  }, [pairWithCode, notify, refreshData]);
 
   const { pendingGrant, setPendingGrant, handleApproveGrant } = useHitlGrants({ bridge, notify })
   useColoquioMentions({ notify })
@@ -801,6 +814,7 @@ function App() {
         isOpen={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         onSave={handleSaveToken}
+        onPair={handlePair}
       />
 
       {/* Notifications Layer */}

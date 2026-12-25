@@ -422,12 +422,27 @@ export class NexusBridge {
    * del navegador. Devuelve true si la sesion quedo abierta.
    */
   async loginWithMasterToken(token: string): Promise<boolean> {
+    return this.startPanelSession('login', { token: token.trim() });
+  }
+
+  /**
+   * Emparejamiento por codigo de un solo uso: el kernel imprime en su consola
+   * visible un codigo de 8 caracteres (caduca a los 5 min) y canjearlo abre la
+   * misma sesion que el login, sin que el operador maneje el token maestro.
+   * Devuelve true si la sesion quedo abierta.
+   */
+  async pairWithCode(code: string): Promise<boolean> {
+    return this.startPanelSession('pair', { code: code.trim().toUpperCase() });
+  }
+
+  /** Cuerpo comun de login y emparejamiento: cookie HttpOnly + CSRF en memoria. */
+  private async startPanelSession(path: 'login' | 'pair', payload: Record<string, string>): Promise<boolean> {
     purgeLegacyMasterToken();
-    const resp = await window.fetch(`${this.baseUrl}/api/v1/panel/session/login`, {
+    const resp = await window.fetch(`${this.baseUrl}/api/v1/panel/session/${path}`, {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: token.trim() }),
+      body: JSON.stringify(payload),
     });
     if (!resp.ok) {
       this.csrfToken = '';
