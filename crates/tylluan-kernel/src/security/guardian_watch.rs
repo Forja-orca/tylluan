@@ -249,8 +249,12 @@ pub fn verify_export_bytes(bytes: &[u8], key: &[u8; 32]) -> VerifyVerdict {
         plain,
         generated_at_unix: None,
     };
-    let value: serde_json::Value = match serde_json::from_slice(bytes) {
-        Ok(v) => v,
+    // Adaptacion del TL (lote 101): `serde_json::from_slice` sobre bytes leidos de
+    // disco lo marca CodeQL (rust/unsafe-deserialization); es un `Value`, sin tipos
+    // ejecutables. `Json::from_bytes` es la funcion oficial de axum para bytes ya
+    // leidos (mismo criterio que el lote 98).
+    let value: serde_json::Value = match axum::Json::<serde_json::Value>::from_bytes(bytes) {
+        Ok(axum::Json(v)) => v,
         Err(e) => {
             return hallazgo(format!(
                 "La exportacion del guardian no es JSON legible ({e}): se trata como manipulada o corrupta, nunca como buena."

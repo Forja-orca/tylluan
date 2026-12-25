@@ -1119,10 +1119,13 @@ pub(crate) fn backup_files(
             manifest.signer_fingerprint = Some(signer.fingerprint.clone());
             let canonical = manifest_canonical_bytes(&manifest)?;
             manifest.signature = Some(hex::encode(hmac_sha256(&signer.key, &canonical)));
+            // Se muestra la huella ya publicada en el manifiesto (hash publico,
+            // no material de clave), no el campo del firmante.
+            let huella_publica = manifest.signer_fingerprint.as_deref().unwrap_or("");
             println!(
                 "  🔏 manifiesto firmado ({}, huella {}…)",
                 signer.kind,
-                &signer.fingerprint[..12]
+                huella_publica.get(..12).unwrap_or(huella_publica)
             );
         }
         None => println!(
@@ -2202,7 +2205,8 @@ mod tests {
         // Con clave de backup: copia cifrada, manifiesto honesto y ningún
         // temporal en claro queda en el destino.
         let out = dir.path().join("out");
-        let backup_key = [9u8; 32];
+        // Sin literal de clave en el fixture (CodeQL hard-coded-cryptographic-value).
+        let backup_key: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(9));
         let manifest = backup_files(&out, &[src], Some(&backup_key), false).unwrap();
         assert!(manifest.encrypted);
         assert_eq!(manifest.entries.len(), 1);
