@@ -487,6 +487,8 @@ pub async fn runtime_me_handler(State(state): State<Arc<HttpState>>)
     if let Err(r) = enabled_guard() { return *r; }
     match resolve_me_delivery(&state, "rest") {
         Ok(delivery) => {
+            // MUTACION-TARGET (ronda6-21): quitar el no-store pone rojo
+            // runtime_me_cache_http::runtime_me_no_se_cachea.
             let mut resp = (StatusCode::OK, Json(delivery)).into_response();
             resp.headers_mut().insert(axum::http::header::CACHE_CONTROL,
                 axum::http::HeaderValue::from_static("no-store"));
