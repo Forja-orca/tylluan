@@ -1064,6 +1064,15 @@ mod tests {
         let mut dev = principal("admin", AclAuthKind::MasterToken, None, "token:d");
         dev.context = Some(AclContext::DevBypass);
         assert!(!dev.is_human_operator());
+        // Hallazgo de deep2 (mutacion 1b del lote 101): quitar InternalTrusted de la
+        // exclusion no ponia rojo nada. Contexto interno con credencial maestra
+        // (no es el caso real, pero la exclusion es defensa en profundidad) y stdio.
+        let mut interno = principal("admin", AclAuthKind::MasterToken, None, "token:i");
+        interno.context = Some(AclContext::InternalTrusted);
+        assert!(!interno.is_human_operator(), "contexto interno no es humano");
+        let mut stdio = principal("admin", AclAuthKind::PanelSession, None, "token:s");
+        stdio.context = Some(AclContext::StdioLocalTrusted);
+        assert!(!stdio.is_human_operator(), "stdio local no es humano");
         // La clase operador sigue siendo mas ancha: no se rompe lo demas.
         assert!(principal("admin", AclAuthKind::DevBypass, None, "token:d").is_operator());
     }

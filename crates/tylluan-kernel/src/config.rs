@@ -6202,6 +6202,21 @@ mod tests {
         assert_eq!(def.security.audit_chain_cache_ttl_secs, 60);
     }
 
+    /// Lote 101: los tomls que la imagen Docker copia como configuracion
+    /// de arranque tienen que parsear con `deny_unknown_fields` (la oleada 5
+    /// lo puso en [federation]; `enabled = false` ahi tumbo el docker-smoke:
+    /// el kernel se niega a arrancar con una configuracion a medias).
+    #[test]
+    fn tomls_de_docker_parsean_como_config_de_arranque() {
+        for nombre in ["tylluan.docker.toml", "tylluan.docker-secondary.toml"] {
+            let ruta = format!("{}/../../{nombre}", env!("CARGO_MANIFEST_DIR"));
+            let texto = std::fs::read_to_string(&ruta)
+                .unwrap_or_else(|e| panic!("leer {nombre}: {e}"));
+            toml::from_str::<TylluanConfig>(&texto)
+                .unwrap_or_else(|e| panic!("{nombre} debe parsear como config de arranque: {e}"));
+        }
+    }
+
     /// M-8 (oleada 5): el ejemplo que el operador copia parsea tal
     /// cual, y descomentar las claves oleada 5 en su sitio tambien:
     /// journal/TTL bajo [security], webhook/escaneo bajo [defense],

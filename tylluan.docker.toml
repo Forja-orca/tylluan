@@ -34,4 +34,3 @@ enabled = false
 always_on = []
 
 [federation]
-enabled = false

@@ -288,6 +288,10 @@ async fn login_y_me_con_csrf_no_se_cachean() {
     .await;
     assert_eq!(resp.status, StatusCode::OK, "login: {}", resp.body);
     assert!(resp.body.contains("csrf_token"), "el login lleva CSRF: {}", resp.body);
+    // Hallazgo de deep2 (mutacion 2b del lote 101): el techo absoluto de la sesion
+    // viaja en la respuesta (por defecto 168 h) y ningun test lo exigia.
+    assert!(resp.body.contains("\"absolute_ttl_hours\""),
+        "el login declara el techo absoluto: {}", resp.body);
     assert_eq!(resp.cache_control.as_deref(), Some("no-store"),
         "login con CSRF no cacheable");
     let cookie = resp.set_cookie.expect("login emite cookie")
