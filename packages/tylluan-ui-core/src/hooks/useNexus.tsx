@@ -32,6 +32,7 @@ interface NexusContextType {
   agentProfiles: AgentProfile[];
   bridge: NexusBridge | null;
   loginWithMasterToken: (token: string) => Promise<boolean>;
+  pairWithCode: (code: string) => Promise<boolean>;
   refreshData: () => Promise<void>;
   refreshGraph: () => Promise<void>;
   clearLogs: () => void;
@@ -238,6 +239,13 @@ export const NexusProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return ok;
   };
 
+  const pairWithCode = async (code: string): Promise<boolean> => {
+    if (!bridgeRef.current) return false;
+    const ok = await bridgeRef.current.pairWithCode(code);
+    if (ok) refreshData();
+    return ok;
+  };
+
   const clearLogs = useCallback(() => {
     setEvents([]);
   }, []);
@@ -248,7 +256,7 @@ export const NexusProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       loading, error,
       goldenSignals, guildsUtilization, memoryRetention, sloSummary,
       interoception, healthDetailed, sysStatus, agentProfiles,
-      bridge: bridgeRef.current, loginWithMasterToken, refreshData, refreshGraph, clearLogs
+      bridge: bridgeRef.current, loginWithMasterToken, pairWithCode, refreshData, refreshGraph, clearLogs
     }}>
       {children}
     </NexusContext.Provider>

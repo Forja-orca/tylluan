@@ -78,3 +78,29 @@ describe('AuthModal — Copiar token de conexión', () => {
     });
   });
 });
+
+describe('AuthModal — emparejamiento por codigo de la consola', () => {
+  it('sin onPair no muestra el bloque del codigo (los otros usos del modal no cambian)', () => {
+    render(<AuthModal isOpen={true} onClose={vi.fn()} onSave={vi.fn()} />);
+    expect(screen.queryByLabelText(/código de la consola/i)).not.toBeInTheDocument();
+  });
+
+  it('manda el codigo en mayuscula a onPair y no dispara onSave', () => {
+    const onPair = vi.fn();
+    const onSave = vi.fn();
+    render(<AuthModal isOpen={true} onClose={vi.fn()} onSave={onSave} onPair={onPair} />);
+    fireEvent.change(screen.getByLabelText(/¿No tienes el token\?/i), { target: { value: 'abcd2345' } });
+    fireEvent.click(screen.getByRole('button', { name: /Emparejar/i }));
+    expect(onPair).toHaveBeenCalledWith('ABCD2345');
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('un codigo de menos de 8 caracteres avisa y no llama a onPair', () => {
+    const onPair = vi.fn();
+    render(<AuthModal isOpen={true} onClose={vi.fn()} onSave={vi.fn()} onPair={onPair} />);
+    fireEvent.change(screen.getByLabelText(/¿No tienes el token\?/i), { target: { value: 'ABC' } });
+    fireEvent.click(screen.getByRole('button', { name: /Emparejar/i }));
+    expect(onPair).not.toHaveBeenCalled();
+    expect(screen.getByText(/El código tiene 8 letras y números/i)).toBeInTheDocument();
+  });
+});
