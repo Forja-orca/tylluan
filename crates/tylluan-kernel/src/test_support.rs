@@ -47,6 +47,14 @@ pub(crate) fn capture_warns<F: FnOnce()>(f: F) -> String {
         .with_max_level(tracing::Level::WARN)
         .with_writer(SharedWriter(buf.clone()))
         .finish();
-    tracing::subscriber::with_default(subscriber, f);
+    // Con tests en paralelo, otro hilo puede haber cacheado el callsite como
+    // «sin interes» (NoSubscriber) justo antes de que este `with_default` lo
+    // instale: el WARN se pierde y el test falla en CI pero no en local
+    // (lote 101: embedding_save_failure_warns_and_counts). Reconstruir la
+    // cache de intereses con el subscriber ya activo lo evita.
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        f()
+    });
     buf.contents()
 }

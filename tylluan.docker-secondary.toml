@@ -32,7 +32,6 @@ enabled = true
 always_on = []
 
 [federation]
-enabled = true
 
 [[federation_peers]]
 name     = "native-primary"
