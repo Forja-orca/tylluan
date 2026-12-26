@@ -1,4 +1,5 @@
 mod instances;
+mod join;
 
 use clap::{Parser, Subcommand, ValueEnum, ValueHint};
 use anyhow::{Result, Context};
@@ -119,6 +120,42 @@ enum Commands {
         /// Bearer token for authenticated instances
         #[arg(long, short)]
         token: Option<String>,
+    },
+    /// Enrol this agent in a local kernel and connect Claude Code to it
+    Join {
+        /// Name of the agent
+        #[arg(long, default_value = "claude")]
+        name: String,
+        /// Local kernel URL (default: the port of --instance)
+        #[arg(long)]
+        url: Option<String>,
+        /// Program that is asking
+        #[arg(long, default_value = "claude-code")]
+        client: String,
+        /// Name of the MCP server in Claude Code
+        #[arg(long, default_value = "tylluan")]
+        server_name: String,
+        /// Only print the MCP configuration
+        #[arg(long)]
+        print_only: bool,
+    },
+    /// Print the HTTP headers of an enrolled agent (Claude Code `headersHelper`)
+    #[command(hide = true)]
+    AgentHeaders {
+        name: String,
+        #[arg(long)]
+        port: u16,
+    },
+    /// Operator: approve or reject agents asking to join
+    Agents {
+        /// Local kernel URL (default: the port of --instance)
+        #[arg(long, global = true)]
+        url: Option<String>,
+        /// Operator token (default: TYLLUAN_TOKEN or the .tylluan-token of the install)
+        #[arg(long, global = true)]
+        token: Option<String>,
+        #[command(subcommand)]
+        action: join::AgentsAction,
     },
     /// Audit chain verification (tamper detection)
     Audit {
@@ -1104,6 +1141,23 @@ async fn main() -> Result<()> {
             Command::new(exe_path)
                 .arg("--download-models")
                 .status()?;
+        }
+        Commands::Join { name, url, client, server_name, print_only } => {
+            let install_dir = default_install_dir().context("no home directory")?;
+            let url = url.unwrap_or_else(|| format!("http://127.0.0.1:{inst_port}"));
+            join::join(&install_dir, join::JoinOptions { name, client, url, server_name, print_only }).await?;
+        }
+        Commands::AgentHeaders { name, port } => {
+            let install_dir = default_install_dir().context("no home directory")?;
+            join::agent_headers(&install_dir, port, &name)?;
+        }
+        Commands::Agents { url, token, action } => {
+            let token = resolve_cli_token(token).or_else(|| {
+                let file = std::fs::read_to_string(default_install_dir()?.join(".tylluan-token")).ok();
+                pick_token(None, None, file)
+            });
+            let url = url.unwrap_or_else(|| format!("http://127.0.0.1:{inst_port}"));
+            join::agents(&url, token, action, join::confirm_in_terminal).await?;
         }
         Commands::Connect { url, host, token } => {
             let base = resolve_url(url, host)?;
