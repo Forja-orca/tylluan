@@ -492,7 +492,8 @@ pub async fn enroll_decide_handler(
         return error(
             StatusCode::BAD_REQUEST,
             "role_not_grantable",
-            "enrolment grants only the 'reader' or 'writer' role",
+            "enrolment grants only the 'reader' or 'writer' role, and it must be defined \
+             without '*' under [security.acl.roles] in tylluan.toml, e.g. writer = [\"knowledge\", \"coloquio\"]",
         );
     }
     let reserved_by_approval = pending()
