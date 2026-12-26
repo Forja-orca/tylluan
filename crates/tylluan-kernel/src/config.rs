@@ -14,6 +14,11 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Digest;
 
+// `toml::Value` (untyped) para las dos secciones heredadas que se aceptan pero
+// no se usan: [proxy.wsl] y [tui]. deny_unknown_fields se conserva en la raiz,
+// asi que cualquier otra errata sigue fallando al arrancar.
+use toml::Value;
+
 #[derive(Debug, Clone)]
 pub struct GremioDiscovery {
     pub name: String,
@@ -148,6 +153,15 @@ pub struct TylluanConfig {
 
     #[serde(default)]
     pub external_mcp: Vec<ExternalMcpConfig>,
+
+    /// Secciones heredadas de tylluan.toml pre-oleada 5: se aceptan (para no
+    /// romper configs viejas con [proxy.wsl] o [tui]) pero se ignoran por
+    /// completo. deny_unknown_fields se conserva en la raiz, con lo que
+    /// cualquier otra errata (p. ej. [securitty]) sigue fallando al arrancar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tui: Option<Value>,
 
     #[serde(default)]
     pub federation_peers: Vec<crate::federation::FederationPeer>,
@@ -5466,7 +5480,7 @@ impl TylluanConfig {
         let mut config = if let Some(path) = &config_path {
             info!("📄 Loading config from: {}", path.display());
             let content = std::fs::read_to_string(path)?;
-            toml::from_str(&content).map_err(|e| {
+            Self::from_toml_str(&content).map_err(|e| {
                 anyhow::anyhow!(
                     "tylluan.toml no es válido y no arranco con una configuración a medias: {e}. \
                      Si es una errata en [security] (por ejemplo `encrypt_at_restt` en vez de \
@@ -5492,6 +5506,24 @@ impl TylluanConfig {
         config.validate_security();
 
         Ok(config)
+    }
+
+    /// Parsea un `tylluan.toml` (texto) y avisa de las secciones heredadas.
+    ///
+    /// Las secciones heredadas `[proxy.wsl]` y `[tui]` se aceptan pero se
+    /// ignoran por completo (deny_unknown_fields se conserva en la raíz,
+    /// con lo que cualquier otra errata sigue fallando al arrancar) y se
+    /// anuncia su presencia con un WARN para que el operador las quite.
+    fn from_toml_str(s: &str) -> anyhow::Result<Self> {
+        let cfg: Self = toml::from_str(s)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if cfg.proxy.is_some() {
+            warn!("seccion heredada [proxy] ignorada: quitala de tylluan.toml");
+        }
+        if cfg.tui.is_some() {
+            warn!("seccion heredada [tui] ignorada: quitala de tylluan.toml");
+        }
+        Ok(cfg)
     }
 
     /// Validates security constraints and normalizes dangerous configurations.
@@ -8610,6 +8642,51 @@ mod bash_interpreters_tests {
         assert!(
             bash_interpreters_env("", true).is_none(),
             "empty guild name must return None"
+        );
+    }
+
+    // ────────────────────────────────────────────────────────────────
+    //  NEW TESTS FOR PROXY/TUI HEREDADAS + SECURITY REGRESSIONS
+    // ────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn proxy_tui_heredadas_parsean_ignoradas_con_warn() {
+        let toml = "[proxy.wsl]\nenabled = true\nport = 3030\n[tui]\ntheme = \"dark\"\n";
+        let warns = crate::test_support::capture_warns(|| {
+            let _cfg: TylluanConfig = TylluanConfig::from_toml_str(toml)
+                .expect("parsed");
+        });
+        assert!(
+            warns.contains("seccion heredada [proxy] ignorada: quitala de tylluan.toml"),
+            "faltó el WARN de [proxy]: {warns}"
+        );
+        assert!(
+            warns.contains("seccion heredada [tui] ignorada: quitala de tylluan.toml"),
+            "faltó el WARN de [tui]: {warns}"
+        );
+    }
+
+    #[test]
+    fn securitty_errata_todavia_falla_al_arrancar() {
+        let err = toml::from_str::<TylluanConfig>(
+            "[securitty]\nencrypt_at_rest = true\n",
+        )
+        .expect_err("securitty debe ser error");
+        assert!(
+            err.to_string().contains("securitty"),
+            "debe nombrarse: {err}"
+        );
+    }
+
+    #[test]
+    fn campo_desconocido_en_otra_seccion_todavia_falla() {
+        let err = toml::from_str::<TylluanConfig>(
+            "[security]\nexist_no_such_key = true\n",
+        )
+        .expect_err("campo desconocido debe ser error");
+        assert!(
+            err.to_string().contains("exist_no_such_key"),
+            "debe nombrar el campo desconocido: {err}"
         );
     }
 }

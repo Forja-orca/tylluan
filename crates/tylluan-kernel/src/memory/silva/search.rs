@@ -1058,7 +1058,14 @@ pub const LIKE_FALLBACK_WINDOW_ROWS: usize = 8000;
                      LIMIT {max_results}"
                 );
                 let mut stmt = conn.prepare(&sql)?;
-                let refs: Vec<&dyn rusqlite::types::ToSql> = vec![&pattern, &ventana];
+                // U-TEST-VENTANA-LIKE: los placeholders ?3.. de type IN (...)
+                // necesitan sus valores; sin ellos query_map fallaba y toda
+                // busqueda con tipos y FTS vacio devolvia error en vez del
+                // LIKE acotado (rama sin test hasta ahora).
+                let mut refs: Vec<&dyn rusqlite::types::ToSql> = vec![&pattern, &ventana];
+                for t in type_filter {
+                    refs.push(t);
+                }
                 let rows = stmt.query_map(refs.as_slice(), Self::map_node_row)?;
                 rows.filter_map(|r| r.ok()).collect::<Vec<_>>()
             } else {
@@ -2105,6 +2112,16 @@ mod r3_tests {
             "el dato VIEJO (r3a, rowid 1) esta FUERA de la ventana: {:?}",
             ids
         );
+        // U-TEST-VENTANA-LIKE: la SEGUNDA condicion rowid (rama con filtro
+        // de tipos) tampoco tenia test que la matara, y esa rama ni
+        // ejecutaba (faltaban los parametros ?3..). Con tipos, ventana 1:
+        // solo el reciente, sin error.
+        let r = silva.search_impl("gammax", 10, Some(&["lesson"]), 1).await.unwrap();
+        let ids: Vec<String> = r.iter().map(|g| g.id.clone()).collect();
+        assert_eq!(ids, vec!["r3b".to_string()], "rama con tipos: solo el reciente en ventana");
+        // Tipo que no casa: vacio, no error ni el viejo.
+        let r = silva.search_impl("gammax", 10, Some(&["note"]), 10).await.unwrap();
+        assert!(r.is_empty(), "tipo sin coincidencia debe dar vacio: {:?}", r.iter().map(|g| g.id.clone()).collect::<Vec<_>>());
     }
 }
 
