@@ -2496,6 +2496,15 @@ pub fn embeddings_estado(
     }
 }
 
+/// U106: `ok` de un pilar en /health?verbose dice si el pilar RESPONDE, no
+/// si tiene contenido. Antes silva era `node_count > 0` (una instalacion
+/// nueva, vacia y sana, salia con el pilar caido) y guilds `active > 0`
+/// (perfil minimo/lazy sin guilds arriba = falso caido), mientras un error
+/// real de conteo se tapaba con unwrap_or(0) y se confundia con vacio.
+/// MUTACION: volver a `> 0` pone rojo u106_pilar_vacio_sano_no_es_caido.
+pub fn pilar_silva_ok(conteo_ok: bool) -> bool { conteo_ok }
+pub fn pilar_guilds_ok(total: usize, active: usize) -> bool { total == 0 || active > 0 }
+
 /// D1: un embeddings degradado degrada readiness (BM25 sigue respondiendo,
 /// así que no es `failed`); activo/apagado no tocan el veredicto de guilds.
 pub fn readiness_con_embeddings(base: Readiness, embeddings: EmbeddingsEstado) -> Readiness {
@@ -2660,7 +2669,9 @@ async fn health_handler(
     }
 
     if query.verbose.unwrap_or(false) {
-        let node_count = state.silva.node_count().await.unwrap_or(0);
+        let node_count_res = state.silva.node_count().await;
+        let silva_ok = pilar_silva_ok(node_count_res.is_ok());
+        let node_count = node_count_res.unwrap_or(0);
         let edge_count = state.silva.edge_count().await.unwrap_or(0);
         let (total_guilds, active_guilds) =
             stats_con_limite(state.registry.guild_stats(), REGISTRO_TIMEOUT)
@@ -2759,8 +2770,8 @@ async fn health_handler(
                     "estado": reranker_estado.codigo(),
                     "detalle": reranker_estado.health_json(),
                 },
-                "silva":      { "ok": node_count > 0, "nodes": node_count, "edges": edge_count },
-                "guilds":     { "ok": active_guilds > 0, "active": active_guilds, "total": total_guilds, "down": guilds_down },
+                "silva":      { "ok": silva_ok, "nodes": node_count, "edges": edge_count },
+                "guilds":     { "ok": pilar_guilds_ok(total_guilds, active_guilds), "active": active_guilds, "total": total_guilds, "down": guilds_down },
                 "mesh":       { "ok": p2p_sessions > 0 || dht_peers > 0,
                                 "p2p_sessions": p2p_sessions, "dht_peers": dht_peers },
                 "sovereign_tools": {
@@ -3057,6 +3068,18 @@ mod tests {
             .build()
             .expect("request valida");
         assert!(sin_token.headers().get(reqwest::header::AUTHORIZATION).is_none());
+    }
+
+    /// U106: pilar vacio pero que responde no es pilar caido; el que no
+    /// responde (error de conteo) o con guilds registrados y ninguno
+    /// arriba, si.
+    #[test]
+    fn u106_pilar_vacio_sano_no_es_caido() {
+        assert!(pilar_silva_ok(true), "silva vacia (0 nodos) que cuenta bien esta sana");
+        assert!(!pilar_silva_ok(false), "error al contar = pilar caido");
+        assert!(pilar_guilds_ok(0, 0), "perfil minimo sin guilds no es caida");
+        assert!(pilar_guilds_ok(10, 1));
+        assert!(!pilar_guilds_ok(10, 0), "guilds registrados y ninguno arriba = caido");
     }
 
     /// D212 (DEC-20261118-18): la tabla de decisión, sin servidor.
