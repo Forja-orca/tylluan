@@ -1522,7 +1522,7 @@ GuildLauncher::Python { module_path } => {
                     let Some(sb) = sb else {
                         error!("❌ Sandbox para guild '{}' exige Docker pero la configuración no es válida o no está cargada; el guild no se arranca en sandbox ni se ejecuta en el host en silencio", self.name);
                         self.down_reason = Some(DownReason::SpawnFailed);
-                        self.set_last_error("sandbox exigido pero configuracion Docker invalida: el guild no se lanza en el host en silencio; revisa [sandbox] en tylluan.toml");
+                        self.set_last_error("sandbox exigido pero configuracion Docker invalida: el guild no se lanza en el host en silencio; revisa [security.sandbox] en tylluan.toml");
                         anyhow::bail!("sandbox configuration invalid for guild '{}'; refusing to run on host", self.name);
                     };
                     en_docker = true;

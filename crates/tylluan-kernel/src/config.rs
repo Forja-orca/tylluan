@@ -162,6 +162,12 @@ pub struct TylluanConfig {
     pub proxy: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tui: Option<Value>,
+    /// `[sandbox.default]`: lo escribio el instalador hasta v0.17.4 y nunca
+    /// lo leyo nadie. Sin esto, actualizar deja el kernel sin arrancar. Solo
+    /// esa forma: el sandbox real es `[security.sandbox]`, y aceptar aqui
+    /// cualquier cosa dejaria creer protegido a quien se equivoque de sitio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<RetiredSandbox>,
 
     #[serde(default)]
     pub federation_peers: Vec<crate::federation::FederationPeer>,
@@ -687,6 +693,10 @@ pub struct FederationConfig {
     /// cada par.
     #[serde(default)]
     pub allow_transitive_replication: bool,
+    /// Retirada tras v0.16.0, que la escribia al guardar la configuracion.
+    /// Se acepta y no se usa.
+    #[serde(default, skip_serializing)]
+    pub auto_sync_interval_secs: Option<u64>,
 }
 fn default_auto_sync_mode() -> String { "push".to_string() }
 
@@ -697,6 +707,7 @@ impl Default for FederationConfig {
             sync_interval_ms: default_sync_interval(),
             circle: None,
             allow_transitive_replication: false,
+            auto_sync_interval_secs: None,
         }
     }
 }
@@ -4480,6 +4491,13 @@ pub struct BashConfig {
 }
 
 /// M31-P1: Per-agent permission rules.
+/// Forma exacta de la seccion retirada `[sandbox.default]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetiredSandbox {
+    pub default: Value,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentPermission {
@@ -5523,6 +5541,9 @@ impl TylluanConfig {
         if cfg.tui.is_some() {
             warn!("seccion heredada [tui] ignorada: quitala de tylluan.toml");
         }
+        if cfg.sandbox.is_some() {
+            warn!("seccion heredada [sandbox.default] ignorada: quitala de tylluan.toml (el sandbox real es [security.sandbox])");
+        }
         Ok(cfg)
     }
 
@@ -6232,6 +6253,65 @@ mod tests {
         assert!(def.security.allow_injection_examples_in_notes);
         assert!(def.security.journal_args_summary);
         assert_eq!(def.security.audit_chain_cache_ttl_secs, 60);
+    }
+
+    /// U-CONFIG-SANDBOX / U-ALTA-ROLES: lo que `tylluan-cli install` escribe
+    /// tiene que arrancar con este kernel y permitir aprobar un alta. Se lee
+    /// la plantilla de la propia CLI, no una copia.
+    #[test]
+    fn plantilla_de_instalacion_arranca_y_define_roles_de_alta() {
+        let cli = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tylluan-cli/src/main.rs"
+        ))
+        .expect("leer la CLI")
+        .replace("\r\n", "\n");
+        let entre = |abre: &str, cierra: &str| {
+            let i = cli.find(abre).unwrap_or_else(|| panic!("no encuentro {abre}"));
+            let resto = &cli[i + abre.len()..];
+            let j = resto.find(cierra).unwrap_or_else(|| panic!("no cierra {abre}"));
+            resto[..j].to_string()
+        };
+        let plantilla = entre("format!(\n        r##\"", "\"##");
+        let silva = entre("InstallProfile::Portable => r#\"", "\"#,");
+        for (modelo, dim, bloque) in [("none", "0", silva.as_str()), ("bge-small", "384", "")] {
+            let toml_txt = plantilla
+                .replace("{profile}", "portable")
+                .replace("{port}", "47004")
+                .replace("{embedding_model}", modelo)
+                .replace("{vector_dimensions}", dim)
+                .replace("{silva_block}", bloque);
+            let cfg: TylluanConfig = toml::from_str(&toml_txt)
+                .unwrap_or_else(|e| panic!("la configuracion instalada no arranca: {e}"));
+            assert!(cfg.sandbox.is_none(), "la plantilla no debe escribir [sandbox]");
+            let acl = &cfg.security.acl;
+            assert_eq!(acl.default_role, "guest");
+            // Alta aprobada = lo minimo: nada que lea ficheros ni ejecute.
+            for rol in ["reader", "writer"] {
+                let guilds = acl.roles.get(rol).unwrap_or_else(|| panic!("falta el rol {rol}"));
+                assert_eq!(guilds, &["knowledge", "coloquio"], "{rol}");
+            }
+            assert!(acl.roles.get("guest").is_some_and(|g| g.is_empty()));
+        }
+    }
+
+    /// Actualizar desde v0.17.4: su instalador escribio [sandbox.default].
+    /// Se acepta y se ignora; una errata en la raiz sigue fallando.
+    #[test]
+    fn config_de_v0174_con_sandbox_sigue_arrancando() {
+        let viejo = "[nexus]\nport = 47004\n\n[sandbox.default]\n\
+                     image = \"python:3.12-slim\"\nmemory = \"512m\"\ntimeout_secs = 60\n";
+        let cfg: TylluanConfig = toml::from_str(viejo).expect("config de v0.17.4");
+        assert!(cfg.sandbox.is_some());
+        for mal_puesto in ["[sandbox]\nenabled = true\n", "[sandbox]\nprofile = \"strict\"\n"] {
+            toml::from_str::<TylluanConfig>(mal_puesto)
+                .expect_err("un sandbox mal puesto no puede arrancar en silencio");
+        }
+        toml::from_str::<TylluanConfig>("[federation]\nauto_sync_interval_secs = 300\n")
+            .expect("config de v0.16.0");
+        let err = toml::from_str::<TylluanConfig>("[sandbx.default]\nimage = \"x\"\n")
+            .expect_err("una errata no puede pasar");
+        assert!(err.to_string().contains("sandbx"), "{err}");
     }
 
     /// Lote 101: los tomls que la imagen Docker copia como configuracion

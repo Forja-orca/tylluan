@@ -383,7 +383,9 @@ default_role = "guest"
 [security.acl.roles]
 guest = []
 reader = ["knowledge", "coloquio", "monitor", "websearch"]
-writer = ["knowledge", "coloquio", "monitor", "websearch", "filesystem", "git", "code_analysis"]
+# filesystem, git, code_analysis and bash can reach files outside the project:
+# add them only for agents you would trust with your whole user account.
+writer = ["knowledge", "coloquio", "monitor", "websearch"]
 admin = ["*"]
 
 # Guild credentials (A-07): each guild process gets its own ephemeral

@@ -1989,6 +1989,20 @@ transport = ["http", "sse"]
 # which log a warning and run unencrypted instead of silently failing.
 # Key resolved from: TYLLUAN_DB_KEY env var > OS keychain > file fallback.
 
+# Agents join with `POST /api/v1/acl/enroll` and you approve them as
+# `reader` or `writer`; both must be defined here. Anything else is `guest`,
+# which can use no guild. Both start minimal on purpose: add guilds that read
+# files or run commands (filesystem, git, code_analysis, bash) only for agents
+# you would trust with your whole user account (a guild added to `writer` is
+# granted to every enrolled writer).
+[security.acl]
+default_role = "guest"
+
+[security.acl.roles]
+guest = []
+reader = ["knowledge", "coloquio"]
+writer = ["knowledge", "coloquio"]
+
 # ── Data paths ──────────────────────────────────────────────────────
 [memory]
 db_path = "./data/tylluan.db"
@@ -2020,13 +2034,6 @@ lazy_timeout_secs = 300
 # Always-on guilds that start with the kernel.
 [guilds.core]
 always_on = ["bash", "memory", "filesystem"]
-
-# ── Monitoring ──────────────────────────────────────────────────────
-# Optional: sandbox images for secure code execution.
-[sandbox.default]
-image = "python:3.12-slim"
-memory = "512m"
-timeout_secs = 60
 "##
     )
 }
