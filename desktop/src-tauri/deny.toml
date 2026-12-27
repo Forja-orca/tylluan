@@ -17,6 +17,14 @@ unmaintained = "none"
 # 0.42.0 en desktop/src-tauri/Cargo.lock (correccion quick-xml >= 0.41 aplicada). Espejo OSV
 # sincronizado en osv-scanner.toml (raiz).
 ignore = [
+    # 2026-12-27 (dueno: equipo Tylluan, revisar antes del 2027-03-31):
+    # RUSTSEC-2026-0724, zbus deja de leer ante una cabecera D-Bus desconocida
+    # (denegacion de servicio local, solo Linux).
+    # Las versiones < 6.0 tambien se cortan con un flag desconocido, que el
+    # dbus-daemon actual si reenvia. Corregido en >= 6.9.0 (la copia
+    # 6.x ya esta en 6.9.0). Queda zbus 5.19.0, que fijan tauri-plugin-notification,
+    # -opener y -single-instance; retirar esta linea cuando pasen a zbus 6.9.
+    "RUSTSEC-2026-0724",
     # C-07 (D8, 2026-12-16, dueno: equipo Tylluan, revisar al subir Tauri/GTK
     # o antes del 2027-06-16): glib 0.18.5 RUSTSEC-2024-0429, unsoundness en
     # VariantStrIter corregida en glib 0.20. glib entra por el arbol GTK de
