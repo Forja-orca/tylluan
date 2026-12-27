@@ -2802,15 +2802,18 @@ mod tests {
             }
             tx.commit().unwrap();
         }
+        let _ = crate::transport::server::handler_do::take_chain_rows_hashed();
         let t0 = std::time::Instant::now();
         let report1 = evaluate(&kernel_snapshot_at(Some(&cfg), data, &audit_db));
         let first = t0.elapsed();
+        let rows_first = crate::transport::server::handler_do::take_chain_rows_hashed();
         let t1 = std::time::Instant::now();
         let report2 = evaluate(&kernel_snapshot_at(Some(&cfg), data, &audit_db));
         let second = t1.elapsed();
+        let rows_second = crate::transport::server::handler_do::take_chain_rows_hashed();
         eprintln!(
-            "coste foto guardian diario 60000 filas: primera {:?}, incremental {:?}",
-            first, second
+            "coste foto guardian diario 60000 filas: primera {:?} ({} filas), incremental {:?} ({} filas)",
+            first, rows_first, second, rows_second
         );
         assert_eq!(report1.findings, report2.findings, "incremental = mismo informe");
         assert!(
@@ -2825,6 +2828,19 @@ mod tests {
         assert!(
             second < first * 2,
             "la incremental no debe ser mucho peor: primera {first:?}, segunda {second:?}"
+        );
+        // H-O5-02 cerrado midiendo trabajo, no segundos: la primera
+        // foto hashea el diario entero y la segunda reusa la cache
+        // incremental (no rehashea). MUTACION: TTL 0 / cache fuera
+        // en la incremental pone rows_second en 60000 y esto rojo,
+        // aunque los tiempos de pared no lo distinguieran.
+        assert!(
+            rows_first >= 60_000,
+            "primera foto verifica la cadena entera: {rows_first} filas"
+        );
+        assert!(
+            rows_second < 1_000,
+            "segunda foto reusa la cache, no rehashea: {rows_second} filas"
         );
     }
 

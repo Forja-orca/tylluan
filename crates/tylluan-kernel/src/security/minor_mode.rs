@@ -68,6 +68,23 @@ pub fn enabled() -> bool {
     on
 }
 
+/// Instrucciones de `initialize` con el aviso de modo menor
+/// ANTEPUESTO al paquete del puesto (E3.1): ambos se ven y el aviso
+/// va primero, tambien si el arnes corta el texto. Apagado: el
+/// paquete tal cual, sin friccion. `pub(crate)`: si el sitio de
+/// llamada desaparece, clippy -D warnings lo caza como dead_code.
+pub(crate) fn instructions_with_minor_notice(
+    minor_enabled: bool,
+    paquete: Option<&str>,
+) -> Option<String> {
+    match (minor_enabled, paquete) {
+        (true, Some(p)) => Some(format!("{NOTICE_ES}\n\n{p}")),
+        (true, None) => Some(NOTICE_ES.to_string()),
+        (false, Some(p)) => Some(p.to_string()),
+        (false, None) => None,
+    }
+}
+
 /// ¿Puede este aprobador aprobar un plan? En modo menor solo el
 /// operador real humano (`Principal::is_human_operator`: panel o
 /// maestro); stdio, dev-bypass y agentes no, ni por par ni el propio.
@@ -438,6 +455,27 @@ mod tests {
                 "{guild}/{tool} con sandbox estricto"
             );
         }
+    }
+
+    #[test]
+    fn aviso_menor_antepuesto_al_paquete_del_puesto() {
+        // Revision oleada 5: el contrato del TL (aviso antepuesto al
+        // paquete E3.1) no tenia test; quitarlo o posponerlo pasaba.
+        // MUTACION: paquete primero o aviso fuera pone esto rojo.
+        let con = instructions_with_minor_notice(true, Some("PAQUETE DEL PUESTO"))
+            .expect("con aviso");
+        assert!(con.starts_with(NOTICE_ES), "aviso primero: {con}");
+        assert!(con.ends_with("PAQUETE DEL PUESTO"), "paquete visible: {con}");
+        assert_eq!(
+            instructions_with_minor_notice(true, None).as_deref(),
+            Some(NOTICE_ES)
+        );
+        // Legitimo apagado: sin aviso y sin friccion.
+        assert_eq!(
+            instructions_with_minor_notice(false, Some("PAQUETE")).as_deref(),
+            Some("PAQUETE")
+        );
+        assert_eq!(instructions_with_minor_notice(false, None), None);
     }
 
     #[test]

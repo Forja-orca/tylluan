@@ -2967,6 +2967,13 @@ pub enum DbFileState {
 
 pub fn db_file_state(path: &Path) -> anyhow::Result<DbFileState> {
     use std::io::Read;
+    // `:memory:` no es un fichero (H-O5-01): SQLite lo abre en memoria
+    // aunque exista un fichero con ese nombre en el cwd, y en Windows
+    // abrirlo da os error 123. Se decide antes de tocar disco: no hay
+    // nada en disco que cifrar ni que juzgar.
+    if path == Path::new(":memory:") {
+        return Ok(DbFileState::Missing);
+    }
     // Cabecera parcial (1-15 bytes), a ceros o fichero menor que una
     // pagina: otro hilo/proceso puede estar creando la base en este
     // instante (SQLite crea el fichero y luego escribe la primera
@@ -2979,13 +2986,7 @@ pub fn db_file_state(path: &Path) -> anyhow::Result<DbFileState> {
     for attempt in 0..50 {
         let mut f = match fs::File::open(path) {
             Ok(f) => f,
-            // `:memory:` no es un fichero: en Windows abrirlo da "nombre de
-            // fichero no valido" (os error 123), no NotFound. Es una base en
-            // memoria, sin nada en disco que cifrar (H-O5-01).
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    || path == Path::new(":memory:") =>
-            {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(DbFileState::Missing)
             }
             Err(e) => {
