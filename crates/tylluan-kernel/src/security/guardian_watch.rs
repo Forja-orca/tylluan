@@ -1177,4 +1177,47 @@ mod heal_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // B1-F1 (U-O5-HUECOS-TEST, T8079): heal_rollback rechaza un destino que
+    // es un enlace simbolico; ninguna prueba lo ejercitaba, por eso la
+    // mutacion "rollback acepta destino symlink" sobrevivia. En maquinas
+    // sin privilegio de symlink el test no tiene efecto (salta con aviso);
+    // en unix corre siempre.
+    #[cfg(unix)]
+    fn crear_symlink(origen: &std::path::Path, destino: &std::path::Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(origen, destino)
+    }
+    #[cfg(windows)]
+    fn crear_symlink(origen: &std::path::Path, destino: &std::path::Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(origen, destino)
+    }
+
+    #[test]
+    fn rollback_destino_symlink_rechazado() {
+        let dir = temp_dir("symlink");
+        let audit = dir.join("guild_audit.db");
+        std::fs::write(dir.join(CACHE_FILE), b"{malformado").unwrap();
+        let cfg = cfg_autocuracion("preguntar");
+        let out = heal_apply(&dir, &audit, Some(&cfg), &[1u8; 32], "cache-huellas-malformada", true, 30);
+        assert_eq!(out.estado, "reparado", "{out:?}");
+        let snap = out.snapshot.expect("snapshot");
+        std::fs::remove_file(dir.join(CACHE_FILE)).unwrap();
+        let fuera = dir.join("fuera-del-perimetro.txt");
+        std::fs::write(&fuera, b"datos fuera").unwrap();
+        if let Err(e) = crear_symlink(&fuera, &dir.join(CACHE_FILE)) {
+            // En unix no hace falta privilegio: si falla, es un fallo real.
+            if cfg!(unix) {
+                panic!("no se pudo crear el enlace simbolico: {e}");
+            }
+            eprintln!("symlink no creable en esta maquina ({e}); verificacion sin efecto aqui");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let back = heal_rollback(&dir, &snap, 31);
+        assert_eq!(back.estado, "error", "{back:?}");
+        assert!(back.plain.contains("enlace simbolico"), "{back:?}");
+        assert!(is_symlink(&dir.join(CACHE_FILE)), "el enlace no debe tocarse");
+        assert_eq!(std::fs::read(&fuera).unwrap(), b"datos fuera", "lo apuntado intacto");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
