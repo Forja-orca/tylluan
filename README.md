@@ -28,17 +28,43 @@
 
 Tylluan is a local server that your AI tools connect to over [MCP](https://modelcontextprotocol.io) or plain REST. It gives them three things they do not have on their own:
 
-- **Memory that outlives the session.** Stored in a SQLite file on your disk and searched by keyword and, with an embedding profile, by vector similarity and a knowledge graph.
+- **Memory that outlives the session.** Stored in a SQLite file on your disk. Keyword search works without any model; vector similarity and a knowledge graph need an embedding profile. Search quality is being fixed, see [Where it stands](#where-it-stands-and-where-it-is-going).
 - **Tools that actually run.** Shell, git, files, Docker, web search, databases and more, through [46 "guilds"](guilds/README.md) (separate tool programs). `tylluan_do` has a plan (dry-run) mode, and calls made through the MCP tools are audited.
-- **One shared place for several agents.** Every client you connect reads and writes the same memory and can talk in shared channels.
+- **One shared place for several agents.** Clients you connect with the operator token share the same memory and can talk in shared channels.
 
 You bring the model and the client (Claude Code, Cursor, VS Code, …). Tylluan brings no language model of its own; its embedding models (optional) run locally. It is not a chat app and not an agent framework.
 
 > **Research software.** Tylluan runs real commands on your machine and has had no independent third-party security audit. Read [Security](#security-what-it-protects-and-what-it-does-not) and [DISCLAIMER.md](DISCLAIMER.md) before you put anything sensitive near it.
 
+
+## Where it stands and where it is going
+
+Tylluan is being narrowed to what it can do well: **basic tools, a protected memory, a defense shell, a disposable computer for the agent, and an encrypted link between Tylluan instances.** In the diagrams, colour means it exists on the `main` branch; faded and dashed means it is the goal and **is not built yet**. The latest release, v0.17.4, is older than `main`.
+
 <p align="center">
-  <img src="docs/assets/how-it-fits.svg" alt="Process map: MCP clients (Claude Code, Codex, Cursor, VS Code) and REST, A2A and dashboard clients reach the HTTP transport of one Rust process, tylluan-nexus, on 127.0.0.1 port 47004; approved federation peers join through the mesh (Ed25519, Noise NK/XK, per-space permissions). Every request passes auth and guards (bearer token, fail-closed ACL, Origin/Host 403) and then the six sovereign tools. Tools route intent to the guild registry, which spawns and supervises 46 Python FastMCP guilds over stdio JSON-RPC; they read and write SilvaDB (SQLite WAL with FTS5, graph and vectors), use in-process ONNX Runtime for embeddings (1024 dimensions) and reranking, call the opt-in kernel judges (write gate, sentinel, grammar) that run on their own ephemeral llama-server, and keep Coloquio channels plus the hash-chained audit log. A user-owned llama.cpp server is optional and never starts on its own." width="100%">
+  <img src="docs/assets/how-it-fits.svg" alt="How Tylluan fits together. Exists today: MCP and REST clients and the web dashboard reach access control (bearer token, roles, audit) and the defense shell; tylluan-cli join enrolls agents; tylluan_do routes plain-language requests to 46 guilds, memory and Coloquio channels. Not built yet: code mode, a disposable microVM computer, an encrypted iroh link and a guest channel that is never stored in memory." width="100%">
 </p>
+
+**Known problems today**
+
+- **Search is weak.** The keyword search requires every word of the query to match. On our own private bank of 40 questions about real notes, current search answers 8. A ranked any-word search answered 25 in a test outside the kernel; it is not integrated yet.
+- **Startup maintenance can delete memory.** On a copy of a real database, one start of a `main` build removed 2,174 memory nodes. Back up the `data/` folder before you upgrade.
+- **A newly approved agent can do little.** [`tylluan-cli join`](docs/guides/JOIN.md) connects it without copying tokens, but by default it enters as `reader`: it cannot save memories or use most guilds until you give it a wider role.
+- One guild (`repo_import`) did not answer in our last check; the other 45 did.
+
+**Being built, in this order**
+
+| Goal | Done when |
+|---|---|
+| Nothing is deleted on its own | a start and a night of background work leave the same records |
+| Better search, without downloading models | 25 of 40 or better inside the kernel, checked by CI |
+| A smaller product and a clean first install | a new installation starts with an empty memory |
+| Code mode: the agent writes one program over all tools | 500 tools do not make the model's context grow |
+| A disposable computer (microVM) to run things safely | a destructive script runs inside it and your machine is untouched |
+| Agents you approve can use everything | an approved agent saves memories and uses guilds without editing configuration |
+| Guests from another Tylluan over an encrypted link | the guest talks in its channel and sees nothing else |
+
+The disposable computer was tried with [microsandbox](https://github.com/superradcompany/microsandbox) on a clean Windows 11 inside a virtual machine: isolation held; creating a machine took 14 to 30 s and a command in a running one about 1 s. It is not part of Tylluan yet.
 
 ## Install
 
@@ -175,10 +201,10 @@ With the default configuration of the current `main` branch, every connected cli
 | `tylluan_recall` | Searches long-term memory (keyword; vector and graph with an embedding profile) |
 | `tylluan_think` | Reasons over the knowledge graph |
 | `tylluan_graph` | Direct graph operations: triples, paths, PageRank |
-| `tylluan_decide` | Answers a bounded question (choice, score or yes/no) or abstains. Today it applies deterministic rules and logs every decision; by default no model is connected to it |
+| `tylluan_decide` | Answers a bounded question or abstains. **It is scheduled for removal.** |
 
 <p align="center">
-  <img src="docs/assets/memory-flow.svg" alt="Memory pipeline. Write path: tylluan_remember passes the L1 injection filter (known patterns are rejected), is embedded with mxbai-embed-large (1024 dimensions, ONNX) and stored in SilvaDB (SQLite WAL with FTS5, graph and vectors); an optional asynchronous L2 write judge classifies the node as SAFE or SUSPICIOUS and sets a quarantine flag (opt-in, fails open). Recall path: tylluan_recall takes a query and a limit, classifies it into a retrieval tier (Fast, Balanced or Deep, by token count and entropy), then runs FTS5 BM25 plus cosine search fused with RRF at k equal to 60 (the graph adds a PageRank signal; Fast skips the vector scan), and the coherence gate (L1 patterns, L2 provenance, L3 semantic drift below 0.85, optional L4 judge) filters candidates before ranked memories and a gate-stats header return to the agent." width="100%">
+  <img src="docs/assets/memory-flow.svg" alt="Memory. Exists today: tylluan_remember passes an injection filter and is stored in SilvaDB; tylluan_recall runs a keyword search where every word must match, optionally vectors and graph, and a coherence gate filters the results. Not built yet: a ranked any-word search and a rule that nothing is deleted on its own." width="100%">
 </p>
 
 ## Profiles
@@ -210,7 +236,7 @@ To change profile, stop the kernel first, then run `tylluan-cli install --profil
 - It is not hardened for hostile networks. Keep it on `127.0.0.1`.
 - Several guilds need Python 3.11 or newer, and some (web search, for example) reach the internet when you ask them to.
 
-**Retrieval quality.** On LongMemEval-S (50 questions) with the BGE-M3 model, Tylluan scored Recall@5 82%, Recall@10 90%, median latency 12.9 ms on CPU ([raw results](benchmarks/longmemeval_v0.12.0.json)). That was v0.12.0 on 2026-07-05. Re-run on 2026-11-07 on `main` (release build, reranker off, same 50 questions): BGE-M3 reproduces it exactly (Recall@5 82%, Recall@10 90%; [raw](benchmarks/longmemeval_2026-11-07_bgem3.json)), and the current default `mxbai-embed-large` scores Recall@1 64%, Recall@5 84%, Recall@10 88% ([raw](benchmarks/longmemeval_2026-11-07_mxbai.json)). With 50 questions the difference between the two models is not statistically significant (McNemar on top-1, p=0.07): read it as "does not get worse", not as an improvement. It is a small set, the latency figures time only the search step, and it is not a comparison against other systems.
+**Retrieval quality.** On a public benchmark, LongMemEval-S (50 questions), with an embedding model, `main` scored Recall@5 84% with the default `mxbai-embed-large` ([raw](benchmarks/longmemeval_2026-11-07_mxbai.json)) and 82% with BGE-M3 ([raw](benchmarks/longmemeval_2026-11-07_bgem3.json)), measured on 2026-11-07. It is a small set and it says little about everyday use: on our own notes the result is much worse (see [Known problems](#where-it-stands-and-where-it-is-going)).
 
 ## Security: what it protects and what it does not
 
@@ -219,13 +245,15 @@ To change profile, stop the kernel first, then run `tylluan-cli install --profil
 - **Requests from web pages.** A page open in your browser could otherwise talk to the kernel on `127.0.0.1`. From v0.17.2 on the five MCP and SSE routes (`/messages`, `/mcp`, `/api/v1/mcp`, `/sse`, `/sse/download`) and every non-GET, non-HEAD route under `/api/v1/` reject requests with a non-local `Origin` or `Host` with 403, and the MCP endpoint requires `Content-Type: application/json`. If you run v0.17.1, keep `dev_mode = false`: a web page does not have your token, so it cannot call an authenticated kernel.
 - **Memory poisoning.** A coherence gate filters what `tylluan_recall` returns, with deterministic pattern, provenance and drift checks. An optional model-based classifier for ambiguous cases is off by default; when you enable it, it can quarantine or down-weight a memory. The plain REST search endpoint is not behind this gate yet.
 - **Tools.** Guilds run as normal operating-system processes with your user's rights. An opt-in Docker sandbox (`[security.sandbox]` in `tylluan.toml`, needs Docker) can isolate the bash and code guilds, or every guild in its `strict` profile. It is off by default, so out of the box a guild can do anything you can do. Tool calls made through the MCP tools are written to a hash-chained audit log; the direct REST endpoint for calling a guild is not audited yet, and an audit write that fails is logged as a warning rather than stopping the call.
-- **Not covered.** No independent third-party security audit. Federation is meant for a local network or your own VPN, not the open internet.
+- **Not covered.** No independent third-party security audit. Syncing between instances is meant for a local network or your own VPN, not the open internet.
 
 How to report a vulnerability: [SECURITY.md](SECURITY.md). Threat model: [docs/concepts/SECURITY.md](docs/concepts/SECURITY.md).
 
-## Federation
+## Connecting two Tylluans
 
-Two or more Tylluan instances can sync memories with peers you approve one by one: encrypted with Noise, with the source of every node recorded, and with per-peer and per-space permissions that deny by default. It is designed for a local network or a private VPN. It has not been tested over the open internet and no release ships a public bootstrap node. See [docs/concepts/FEDERATION.md](docs/concepts/FEDERATION.md).
+**Today:** the code on `main` can sync memories between instances on a local network or a private VPN, with peers approved one by one ([docs](docs/concepts/FEDERATION.md)). It has not been tested over the open internet, and **it is going to be removed**.
+
+**Goal:** instead of syncing memories, an agent will be able to visit another Tylluan as a guest and talk in one shared channel, over an encrypted link built with [iroh](https://github.com/n0-computer/iroh), with no open ports. Guest messages will never enter the memory. Not built yet.
 
 ## Stop, your data, uninstall
 
