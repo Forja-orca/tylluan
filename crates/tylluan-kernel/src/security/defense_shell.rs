@@ -2677,4 +2677,21 @@ mod tests {
         ).unwrap();
         assert!(parsed.aviso_webhook_activo && parsed.aviso_webhook_secreto.is_some());
     }
+
+    // U-O5-HUECOS-TEST (c): la firma por evento de verify_chain no la pintaba
+    // ningun test (la manipulacion se detectaba en load() por el HMAC del
+    // snapshot, no por verify_chain). Forjar SOLO el hash del ultimo evento
+    // deja el enlace prev_hash intacto: si la comprobacion de firma de
+    // verify_chain desaparece, la cadena "verifica" y este test se pone rojo.
+    #[test]
+    fn verify_chain_pinta_firma_del_evento() {
+        let mut s = shell();
+        let canary = s.canaries()[0].1.clone();
+        s.observe(&ev(&canary, "ses-a", "x", "suplantacion", "k-a"), &Channel::Organ(EventSource::Identity), 100);
+        s.observe(&ev(&canary, "ses-b", "y", "suplantacion", "k-b"), &Channel::Organ(EventSource::Identity), 101);
+        assert!(s.verify_chain(), "cadena sana verifica");
+        let n = s.events.len();
+        s.events[n - 1].hash = "firma-forjada".to_string();
+        assert!(!s.verify_chain(), "firma forjada debe romper verify_chain");
+    }
 }
