@@ -28,17 +28,43 @@
 
 Tylluan es un servidor local al que se conectan tus herramientas de IA por [MCP](https://modelcontextprotocol.io) o por REST. Les da tres cosas que no tienen por sí solas:
 
-- **Memoria que sobrevive a la sesión.** Se guarda en un fichero SQLite de tu disco y se busca por palabras clave y, con un perfil de embeddings, por similitud vectorial y un grafo de conocimiento.
+- **Memoria que sobrevive a la sesión.** Se guarda en un fichero SQLite de tu disco. La búsqueda por palabras funciona sin ningún modelo; la similitud vectorial y el grafo de conocimiento necesitan un perfil de embeddings. La calidad de la búsqueda se está arreglando: ver [Dónde está](#dónde-está-y-adónde-va).
 - **Herramientas que se ejecutan de verdad.** Shell, git, ficheros, Docker, búsqueda web, bases de datos y más, a través de [46 guilds](guilds/README.md) («gremios», programas de herramientas independientes). `tylluan_do` tiene un modo de plan (simulación), y las llamadas hechas por las herramientas MCP quedan auditadas.
-- **Un lugar compartido para varios agentes.** Cada cliente que conectas lee y escribe la misma memoria y puede hablar en canales compartidos.
+- **Un lugar compartido para varios agentes.** Los clientes que conectas con el token del operador comparten la memoria y pueden hablar en canales comunes.
 
 Tú pones el modelo y el cliente (Claude Code, Cursor, VS Code, …). Tylluan no trae ningún modelo de lenguaje propio; sus modelos de embeddings (opcionales) se ejecutan en local. No es una aplicación de chat ni un framework de agentes.
 
 > **Software de investigación.** Tylluan ejecuta comandos reales en tu máquina y no ha pasado ninguna auditoría de seguridad independiente de terceros. Lee [Seguridad](#seguridad-qué-protege-y-qué-no) y [DISCLAIMER.md](DISCLAIMER.md) antes de poner algo sensible a su alcance.
 
+
+## Dónde está y adónde va
+
+Tylluan se está reduciendo a lo que puede hacer bien: **herramientas básicas, memoria protegida, una shell de defensa, un ordenador desechable para el agente y un enlace cifrado entre instancias de Tylluan.** En los diagramas, el color significa que existe en la rama `main`; atenuado y discontinuo significa que es el objetivo y **todavía no está construido**. La última release, v0.17.4, es anterior a `main`.
+
 <p align="center">
-  <img src="docs/assets/how-it-fits.svg" alt="Mapa de procesos: los clientes MCP (Claude Code, Codex, Cursor, VS Code) y los clientes REST, A2A y dashboard llegan al transporte HTTP de un solo proceso Rust, tylluan-nexus, en 127.0.0.1 puerto 47004; los pares federados aprobados se unen por la malla (Ed25519, Noise NK/XK, permisos por espacio). Cada petición pasa por autenticación y guardas (token bearer, ACL fail-closed, 403 por Origin/Host) y después por las seis herramientas soberanas. Estas enrutan al registro de guilds, que arranca y supervisa 46 guilds Python FastMCP por stdio JSON-RPC; leen y escriben en SilvaDB (SQLite WAL con FTS5, grafo y vectores), usan ONNX Runtime en proceso para embeddings (1024 dimensiones) y reranking, llaman a los jueces del kernel opcionales (write gate, centinela, gramática) que corren en su propio llama-server efímero, y mantienen los canales de Coloquio y el registro de auditoría encadenado por hash. El servidor llama.cpp del usuario es opcional y nunca se arranca solo." width="100%">
+  <img src="docs/assets/how-it-fits.es.svg" alt="Cómo encaja Tylluan. Existe hoy: los clientes MCP y REST y el panel web llegan al control de acceso (token, roles, auditoría) y a la shell de defensa; tylluan-cli join da de alta agentes; tylluan_do lleva peticiones en lenguaje normal a 46 gremios, a la memoria y a los canales de Coloquio. Sin construir: modo programa, un ordenador desechable en microVM, un enlace cifrado con iroh y un canal de invitado que nunca entra en la memoria." width="100%">
 </p>
+
+**Problemas conocidos hoy**
+
+- **La búsqueda es floja.** La búsqueda por palabras exige que aparezcan todas las palabras de la consulta. En nuestro banco privado de 40 preguntas sobre notas reales, la búsqueda actual acierta 8. Una búsqueda ordenada por cualquier palabra acertó 25 en una prueba fuera del kernel; aún no está integrada.
+- **El mantenimiento de arranque puede borrar memoria.** Sobre una copia de una base real, un arranque de una compilación de `main` eliminó 2.174 nodos. Copia la carpeta `data/` antes de actualizar.
+- **Un agente recién aprobado puede hacer poco.** [`tylluan-cli join`](docs/guides/JOIN.md) lo conecta sin copiar tokens, pero por defecto entra como `reader`: no puede guardar recuerdos ni usar la mayoría de los gremios hasta que le des un rol más amplio.
+- Un gremio (`repo_import`) no respondió en nuestra última comprobación; los otros 45 sí.
+
+**En construcción, en este orden**
+
+| Objetivo | Hecho cuando |
+|---|---|
+| Nada se borra solo | un arranque y una noche de trabajo de fondo dejan los mismos registros |
+| Mejor búsqueda, sin descargar modelos | 25 de 40 o más dentro del kernel, comprobado por CI |
+| Un producto más pequeño y una primera instalación limpia | una instalación nueva empieza con la memoria vacía |
+| Modo programa: el agente escribe un programa sobre todas las herramientas | con 500 herramientas el contexto del modelo no crece |
+| Un ordenador desechable (microVM) para ejecutar sin riesgo | un script destructivo corre dentro y tu equipo queda intacto |
+| Que los agentes que apruebas puedan usarlo todo | un agente aprobado guarda recuerdos y usa gremios sin editar la configuración |
+| Invitados de otro Tylluan por un enlace cifrado | el invitado habla en su canal y no ve nada más |
+
+El ordenador desechable se ha probado con [microsandbox](https://github.com/superradcompany/microsandbox) en un Windows 11 limpio dentro de una máquina virtual: el aislamiento aguantó; crear una máquina tardó de 14 a 30 s y una orden en una ya encendida cerca de 1 s. Todavía no forma parte de Tylluan.
 
 ## Instalación
 
@@ -169,10 +195,10 @@ Con la configuración por defecto de la rama `main` actual, cada cliente conecta
 | `tylluan_recall` | Busca en la memoria a largo plazo (palabras clave; vectores y grafo con un perfil de embeddings) |
 | `tylluan_think` | Razona sobre el grafo de conocimiento |
 | `tylluan_graph` | Operaciones directas sobre el grafo: tripletas, caminos, PageRank |
-| `tylluan_decide` | Responde una pregunta acotada (elección, puntuación o sí/no) o se abstiene. Hoy aplica reglas deterministas y registra cada decisión; por defecto no tiene ningún modelo conectado |
+| `tylluan_decide` | Responde una pregunta acotada o se abstiene. **Está previsto retirarla.** |
 
 <p align="center">
-  <img src="docs/assets/memory-flow.svg" alt="Pipeline de memoria. Escritura: tylluan_remember pasa el filtro L1 de patrones de inyección (los patrones conocidos se rechazan), se vectoriza con mxbai-embed-large (1024 dimensiones, ONNX) y se guarda en SilvaDB (SQLite WAL con FTS5, grafo y vectores); un juez L2 de escritura, opcional y asíncrono, clasifica el nodo como SAFE o SUSPICIOUS y marca cuarentena (opt-in, fail-open). Recuperación: tylluan_recall recibe una consulta y un límite, la clasifica en un nivel de recuperación (Fast, Balanced o Deep, por número de tokens y entropía), ejecuta FTS5 BM25 más búsqueda por coseno fusionadas con RRF en k igual a 60 (el grafo añade una señal PageRank; Fast omite el barrido vectorial), y la puerta de coherencia (L1 patrones, L2 procedencia, L3 deriva semántica por debajo de 0,85, L4 juez opcional) filtra los candidatos antes de devolver memorias ordenadas y la cabecera de estadísticas." width="100%">
+  <img src="docs/assets/memory-flow.es.svg" alt="Memoria. Existe hoy: tylluan_remember pasa un filtro de inyección y se guarda en SilvaDB; tylluan_recall hace una búsqueda por palabras en la que deben estar todas, opcionalmente vectores y grafo, y una puerta de coherencia filtra los resultados. Sin construir: una búsqueda ordenada por cualquier palabra y la regla de que nada se borra solo." width="100%">
 </p>
 
 ## Perfiles
@@ -204,7 +230,7 @@ Para cambiar de perfil, para primero el kernel y ejecuta `tylluan-cli install --
 - No está endurecido para redes hostiles. Mantenlo en `127.0.0.1`.
 - Varios gremios necesitan Python 3.11 o posterior, y algunos (la búsqueda web, por ejemplo) salen a internet cuando se lo pides.
 
-**Calidad de recuperación.** En LongMemEval-S (50 preguntas) con el modelo BGE-M3, Tylluan obtuvo Recall@5 82 %, Recall@10 90 % y una latencia mediana de 12,9 ms en CPU ([resultados en bruto](benchmarks/longmemeval_v0.12.0.json)). Fue en v0.12.0 el 2026-07-05. Repetido el 2026-11-07 sobre `main` (build release, reranker desactivado, las mismas 50 preguntas): BGE-M3 lo reproduce exactamente (Recall@5 82 %, Recall@10 90 %; [en bruto](benchmarks/longmemeval_2026-11-07_bgem3.json)) y el modelo por defecto actual, `mxbai-embed-large`, obtiene Recall@1 64 %, Recall@5 84 %, Recall@10 88 % ([en bruto](benchmarks/longmemeval_2026-11-07_mxbai.json)). Con 50 preguntas la diferencia entre los dos modelos no es estadísticamente significativa (McNemar sobre top-1, p=0,07): léelo como «no empeora», no como una mejora. Es un conjunto pequeño, las latencias miden solo el paso de búsqueda y no es una comparación con otros sistemas.
+**Calidad de recuperación.** En una prueba pública, LongMemEval-S (50 preguntas), con un modelo de embeddings, `main` obtuvo Recall@5 84 % con el modelo por defecto `mxbai-embed-large` ([en bruto](benchmarks/longmemeval_2026-11-07_mxbai.json)) y 82 % con BGE-M3 ([en bruto](benchmarks/longmemeval_2026-11-07_bgem3.json)), medido el 2026-11-07. Es un conjunto pequeño y dice poco del uso diario: en nuestras propias notas el resultado es mucho peor (ver [problemas conocidos](#dónde-está-y-adónde-va)).
 
 ## Seguridad: qué protege y qué no
 
@@ -213,13 +239,15 @@ Para cambiar de perfil, para primero el kernel y ejecuta `tylluan-cli install --
 - **Peticiones desde páginas web.** Una página abierta en tu navegador podría hablar con el kernel en `127.0.0.1`. Desde v0.17.2 las cinco rutas MCP y SSE (`/messages`, `/mcp`, `/api/v1/mcp`, `/sse`, `/sse/download`) y toda ruta bajo `/api/v1/` que no sea GET ni HEAD rechazan con 403 las peticiones con un `Origin` o `Host` no local, y el endpoint MCP exige `Content-Type: application/json`. Si usas v0.17.1, mantén `dev_mode = false`: una página web no tiene tu token, así que no puede llamar a un kernel autenticado.
 - **Envenenamiento de memoria.** Una puerta de coherencia filtra lo que devuelve `tylluan_recall`, con comprobaciones deterministas de patrones, procedencia y deriva. Un clasificador opcional basado en un modelo, para los casos ambiguos, está desactivado por defecto; si lo activas, puede poner en cuarentena o rebajar una memoria. El endpoint REST de búsqueda simple todavía no pasa por esa puerta.
 - **Herramientas.** Los gremios se ejecutan como procesos normales del sistema operativo con los permisos de tu usuario. Existe un sandbox opcional de Docker (`[security.sandbox]` en `tylluan.toml`, necesita Docker) que puede aislar los gremios bash y code, o todos en su perfil `strict`. Está desactivado por defecto, así que de fábrica un gremio puede hacer todo lo que puedes hacer tú. Las llamadas a herramientas hechas a través de las herramientas MCP se escriben en un registro de auditoría encadenado por hash; el endpoint REST directo para llamar a un gremio todavía no se audita, y una escritura de auditoría que falla se registra como advertencia en lugar de detener la llamada.
-- **No cubierto.** No hay auditoría de seguridad independiente de terceros. La federación está pensada para una red local o tu propia VPN, no para internet abierto.
+- **No cubierto.** No hay auditoría de seguridad independiente de terceros. La sincronización entre instancias está pensada para una red local o tu propia VPN, no para internet abierto.
 
 Cómo informar de una vulnerabilidad: [SECURITY.md](SECURITY.md). Modelo de amenazas: [docs/concepts/SECURITY.md](docs/concepts/SECURITY.md).
 
-## Federación
+## Conectar dos Tylluan
 
-Dos o más instancias de Tylluan pueden sincronizar memorias con pares que apruebas uno a uno: cifrado con Noise, con el origen de cada nodo registrado y con permisos por par y por espacio que deniegan por defecto. Está pensada para una red local o una VPN privada. No se ha probado en internet abierto y ninguna release incluye un nodo de arranque público. Consulta [docs/concepts/FEDERATION.md](docs/concepts/FEDERATION.md).
+**Hoy:** el código de `main` puede sincronizar memorias entre instancias en una red local o una VPN privada, con pares aprobados uno a uno ([documento](docs/concepts/FEDERATION.md)). No se ha probado en internet abierto y **se va a retirar**.
+
+**Objetivo:** en lugar de sincronizar memorias, un agente podrá visitar otro Tylluan como invitado y hablar en un canal compartido, por un enlace cifrado hecho con [iroh](https://github.com/n0-computer/iroh), sin abrir puertos. Los mensajes de invitado no entrarán nunca en la memoria. Sin construir.
 
 ## Parar, tus datos, desinstalar
 
