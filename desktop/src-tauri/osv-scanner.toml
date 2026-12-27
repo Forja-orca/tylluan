@@ -43,3 +43,8 @@ ignoreUntil = 2027-01-31
 id = "GHSA-wrw7-89jp-8q8g"
 reason = "alias OSV de RUSTSEC-2024-0429 (glib VariantStrIter, no usado en desktop); mismo triaje que la entrada anterior"
 ignoreUntil = 2027-06-16
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0724"
+reason = "zbus 5.x fijado por plugins de tauri; DoS local solo Linux; desktop deny.toml 2026-12-27"
+ignoreUntil = 2027-03-31
