@@ -502,12 +502,13 @@ pub async fn mcp_handler(
         // Oleada 5-C: aviso de modo menor al conectar (initialize). Se
         // antepone al paquete del puesto (E3.1) si lo hay: ambos se ven.
         if crate::security::minor_mode::enabled() {
-            let aviso = crate::security::minor_mode::NOTICE_ES;
             let previo = result["result"]["instructions"].as_str().map(str::to_owned);
-            result["result"]["instructions"] = serde_json::json!(match previo {
-                Some(p) => format!("{aviso}\n\n{p}"),
-                None => aviso.to_string(),
-            });
+            if let Some(texto) = crate::security::minor_mode::instructions_with_minor_notice(
+                true,
+                previo.as_deref(),
+            ) {
+                result["result"]["instructions"] = serde_json::json!(texto);
+            }
             result["result"]["modo_menor"] = serde_json::json!(true);
         }
         // Identity continuity: if this connection's bearer token is bound to a

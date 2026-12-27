@@ -86,6 +86,8 @@ pub(crate) use routing::maybe_auto_extract_triples;
 pub use timeout::guild_effective_timeout;
 pub(crate) use audit::verify_audit_chain;
 pub(crate) use audit::verify_audit_chain_incremental_at;
+#[cfg(test)]
+pub(crate) use audit::take_chain_rows_hashed;
 pub use audit::audit_open_readonly;
 pub use audit::audit_db_path;
 pub use audit::prune_guild_audit_log;

@@ -701,6 +701,20 @@ const CHAIN_REQUIRED_COLUMNS: &[&str] = &[
     "id", "timestamp", "guild", "tool_name", "agent_id", "status", "prev_hash", "hash",
 ];
 
+// Filas de cadena hasheadas en este hilo (solo tests, H-O5-02):
+// medir trabajo en vez de segundos de pared. En produccion no
+// existe: coste cero.
+#[cfg(test)]
+thread_local! {
+    static CHAIN_ROWS_HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Lee y resetea el contador de filas hasheadas del hilo (tests).
+#[cfg(test)]
+pub(crate) fn take_chain_rows_hashed() -> usize {
+    CHAIN_ROWS_HASHED.with(|c| c.replace(0))
+}
+
 /// Verifica las filas con `id > after_id` (todas si es `None`) partiendo
 /// de `prev`. Devuelve (informe, filas vistas, max id visto, ultimo hash).
 /// No escribe nada: verificar no debe mutar el diario (D-117).
@@ -811,6 +825,8 @@ fn verify_chain_rows(
                 .unwrap_or_default(),
         };
         seen += 1;
+        #[cfg(test)]
+        CHAIN_ROWS_HASHED.with(|c| c.set(c.get() + 1));
         // D-114: la version viaja EN LA FILA (v1 historica / v2 contenido).
         let computed = if r.version >= CHAIN_VERSION_ARGS {
             hash_hex(&chain_input_v3(
@@ -1001,6 +1017,14 @@ fn verify_audit_chain_incremental_with_ttl(
     path: &std::path::Path,
     ttl_secs: u64,
 ) -> Result<AuditChainReport, String> {
+    // Revision oleada 5 (H-O5-02): la huella se toma ANTES de abrir.
+    // Abrir crea el -wal (mtime nuevo) y al cerrar se borra: tomada
+    // tras abrir nunca casaba con la guardada tras cerrar, la cache
+    // incremental no acertaba jamas y cada foto rehasheaba el diario
+    // entero (medido: 60000 filas en la segunda foto). Antes de abrir
+    // y tras cerrar el estado en disco es el mismo si nadie edito;
+    // una edicion sin altas cambia contador/mtime y se detecta igual.
+    let fingerprint = chain_fingerprint(path);
     let conn = crate::config::open_db(path).map_err(|e| format!("audit open: {e}"))?;
     let (count, max_id): (i64, i64) = conn
         .query_row(
@@ -1010,7 +1034,6 @@ fn verify_audit_chain_incremental_with_ttl(
         )
         .map_err(|e| format!("audit count/max: {e}"))?;
     let anchor = chain_anchor(&conn);
-    let fingerprint = chain_fingerprint(path);
 
     // Foto de la cache (sin retener el lock durante el hashing).
     let cached = {

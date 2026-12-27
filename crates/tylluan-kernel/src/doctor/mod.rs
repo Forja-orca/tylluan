@@ -344,11 +344,49 @@ impl Doctor {
         // BUF-D9-DOS-PROC: una sola foto de procesos para todos los guilds.
         let sys = guild_process_snapshot();
 
+        // U-MCP-BIND: descriptores externos para atribuir procesos hijos.
+        let externals: std::collections::HashMap<String, (String, Vec<String>)> = reg
+            .guilds
+            .values()
+            .filter_map(|g| match &g.launcher {
+                crate::registry::guild_process::GuildLauncher::External {
+                    command, args, ..
+                } => Some((g.name.clone(), (command.clone(), args.clone()))),
+                _ => None,
+            })
+            .collect();
+
         for status in reg.status_all() {
             let mut guild_issues = Vec::new();
             if !status.running && status.always_on {
                 guild_issues.push("Critical: Always-on guild is not running.".to_string());
                 suggestions.push(format!("Run 'doctor_repair(target=\"guild\", name=\"{}\")' to restart.", status.name));
+            }
+            // U55 (residual): /health ya lleva el reason_code cerrado,
+            // pero el doctor solo decia «not running» sin el motivo.
+            // El diagnostico es texto fijo del conjunto cerrado
+            // (DownReason::diagnostico): sin rutas ni texto libre.
+            if !status.running
+                && let Some(issue) = down_reason_issue(&status.name, status.down_reason)
+            {
+                guild_issues.push(issue);
+            }
+            // U-MCP-BIND: un guild MCP externo puede abrir un puerto a
+            // toda la red sin que Tylluan lo sepa (p. ej. :3000 en ::).
+            // El doctor solo avisa: no para el guild ni cambia el
+            // arranque; la politica (solo loopback) es decision de Jose.
+            // Se mira aunque el proxy figure caido: un proceso hijo
+            // huerfano escuchando es justo el caso peligroso.
+            if let Some((command, args)) = externals.get(&status.name) {
+                let pids = external_guild_pids(&sys, command, args);
+                let bind_issues = external_bind_issues(&status.name, &pids);
+                if !bind_issues.is_empty() {
+                    suggestions.push(format!(
+                        "Guild externo '{}' escucha fuera de loopback: revisa si debe escuchar solo en 127.0.0.1 (su configuracion) o si lo quieres asi en tu red. Tylluan no lo ha parado.",
+                        status.name
+                    ));
+                    guild_issues.extend(bind_issues);
+                }
             }
             let (processes, launcher) = guild_process_counts(&sys, &status.name);
 
@@ -628,6 +666,473 @@ fn guild_process_counts(sys: &System, name: &str) -> (usize, bool) {
         }
     }
     (processes, processes > 1 && exes.len() > 1)
+}
+
+/// U55 (residual): aviso del doctor con el motivo cerrado de caida.
+/// `None` si el guild no tiene motivo registrado (sano o nunca
+/// intentado): el doctor no inventa una causa.
+fn down_reason_issue(
+    name: &str,
+    reason: Option<crate::registry::guild_process::DownReason>,
+) -> Option<String> {
+    reason.map(|r| format!("Guild '{name}' caido: {}", r.diagnostico()))
+}
+
+#[cfg(test)]
+mod u55_doctor_tests {
+    use super::down_reason_issue;
+    use crate::registry::guild_process::DownReason;
+
+    /// MUTACION: quitar el diagnostico (o el aviso entero) pone
+    /// este test en rojo; sin motivo no se inventa causa.
+    #[test]
+    fn motivo_cerrado_se_dice_en_llano() {
+        let issue = down_reason_issue("bash", Some(DownReason::PythonTooOld))
+            .expect("con motivo hay aviso");
+        assert!(issue.contains("bash"), "{issue}");
+        assert!(issue.contains("3.11"), "dice el piso: {issue}");
+        let issue = down_reason_issue("bash", Some(DownReason::DepsMissing))
+            .expect("con motivo hay aviso");
+        assert!(issue.contains("install.sh"), "dice el arreglo: {issue}");
+        assert_eq!(down_reason_issue("bash", None), None);
+    }
+
+    /// Cableado: check_guilds lleva el motivo del guild caido.
+    /// MUTACION: quitar el bloque U55 de check_guilds pone este
+    /// test en rojo.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_guilds_dice_por_que_esta_caido() {
+        use super::Doctor;
+        use crate::memory::silva::SilvaDB;
+        use crate::registry::guild_process::{GuildLauncher, GuildProcess, GuildRegistry};
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+        let mut registry = GuildRegistry::new(
+            std::env::temp_dir(),
+            5,
+            crate::config::TimeoutsConfig::default(),
+            5,
+        );
+        let mut guild = GuildProcess::new(
+            "caido",
+            GuildLauncher::Python {
+                module_path: "guilds.builders.plugins.caido".to_string(),
+            },
+            true,
+            None,
+            5,
+        );
+        guild.down_reason = Some(DownReason::PythonTooOld);
+        registry.guilds.insert("caido".to_string(), guild);
+        let silva = Arc::new(SilvaDB::in_memory().await.unwrap());
+        silva.init().await.unwrap();
+        let curriculum = Arc::new(std::sync::Mutex::new(
+            crate::curriculum::CurriculumLearner::new_in_memory(1).unwrap(),
+        ));
+        let doctor = Doctor::new(Arc::new(RwLock::new(registry)), silva, curriculum);
+        let mut suggestions = Vec::new();
+        let healths = doctor.check_guilds(&mut suggestions).await;
+        let guild = healths
+            .iter()
+            .find(|g| g.name == "caido")
+            .expect("guild en el informe del doctor");
+        assert!(
+            guild.issues.iter().any(|i| i.contains("3.11")),
+            "el doctor debe decir el motivo (Python < 3.11): {:?}",
+            guild.issues
+        );
+    }
+}
+
+/// U-MCP-BIND: un socket TCP en escucha (LISTEN) del sistema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListenSocket {
+    inode: u64,
+    addr: std::net::IpAddr,
+    port: u16,
+}
+
+/// U-MCP-BIND: parsea `/proc/net/tcp` o `/proc/net/tcp6` (Linux).
+/// Solo filas en estado `0A` (LISTEN); la direccion local viene en hex
+/// con los bytes de cada palabra de 32 bits invertidos.
+fn parse_proc_net_tcp(content: &str, v6: bool) -> Vec<ListenSocket> {
+    let mut out = Vec::new();
+    for line in content.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 10 || fields[3] != "0A" {
+            continue;
+        }
+        let Some((addr_hex, port_hex)) = fields[1].split_once(':') else {
+            continue;
+        };
+        let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+            continue;
+        };
+        let Ok(inode) = fields[9].parse::<u64>() else {
+            continue;
+        };
+        let addr = if v6 {
+            if addr_hex.len() != 32 {
+                continue;
+            }
+            let mut bytes = [0u8; 16];
+            let mut ok = true;
+            for word in 0..4 {
+                match u32::from_str_radix(&addr_hex[word * 8..word * 8 + 8], 16) {
+                    Ok(v) => bytes[word * 4..word * 4 + 4].copy_from_slice(&v.to_le_bytes()),
+                    Err(_) => ok = false,
+                }
+            }
+            if !ok {
+                continue;
+            }
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(bytes))
+        } else {
+            match u32::from_str_radix(addr_hex, 16) {
+                Ok(v) => std::net::IpAddr::V4(std::net::Ipv4Addr::from(v.to_le_bytes())),
+                Err(_) => continue,
+            }
+        };
+        out.push(ListenSocket { inode, addr, port });
+    }
+    out
+}
+
+/// U-MCP-BIND: sockets en escucha del sistema. Solo Linux (`/proc`);
+/// en otra plataforma devuelve vacio y el doctor no marca nada: la
+/// comprobacion queda declarada como no verificada alli, sin fingir
+/// un verde ni degradar el doctor en cada diagnostico.
+fn listening_sockets() -> Vec<ListenSocket> {
+    let mut out = Vec::new();
+    if cfg!(target_os = "linux") {
+        if let Ok(tcp) = std::fs::read_to_string("/proc/net/tcp") {
+            out.extend(parse_proc_net_tcp(&tcp, false));
+        }
+        if let Ok(tcp6) = std::fs::read_to_string("/proc/net/tcp6") {
+            out.extend(parse_proc_net_tcp(&tcp6, true));
+        }
+    }
+    out
+}
+
+/// U-MCP-BIND: inodos de socket abiertos por un proceso (`/proc/<pid>/fd`).
+fn socket_inodes(pid: u32) -> std::collections::HashSet<u64> {
+    let mut out = std::collections::HashSet::new();
+    if cfg!(target_os = "linux")
+        && let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd"))
+    {
+        for entry in entries.flatten() {
+            if let Ok(target) = std::fs::read_link(entry.path())
+                && let Some(inode) = target
+                    .to_string_lossy()
+                    .strip_prefix("socket:[")
+                    .and_then(|s| s.strip_suffix(']'))
+                    .and_then(|s| s.parse::<u64>().ok())
+            {
+                out.insert(inode);
+            }
+        }
+    }
+    out
+}
+
+/// U-MCP-BIND: ¿esta direccion de escucha sale de loopback?
+/// `0.0.0.0`, `::` y cualquier IP de red cuentan como expuestas;
+/// `127.0.0.0/8`, `::1` y `::ffff:127.x` no.
+fn addr_exposed(addr: &std::net::IpAddr) -> bool {
+    match addr {
+        std::net::IpAddr::V4(v4) => !v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => !v4.is_loopback(),
+            None => !v6.is_loopback(),
+        },
+    }
+}
+
+/// U-MCP-BIND: nucleo puro — avisos por cada socket en escucha expuesto
+/// cuyo inodo pertenece a los procesos del guild.
+fn bind_issues_from_sockets(
+    name: &str,
+    owned_inodes: &std::collections::HashSet<u64>,
+    sockets: &[ListenSocket],
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for socket in sockets {
+        if !owned_inodes.contains(&socket.inode) || !addr_exposed(&socket.addr) {
+            continue;
+        }
+        if !seen.insert((socket.addr, socket.port)) {
+            continue;
+        }
+        out.push(format!(
+            "Guild externo '{name}' escucha en {}:{} (fuera de loopback): cualquier equipo de la red puede llegar a ese puerto. Tylluan no lo ha parado; decide si debe escuchar solo en 127.0.0.1.",
+            socket.addr, socket.port
+        ));
+    }
+    out
+}
+
+/// U-MCP-BIND: avisos reales para los procesos atribuidos a un guild.
+fn external_bind_issues(name: &str, pids: &[u32]) -> Vec<String> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let owned: std::collections::HashSet<u64> =
+        pids.iter().flat_map(|pid| socket_inodes(*pid)).collect();
+    if owned.is_empty() {
+        return Vec::new();
+    }
+    bind_issues_from_sockets(name, &owned, &listening_sockets())
+}
+
+/// U-MCP-BIND: procesos descendientes de este kernel atribuibles a un
+/// guild externo: su linea de comandos contiene algun argumento con
+/// sustancia (p. ej. el paquete `@googlemaps/code-assist-mcp`) o, si
+/// no hay ninguno, el nombre del comando; mas los descendientes de
+/// esos procesos (npx lanza el node que de verdad escucha). Los
+/// guilds Python propios (`-m guilds.*`) nunca se atribuyen aqui.
+fn external_guild_pids(sys: &System, command: &str, args: &[String]) -> Vec<u32> {
+    let self_pid = std::process::id();
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for process in sys.processes().values() {
+        if let Some(parent) = process.parent() {
+            children
+                .entry(parent.as_u32())
+                .or_default()
+                .push(process.pid().as_u32());
+        }
+    }
+    let descendants = |roots: &[u32]| -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut stack: Vec<u32> = roots.to_vec();
+        while let Some(pid) = stack.pop() {
+            if let Some(kids) = children.get(&pid) {
+                for kid in kids {
+                    if !out.contains(kid) {
+                        out.push(*kid);
+                        stack.push(*kid);
+                    }
+                }
+            }
+        }
+        out
+    };
+    let needles: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| a.len() >= 4 && !a.starts_with('-'))
+        .collect();
+    let command_base = std::path::Path::new(command)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| command.to_string());
+    let mut matched = Vec::new();
+    for pid in descendants(&[self_pid]) {
+        let Some(process) = sys.process(sysinfo::Pid::from_u32(pid)) else {
+            continue;
+        };
+        let cmd: Vec<String> = process
+            .cmd()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        if cmd.iter().any(|a| a.starts_with("guilds.")) {
+            continue;
+        }
+        let joined = cmd.join(" ");
+        let hit = if needles.is_empty() {
+            joined.contains(&command_base)
+        } else {
+            needles.iter().any(|n| joined.contains(n))
+        };
+        if hit {
+            matched.push(pid);
+        }
+    }
+    let mut out = matched.clone();
+    for pid in descendants(&matched) {
+        if !out.contains(&pid) {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod u_mcp_bind_tests {
+    use super::{
+        ListenSocket, bind_issues_from_sockets, external_bind_issues, external_guild_pids,
+        guild_process_snapshot, parse_proc_net_tcp,
+    };
+    use std::collections::HashSet;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    const TCP_SAMPLE: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111111 1 0000000000000000 100 0 0 10 0\n\
+   1: 0100007F:0BB9 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 222222 1 0000000000000000 100 0 0 10 0\n\
+   2: 00000000:0BBA 0100007F:1234 01 00000000:00000000 00:00000000 00000000  1000        0 333333 1 0000000000000000 100 0 0 10 0\n";
+
+    #[test]
+    fn parsea_listen_v4_e_ignora_establecidas() {
+        let sockets = parse_proc_net_tcp(TCP_SAMPLE, false);
+        assert_eq!(sockets.len(), 2, "solo LISTEN: {sockets:?}");
+        assert_eq!(sockets[0].addr, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(sockets[0].port, 3000);
+        assert_eq!(sockets[0].inode, 111111);
+        assert_eq!(sockets[1].addr, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(sockets[1].port, 3001);
+    }
+
+    #[test]
+    fn parsea_listen_v6_wildcard_y_loopback() {
+        let sample = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 444444 1 0000000000000000 100 0 0 10 0\n\
+   1: 00000000000000000000000001000000:0BB9 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555555 1 0000000000000000 100 0 0 10 0\n";
+        let sockets = parse_proc_net_tcp(sample, true);
+        assert_eq!(sockets.len(), 2, "{sockets:?}");
+        assert_eq!(sockets[0].addr, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+        assert_eq!(sockets[1].addr, IpAddr::V6(Ipv6Addr::LOCALHOST));
+    }
+
+    /// MUTACION: quitar la comprobacion de exposicion (o dar 0.0.0.0
+    /// por loopback) pone este test en rojo; loopback legitimo no
+    /// genera friccion y un socket ajeno no se atribuye.
+    #[test]
+    fn marca_expuesto_no_loopback_ni_ajeno() {
+        let sockets = vec![
+            ListenSocket { inode: 1, addr: "0.0.0.0".parse().unwrap(), port: 3000 },
+            ListenSocket { inode: 2, addr: "127.0.0.1".parse().unwrap(), port: 3001 },
+            ListenSocket { inode: 3, addr: "::".parse().unwrap(), port: 3002 },
+            ListenSocket { inode: 4, addr: "::1".parse().unwrap(), port: 3003 },
+            ListenSocket { inode: 5, addr: "192.168.1.20".parse().unwrap(), port: 3004 },
+            ListenSocket { inode: 9, addr: "0.0.0.0".parse().unwrap(), port: 9999 },
+        ];
+        let owned: HashSet<u64> = [1, 2, 3, 4, 5].into_iter().collect();
+        let issues = bind_issues_from_sockets("ext", &owned, &sockets);
+        assert_eq!(issues.len(), 3, "{issues:?}");
+        assert!(issues.iter().any(|i| i.contains("0.0.0.0:3000")), "{issues:?}");
+        assert!(issues.iter().any(|i| i.contains(":::3002")), "{issues:?}");
+        assert!(issues.iter().any(|i| i.contains("192.168.1.20:3004")), "{issues:?}");
+        assert!(!issues.iter().any(|i| i.contains("3001") || i.contains("3003") || i.contains("9999")), "{issues:?}");
+    }
+
+    /// Hijo externo real que escucha en 0.0.0.0: el doctor lo marca
+    /// por el camino completo (atribucion por descendiente + /proc).
+    /// MUTACION: quitar la atribucion por argumento o la comprobacion
+    /// de exposicion deja el aviso vacio y este test en rojo.
+    /// Solo Linux: en otra plataforma /proc no existe (declarado).
+    #[test]
+    fn hijo_externo_en_toda_la_red_queda_marcado() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let marker = "tylluan-bind-test-marker";
+        let script = format!(
+            "import socket,time # {marker}\ns=socket.socket();s.bind(('0.0.0.0',0));s.listen(1);print(s.getsockname()[1],flush=True);time.sleep(30)"
+        );
+        let mut child = std::process::Command::new("python3")
+            .args(["-c", &script])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("python3 para el hijo externo de prueba");
+        let mut line = String::new();
+        {
+            use std::io::BufRead;
+            let stdout = child.stdout.take().expect("stdout del hijo");
+            std::io::BufReader::new(stdout)
+                .read_line(&mut line)
+                .expect("puerto del hijo");
+        }
+        let port: u16 = line.trim().parse().expect("puerto numerico");
+        let sys = guild_process_snapshot();
+        let pids = external_guild_pids(&sys, "python3", &[marker.to_string()]);
+        let issues = external_bind_issues("ext-prueba", &pids);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            pids.contains(&child.id()),
+            "el hijo debe atribuirse al guild: pids={pids:?} hijo={}",
+            child.id()
+        );
+        assert!(
+            issues.iter().any(|i| i.contains(&format!("0.0.0.0:{port}"))),
+            "el doctor debe marcar 0.0.0.0:{port}: {issues:?}"
+        );
+    }
+
+    /// Cableado: check_guilds marca el guild externo registrado cuyo
+    /// proceso hijo escucha en toda la red, con sugerencia en llano.
+    /// MUTACION: quitar el bloque U-MCP-BIND de check_guilds pone
+    /// este test en rojo. Solo Linux (ver arriba).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_guilds_marca_externo_expuesto() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        use super::Doctor;
+        use crate::memory::silva::SilvaDB;
+        use crate::registry::guild_process::GuildRegistry;
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+        let marker = "tylluan-bind-doctor-marker";
+        let script = format!(
+            "import socket,time # {marker}\ns=socket.socket();s.bind(('0.0.0.0',0));s.listen(1);print(s.getsockname()[1],flush=True);time.sleep(30)"
+        );
+        let mut child = std::process::Command::new("python3")
+            .args(["-c", &script])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("python3 para el hijo externo de prueba");
+        let mut line = String::new();
+        {
+            use std::io::BufRead;
+            let stdout = child.stdout.take().expect("stdout del hijo");
+            std::io::BufReader::new(stdout)
+                .read_line(&mut line)
+                .expect("puerto del hijo");
+        }
+        let port: u16 = line.trim().parse().expect("puerto numerico");
+        let mut registry = GuildRegistry::new(
+            std::env::temp_dir(),
+            5,
+            crate::config::TimeoutsConfig::default(),
+            5,
+        );
+        registry.register_external(
+            "ext-expuesto",
+            "python3",
+            vec![marker.to_string()],
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        let silva = Arc::new(SilvaDB::in_memory().await.unwrap());
+        silva.init().await.unwrap();
+        let curriculum = Arc::new(std::sync::Mutex::new(
+            crate::curriculum::CurriculumLearner::new_in_memory(1).unwrap(),
+        ));
+        let doctor = Doctor::new(Arc::new(RwLock::new(registry)), silva, curriculum);
+        let mut suggestions = Vec::new();
+        let healths = doctor.check_guilds(&mut suggestions).await;
+        let _ = child.kill();
+        let _ = child.wait();
+        let guild = healths
+            .iter()
+            .find(|g| g.name == "ext-expuesto")
+            .expect("guild en el informe del doctor");
+        assert!(
+            guild.issues.iter().any(|i| i.contains(&format!("0.0.0.0:{port}"))),
+            "check_guilds debe marcar 0.0.0.0:{port}: {:?}",
+            guild.issues
+        );
+        assert!(
+            suggestions.iter().any(|s| s.contains("127.0.0.1")),
+            "sugerencia en llano para el operador: {suggestions:?}"
+        );
+    }
 }
 
 #[cfg(test)]
