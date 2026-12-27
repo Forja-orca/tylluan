@@ -150,10 +150,12 @@ impl Principal {
         match self.context {
             Some(AclContext::StdioLocalTrusted) | Some(AclContext::DevBypass) => true,
             Some(AclContext::InternalTrusted) => false,
-            _ => !matches!(
-                self.auth_kind,
-                Some(AclAuthKind::MasterToken) | Some(AclAuthKind::PanelSession)
-            ),
+            // Revision oleada 5: exento solo el humano real E2.2
+            // (maestro/panel SIN binding de agente). Una credencial
+            // maestra/panel con binding es una identidad de agente:
+            // no es humano para aprobar y tampoco queda fuera de la
+            // puerta de defensa.
+            _ => !self.is_human_operator(),
         }
     }
 
@@ -1073,6 +1075,18 @@ mod tests {
         let mut stdio = principal("admin", AclAuthKind::PanelSession, None, "token:s");
         stdio.context = Some(AclContext::StdioLocalTrusted);
         assert!(!stdio.is_human_operator(), "stdio local no es humano");
+        // Revision oleada 5: la exencion de defensa es la misma
+        // definicion de humano. Maestro/panel con binding de agente
+        // pasa por la puerta; sin binding queda fuera (libera).
+        // MUTACION: volver a eximir por auth_kind a secas pone esto rojo.
+        for kind in [AclAuthKind::MasterToken, AclAuthKind::PanelSession] {
+            assert!(!principal("admin", kind, None, "token:h").defense_gate_applies(),
+                "humano real exento: {kind:?}");
+            assert!(principal("admin", kind, Some("agente"), "token:h").defense_gate_applies(),
+                "con binding no es humano ni exento: {kind:?}");
+        }
+        assert!(principal("admin", AclAuthKind::MasterTokenQuery, None, "token:q")
+            .defense_gate_applies(), "maestro por query no exento");
         // La clase operador sigue siendo mas ancha: no se rompe lo demas.
         assert!(principal("admin", AclAuthKind::DevBypass, None, "token:d").is_operator());
     }
