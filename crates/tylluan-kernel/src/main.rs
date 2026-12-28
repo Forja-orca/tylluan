@@ -862,7 +862,7 @@ async fn main() -> anyhow::Result<()> {
     // unit tests in silva/nodes.rs for coverage of the underlying behavior.
     match silva.purge_legacy_nested_graphrag_summaries().await {
         Ok((nodes, edges, summaries)) if nodes > 0 => {
-            info!("🧹 Startup cleanup: purged {nodes} legacy nested GraphRAG nodes ({edges} edges, {summaries} cluster_summaries rows)");
+            info!("🧹 Startup cleanup: archived {nodes} legacy nested GraphRAG nodes (paso 1.1), removed {edges} edges, {summaries} cluster_summaries rows");
         }
         Ok(_) => {}
         Err(e) => tracing::warn!("Startup cleanup: failed to purge legacy nested GraphRAG nodes: {e}"),

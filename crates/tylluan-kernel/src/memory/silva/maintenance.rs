@@ -163,6 +163,7 @@ impl super::SilvaDB {
                          END
                      ) < ?2
                        AND protected = 0
+                       AND lifecycle_state != 'archived'
                        AND type NOT IN ('concept', 'lesson', 'identity', 'agent_summary', 'session_digest', 'consolidated_summary')
                        AND weight > 0.005
                      LIMIT 100"
@@ -183,12 +184,15 @@ impl super::SilvaDB {
                 ).unwrap_or(false);
 
                 if !active_neighbor {
+                    // Paso 1.1: archivar es lifecycle_state='archived'
+                    // (reversible, con transición), no reescribir el type.
                     conn.execute(
-                        "UPDATE nodes SET weight = weight * 0.01, type = 'archived'
-                         WHERE id = ?1",
+                        "UPDATE nodes SET weight = weight * 0.01 WHERE id = ?1",
                         params![node_id],
                     )?;
-                    archived += 1;
+                    archived += super::archive_nodes_where(
+                        &conn, "id = ?1", &[&node_id], "meta_cognitive_prune",
+                    )?;
                 }
             }
             Ok(archived)
@@ -491,15 +495,16 @@ impl super::SilvaDB {
     pub async fn apply_cleanup(&self, threshold: f32) -> Result<usize> {
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
-            // Delete nodes that are below threshold and NOT marked as protected/identity.
-            // Durable summaries (agent_summary, session_digest, consolidated_summary) and archived
-            // nodes are intentionally excluded from automatic cleanup.
-            let deleted = super::fts::delete_nodes_where(
+            // Paso 1.1: nada se borra solo. Los nodos bajo el umbral (no
+            // protegidos, no durables) se ARCHIVAN con transición; el id y
+            // el contenido se conservan y un archivado no vuelve a podarse.
+            let deleted = super::archive_nodes_where(
                 &conn,
                 &format!("weight < ?1
                    AND protected = 0
                    AND type NOT IN {DURABLE_SUMMARY_EXCLUSION}"),
                 &[&threshold],
+                "apply_cleanup",
             )?;
             
             // Cleanup orphan edges that point to non-existent nodes
@@ -537,12 +542,13 @@ impl super::SilvaDB {
     pub async fn prune_dead_nodes(&self, min_weight: f32) -> Result<usize> {
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
-            let deleted = super::fts::delete_nodes_where(
+            let deleted = super::archive_nodes_where(
                 &conn,
                 &format!("weight < ?1
                    AND protected = 0
                    AND type NOT IN {DURABLE_SUMMARY_EXCLUSION}"),
                 &[&min_weight],
+                "prune_dead_nodes",
             )?;
             let _ = conn.execute(
                 "DELETE FROM edges WHERE source NOT IN (SELECT id FROM nodes) OR target NOT IN (SELECT id FROM nodes)",
@@ -559,7 +565,7 @@ impl super::SilvaDB {
             // U-SINTESIS-HUERFANA: pruned sources must not stay cited by protected syntheses.
             crate::memory::silva::SilvaDB::sweep_orphan_syntheses_tx(&conn)?;
             if deleted > 0 {
-                info!("🌲 prune_dead_nodes: removed {} nodes below weight {}", deleted, min_weight);
+                info!("🌲 prune_dead_nodes: archived {} nodes below weight {} (paso 1.1: nada se borra solo)", deleted, min_weight);
             }
             Ok(deleted)
         })
@@ -567,7 +573,7 @@ impl super::SilvaDB {
     pub async fn purge_deprecated_lessons(&self) -> Result<usize> {
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
-            let deleted = super::fts::delete_nodes_where(
+            let deleted = super::archive_nodes_where(
                 &conn,
                 "type = ?1
                    AND id LIKE ?2
@@ -575,6 +581,7 @@ impl super::SilvaDB {
                    AND protected = 0
                    AND type NOT IN ('agent_summary', 'session_digest', 'consolidated_summary')",
                 &[&"lesson", &"lesson:intent:%", &0.15f32],
+                "purge_deprecated_lessons",
             )?;
             let _ = conn.execute(
                 "DELETE FROM edges WHERE source NOT IN (SELECT id FROM nodes) OR target NOT IN (SELECT id FROM nodes)",
@@ -591,7 +598,7 @@ impl super::SilvaDB {
             // U-SINTESIS-HUERFANA: same invariant for the lesson purge.
             crate::memory::silva::SilvaDB::sweep_orphan_syntheses_tx(&conn)?;
             if deleted > 0 {
-                info!("🧹 Purged {} contaminated lesson nodes", deleted);
+                info!("🧹 Archived {} contaminated lesson nodes (paso 1.1)", deleted);
             }
             Ok(deleted)
         })
@@ -617,7 +624,7 @@ impl super::SilvaDB {
         }
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
-            let deleted = super::fts::delete_nodes_where(
+            let deleted = super::archive_nodes_where(
                 &conn,
                 "type = 'coloquio_memory'
                    AND protected = 0
@@ -631,6 +638,7 @@ impl super::SilvaDB {
                               json_extract(nodes.metadata, '$.channel_id')
                     ) - ?1",
                 &[&(keep_turns as i64)],
+                "prune_coloquio_retention",
             )?;
             let _ = conn.execute(
                 "DELETE FROM edges WHERE source NOT IN (SELECT id FROM nodes) OR target NOT IN (SELECT id FROM nodes)",
@@ -646,7 +654,7 @@ impl super::SilvaDB {
             )?;
             if deleted > 0 {
                 info!(
-                    "🧹 coloquio_retention: eliminados {} nodos coloquio_memory con mas de {} turnos por canal",
+                    "🧹 coloquio_retention: archivados {} nodos coloquio_memory con mas de {} turnos por canal (paso 1.1: nada se borra solo)",
                     deleted, keep_turns
                 );
             }
@@ -846,7 +854,9 @@ impl super::SilvaDB {
     pub async fn cleanup_orphan_nodes(&self) -> Result<usize> {
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
-            let deleted = super::fts::delete_nodes_where(
+            // Paso 1.1: ni siquiera la limpieza pedida por el operador
+            // borra en duro; archiva (reversible). Borrar es forget_*.
+            let deleted = super::archive_nodes_where(
                 &conn,
                 "id NOT IN (SELECT DISTINCT source FROM edges)
                    AND id NOT IN (SELECT DISTINCT target FROM edges)
@@ -854,6 +864,7 @@ impl super::SilvaDB {
                    AND type != 'identity'
                    AND type != 'agent_summary'",
                 &[],
+                "cleanup_orphan_nodes",
             )?;
             
             // Clean up their embeddings
@@ -867,7 +878,7 @@ impl super::SilvaDB {
             )?;
             
             if deleted > 0 {
-                info!("🌲 cleanup_orphan_nodes: removed {} orphan nodes with no connections", deleted);
+                info!("🌲 cleanup_orphan_nodes: archived {} orphan nodes with no connections (paso 1.1)", deleted);
             }
             Ok(deleted)
         })
@@ -880,7 +891,8 @@ impl super::SilvaDB {
                 "SELECT COUNT(*) FROM nodes 
                  WHERE id NOT IN (SELECT DISTINCT source FROM edges) 
                    AND id NOT IN (SELECT DISTINCT target FROM edges)
-                   AND protected = 0 
+                   AND protected = 0
+                   AND lifecycle_state != 'archived'
                    AND type != 'identity' 
                    AND type != 'agent_summary'",
                 [],

@@ -120,7 +120,7 @@ pub fn start_lifecycle_reaper_with_silva(
                     let _ = silva_db.apply_decay().await;
                     let deleted = silva_db.apply_cleanup(0.05).await.unwrap_or(0);
                     if deleted > 0 {
-                        info!("🧹 [T26] Biological pruning removed {} dead memories.", deleted);
+                        info!("🧹 [T26] Biological pruning archived {} dead memories (paso 1.1: nada se borra solo).", deleted);
                     }
                 }
 

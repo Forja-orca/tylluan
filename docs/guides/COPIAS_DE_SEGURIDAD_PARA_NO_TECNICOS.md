@@ -101,7 +101,7 @@ letra del USB). Expulsa el USB de forma segura antes de desconectarlo.
 
 ## 5. Secretos: solo si de verdad los necesitas
 
-La copia normal **no** incluye `identity.key` ni `oauth_jwt_secret`. Si quieres
+La copia normal **no** incluye los ficheros sensibles (`identity.key`, `oauth_jwt_secret`, `silva.authority.key` ni `.tylluan-defense-key`). Sin `silva.authority.key`, si restauras en otro equipo la memoria antigua estará en la base pero la búsqueda no la encontrará. Si quieres
 llevarlos (por ejemplo, para mudar el hub a otro equipo), añade el flag:
 
 ```
@@ -109,11 +109,11 @@ tylluan-cli backup <carpeta-de-destino> --with-secrets
 ```
 
 - El comando avisa de que la copia contiene secretos. Verás que el resumen dice
-  `14 database source(s)` (12 bases + `identity.key` + `oauth_jwt_secret`) y que
-  las dos últimas líneas llevan la marca `(sensible, ...)`: es correcto.
+  más fuentes que bases (las bases + los ficheros sensibles) y que
+  las líneas de los sensibles llevan la marca `(sensible, ...)`: es correcto.
 - **Guarda esa copia solo en un destino de confianza**: nunca en un
   repositorio, ni en un USB compartido, ni en la nube sin cifrar.
-- Sin `--with-secrets`, esos dos ficheros no se copian.
+- Sin `--with-secrets`, esos ficheros no se copian.
 
 ## 6. Restaurar una copia
 

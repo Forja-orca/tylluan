@@ -137,7 +137,7 @@ impl DreamCycle {
             for (i, node_data) in group.iter().enumerate() {
                 if i == keep_idx { continue; }
                 if skip_ids.contains(&node_data.0) { continue; }
-                if let Ok(()) = self.silva.merge_node_into(&node_data.0, keep_id).await {
+                if let Ok(true) = self.silva.merge_node_into(&node_data.0, keep_id).await {
                     skip_ids.insert(node_data.0.clone());
                     merged += 1;
                 }
@@ -174,7 +174,7 @@ impl DreamCycle {
                         (nodes[j].id.clone(), nodes[i].id.clone())
                     };
 
-                    if let Ok(()) = self.silva.merge_node_into(&drop_id, &keep_id).await {
+                    if let Ok(true) = self.silva.merge_node_into(&drop_id, &keep_id).await {
                         skip_ids.insert(drop_id);
                         merged += 1;
                     }

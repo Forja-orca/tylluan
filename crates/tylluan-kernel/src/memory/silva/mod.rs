@@ -98,6 +98,66 @@ pub fn memory_status(conflicted: bool, valid_until: Option<i64>, confidence: f64
 pub(crate) const DURABLE_SUMMARY_EXCLUSION: &str =
     "('identity', 'agent_summary', 'session_digest', 'consolidated_summary', 'archived')";
 
+/// Paso 1.1 (cierre 27-dic): **nada se borra solo**. Todo camino automático
+/// que antes hacía `DELETE FROM nodes` (poda por peso/salience, superseded,
+/// lecciones, coloquio, fusión, legacy) pasa por aquí: el nodo se archiva
+/// con el estado `archived` que ya existe, con su transición registrada en
+/// `node_transitions` (kind=system, reason=<camino>), y se conservan id,
+/// contenido, FTS y aristas. Solo se purgan los embeddings (misma política
+/// de vector tiering que `apply_lifecycle_transitions`: un archivado no se
+/// sirve por vectores). Borrar en duro queda para la orden de una persona
+/// (`forget_memory`/`forget_agent`, con lápida).
+///
+/// Doble cerradura: un nodo ya `archived` nunca vuelve a entrar (el WHERE
+/// del llamador puede seguir cumpliéndose por peso; aquí se excluye), así
+/// que repetir el ciclo es un no-op que devuelve 0 y no re-archiva ni
+/// duplica transiciones. Devuelve cuántos nodos se archivaron de nuevo.
+///
+/// `where_sql` es SQL de confianza compuesto en el crate, nunca entrada de
+/// usuario; los valores van por `params` (mismo contrato que
+/// `fts::delete_nodes_where`).
+pub(crate) fn archive_nodes_where(
+    conn: &Connection,
+    where_sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+    reason: &str,
+) -> Result<usize> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, lifecycle_state FROM nodes \
+             WHERE ({where_sql}) AND lifecycle_state != 'archived'"
+        ))?;
+        let mapped = stmt.query_map(params, |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        mapped.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let now_ts = chrono::Utc::now().timestamp();
+    for (id, from_state) in &rows {
+        conn.execute(
+            "INSERT INTO node_transitions (node_id, ts, kind, from_state, to_state, reason) \
+             VALUES (?1, ?2, 'system', ?3, 'archived', ?4)",
+            rusqlite::params![id, now_ts, from_state, reason],
+        )?;
+        conn.execute(
+            "UPDATE nodes SET lifecycle_state = 'archived' WHERE id = ?1",
+            rusqlite::params![id],
+        )?;
+        conn.execute(
+            "DELETE FROM node_embeddings WHERE node_id = ?1",
+            rusqlite::params![id],
+        )?;
+        conn.execute(
+            "DELETE FROM node_sparse_embeddings WHERE node_id = ?1",
+            rusqlite::params![id],
+        )?;
+    }
+    Ok(rows.len())
+}
+
 #[cfg(test)]
 mod memory_status_tests {
     use super::memory_status;

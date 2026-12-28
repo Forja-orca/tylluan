@@ -91,11 +91,16 @@ pub struct NodeWriteOptions<'a> {
     /// `federation_ingest`, es para escrituras locales internas que reescriben
     /// el mismo id sin querer revivir su decaimiento.
     pub preserve_weight: bool,
+    /// Paso 1, mejoras medias TL 28-dic: revive del operador y guardar
+    /// en la MISMA transaccion. Solo lo pone codigo del kernel tras su
+    /// puerta de operador (`pub(crate)`): quita solo la marca del id
+    /// (las `#vN` quedan) y si el guardar falla, la marca no se pierde.
+    pub(crate) operator_revive: bool,
 }
 
 impl<'a> NodeWriteOptions<'a> {
     pub fn new(provenance: &'a str) -> Self {
-        Self { valid_from: None, valid_until: None, allow_drift: false, provenance, owner_scope: None, source: None, author: None, evidence_url: None, federation_ingest: false, preserve_weight: false, channel_credential: None, parents: Vec::new() }
+        Self { valid_from: None, valid_until: None, allow_drift: false, provenance, owner_scope: None, source: None, author: None, evidence_url: None, federation_ingest: false, preserve_weight: false, operator_revive: false, channel_credential: None, parents: Vec::new() }
     }
     pub fn drift_allowed(mut self, yes: bool) -> Self {
         self.allow_drift = yes;
@@ -145,6 +150,12 @@ impl<'a> NodeWriteOptions<'a> {
     /// T-DSH-166: no tocar el peso de un nodo existente en el ON CONFLICT.
     pub fn preserve_weight(mut self, yes: bool) -> Self {
         self.preserve_weight = yes;
+        self
+    }
+    /// Revive + guardar atomico (ver campo). Solo kernel: la puerta de
+    /// operador la pone el llamador antes de construir las opciones.
+    pub(crate) fn operator_revive(mut self, yes: bool) -> Self {
+        self.operator_revive = yes;
         self
     }
 }
@@ -210,7 +221,7 @@ impl super::SilvaDB {
         metadata: &str,
         opts: NodeWriteOptions<'_>,
     ) -> Result<()> {
-        let NodeWriteOptions { valid_from, valid_until, allow_drift, provenance, owner_scope, source, author, evidence_url, federation_ingest, preserve_weight, channel_credential, parents } = opts;
+        let NodeWriteOptions { valid_from, valid_until, allow_drift, provenance, owner_scope, source, author, evidence_url, federation_ingest, preserve_weight, operator_revive, channel_credential, parents } = opts;
         if !allow_drift && DRIFT_SENSITIVE_TYPES.contains(&node_type) {
             anyhow::bail!(
                 "DRIFT GUARD: node type '{node_type}' is drift-sensitive and cannot be created through the public API. \
@@ -282,6 +293,19 @@ impl super::SilvaDB {
             // Lo olvidado no vuelve: mismo id siempre rechazado; mismo
             // contenido bajo otro id, rechazado salvo canal operador.
             {
+                // Paso 1, mejoras medias TL 28-dic: con `operator_revive`
+                // la marca del id se quita DENTRO de esta transaccion
+                // (si el guardar falla, rollback y la marca sigue) y
+                // SOLO esa: las marcas por hash de las versiones
+                // (`{id}#vN`) quedan, asi el texto borrado no vuelve
+                // con otro id. Guardar el mismo contenido con el mismo
+                // id si vale: es la decision explicita del operador.
+                if operator_revive {
+                    tx.execute(
+                        "DELETE FROM node_tombstones WHERE id = ?1",
+                        params![id],
+                    )?;
+                }
                 let tomb_id: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM node_tombstones WHERE id = ?1",
                     params![id], |r| r.get(0),
@@ -294,9 +318,14 @@ impl super::SilvaDB {
                     Some(crate::memory::authority::Channel::Operator)
                 );
                 if !es_operador {
+                    // Con revive, las marcas `#vN` de ESTE id no bloquean
+                    // guardar con este id; las de cualquier otro si.
+                    let escaped = id.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
                     let tomb_hash: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM node_tombstones WHERE content_hash = ?1 AND content_hash != ''",
-                        params![content_hash], |r| r.get(0),
+                        "SELECT COUNT(*) FROM node_tombstones \
+                         WHERE content_hash = ?1 AND content_hash != '' \
+                         AND NOT (?3 AND id LIKE ?2 ESCAPE '\\')",
+                        params![content_hash, format!("{escaped}#v%"), operator_revive as i64], |r| r.get(0),
                     ).unwrap_or(0);
                     if tomb_hash > 0 {
                         anyhow::bail!("tumba: este contenido fue olvidado; no resucita con otro id");
@@ -457,6 +486,28 @@ impl super::SilvaDB {
             // ADR-019 step 2 hardening: a peer-ingested write must never change
             // `protected` nor the weight of an EXISTING node. All other callers
             // keep the standard semantics (weight floor raise / excluded.protected).
+            // Paso 1 MEDIA TL 27-dic: reescribir un archivado con
+            // contenido NUEVO es una escritura real y no puede quedar
+            // oculta; reescribir el mismo contenido es housekeeping
+            // idempotente y conserva el estado (T160). Ojo: las columnas
+            // de ciclo de vida van OMITIDAS en el INSERT, pero SQLite
+            // pone en `excluded` el DEFAULT ('active'/0), no NULL: el
+            // COALESCE anterior resucitaba archivados y borraba
+            // last_agent_access/reactivation_count en cada re-upsert.
+            // Conservar es referenciar `nodes.` directamente.
+            // Un par federado nunca reactiva: lo archivado aquí sigue archivado.
+            let contenido_nuevo = !federation_ingest
+                && existing.as_ref().map(|e| e.0 != content_hash).unwrap_or(false);
+            let lifecycle_set = if contenido_nuevo {
+                "CASE WHEN nodes.lifecycle_state = 'archived' THEN 'active' ELSE nodes.lifecycle_state END"
+            } else {
+                "nodes.lifecycle_state"
+            };
+            let reactivation_set = if contenido_nuevo {
+                "CASE WHEN nodes.lifecycle_state = 'archived' THEN nodes.reactivation_count + 1 ELSE nodes.reactivation_count END"
+            } else {
+                "nodes.reactivation_count"
+            };
             let (weight_set, protected_set) = if federation_ingest || preserve_weight {
                 ("nodes.weight", "nodes.protected")
             } else {
@@ -484,9 +535,9 @@ impl super::SilvaDB {
                     source = COALESCE(excluded.source, nodes.source),
                     author = COALESCE(excluded.author, nodes.author),
                     evidence_url = COALESCE(excluded.evidence_url, nodes.evidence_url),
-                    lifecycle_state = COALESCE(excluded.lifecycle_state, nodes.lifecycle_state),
-                    last_agent_access = COALESCE(excluded.last_agent_access, nodes.last_agent_access),
-                    reactivation_count = COALESCE(excluded.reactivation_count, nodes.reactivation_count),
+                    lifecycle_state = {lifecycle_set},
+                    last_agent_access = nodes.last_agent_access,
+                    reactivation_count = {reactivation_set},
                     authority = excluded.authority,
                     origin = excluded.origin,
                     channel = excluded.channel,
@@ -499,10 +550,9 @@ impl super::SilvaDB {
             tx.execute(
                 &upsert_sql,
                 // ADR-012 Fase 1: lifecycle columns intentionally OMITTED from INSERT.
-                // New nodes → SQL DEFAULTs kick in (lifecycle_state='active', last_agent_access=0, reactivation_count=0).
-                // Existing nodes → ON CONFLICT: excluded.lifecycle_state is NULL (column omitted) →
-                //   COALESCE(NULL, nodes.lifecycle_state) preserves the current value.
-                // This prevents the T160 bug where hardcoded literals always reset lifecycle_state to 'active'.
+                // New nodes -> SQL DEFAULTs (lifecycle_state='active', last_agent_access=0,
+                // reactivation_count=0). Existing nodes -> ON CONFLICT references nodes.*
+                // directly (excluded.* would carry the DEFAULT, not NULL: paso 1 media).
                 params![id, node_type, content, metadata, topic_key, vf, final_valid_until, federation_source, content_hash, provenance, owner_scope, source, author, evidence_url, final_authority.as_i64(), final_origin, final_channel, final_confirmed_by, final_revoked as i64, auth_signature, self.authority_key.key_id],
             )?;
             // Sync FTS5 index within the same transaction
@@ -1490,10 +1540,31 @@ impl super::SilvaDB {
         })
     }
 
-    /// Merge `src` into `dst`: re-point all edges, then delete src.
-    pub async fn merge_node_into(&self, src: &str, dst: &str) -> Result<()> {
+    /// Merge `src` into `dst`: re-point all edges, then ARCHIVE src
+    /// (paso 1.1: la fusión automática de DreamCycle/GraphRAG borraba el
+    /// nodo ligero sin lápida — 16 de los 86 perdidos en la prueba del TL).
+    /// El id y el contenido quedan, fuera de recall, con transición
+    /// `merge_node_into`. Si src ya está archivado es un no-op; fusionar
+    /// HACIA un archivado es error (el superviviente debe estar vivo).
+    pub async fn merge_node_into(&self, src: &str, dst: &str) -> Result<bool> {
         tokio::task::block_in_place(|| {
             let mut conn = self.conn.blocking_lock();
+            let estado = |conn: &rusqlite::Connection, id: &str| -> Option<String> {
+                conn.query_row(
+                    "SELECT lifecycle_state FROM nodes WHERE id = ?1",
+                    params![id], |r| r.get(0),
+                ).ok()
+            };
+            // Paso 1 BAJA TL 27-dic: origen ya archivado (o inexistente)
+            // es no-op y devuelve false para que dream_cycle/graph_rag
+            // no lo vuelvan a contar como fusion nueva.
+            match estado(&conn, src).as_deref() {
+                Some("archived") | None => return Ok::<bool, anyhow::Error>(false),
+                _ => {}
+            }
+            if estado(&conn, dst).as_deref() == Some("archived") {
+                anyhow::bail!("merge_node_into: destino '{dst}' archivado; no se fusiona hacia un archivado");
+            }
             // M31 audit fix: 6 sequential statements re-pointing edges then
             // deleting src -- a crash mid-sequence left a "phantom" node with
             // some edges re-pointed and others still dangling on the deleted id.
@@ -1505,21 +1576,13 @@ impl super::SilvaDB {
             // Drop src edges that collided (left in place by OR IGNORE) plus self-loops
             tx.execute("DELETE FROM edges WHERE source = ?1 OR target = ?1", params![src])?;
             tx.execute("DELETE FROM edges WHERE source = target", params![])?;
-            tx.execute("DELETE FROM node_embeddings WHERE node_id = ?1", params![src])?;
-            tx.execute("DELETE FROM node_sparse_embeddings WHERE node_id = ?1", params![src])?;
-            // D-23: el índice FTS va por rowid y tiene que limpiarse antes de
-            // borrar la fila de `nodes` (es una tabla de contenido externo).
-            let fts_rowid: Option<i64> = tx
-                .query_row("SELECT rowid FROM nodes WHERE id = ?1", params![src], |r| r.get(0))
-                .ok();
-            if let Some(rid) = fts_rowid {
-                super::fts::fts_delete_rowids(&tx, &[rid])?;
-            }
-            tx.execute("DELETE FROM nodes WHERE id = ?1", params![src])?;
+            // Paso 1.1: src se archiva (conserva id, contenido y FTS, como
+            // todo archivado de lifecycle); sus embeddings los purga el
+            // helper. Ya no hay borrado de nodos en la fusión.
+            super::archive_nodes_where(&tx, "id = ?1", &[&src], "merge_node_into")?;
             tx.commit()?;
-            Ok::<(), anyhow::Error>(())
-        })?;
-        Ok(())
+            Ok::<bool, anyhow::Error>(true)
+        })
     }
 
     /// Flag source nodes conflicted when they have >1 distinct target for the same predicate.
@@ -1544,6 +1607,7 @@ impl super::SilvaDB {
             let mut stmt = conn.prepare(
                 "SELECT source, type, target, valid_from FROM edges
                  WHERE type != 'related_to'
+                   AND source NOT IN (SELECT id FROM nodes WHERE lifecycle_state = 'archived')
                    AND NOT (type = 'member_of' AND source LIKE 'graphrag_summary:%')
                    AND NOT (type = 'remembers' AND source LIKE 'agent_memory:%')
                  ORDER BY source, type, valid_from ASC NULLS LAST"
@@ -1665,14 +1729,13 @@ impl super::SilvaDB {
                 return Ok((0, 0, 0));
             }
 
-            let fts_rowids: Vec<i64> = matches.iter().map(|(_, rowid)| *rowid).collect();
-
             let tx = conn.unchecked_transaction()?;
-            // D-23: `nodes_fts` es de contenido externo, así que su borrado tiene
-            // que ocurrir MIENTRAS las filas de `nodes` todavía existen: si se
-            // hace después, FTS5 no encuentra el contenido del docid y la
-            // sentencia no hace nada (así se acumularon los huérfanos).
-            super::fts::fts_delete_rowids(&tx, &fts_rowids)?;
+            // Paso 1.1: ni en el arranque se borra un nodo solo. Los nodos
+            // legacy corruptos se ARCHIVAN (id y contenido quedan, fuera de
+            // recall y de los pools de mantenimiento); lo que sí sale es lo
+            // que causaba el runaway: sus aristas, trazas, embeddings y las
+            // filas de cluster_summaries. El FTS se conserva, como en todo
+            // archivado de lifecycle.
             let edges_deleted = tx.execute(
                 "DELETE FROM edges WHERE source LIKE ?1 OR target LIKE ?1",
                 params![NESTED_PATTERN],
@@ -1696,14 +1759,14 @@ impl super::SilvaDB {
                 "DELETE FROM cluster_summaries WHERE cluster_id LIKE ?1",
                 params![CLUSTER_SUMMARY_PATTERN],
             )?;
-            let nodes_deleted = tx.execute(
-                "DELETE FROM nodes WHERE id LIKE ?1",
-                params![NESTED_PATTERN],
+            let nodes_deleted = super::archive_nodes_where(
+                &tx, "id LIKE ?1", &[&NESTED_PATTERN],
+                "purge_legacy_nested_graphrag_summaries",
             )?;
             tx.commit()?;
 
             info!(
-                "🧹 SilvaDB: purged {} legacy nested graphrag_summary nodes, {} edges, {} cluster_summaries rows",
+                "🧹 SilvaDB: archived {} legacy nested graphrag_summary nodes (paso 1.1), removed {} edges, {} cluster_summaries rows",
                 nodes_deleted, edges_deleted, cluster_summaries_deleted
             );
 
@@ -2167,6 +2230,46 @@ impl super::SilvaDB {
             let conn = self.conn.blocking_lock();
             let pattern = format!("%\"agent\":\"{}\"%", agent_id);
             let tx = conn.unchecked_transaction()?;
+            // Paso 1.1: borrar lo pide una persona y deja lápida. Como
+            // forget_memory: tumba por id y por hash de cada versión, y
+            // purga de node_history, para que lo olvidado no resucite ni
+            // siga legible por la historia.
+            let victimas: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, COALESCE(content_hash, '') FROM nodes WHERE metadata LIKE ?1",
+                )?;
+                let rows = stmt.query_map(params![pattern], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for (id, hash) in &victimas {
+                tx.execute(
+                    "INSERT OR REPLACE INTO node_tombstones (id, content_hash, reason, forgotten_at) \
+                     VALUES (?1, ?2, ?3, strftime('%s','now'))",
+                    params![id, hash, format!("forget_agent:{agent_id}")],
+                )?;
+                let versiones: Vec<(i64, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT version, content_hash FROM node_history WHERE node_id = ?1",
+                    )?;
+                    let rows = stmt.query_map(params![id], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                for (version, vhash) in &versiones {
+                    if !vhash.is_empty() {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO node_tombstones \
+                             (id, content_hash, reason, forgotten_at) \
+                             VALUES (?1, ?2, ?3, strftime('%s','now'))",
+                            params![format!("{id}#v{version}"), vhash, format!("forget_agent:{agent_id}")],
+                        )?;
+                    }
+                }
+                tx.execute("DELETE FROM node_history WHERE node_id = ?1", params![id])?;
+            }
             let deleted = super::fts::delete_nodes_where(&tx, "metadata LIKE ?", &[&pattern])?;
             tx.execute(
                 "DELETE FROM edges WHERE source NOT IN (SELECT id FROM nodes) OR target NOT IN (SELECT id FROM nodes)",
@@ -2259,6 +2362,7 @@ impl super::SilvaDB {
             let count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM nodes \
                  WHERE type = ?1 \
+                   AND lifecycle_state != 'archived' \
                    AND json_extract(COALESCE(metadata, '{}'), '$.superseded_by') IS NOT NULL \
                    AND updated_at < datetime('now', ?2)",
                 params![node_type, format!("-{min_age_days} days")],
@@ -2268,24 +2372,28 @@ impl super::SilvaDB {
         })
     }
 
-    /// Delete superseded nodes of a type older than `min_age_days`.
-    /// ADR-012 note: this ONLY removes nodes that (a) are of a summary type,
-    /// (b) carry metadata.superseded_by (the system itself decided they were
-    /// replaced), and (c) aged past the grace period. It never touches
-    /// active summaries, factual memory, or identity nodes.
+    /// Archive superseded nodes of a type older than `min_age_days`
+    /// (paso 1.1: antes los BORRABA — 70 de los 86 perdidos en la prueba
+    /// del TL y los 1.941 resúmenes de la copia real; la enmienda de
+    /// ADR-012 que lo justificaba como «recolección de basura» queda
+    /// revertida). Solo toca nodos que (a) son de un tipo resumen,
+    /// (b) llevan metadata.superseded_by y (c) pasaron la gracia. Nunca
+    /// toca resúmenes activos, memoria factual ni identidad, y un ya
+    /// archivado no vuelve a contar.
     pub async fn prune_superseded(&self, node_type: &str, min_age_days: u32) -> Result<usize> {
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
             let age = format!("-{min_age_days} days");
-            let deleted = super::fts::delete_nodes_where(
+            let deleted = super::archive_nodes_where(
                 &conn,
                 "type = ?1 \
                    AND json_extract(COALESCE(metadata, '{}'), '$.superseded_by') IS NOT NULL \
                    AND updated_at < datetime('now', ?2)",
                 &[&node_type, &age],
+                "prune_superseded",
             )?;
             if deleted > 0 {
-                tracing::info!("🌲 SilvaDB: pruned {deleted} superseded '{node_type}' nodes older than {min_age_days} days");
+                tracing::info!("🌲 SilvaDB: archived {deleted} superseded '{node_type}' nodes older than {min_age_days} days (paso 1.1: nada se borra solo)");
             }
             Ok(deleted)
         })
@@ -2299,7 +2407,7 @@ impl super::SilvaDB {
         let sql = format!(
             "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, \
              created_at, updated_at, shareable, valid_from, valid_until, provenance \
-             FROM nodes WHERE type IN ({placeholders}) ORDER BY weight DESC LIMIT {limit}"
+             FROM nodes WHERE type IN ({placeholders}) AND lifecycle_state != 'archived' ORDER BY weight DESC LIMIT {limit}"
         );
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
@@ -2469,12 +2577,15 @@ impl super::SilvaDB {
     }
 
     /// Get top-N nodes by weight above a minimum threshold.
+    /// Paso 1.1: los archivados quedan fuera de los pools de
+    /// mantenimiento (dedup/decay/autolink/grafo): ya están fuera de
+    /// recall y re-fusionarlos o re-decaerlos sería trabajo fantasma.
     pub async fn get_nodes_limited(&self, limit: usize, min_weight: f64) -> Result<Vec<GraphNode>> {
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
             let mut stmt = conn.prepare(
                 "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, created_at, updated_at, shareable, valid_from, valid_until, provenance \
-                 FROM nodes WHERE weight >= ?1 ORDER BY weight DESC, id DESC LIMIT ?2"
+                 FROM nodes WHERE weight >= ?1 AND lifecycle_state != 'archived' ORDER BY weight DESC, id DESC LIMIT ?2"
             )?;
             let rows = stmt.query_map(rusqlite::params![min_weight, limit as i64], |row| {
                 Ok(GraphNode {
@@ -2938,9 +3049,17 @@ mod tests {
             "the valid single-level summary must survive"
         );
         assert!(
-            db.get_node(nested_id).await.unwrap().is_none(),
-            "the nested legacy summary must be gone"
+            db.get_node(nested_id).await.unwrap().is_some(),
+            "paso 1.1: el legacy corrupto queda archivado, no borrado"
         );
+        {
+            let conn = db.conn.lock().await;
+            let estado: String = conn.query_row(
+                "SELECT lifecycle_state FROM nodes WHERE id = ?1",
+                rusqlite::params![nested_id], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(estado, "archived");
+        }
         {
             let conn = db.conn.lock().await;
             let remaining: i64 = conn.query_row(

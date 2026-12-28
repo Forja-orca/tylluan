@@ -349,7 +349,7 @@ impl GraphRagManager {
             let mut merged_in_group = 0usize;
             for (i, (drop_id, _)) in group.iter().enumerate() {
                 if i == keep_idx { continue; }
-                if self.silva.merge_node_into(drop_id, keep_id).await.is_ok() {
+                if matches!(self.silva.merge_node_into(drop_id, keep_id).await, Ok(true)) {
                     total_merged += 1;
                     merged_in_group += 1;
                 }

@@ -10,9 +10,13 @@
 //! T-DSH-156 (H-60): the default source list covers the 12 databases the
 //! kernel keeps in DATA_DIR (agent_profiles, audit, contracts, curriculum,
 //! jobs, journal, mailbox, peers, pending_dispatches, silva, task_context,
-//! tylluan). Before this, only 5 were backed up. `--with-secrets` adds the two
-//! sensitive files (`identity.key`, `oauth_jwt_secret`); they are copied
-//! verbatim (not SQLite) and only to a trusted destination.
+//! tylluan). Before this, only 5 were backed up. `--with-secrets` adds the
+//! sensitive files (`identity.key`, `oauth_jwt_secret`, the `.tylluan-db-key`
+//! seed, `silva.authority.key` and `.tylluan-defense-key`); they are copied
+//! verbatim (not SQLite) and only to a trusted destination. Paso 1.2 (U107):
+//! without the authority key a restored `silva.db` exists but search drops
+//! every memory signed with the old key (0/3 measured), so it travels with
+//! the same care as `identity.key`.
 //!
 //! Restore refuses to run while the kernel that would use the target is up:
 //! SQLite has no safe hot restore (a live kernel would keep writing to the
@@ -74,7 +78,31 @@ pub(crate) const DATA_DBS: &[&str] = &[
 /// backup cifrado va cifrada como todo; en claro, solo a destino de
 /// confianza, como el resto de secretos.
 pub(crate) const SECRET_FILES: &[&str] =
-    &["identity.key", "oauth_jwt_secret", ".tylluan-db-key"];
+    &["identity.key", "oauth_jwt_secret", ".tylluan-db-key", "silva.authority.key"];
+
+/// Paso 1.2: clave del suelo de defensa (`.tylluan-defense-key`, junto al
+/// snapshot firmado en el DATA_DIR). Viaja con `--with-secrets` como
+/// identity, pero solo si existe: con token maestro la clave se deriva
+/// del token y no hay fichero; declararla faltante haria fallar el drill
+/// de un backup completo en esas instalaciones.
+pub(crate) const DEFENSE_KEY_FILE: &str = ".tylluan-defense-key";
+
+/// ¿Es `name` un fichero sensible conocido? Ademas de la lista fija, la
+/// clave de autoridad de una silva con nombre propio (`memoria.db` ->
+/// `memoria.authority.key`, junto a la base): mismo cuidado que identity.
+/// Solo nombre plano, sin separadores (el destino sigue confinado).
+pub(crate) fn is_secret_file(name: &str) -> bool {
+    if SECRET_FILES.iter().any(|f| f.eq_ignore_ascii_case(name))
+        || name.eq_ignore_ascii_case(DEFENSE_KEY_FILE)
+    {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.len() > ".authority.key".len()
+        && lower.ends_with(".authority.key")
+        // Solo nombres planos: el nombre puede venir de un manifiesto ajeno.
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '))
+}
 
 /// B33 ciclo2: identidad estable de la instalacion. No es secreta y
 /// viaja SIEMPRE en el backup (si existe): sin ella, la cuenta del
@@ -337,16 +365,253 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Permisos 600 en Unix para ficheros del backup (pueden contener memoria
-/// completa y, con `--with-secrets`, secretos). En Windows manda la ACL de
-/// la carpeta destino, que elige el operador.
+/// Cuenta para `icacls /grant:r <cuenta>:F` en Windows.
+///
+/// Nota TL 3e76663f (2026-12-28): en un equipo sin dominio
+/// `USERDOMAIN` vale `WORKGROUP`, que es el grupo de trabajo, no una
+/// autoridad de cuentas: `WORKGROUP\<usuario>` no resuelve a ningun
+/// SID y `icacls` falla con el error 1332, dejando la copia con la
+/// ACL heredada. La autoridad de una cuenta local es el propio
+/// equipo, asi que con `WORKGROUP` se usa `COMPUTERNAME`. Con dominio
+/// de verdad manda el dominio. Sin autoridad resoluble, usuario
+/// pelado (icacls lo busca en local) antes que un `WORKGROUP\...`
+/// condenado al 1332. Sin usuario no hay cuenta: `None` y el llamador
+/// avisa en llano. Pura y fuera de `#[cfg(windows)]` para poder
+/// probarla en Linux; en produccion solo la llama la rama Windows.
+#[allow(dead_code)]
+fn cuenta_para_icacls(
+    dominio: Option<&str>,
+    equipo: Option<&str>,
+    usuario: Option<&str>,
+) -> Option<String> {
+    let usuario = usuario.map(str::trim).filter(|u| !u.is_empty())?;
+    let dominio = dominio.map(str::trim).filter(|d| !d.is_empty());
+    let autoridad = match dominio {
+        Some(d) if d.eq_ignore_ascii_case("WORKGROUP") => {
+            equipo.map(str::trim).filter(|e| !e.is_empty())
+        }
+        otro => otro,
+    };
+    Some(match autoridad {
+        Some(a) => format!("{a}\\{usuario}:F"),
+        None => format!("{usuario}:F"),
+    })
+}
+
+
+/// Paso 1, mejora media TL 28-dic (3): principales con ACE de PERMITIR
+/// en la DACL que no son ni SYSTEM ni los permitidos (usuario actual /
+/// propietario). `/grant:r` no quita ACE explicitas de otros, asi que
+/// hay que detectarlas en el SDDL, retirarlas y verificar despues,
+/// como hace el kernel con `sddl_is_too_open`/`verificar_dacl_cerrada`.
+/// Puro y fuera de `#[cfg(windows)]` para probarlo en Linux con SDDL
+/// de la forma que devuelve `(Get-Acl).Sddl`. Sin DACL legible devuelve
+/// `["<sin-dacl>"]`: no se puede afirmar cerrado.
+#[allow(dead_code)]
+fn sddl_principales_extra(sddl: &str, permitidos: &[&str]) -> Vec<String> {
+    let Some(dacl) = sddl.split("D:").nth(1) else {
+        return vec!["<sin-dacl>".to_string()];
+    };
+    // Propietario `O:<sid>` antes de la DACL: es el usuario que creo el
+    // fichero en el camino normal, no un extra.
+    let propietario = sddl
+        .split("D:")
+        .next()
+        .and_then(|cabecera| cabecera.split("O:").nth(1))
+        .map(|resto| {
+            // `O:<sid>G:<sid>D:...` va sin separadores: un SID es
+            // `S-` seguido de digitos y guiones; un alias, 2 letras.
+            if let Some(tras_s) = resto.strip_prefix("S-") {
+                let sid: String = tras_s
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '-')
+                    .collect();
+                format!("S-{}", sid.trim_end_matches('-'))
+            } else {
+                resto.chars().take(2).collect()
+            }
+        })
+        .filter(|o| !o.is_empty());
+    let mut extra: Vec<String> = Vec::new();
+    for ace in dacl.split('(').skip(1) {
+        let Some(ace) = ace.split(')').next() else { continue };
+        let campos: Vec<&str> = ace.split(';').collect();
+        // ACE: tipo;flags;derechos;guid;guid-heredado;principal
+        if campos.len() < 6 || campos[0] != "A" {
+            continue; // solo permitir abre; denegar no
+        }
+        let principal = campos[5].trim();
+        if principal.is_empty()
+            || principal == "SY"
+            || principal == "S-1-5-18"
+            || propietario.as_deref() == Some(principal)
+            || permitidos.iter().any(|p| !p.is_empty() && *p == principal)
+        {
+            continue;
+        }
+        if !extra.iter().any(|e| e == principal) {
+            extra.push(principal.to_string());
+        }
+    }
+    extra
+}
+
+/// Alias SDDL de grupos amplios -> SID, para retirar la ACE con
+/// `icacls /remove:g *<SID>` sin depender del idioma del sistema.
+#[allow(dead_code)]
+fn sid_de_alias_sddl(alias: &str) -> Option<&'static str> {
+    match alias {
+        "WD" => Some("S-1-1-0"),       // Todos
+        "AU" => Some("S-1-5-11"),      // Usuarios autentificados
+        "BU" => Some("S-1-5-32-545"),  // BUILTIN\Usuarios
+        "GU" => Some("S-1-5-32-546"),  // Invitados
+        "BA" => Some("S-1-5-32-544"),  // Administradores
+        "AC" => Some("S-1-15-2-1"),    // Todas las aplicaciones
+        _ => None,
+    }
+}
+
+/// SDDL del fichero via Get-Acl, espejo del `sddl_of` del kernel
+/// (independiente del idioma). Ruta entre comillas simples con la
+/// comilla interna duplicada: sin eso una ruta con `'` inyecta script.
+#[cfg(windows)]
+fn sddl_de(path: &Path) -> Option<String> {
+    // La ruta viaja por variable de entorno: nunca forma parte del script,
+    // así que ningún nombre de fichero puede ejecutarse.
+    let script = "(Get-Acl -LiteralPath $env:TYLLUAN_SDDL_PATH).Sddl";
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let salida = std::process::Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("TYLLUAN_SDDL_PATH", path)
+        .output()
+        .ok()?;
+    if !salida.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&salida.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// SID del usuario actual, para no retirar su propia ACE al limpiar
+/// las de otros (el propietario puede ser Administradores).
+#[cfg(windows)]
+fn sid_usuario_actual() -> Option<String> {
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let salida = std::process::Command::new(powershell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+        ])
+        .output()
+        .ok()?;
+    if !salida.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&salida.stdout).trim().to_string();
+    if s.starts_with("S-") { Some(s) } else { None }
+}
+
+/// Fichero cerrado para ficheros del backup (pueden contener memoria
+/// completa y, con `--with-secrets`, secretos) y para las claves
+/// restauradas: 0600 en Unix; en Windows la misma ACL que
+/// `identity.key` (paso 1 alta 2, revision TL 2a08c13: antes en
+/// Windows heredaban la ACL de la carpeta destino). El CLI no depende
+/// del kernel, asi que espeja su `harden_secret_windows`: corta la
+/// herencia y deja solo al usuario actual y SYSTEM. Si no puede,
+/// avisa en llano: nunca en silencio.
 fn restrict_permissions(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let usuario = match cuenta_para_icacls(
+            std::env::var("USERDOMAIN").ok().as_deref(),
+            std::env::var("COMPUTERNAME").ok().as_deref(),
+            std::env::var("USERNAME").ok().as_deref(),
+        ) {
+            Some(cuenta) => cuenta,
+            None => {
+                eprintln!(
+                    "  ⚠️ no pude cerrar los permisos de {}: no se resolver el usuario actual; queda con la ACL heredada de la carpeta",
+                    path.display()
+                );
+                return;
+            }
+        };
+        let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
+            .join("System32");
+        let salida = std::process::Command::new(system32.join("icacls.exe"))
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r"])
+            .arg(&usuario)
+            .arg("SYSTEM:F")
+            .output();
+        match salida {
+            Ok(o) if o.status.success() => {
+                // Mejora media TL 28-dic (3): /grant:r no quita ACE
+                // explicitas de otros. Se leen del SDDL, se retiran
+                // con /remove:g y se verifica la DACL final; si algo
+                // queda abierto o no se puede leer, aviso en llano.
+                let sid_usuario = sid_usuario_actual().unwrap_or_default();
+                let extras = |sddl: &str| sddl_principales_extra(sddl, &[&sid_usuario]);
+                match sddl_de(path) {
+                    Some(sddl) => {
+                        for principal in extras(&sddl) {
+                            if principal == "<sin-dacl>" {
+                                continue;
+                            }
+                            let destino = match sid_de_alias_sddl(&principal) {
+                                Some(sid) => format!("*{sid}"),
+                                None => format!("*{principal}"),
+                            };
+                            let _ = std::process::Command::new(system32.join("icacls.exe"))
+                                .arg(path)
+                                .args(["/remove:g", &destino])
+                                .output();
+                        }
+                        match sddl_de(path) {
+                            Some(final_sddl) if extras(&final_sddl).is_empty() => {}
+                            Some(final_sddl) => eprintln!(
+                                "  ⚠️ los permisos de {} no quedaron cerrados del todo (DACL: {final_sddl}); revisalos con icacls",
+                                path.display()
+                            ),
+                            None => eprintln!(
+                                "  ⚠️ no pude verificar los permisos de {} (Get-Acl fallo); no doy el cierre por bueno",
+                                path.display()
+                            ),
+                        }
+                    }
+                    None => eprintln!(
+                        "  ⚠️ no pude verificar los permisos de {} (Get-Acl fallo); no doy el cierre por bueno",
+                        path.display()
+                    ),
+                }
+            }
+            Ok(o) => eprintln!(
+                "  ⚠️ no pude cerrar los permisos de {} (icacls devolvio {}); queda con la ACL heredada de la carpeta",
+                path.display(),
+                o.status
+            ),
+            Err(e) => eprintln!(
+                "  ⚠️ no pude cerrar los permisos de {} ({e}); queda con la ACL heredada de la carpeta",
+                path.display()
+            ),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = path;
 }
 
@@ -675,6 +940,9 @@ fn resolve_sources_from(
             (silva, memory, data_dir)
         }
     };
+    // Paso 1.2: la clave de autoridad vive junto a silva.db (puede no
+    // estar en el DATA_DIR si [silva].db_path apunta fuera).
+    let authority_key = silva.with_extension("authority.key");
     let mut sources: Vec<PathBuf> = Vec::new();
     for candidate in [silva, memory] {
         if !sources.contains(&candidate) {
@@ -726,10 +994,33 @@ fn resolve_sources_from(
     }
     if with_secrets {
         for name in SECRET_FILES {
+            // La de autoridad sale de la ruta de silva, no del DATA_DIR.
+            if *name == "silva.authority.key" {
+                continue;
+            }
             let candidate = data_dir.join(name);
+            // Paso 1 media (revision TL 2a08c13): la semilla de la
+            // clave BD solo viaja si existe, como la de defensa; sin
+            // fichero (llavero/derivada) una copia sana se marcaba
+            // INCOMPLETA y el drill fallaba.
+            if *name == ".tylluan-db-key" && !candidate.exists() {
+                continue;
+            }
             if !sources.contains(&candidate) {
                 sources.push(candidate);
             }
+        }
+        // Incondicional: si silva.db existe, su clave tiene que existir;
+        // si falta, queda declarada faltante en el manifiesto (backup
+        // incompleto y drill fallido), nunca un 0/3 silencioso al
+        // restaurar.
+        if !sources.contains(&authority_key) {
+            sources.push(authority_key);
+        }
+        // Defensa: solo si existe (con token maestro no hay fichero).
+        let defense_key = data_dir.join(DEFENSE_KEY_FILE);
+        if defense_key.exists() && !sources.contains(&defense_key) {
+            sources.push(defense_key);
         }
     }
     Ok(sources)
@@ -749,7 +1040,7 @@ fn resolve_sources_from(
 /// mayusculas (Windows/macOS no distinguen caja).
 fn es_resto_de_backup(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if SECRET_FILES.iter().any(|f| f.eq_ignore_ascii_case(name))
+    if is_secret_file(name)
         || lower == BACKUP_SIGNING_KEY_FILE
         || lower == INSTALL_ID_FILE
         || lower == MANIFEST_NAME
@@ -781,7 +1072,7 @@ fn es_resto_de_backup(name: &str) -> bool {
         && (base.ends_with(".db")
             || base.ends_with(".enc")
             || base.ends_with(".key")
-            || SECRET_FILES.iter().any(|f| f.eq_ignore_ascii_case(base)))
+            || is_secret_file(base))
     {
         return true;
     }
@@ -960,7 +1251,7 @@ pub(crate) fn backup_files(
             missing.push(name);
             continue;
         }
-        let secret = SECRET_FILES.contains(&name.as_str());
+        let secret = is_secret_file(&name);
         let verbatim = secret || name == INSTALL_ID_FILE;
         let encrypted = !verbatim && !crate::db_key::looks_plaintext(src)?;
         if encrypted && !cfg!(feature = "encryption") {
@@ -1177,19 +1468,21 @@ pub(crate) fn run_backup(
     };
     if with_secrets {
         println!(
-            "🔐 --with-secrets: se incluiran identity.key, oauth_jwt_secret y la \
-             semilla .tylluan-db-key (con ella y la identidad, las bases \
-             cifradas abren en otra maquina). Copia el backup solo a un \
-             destino de confianza (nunca a un repo); mejor cifrado con --encrypt."
+            "🔐 --with-secrets: se incluiran identity.key, oauth_jwt_secret, la \
+             semilla .tylluan-db-key, silva.authority.key y, si existe, \
+             .tylluan-defense-key (sin la de autoridad, la memoria restaurada \
+             no aparece en la busqueda). Copia el backup solo a un destino de \
+             confianza (nunca a un repo); mejor cifrado con --encrypt."
         );
     } else {
         println!(
             "ℹ️  La identidad de la instalacion (.tylluan-install-id, no secreta) \
-             viaja en el backup si existe. La semilla .tylluan-db-key NO viaja \
-             sin --with-secrets y la clave del llavero del sistema nunca viaja: \
-             para recuperar bases cifradas en otra maquina necesitas \
-             --with-secrets (mejor con --encrypt) o tu TYLLUAN_DB_KEY guardada \
-             fuera del backup."
+             viaja en el backup si existe. Sin --with-secrets NO viajan la \
+             semilla .tylluan-db-key, silva.authority.key ni \
+             .tylluan-defense-key, y la clave del llavero del sistema nunca \
+             viaja: sin la de autoridad, al restaurar en otra maquina la \
+             memoria antigua existe pero la busqueda no la encuentra. Para \
+             recuperar todo necesitas --with-secrets (mejor con --encrypt)."
         );
     }
     let sources = resolve_sources(extras, with_secrets)?;
@@ -1239,6 +1532,11 @@ pub(crate) struct RestorePlan {
     pub manifest_sha256: String,
     /// B20: como quedo la firma (verificada / aceptada por el operador).
     pub signature_status: String,
+    /// Paso 1.2: avisos en llano de lo que este backup NO trae y que al
+    /// restaurar se echaria en falta (clave de autoridad / de defensa).
+    /// No bloquean: restaurar sin secretos es decision del operador,
+    /// pero nunca en silencio.
+    pub warnings: Vec<String>,
 }
 
 /// B20 (ciclo2): interruptores del operador para el restore. Defaults
@@ -1300,14 +1598,15 @@ fn validate_manifest_entries(manifest: &Manifest) -> Result<()> {
             bail!("manifest lists {} twice (o con otra caja: mismo fichero en Windows/macOS)", entry.name);
         }
         seen.push(entry.name.clone());
-        let es_secreto_conocido = SECRET_FILES.contains(&entry.name.as_str());
+        let es_secreto_conocido = is_secret_file(&entry.name);
         let es_identidad = entry.name == INSTALL_ID_FILE;
         if entry.secret && !es_secreto_conocido {
             bail!(
-                "entrada secreta desconocida {:?}: un secreto solo puede ser {} y \
+                "entrada secreta desconocida {:?}: un secreto solo puede ser {}, {} o <nombre>.authority.key y \
                  nunca se restaura a una ruta arbitraria; no se restaura nada",
                 entry.name,
-                SECRET_FILES.join(" o ")
+                SECRET_FILES.join(" o "),
+                DEFENSE_KEY_FILE
             );
         }
         if !es_secreto_conocido
@@ -1316,9 +1615,10 @@ fn validate_manifest_entries(manifest: &Manifest) -> Result<()> {
         {
             bail!(
                 "entrada desconocida {:?}: una base solo puede llamarse *.db, un \
-                 secreto solo {} y la identidad {}; no se restaura nada",
+                 secreto solo {}, {} o <nombre>.authority.key y la identidad {}; no se restaura nada",
                 entry.name,
                 SECRET_FILES.join(" o "),
+                DEFENSE_KEY_FILE,
                 INSTALL_ID_FILE
             );
         }
@@ -1351,7 +1651,7 @@ fn restore_preview(manifest: &Manifest, target_dir: Option<&Path>, options: &Res
                 "{} -> {}{}{}",
                 entry.name,
                 target.display(),
-                if SECRET_FILES.contains(&entry.name.as_str()) {
+                if is_secret_file(&entry.name) {
                     " [secreto]"
                 } else if entry.name == INSTALL_ID_FILE {
                     " [identidad de la instalacion]"
@@ -1639,7 +1939,7 @@ pub(crate) fn plan_restore_with_options(
                 }
             }
 
-            if entry.secret || SECRET_FILES.contains(&entry.name.as_str()) {
+            if entry.secret || is_secret_file(&entry.name) {
                 has_secrets = true;
             } else if entry.name == INSTALL_ID_FILE {
                 // Identidad B33: texto, no SQLite; sin quick_check.
@@ -1679,6 +1979,35 @@ pub(crate) fn plan_restore_with_options(
         return Err(e);
     }
 
+    // Paso 1.2: un backup sin la clave de autoridad restaura la base
+    // pero la busqueda descarta lo firmado con la clave antigua (0/3):
+    // se dice en llano antes de escribir, no se descubre despues.
+    let mut warnings: Vec<String> = Vec::new();
+    let trae = |name: &str| {
+        manifest
+            .entries
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case(name))
+    };
+    if trae("silva.db") && !trae("silva.authority.key") {
+        warnings.push(
+            "este backup NO trae silva.authority.key: la memoria antigua \
+             existira en la base restaurada, pero la busqueda no la \
+             encontrara (firmada con otra clave). Haz un backup nuevo con \
+             --with-secrets en la instalacion de origen si aun existe"
+                .to_string(),
+        );
+    }
+    if trae("identity.key") && !trae(DEFENSE_KEY_FILE) {
+        warnings.push(
+            "este backup con secretos NO trae .tylluan-defense-key: si la \
+             instalacion de origen no usaba token maestro, el estado de \
+             defensa anterior no verificara y arrancara limpio (avisado en \
+             el log). Con token maestro no hay fichero y no falta nada"
+                .to_string(),
+        );
+    }
+
     let ts = Local::now().format("%Y%m%d_%H%M%S");
     let pre_dir = match target_dir {
         Some(base) => base.join(format!("pre_restore_{ts}")),
@@ -1695,6 +2024,7 @@ pub(crate) fn plan_restore_with_options(
         preview,
         manifest_sha256,
         signature_status,
+        warnings,
     })
 }
 
@@ -1745,6 +2075,9 @@ pub(crate) fn run_verify_backup_in(
     options.accept_unverified_manifest = accept_unverified_manifest;
     let plan = plan_restore_with_options(dir, Some(target), &options)?;
     println!("  🔏 {} (manifiesto {})", plan.signature_status, &plan.manifest_sha256[..12]);
+    for warning in &plan.warnings {
+        println!("  ⚠️  {warning}");
+    }
     if plan.legacy_without_hash {
         bail!(
             "drill FALLIDO: manifiesto antiguo sin SHA-256; no se puede \
@@ -1768,7 +2101,7 @@ pub(crate) fn run_verify_backup_in(
         if ok && let Some(expected) = expected_sha {
             ok = sha256_file(&restored).map(|got| &got == expected).unwrap_or(false);
         }
-        if ok && !SECRET_FILES.contains(&name.as_str()) {
+        if ok && !is_secret_file(name) && name != INSTALL_ID_FILE {
             ok = quick_check(&restored).map(|s| s == "ok").unwrap_or(false);
         }
         println!("  {} {name}", if ok { "✅" } else { "❌" });
@@ -1894,7 +2227,7 @@ pub(crate) fn execute_restore(plan: &RestorePlan) -> Result<PathBuf> {
                 format!("snapshotting current {}", target.display())
             })?;
             // B20 ciclo2: el snapshot de un secreto tambien queda 0600.
-            if SECRET_FILES.contains(&name.to_string_lossy().as_ref()) {
+            if is_secret_file(&name.to_string_lossy()) {
                 restrict_permissions(&snapshot);
             }
             let mut wal = target.as_os_str().to_owned();
@@ -1945,12 +2278,12 @@ pub(crate) fn execute_restore(plan: &RestorePlan) -> Result<PathBuf> {
         // el umask, 0644 tipico, aunque el backup lo guardara 0600). Se
         // restringe el temporal ANTES del rename: nunca existe el
         // destino final legible por otros.
-        if SECRET_FILES.contains(&name.to_string_lossy().as_ref()) {
+        if is_secret_file(&name.to_string_lossy()) {
             restrict_permissions(&tmp);
         }
         fs::rename(&tmp, target)
             .with_context(|| format!("renaming {} into place", target.display()))?;
-        if SECRET_FILES.contains(&name.to_string_lossy().as_ref()) {
+        if is_secret_file(&name.to_string_lossy()) {
             restrict_permissions(target);
         }
         println!("  ✅ {} restored → {}", target.file_name().unwrap_or_default().to_string_lossy(), target.display());
@@ -2007,6 +2340,9 @@ pub(crate) async fn run_restore(
     for line in &plan.preview {
         println!("  → {line}");
     }
+    for warning in &plan.warnings {
+        println!("  ⚠️  {warning}");
+    }
     if allow_outside_data_dir {
         println!(
             "  ⚠️  --allow-outside-data-dir: se restaurara a las rutas originales              declaradas, tambien fuera de la carpeta de datos (tu decision)"
@@ -2023,8 +2359,9 @@ pub(crate) async fn run_restore(
     println!("♻️  Restoring {} database(s) from {}", plan.steps.len(), dir.display());
     if plan.has_secrets {
         println!(
-            "  🔐 el backup incluye ficheros sensibles (identity.key / oauth_jwt_secret): \
-             restaura solo a un destino de confianza"
+            "  🔐 el backup incluye ficheros sensibles (identity.key / \
+             silva.authority.key / .tylluan-defense-key): restaura solo a un \
+             destino de confianza"
         );
     }
     let pre_dir = execute_restore(&plan)?;
@@ -2410,6 +2747,8 @@ mod tests {
     fn with_secrets_adds_identity_and_oauth_secret() {
         let dir = tempfile::tempdir().unwrap();
         write_toml(dir.path());
+        // La semilla solo viaja si existe (paso 1 media).
+        fs::write(dir.path().join(".tylluan-db-key"), [5u8; 32]).unwrap();
         let toml = dir.path().join("tylluan.toml");
         let sources = resolve_sources_from(&toml, &[], true).unwrap();
         let names: Vec<String> = sources
@@ -2418,6 +2757,332 @@ mod tests {
             .collect();
         for secret in SECRET_FILES {
             assert!(names.iter().any(|n| n == secret), "falta {secret}: {names:?}");
+        }
+    }
+
+    /// Paso 1 alta 2 (revision TL 2a08c13): las copias y las claves
+    /// restauradas no heredan los permisos de la carpeta. En Unix
+    /// 0600; en Windows la misma ACL cerrada que identity.key
+    /// (sin herencia, solo usuario y SYSTEM). El camino
+    /// Windows no se ejecuta en Linux: tripwire de cableado y el TL
+    /// lo verifica en Windows.
+    #[test]
+    fn paso1_alta2_restrict_permissions_cierra_la_copia() {
+        let dir = tempfile::tempdir().unwrap();
+        let copia = dir.path().join("silva.authority.key");
+        fs::write(&copia, "ab".repeat(32)).unwrap();
+        restrict_permissions(&copia);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&copia).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "copia de clave 0600, es {mode:o}");
+        }
+        let src = include_str!("backup.rs");
+        for needle in [
+            concat!("ica", "cls"),
+            concat!("/inheri", "tance:r"),
+            concat!("SYS", "TEM:F"),
+        ] {
+            assert!(
+                src.contains(needle),
+                "restrict_permissions debe cerrar la ACL en Windows: falta {needle}"
+            );
+        }
+    }
+
+    /// Nota TL 3e76663f (2026-12-28): en un Windows sin dominio
+    /// `USERDOMAIN` vale `WORKGROUP`, que no es una autoridad de
+    /// cuentas: `icacls /grant:r WORKGROUP\<usuario>:F` falla con el
+    /// error 1332 (sin correspondencia nombre-SID) y la copia queda
+    /// con la ACL heredada. La autoridad de una cuenta local es el
+    /// propio equipo (`COMPUTERNAME`). El kernel lo arregla el TL en
+    /// su helper; aqui solo el espejo del CLI (backup).
+    #[test]
+    fn icacls_workgroup_usa_el_nombre_del_equipo() {
+        assert_eq!(
+            cuenta_para_icacls(Some("WORKGROUP"), Some("PC-CASA"), Some("operador")),
+            Some("PC-CASA\\operador:F".to_string()),
+            "sin dominio la autoridad es el equipo, no WORKGROUP"
+        );
+        assert_eq!(
+            cuenta_para_icacls(Some("workgroup"), Some("PC-CASA"), Some("operador")),
+            Some("PC-CASA\\operador:F".to_string()),
+            "WORKGROUP se reconoce sin distinguir mayusculas"
+        );
+        assert_eq!(
+            cuenta_para_icacls(Some("EMPRESA"), Some("PC-CASA"), Some("operador")),
+            Some("EMPRESA\\operador:F".to_string()),
+            "con dominio manda el dominio, no el equipo"
+        );
+        assert_eq!(
+            cuenta_para_icacls(Some("WORKGROUP"), None, Some("operador")),
+            Some("operador:F".to_string()),
+            "sin COMPUTERNAME, usuario pelado antes que WORKGROUP (1332 seguro)"
+        );
+        assert_eq!(
+            cuenta_para_icacls(None, Some("PC-CASA"), Some("operador")),
+            Some("operador:F".to_string())
+        );
+        assert_eq!(
+            cuenta_para_icacls(Some("WORKGROUP"), Some("PC-CASA"), None),
+            None
+        );
+        assert_eq!(
+            cuenta_para_icacls(Some("WORKGROUP"), Some("PC-CASA"), Some("  ")),
+            None
+        );
+        // Cableado: la rama Windows lee COMPUTERNAME y pasa por el
+        // helper (en Linux no se ejecuta; tripwire como el de alta2).
+        let src = include_str!("backup.rs");
+        assert!(
+            src.contains(concat!("var(\"COMPUTER", "NAME\")")),
+            "la rama Windows debe leer COMPUTERNAME del entorno"
+        );
+        assert!(
+            src.matches(concat!("cuenta_para_", "icacls(")).count() >= 2,
+            "restrict_permissions debe construir la cuenta con el helper"
+        );
+    }
+
+    /// Paso 1 media (revision TL 2a08c13): la semilla `.tylluan-db-key`
+    /// solo viaja si existe. Sin fichero (clave en llavero/derivada)
+    /// una copia sana se marcaba INCOMPLETA y el drill fallaba, como
+    /// pasaba con la clave de defensa. Si existe, viaja con secretos.
+    #[test]
+    fn paso1_media_db_key_solo_viaja_si_existe() {
+        let dir = tempfile::tempdir().unwrap();
+        write_toml(dir.path());
+        let toml = dir.path().join("tylluan.toml");
+        let names_of = || -> Vec<String> {
+            resolve_sources_from(&toml, &[], true)
+                .unwrap()
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect()
+        };
+        assert!(
+            !names_of().iter().any(|n| n == ".tylluan-db-key"),
+            "sin fichero no se declara faltante: {:?}",
+            names_of()
+        );
+        fs::write(dir.path().join(".tylluan-db-key"), [5u8; 32]).unwrap();
+        assert!(
+            names_of().iter().any(|n| n == ".tylluan-db-key"),
+            "si existe viaja con --with-secrets: {:?}",
+            names_of()
+        );
+    }
+
+    /// Paso 1.2 (U107): sin `silva.authority.key` la memoria restaurada
+    /// existe pero la búsqueda la descarta (firmas de otra clave: 0/3
+    /// medido). La clave de autoridad y la de defensa viajan como
+    /// identity: solo con `--with-secrets`. La de defensa solo si existe
+    /// (con token maestro se deriva de él y no hay fichero que perder).
+    #[test]
+    fn with_secrets_adds_authority_and_defense_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        write_toml(dir.path());
+        fs::write(dir.path().join(".tylluan-defense-key"), "ab".repeat(32)).unwrap();
+        let toml = dir.path().join("tylluan.toml");
+        let names_of = |with_secrets: bool| -> Vec<String> {
+            resolve_sources_from(&toml, &[], with_secrets)
+                .unwrap()
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect()
+        };
+        let con = names_of(true);
+        for key in ["silva.authority.key", ".tylluan-defense-key"] {
+            assert!(
+                con.iter().any(|n| n == key),
+                "falta {key} con --with-secrets: {con:?}"
+            );
+        }
+        let sin = names_of(false);
+        for key in ["silva.authority.key", ".tylluan-defense-key"] {
+            assert!(
+                !sin.iter().any(|n| n == key),
+                "{key} sin --with-secrets: {sin:?}"
+            );
+        }
+        // Sin fichero de defensa (token maestro): no se inventa un
+        // faltante que haga fallar el drill de un backup completo.
+        fs::remove_file(dir.path().join(".tylluan-defense-key")).unwrap();
+        let con = names_of(true);
+        assert!(
+            !con.iter().any(|n| n == ".tylluan-defense-key"),
+            "defensa ausente no debe declararse faltante: {con:?}"
+        );
+        assert!(con.iter().any(|n| n == "silva.authority.key"));
+    }
+
+    /// Paso 1.2: backup con secretos → restaurar en carpeta vacía deja
+    /// las dos claves byte a byte, marcadas secretas y cerradas (0600),
+    /// junto a silva.db. MUTACIÓN: quitar las claves de SECRET_FILES /
+    /// resolve_sources deja este test en rojo (no viajan o el plan las
+    /// rechaza como entrada desconocida).
+    #[test]
+    fn restore_into_empty_dir_brings_authority_and_defense_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let silva = dir.path().join("silva.db");
+        make_db(&silva, "memoria-antigua");
+        let authority = dir.path().join("silva.authority.key");
+        fs::write(&authority, "cd".repeat(32)).unwrap();
+        let defense = dir.path().join(".tylluan-defense-key");
+        fs::write(&defense, "ef".repeat(32)).unwrap();
+
+        let out = dir.path().join("out");
+        let manifest = backup_files(&out, &[silva, authority, defense], None, false).unwrap();
+        for key in ["silva.authority.key", ".tylluan-defense-key"] {
+            let entry = manifest.entries.iter().find(|e| e.name == key).unwrap();
+            assert!(entry.secret, "{key} debe marcarse secreto en el manifiesto");
+        }
+
+        let destino = dir.path().join("vacia");
+        let plan = plan_en(&out, Some(&destino), dir.path()).unwrap();
+        assert!(plan.has_secrets);
+        assert!(
+            plan.preview
+                .iter()
+                .any(|l| l.contains("silva.authority.key") && l.contains("[secreto]")),
+            "preview debe marcar la clave como secreto: {:?}",
+            plan.preview
+        );
+        execute_restore(&plan).unwrap();
+        assert_eq!(read_marker(&destino.join("silva.db")), "memoria-antigua");
+        assert_eq!(
+            fs::read_to_string(destino.join("silva.authority.key")).unwrap(),
+            "cd".repeat(32)
+        );
+        assert_eq!(
+            fs::read_to_string(destino.join(".tylluan-defense-key")).unwrap(),
+            "ef".repeat(32)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for key in ["silva.authority.key", ".tylluan-defense-key"] {
+                let mode = fs::metadata(destino.join(key))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{key} restaurada cerrada, modo {mode:o}");
+            }
+        }
+    }
+
+    /// Paso 1.2: backup viejo/sin secretos con silva.db pero sin clave
+    /// de autoridad => el plan avisa en llano (no bloquea: es decision
+    /// del operador). Con la clave, sin aviso. MUTACIÓN: quitar el aviso
+    /// de plan_restore_with_options deja este test en rojo.
+    #[test]
+    fn restore_sin_clave_de_autoridad_avisa_en_llano() {
+        let dir = tempfile::tempdir().unwrap();
+        let silva = dir.path().join("silva.db");
+        make_db(&silva, "x");
+        let out = dir.path().join("out");
+        backup_files(&out, std::slice::from_ref(&silva), None, false).unwrap();
+        let plan = plan_en(&out, Some(&dir.path().join("destino")), dir.path()).unwrap();
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("silva.authority.key")),
+            "debe avisar de la clave ausente: {:?}",
+            plan.warnings
+        );
+
+        let authority = dir.path().join("silva.authority.key");
+        fs::write(&authority, "ab".repeat(32)).unwrap();
+        let out2 = dir.path().join("out2");
+        backup_files(&out2, &[silva, authority], None, false).unwrap();
+        let plan = plan_en(&out2, Some(&dir.path().join("destino2")), dir.path()).unwrap();
+        assert!(
+            !plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("silva.authority.key")),
+            "con clave no debe avisar: {:?}",
+            plan.warnings
+        );
+    }
+
+    /// Paso 1.2: en backup cifrado las claves van cifradas como todo
+    /// (`.enc`, sin claro en el slot); y una silva con nombre propio
+    /// (`memoria.db`) restaura su `memoria.authority.key` como secreto.
+    /// MUTACIÓN: tratar `.authority.key` como base (quick_check) o no
+    /// reconocerla secreta deja este test en rojo.
+    #[test]
+    fn claves_cifradas_en_backup_cifrado_y_nombre_propio() {
+        let dir = tempfile::tempdir().unwrap();
+        let silva = dir.path().join("memoria.db");
+        make_db(&silva, "x");
+        let authority = dir.path().join("memoria.authority.key");
+        fs::write(&authority, "ab".repeat(32)).unwrap();
+        let defense = dir.path().join(".tylluan-defense-key");
+        fs::write(&defense, "cd".repeat(32)).unwrap();
+
+        // Nombre propio, en claro: plan + restore como secreto.
+        let out = dir.path().join("out");
+        let manifest = backup_files(
+            &out,
+            &[silva.clone(), authority.clone(), defense.clone()],
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            manifest
+                .entries
+                .iter()
+                .find(|e| e.name == "memoria.authority.key")
+                .unwrap()
+                .secret
+        );
+        let destino = dir.path().join("destino");
+        let plan = plan_en(&out, Some(&destino), dir.path()).unwrap();
+        execute_restore(&plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(destino.join("memoria.authority.key")).unwrap(),
+            "ab".repeat(32)
+        );
+
+        // Cifrado: solo .enc en el slot, nada en claro.
+        let key: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(1));
+        let slot = dir.path().join("slot-cifrado");
+        let manifest =
+            backup_files(&slot, &[silva, authority, defense], Some(&key), false).unwrap();
+        assert!(manifest.encrypted);
+        for name in ["memoria.authority.key", ".tylluan-defense-key"] {
+            assert!(slot.join(format!("{name}.enc")).exists(), "{name} cifrada");
+            assert!(
+                !slot.join(name).exists(),
+                "{name} nunca en claro en slot cifrado"
+            );
+            let entry = manifest.entries.iter().find(|e| e.name == name).unwrap();
+            assert!(entry.secret && entry.encrypted);
+        }
+    }
+
+    /// Paso 1.2 / B21: un resto en claro de las claves nuevas en un slot
+    /// reutilizado sin manifiesto que lo declare no sobrevive en silencio
+    /// ni se borra a ciegas: se rechaza y el operador decide.
+    #[test]
+    fn resto_en_claro_de_claves_en_slot_reutilizado_se_rechaza() {
+        let dir = tempfile::tempdir().unwrap();
+        let silva = dir.path().join("silva.db");
+        make_db(&silva, "x");
+        for resto in ["silva.authority.key", ".tylluan-defense-key"] {
+            let slot = dir.path().join(format!("slot-{resto}"));
+            fs::create_dir_all(&slot).unwrap();
+            fs::write(slot.join(resto), "ab".repeat(32)).unwrap();
+            let err = backup_files(&slot, std::slice::from_ref(&silva), None, false).unwrap_err();
+            assert!(
+                err.to_string().contains(resto),
+                "debe nombrar el resto {resto}: {err}"
+            );
+            assert!(slot.join(resto).exists(), "no se borra a ciegas");
         }
     }
 
@@ -3066,5 +3731,108 @@ mod tests {
             file_names.contains(&"peers.db".to_string()),
             "default sources must include peers.db, got: {file_names:?}"
         );
+    }
+    /// Paso 1, mejora media TL 28-dic (3): `/grant:r` no quita ACE
+    /// explicitas de otros; hay que detectarlas en el SDDL y retirarlas,
+    /// y verificar la DACL como hace el kernel. Parser puro, probado en
+    /// Linux con SDDL de la forma que devuelve `(Get-Acl).Sddl`.
+    #[test]
+    fn paso1_mejora_sddl_detecta_aces_explicitas_de_otros() {
+        // Cerrada: solo propietario (usuario) y SYSTEM.
+        let cerrada = "O:S-1-5-21-111-222-333-1001G:S-1-5-21-111-222-333-513D:PAI(A;;FA;;;SY)(A;;FA;;;S-1-5-21-111-222-333-1001)";
+        assert_eq!(
+            sddl_principales_extra(cerrada, &["S-1-5-21-111-222-333-1001"]),
+            Vec::<String>::new(),
+            "usuario + SYSTEM no es extra"
+        );
+        assert_eq!(
+            sddl_principales_extra(cerrada, &[]),
+            Vec::<String>::new(),
+            "el propietario tampoco es extra aunque no se pase su SID"
+        );
+        // ACE explicita de BUILTIN\Usuarios que /grant:r no quita.
+        let abierta = "O:S-1-5-21-111-222-333-1001G:S-1-5-21-111-222-333-513D:PAI(A;;FA;;;SY)(A;;FA;;;S-1-5-21-111-222-333-1001)(A;;FR;;;BU)";
+        assert_eq!(
+            sddl_principales_extra(abierta, &["S-1-5-21-111-222-333-1001"]),
+            vec!["BU".to_string()],
+            "la ACE explicita de Usuarios se detecta"
+        );
+        // Otro usuario con SID completo y Todos; una ACE de denegar no abre.
+        let mixta = "O:S-1-5-21-111-222-333-1001D:PAI(A;;FA;;;SY)(D;;FA;;;WD)(A;;FR;;;S-1-5-21-999-888-777-1002)(A;;FR;;;WD)";
+        assert_eq!(
+            sddl_principales_extra(mixta, &["S-1-5-21-111-222-333-1001"]),
+            vec!["S-1-5-21-999-888-777-1002".to_string(), "WD".to_string()],
+            "permitir a otros se detecta; denegar no cuenta como apertura"
+        );
+        // Sin DACL legible: no se puede afirmar cerrado (como el kernel).
+        assert_eq!(sddl_principales_extra("sin sddl", &[]), vec!["<sin-dacl>".to_string()]);
+        // Alias -> SID para poder retirar con icacls /remove:g *SID.
+        assert_eq!(sid_de_alias_sddl("BU"), Some("S-1-5-32-545"));
+        assert_eq!(sid_de_alias_sddl("WD"), Some("S-1-1-0"));
+        assert_eq!(sid_de_alias_sddl("S-1-5-21-1-2-3-1002"), None);
+    }
+
+    /// Paso 1, mejora media TL 28-dic (4): en Windows la prueba lee el
+    /// SDDL real, no cadenas del fuente. Se planta una ACE explicita de
+    /// BUILTIN\Usuarios, se cierra con restrict_permissions y el SDDL
+    /// final no debe dejar principales extra.
+    #[test]
+    fn paso1_mejora_windows_sddl_real_sin_aces_de_otros() {
+        // REGLA 13: el #[test] compila en todos los SO; el cuerpo solo
+        // corre en Windows (en Linux no hay SDDL que leer).
+        #[cfg(not(windows))]
+        return;
+        #[cfg(windows)]
+        {
+        let dir = tempfile::tempdir().unwrap();
+        let copia = dir.path().join("copia.key");
+        fs::write(&copia, "ab".repeat(32)).unwrap();
+        let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default()).join("System32");
+        let salida = std::process::Command::new(system32.join("icacls.exe"))
+            .arg(&copia)
+            .args(["/grant", "*S-1-5-32-545:(R)"])
+            .output()
+            .unwrap();
+        assert!(salida.status.success(), "plantar ACE de Usuarios: {}", salida.status);
+        restrict_permissions(&copia);
+        let sddl = sddl_de(&copia).expect("Get-Acl debe devolver el SDDL");
+        let usuario_sid = sid_usuario_actual().unwrap_or_default();
+        assert_eq!(
+            sddl_principales_extra(&sddl, &[&usuario_sid]),
+            Vec::<String>::new(),
+            "tras cerrar, sin ACE de otros: {sddl}"
+        );
+        }
+    }
+
+}
+
+#[cfg(test)]
+mod nombres_de_clave_tests {
+    use super::is_secret_file;
+
+    #[test]
+    fn solo_nombres_planos_cuentan_como_clave_de_autoridad() {
+        assert!(is_secret_file("silva.authority.key"));
+        assert!(is_secret_file("base de año.authority.key"));
+        for malo in ["a\u{2019});x;#.authority.key", "a'b.authority.key", "a;b.authority.key", "../x.authority.key"] {
+            assert!(!is_secret_file(malo), "{malo}");
+        }
+    }
+
+    /// Ruta con comilla tipográfica: se lee su ACL como la de cualquier otra.
+    #[test]
+    fn la_acl_de_una_ruta_con_comilla_tipografica_se_lee() {
+        #[cfg(windows)]
+        {
+            let dir = std::env::temp_dir().join(format!("tylluan-sddl-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let f = dir.join("a\u{2019});exit 7;#.txt");
+            std::fs::write(&f, b"x").unwrap();
+            let sddl = super::sddl_de(&f);
+            let _ = std::fs::remove_file(&f);
+            let _ = std::fs::remove_dir(&dir);
+            assert!(sddl.is_some_and(|s| s.contains("D:")));
+        }
     }
 }

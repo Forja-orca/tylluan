@@ -176,6 +176,10 @@ fn ci_no_lleva_una_salto_de_linea_literal_dentro_de_un_run() {
 // ===== Importante 1 de la revision de deep2 (T5596), solo Windows =====
 // Vive en este binario (proceso aparte) porque muta el env del proceso: en el otro
 // binario correria en paralelo con tests que crean destino nuevo y podria falsearles.
+// SID-IMPL: la resolucion del owner ya no lee USERNAME/USERDOMAIN (ahora es el SID
+// via `whoami` bajo `SystemRoot`), asi que la mutacion que fuerza el fallo es
+// apuntar `SystemRoot` a un directorio vacio: no hay whoami.exe y el spawn falla
+// ANTES de icacls -> harden devuelve Err. Determinista en cualquier Windows.
 
 #[test]
 fn si_falla_el_cierre_de_acl_del_temporal_nuevo_el_error_llega_y_no_se_crea_el_destino() {
@@ -185,25 +189,20 @@ fn si_falla_el_cierre_de_acl_del_temporal_nuevo_el_error_llega_y_no_se_crea_el_d
 
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("tylluan.toml"); // NO existe -> permisos.is_none() -> harden
-        // Usuario inexistente: icacls falla y harden_secret_windows devuelve Err.
-        let dom = std::env::var("USERDOMAIN").ok();
-        let usr = std::env::var("USERNAME").ok();
+        // SystemRoot apunta a un directorio vacio: la resolucion del SID falla
+        // antes de icacls y harden_secret_windows devuelve Err.
+        let sysroot = std::env::var_os("SystemRoot");
         // SAFETY: en Windows las funciones de entorno del sistema son seguras entre hebras, y las demas
         // pruebas de este binario solo leen ficheros del repo.
         unsafe {
-            std::env::set_var("USERDOMAIN", "__deep_s02_nadie__");
-            std::env::set_var("USERNAME", "__deep_s02__");
+            std::env::set_var("SystemRoot", dir.path());
         }
         let r = write_config_atomic(&dest, "secreto\n");
         // SAFETY: misma condicion que arriba; se restaura el valor original.
         unsafe {
-            match dom {
-                Some(v) => std::env::set_var("USERDOMAIN", v),
-                None => std::env::remove_var("USERDOMAIN"),
-            }
-            match usr {
-                Some(v) => std::env::set_var("USERNAME", v),
-                None => std::env::remove_var("USERNAME"),
+            match sysroot {
+                Some(v) => std::env::set_var("SystemRoot", v),
+                None => std::env::remove_var("SystemRoot"),
             }
         }
         assert!(

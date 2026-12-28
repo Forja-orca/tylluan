@@ -240,7 +240,15 @@ impl AuthorityKey {
                     f.write_all(hex.as_bytes())
                 })();
                 match write {
-                    Ok(()) => return fresh,
+                    Ok(()) => {
+                        // Paso 1 alta 2 (revision TL 2a08c13): como
+                        // identity.key, la clave recien creada se
+                        // endurece (Windows: ACL sin herencia; en Unix
+                        // ya nacio 0600 y es no-op). Una que ya existia
+                        // no se toca.
+                        crate::config::harden_new_secret(&key_path);
+                        return fresh;
+                    }
                     Err(e) => tracing::warn!(
                         "authority: no se pudo crear {} ({e}); clave efímera",
                         key_path.display()
@@ -950,6 +958,131 @@ mod tests {
         assert_eq!(
             db.verify_memory_authority("h3").await.unwrap().unwrap().authority,
             Authority::Untrusted
+        );
+    }
+
+    /// Paso 1.2 (U107), hecho cuando: restaurar en carpeta vacía y que
+    /// la búsqueda encuentre los antiguos 3/3. Sin `silva.authority.key`
+    /// junto a la base restaurada, el kernel crea otra clave y recall
+    /// descarta lo firmado con la anterior: 0/3 (control, el fallo
+    /// medido). Con la clave restaurada: los mismos 3 ids.
+    /// MUTACIÓN: quitar el filtro `kid != authority_key.key_id` de
+    /// `quarantined_ids_among` pone rojo el control 0/3 (y reabre el
+    /// agujero de firmas ajenas); no restaurar la clave pone rojo el 3/3.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restaurar_en_carpeta_vacia_con_clave_encuentra_los_antiguos_3_de_3() {
+        let dir = tempfile::tempdir().unwrap();
+        let origen = dir.path().join("origen");
+        std::fs::create_dir_all(&origen).unwrap();
+        let ids = ["antiguo-1", "antiguo-2", "antiguo-3"];
+        {
+            let db = SilvaDB::open(origen.join("silva.db").to_str().unwrap()).unwrap();
+            db.init().await.unwrap();
+            for (i, id) in ids.iter().enumerate() {
+                db.upsert_node(
+                    id,
+                    "note",
+                    &format!("zarcillo restauracion recuerdo antiguo numero {i}"),
+                    "{}",
+                )
+                .await
+                .unwrap();
+            }
+            let found: Vec<String> = db
+                .search_hybrid("zarcillo", None, 10, None, true)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(n, _)| n.id)
+                .filter(|id| ids.contains(&id.as_str()))
+                .collect();
+            assert_eq!(
+                found.len(),
+                3,
+                "en origen la busqueda encuentra 3/3: {found:?}"
+            );
+            // Checkpoint para copiar un solo fichero, como el VACUUM del backup.
+            tokio::task::block_in_place(|| {
+                let conn = db.conn.blocking_lock();
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                    .unwrap();
+            });
+        }
+        assert!(
+            origen.join("silva.authority.key").exists(),
+            "la clave vive junto a silva.db"
+        );
+
+        // Control (hoy, sin clave en la copia): carpeta vacía, solo la
+        // base restaurada => 0/3 aunque los nodos están en la base.
+        let sin_clave = dir.path().join("sin-clave");
+        std::fs::create_dir_all(&sin_clave).unwrap();
+        std::fs::copy(origen.join("silva.db"), sin_clave.join("silva.db")).unwrap();
+        {
+            let db = SilvaDB::open(sin_clave.join("silva.db").to_str().unwrap()).unwrap();
+            db.init().await.unwrap();
+            let found = db
+                .search_hybrid("zarcillo", None, 10, None, true)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|(n, _)| ids.contains(&n.id.as_str()))
+                .count();
+            assert_eq!(found, 0, "sin clave de autoridad: 0/3 (el fallo de U107)");
+        }
+
+        // Restauración completa: base + clave en carpeta vacía => 3/3,
+        // mismos ids.
+        let con_clave = dir.path().join("con-clave");
+        std::fs::create_dir_all(&con_clave).unwrap();
+        std::fs::copy(origen.join("silva.db"), con_clave.join("silva.db")).unwrap();
+        std::fs::copy(
+            origen.join("silva.authority.key"),
+            con_clave.join("silva.authority.key"),
+        )
+        .unwrap();
+        let db = SilvaDB::open(con_clave.join("silva.db").to_str().unwrap()).unwrap();
+        db.init().await.unwrap();
+        let mut found: Vec<String> = db
+            .search_hybrid("zarcillo", None, 10, None, true)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n.id)
+            .filter(|id| ids.contains(&id.as_str()))
+            .collect();
+        found.sort();
+        assert_eq!(found, ids, "restaurado con clave: 3/3 mismos ids");
+    }
+
+    /// Paso 1 alta 2 (revision TL 2a08c13): la clave de autoridad nace
+    /// cerrada como la de identidad. En Unix 0600 al crear; en Windows
+    /// debe pasar por el mismo endurecimiento ACL que identity.key
+    /// (`config::harden_new_secret`), no heredar la ACL de la carpeta.
+    /// El cableado Windows no se puede ejecutar en Linux: se vigila que
+    /// la llamada exista en el camino de creacion (patron tripwire de
+    /// la casa) y el TL lo verifica en Windows.
+    #[test]
+    fn paso1_alta2_clave_de_autoridad_nace_cerrada() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("silva.db");
+        let key = AuthorityKey::load_or_create(&db_path);
+        let key_path = dir.path().join("silva.authority.key");
+        assert!(key_path.exists(), "la clave se crea junto a la base");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "clave de autoridad 0600, es {mode:o}");
+        }
+        let releida = AuthorityKey::load_or_create(&db_path);
+        assert_eq!(releida.key_id, key.key_id, "releer no rota la clave");
+        let src = include_str!("authority.rs");
+        let needle = concat!("harden_new_", "secret(&key_path)");
+        assert_eq!(
+            src.matches(needle).count(),
+            1,
+            "al crearla debe endurecerse como identity.key (Windows ACL)"
         );
     }
 }

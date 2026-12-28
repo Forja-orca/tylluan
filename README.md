@@ -48,7 +48,7 @@ Tylluan is being narrowed to what it can do well: **basic tools, a protected mem
 **Known problems today**
 
 - **Search just changed, not yet measured end to end.** The keyword search used to require every word of the query to match (8 of 40 on our private bank of questions about real notes). It now matches any word and ranks with BM25, ignoring Spanish/English stopwords; that answered 25 of 40 in a test outside the kernel. The same bank inside the kernel, checked by CI, is still pending, so the goal below stays open.
-- **Startup maintenance can delete memory.** On a copy of a real database, one start of a `main` build removed 2,174 memory nodes. Back up the `data/` folder before you upgrade.
+- **Maintenance now archives instead of deleting (on `main`, not in a release yet).** Older `main` builds removed 2,174 memory nodes from a copy of a real database in one start. With the fix, a copy of 21,742 nodes lost none in 81 minutes and two maintenance cycles. Back up the `data/` folder before you upgrade.
 - **A newly approved agent can do little.** [`tylluan-cli join`](docs/guides/JOIN.md) connects it without copying tokens, but by default it enters as `reader`: it cannot save memories or use most guilds until you give it a wider role.
 - One guild (`repo_import`) did not answer in our last check; the other 45 did.
 
@@ -56,7 +56,6 @@ Tylluan is being narrowed to what it can do well: **basic tools, a protected mem
 
 | Goal | Done when |
 |---|---|
-| Nothing is deleted on its own | a start and a night of background work leave the same records |
 | Better search, without downloading models | 25 of 40 or better inside the kernel, checked by CI |
 | A smaller product and a clean first install | a new installation starts with an empty memory |
 | Code mode: the agent writes one program over all tools | 500 tools do not make the model's context grow |
@@ -263,7 +262,7 @@ How to report a vulnerability: [SECURITY.md](SECURITY.md). Threat model: [docs/c
 
 ## Status
 
-2666 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
+2682 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
 
 - **Latest release:** v0.17.4 (2026-11-23). Work since then lives on `main`; see [CHANGELOG.md](CHANGELOG.md).
 - **What is planned and what is not:** [ROADMAP.md](ROADMAP.md). Current state of every claim: [STATUS.md](STATUS.md).

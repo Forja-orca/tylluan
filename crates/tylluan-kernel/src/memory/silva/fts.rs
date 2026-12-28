@@ -511,7 +511,17 @@ mod desync_paths {
             )
             .unwrap()
         };
-        assert_eq!(hits, 0, "el nodo fusionado no debe seguir siendo buscable");
+        // Paso 1.1: el fusionado queda archivado (fuera de recall por
+        // lifecycle, como todo archivado) pero su fila FTS se conserva:
+        // el índice sigue en sync y el id no se pierde.
+        assert_eq!(hits, 1, "el archivado conserva su fila FTS");
+        let estado: String = {
+            let conn = db.conn.lock().await;
+            conn.query_row(
+                "SELECT lifecycle_state FROM nodes WHERE id = 'origen'", [], |r| r.get(0),
+            ).unwrap()
+        };
+        assert_eq!(estado, "archived");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -592,7 +602,7 @@ mod desync_paths {
             conn.query_row("SELECT COUNT(*) FROM nodes WHERE id = 'viejo'", [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(left, 0, "apply_decay debía podar el nodo viejo");
+        assert_eq!(left, 1, "paso 1.1: apply_decay archiva el nodo viejo, no lo borra");
         assert_synced(&db, "apply_decay").await;
     }
 
@@ -605,24 +615,36 @@ mod desync_paths {
         let maint = include_str!("maintenance.rs");
         let admin = include_str!("../../transport/http/api_v1/api_admin.rs");
 
+        // Paso 1.1: nada se borra solo. maintenance.rs y decay.rs ya no
+        // borran nodos en absoluto (archivan vía archive_nodes_where) y en
+        // nodes.rs solo queda delete_node, la vía de olvido de una persona
+        // (forget_memory/forget_agent, con lápida). Si alguien reintroduce
+        // un borrado automático, este test cae.
         assert_eq!(
             maint.matches("DELETE FROM nodes").count(),
             0,
-            "maintenance.rs debe borrar solo vía fts::delete_nodes_where"
+            "maintenance.rs no debe borrar nodos: archiva (paso 1.1)"
         );
 
-        assert_eq!(decay.matches("DELETE FROM nodes").count(), 2);
-        assert_eq!(
-            decay.matches("fts_delete_rowids").count(),
-            2,
-            "los dos borrados por id de decay.rs deben limpiar el índice"
-        );
+        assert_eq!(decay.matches("DELETE FROM nodes").count(), 0,
+            "decay.rs no debe borrar nodos: archiva (paso 1.1)");
+        assert_eq!(decay.matches("fts_delete_rowids").count(), 0);
 
-        assert_eq!(nodes.matches("DELETE FROM nodes").count(), 3);
+        assert_eq!(nodes.matches("DELETE FROM nodes").count(), 1,
+            "solo delete_node (olvido pedido por persona) borra en nodes.rs");
         assert_eq!(
             nodes.matches("fts_delete_rowids").count(),
-            3,
-            "delete_node, merge_node_into y el purge GraphRAG deben limpiar el índice"
+            1,
+            "delete_node debe limpiar el índice"
+        );
+        assert!(
+            admin.contains("node_tombstones"),
+            "el purge masivo de api_admin debe dejar lápidas (paso 1.1)"
+        );
+        let skill = include_str!("../../transport/server/handler_do/skill.rs");
+        assert!(
+            skill.contains("forget_memory") && !skill.contains(".delete_node("),
+            "@skill:delete debe olvidar con lápida, no delete_node a secas (paso 1.1)"
         );
 
         assert!(

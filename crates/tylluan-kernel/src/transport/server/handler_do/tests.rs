@@ -971,6 +971,62 @@ async fn test_skill_delete_removes_node() {
     assert!(text_after.contains("not found"), "get after delete should say 'not found'");
 }
 
+/// Paso 1, alta 1 (revision TL 2a08c13): borrar una skill dejaba lapida
+/// (1.1) y volver a guardarla con el mismo nombre fallaba para siempre.
+/// Guardar es clase operador: ese guardar explicito revive la skill, con
+/// el mismo contenido y tambien con contenido nuevo en un segundo ciclo.
+#[tokio::test(flavor = "multi_thread")]
+async fn paso1_alta1_guardar_tras_borrar_revive_la_skill() {
+    let server = test_server().await;
+    let texto = |r: &rmcp::model::CallToolResult| {
+        r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>()
+    };
+    let save = skill_trusted(&server, "@skill:save:revive-me: contenido original").await.unwrap().unwrap();
+    assert_eq!(save.is_error, Some(false), "primer guardar: {}", texto(&save));
+    let del = skill_trusted(&server, "@skill:delete:revive-me").await.unwrap().unwrap();
+    assert_eq!(del.is_error, Some(false), "borrar: {}", texto(&del));
+
+    // Mismo nombre y mismo contenido: antes chocaba con la lapida.
+    let save2 = skill_trusted(&server, "@skill:save:revive-me: contenido original").await.unwrap().unwrap();
+    assert_eq!(save2.is_error, Some(false), "guardar tras borrar debe revivir: {}", texto(&save2));
+    let get = skill_trusted(&server, "@skill:get:revive-me").await.unwrap().unwrap();
+    assert_eq!(get.is_error, Some(false), "get tras revivir: {}", texto(&get));
+    assert!(texto(&get).contains("contenido original"), "get: {}", texto(&get));
+
+    // Segundo ciclo, contenido distinto.
+    let del2 = skill_trusted(&server, "@skill:delete:revive-me").await.unwrap().unwrap();
+    assert_eq!(del2.is_error, Some(false), "segundo borrar: {}", texto(&del2));
+    let save3 = skill_trusted(&server, "@skill:save:revive-me: contenido nuevo").await.unwrap().unwrap();
+    assert_eq!(save3.is_error, Some(false), "revivir con contenido nuevo: {}", texto(&save3));
+    let get2 = skill_trusted(&server, "@skill:get:revive-me").await.unwrap().unwrap();
+    assert!(texto(&get2).contains("contenido nuevo"), "get2: {}", texto(&get2));
+}
+
+/// Paso 1, media (revision TL 2a08c13): antes de 1.1, borrar una skill
+/// protegida se rechazaba (`delete_node` devuelve false si protected);
+/// `forget_memory` la borraba igual. Se mantiene la negativa: la skill
+/// protegida no se borra ni queda lapida.
+#[tokio::test(flavor = "multi_thread")]
+async fn paso1_media_borrar_skill_protegida_se_rechaza() {
+    let server = test_server().await;
+    let texto = |r: &rmcp::model::CallToolResult| {
+        r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>()
+    };
+    let save = skill_trusted(&server, "@skill:save:protegida: no me borres").await.unwrap().unwrap();
+    assert_eq!(save.is_error, Some(false), "guardar: {}", texto(&save));
+    let nodes = server.silva.get_nodes_by_types(&["project_skill"], 100).await.unwrap();
+    let node = nodes.iter().find(|n| n.id.ends_with(":protegida")).expect("nodo skill");
+    server.silva.set_protected(&node.id, true).await.unwrap();
+
+    let del = skill_trusted(&server, "@skill:delete:protegida").await.unwrap().unwrap();
+    assert_eq!(del.is_error, Some(true), "borrar protegida debe rechazarse: {}", texto(&del));
+    assert!(texto(&del).contains("protected"), "motivo en llano: {}", texto(&del));
+    assert!(!server.silva.is_tombstoned(&node.id).await.unwrap(), "sin lapida");
+    let get = skill_trusted(&server, "@skill:get:protegida").await.unwrap().unwrap();
+    assert_eq!(get.is_error, Some(false), "sigue viva: {}", texto(&get));
+    assert!(texto(&get).contains("no me borres"), "get: {}", texto(&get));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_skill_get_nonexistent_returns_clear_message() {
     let server = test_server().await;
