@@ -152,6 +152,7 @@ impl super::SilvaDB {
                     "SELECT id, weight, fsrs_stability, fsrs_last_review
                      FROM nodes
                      WHERE type != 'identity' AND protected = 0
+                     AND lifecycle_state != 'archived'
                      AND julianday('now') - julianday(updated_at) > 1"
                 )?;
                 stmt.query_map([], |row| {
@@ -200,8 +201,9 @@ impl super::SilvaDB {
                 0
             };
 
-            // Step 3: Prune dead memories
-            let pruned = super::fts::delete_nodes_where(
+            // Step 3 (paso 1.1): las memorias muertas se ARCHIVAN, no se
+            // borran. Nada se borra solo; borrar lo pide una persona.
+            let pruned = super::archive_nodes_where(
                 &conn,
                 &format!("type NOT IN {DURABLE_SUMMARY_EXCLUSION}
                    AND protected = 0
@@ -209,6 +211,7 @@ impl super::SilvaDB {
                    AND julianday('now') - julianday(updated_at) > 30
                    AND fsrs_stability < 7.0"),
                 &[],
+                "apply_decay",
             )?;
 
             // Step 4: Clean orphaned edges after node deletion
@@ -219,7 +222,7 @@ impl super::SilvaDB {
 
             let total = node_changes + pruned + edge_cleanup;
             if total > 0 {
-                info!("🌲 SilvaDB: FSRS decay applied. {} nodes recomputed, {} pruned, {} edges cleaned.", node_changes, pruned, edge_cleanup);
+                info!("🌲 SilvaDB: FSRS decay applied. {} nodes recomputed, {} archived (paso 1.1), {} edges cleaned.", node_changes, pruned, edge_cleanup);
             }
             Ok(total)
         })
@@ -751,54 +754,31 @@ impl super::SilvaDB {
         })
     }
 
-    /// Remove nodes with salience_score below threshold.
+    /// Archive (paso 1.1: never delete) nodes with salience_score below threshold.
     ///
     /// Durable summaries are intentionally excluded: their purpose is to keep
     /// a recoverable memory floor after source episodes cool down. They can
     /// still be removed explicitly through an operator-controlled cleanup.
     pub async fn prune_by_salience(&self, threshold: f64) -> Result<usize> {
         tokio::task::block_in_place(|| {
-            let mut conn = self.conn.blocking_lock();
-            let ids: Vec<String> = {
-                let mut stmt = conn.prepare(
-                    &format!("SELECT id FROM nodes
-                     WHERE protected = 0
+            let conn = self.conn.blocking_lock();
+            // Paso 1.1: archivar, no borrar (DreamCycle corre esto solo).
+            let count = super::archive_nodes_where(
+                &conn,
+                &format!("protected = 0
                        AND type NOT IN {DURABLE_SUMMARY_EXCLUSION}
-                       AND salience_score < ?1")
-                )?;
-                stmt.query_map(params![threshold], |r| r.get::<_, String>(0))?
-                    .filter_map(|r| r.ok())
-                    .collect()
-            };
-            let count = ids.len();
+                       AND salience_score < ?1"),
+                &[&threshold],
+                "prune_by_salience",
+            )?;
             if count > 0 {
-                // D-23: el índice FTS va por rowid; se limpia en la misma
-                // transacción para no dejar docids huérfanos si algo falla.
-                let rowids: Vec<i64> = {
-                    let mut stmt = conn.prepare("SELECT rowid FROM nodes WHERE id = ?1")?;
-                    ids.iter()
-                        .filter_map(|id| stmt.query_row(params![id], |r| r.get::<_, i64>(0)).ok())
-                        .collect()
-                };
-                let tx = conn.transaction()?;
-                super::fts::fts_delete_rowids(&tx, &rowids)?;
-                for id in &ids {
-                    tx.execute("DELETE FROM edges WHERE source = ?1 OR target = ?1", params![id])?;
-                    tx.execute("DELETE FROM node_traces WHERE node_id = ?1", params![id])?;
-                    tx.execute("DELETE FROM node_embeddings WHERE node_id = ?1", params![id])?;
-                    tx.execute("DELETE FROM node_sparse_embeddings WHERE node_id = ?1", params![id])?;
-                    tx.execute("DELETE FROM nodes WHERE id = ?1", params![id])?;
-                }
-                // U-SINTESIS-HUERFANA: decayed sources must not stay cited by protected syntheses.
-                crate::memory::silva::SilvaDB::sweep_orphan_syntheses_tx(&tx)?;
-                tx.commit()?;
-                tracing::info!("🧹 pruned {} nodes with salience < {}", count, threshold);
+                tracing::info!("🧹 archived {} nodes with salience < {} (paso 1.1)", count, threshold);
             }
             Ok(count)
         })
     }
 
-    /// Remove nodes with weight below threshold (ignoring protected nodes).
+    /// Archive (paso 1.1: never delete) nodes with weight below threshold.
     ///
     /// NOTE: NOT wired into any production maintenance cycle (audited 2026-08-22,
     /// Coloquio T199/T200). Production pruning runs `prune_dead_nodes`
@@ -810,44 +790,16 @@ impl super::SilvaDB {
     /// of the `archived` exclusion that the production path now mirrors.
     pub async fn prune_cold_nodes(&self, threshold_weight: f64) -> Result<usize> {
         tokio::task::block_in_place(|| {
-            let mut conn = self.conn.blocking_lock();
-            
-            // Find nodes to delete (not protected, weight < threshold, not identity)
-            let ids: Vec<String> = {
-                let mut stmt = conn.prepare(
-                    &format!("SELECT id FROM nodes
-                      WHERE protected = 0
+            let conn = self.conn.blocking_lock();
+            // Paso 1.1: archivar, no borrar.
+            super::archive_nodes_where(
+                &conn,
+                &format!("protected = 0
                         AND weight < ?1
-                        AND type NOT IN {DURABLE_SUMMARY_EXCLUSION}")
-                )?;
-                stmt.query_map(params![threshold_weight], |r| r.get(0))?
-                    .filter_map(|r| r.ok())
-                    .collect()
-            };
-            
-            let count = ids.len();
-            if count > 0 {
-                // D-23: índice FTS por rowid, en la misma transacción.
-                let rowids: Vec<i64> = {
-                    let mut stmt = conn.prepare("SELECT rowid FROM nodes WHERE id = ?1")?;
-                    ids.iter()
-                        .filter_map(|id| stmt.query_row(params![id], |r| r.get::<_, i64>(0)).ok())
-                        .collect()
-                };
-                let tx = conn.transaction()?;
-                super::fts::fts_delete_rowids(&tx, &rowids)?;
-                // Delete edges associated with these nodes
-                for id in &ids {
-                    tx.execute("DELETE FROM edges WHERE source = ?1 OR target = ?1", params![id])?;
-                    tx.execute("DELETE FROM node_traces WHERE node_id = ?1", params![id])?;
-                    tx.execute("DELETE FROM nodes WHERE id = ?1", params![id])?;
-                }
-                // U-SINTESIS-HUERFANA: same invariant for weight-based pruning.
-                crate::memory::silva::SilvaDB::sweep_orphan_syntheses_tx(&tx)?;
-                tx.commit()?;
-            }
-            
-            Ok(count)
+                        AND type NOT IN {DURABLE_SUMMARY_EXCLUSION}"),
+                &[&threshold_weight],
+                "prune_cold_nodes",
+            )
         })
     }
 

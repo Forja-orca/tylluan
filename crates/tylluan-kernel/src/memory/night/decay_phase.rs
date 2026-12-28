@@ -28,7 +28,7 @@ impl Phase for DecayPhase {
         // Auto-purge contaminated lesson nodes
         if let Ok(count) = ctx.silva.purge_deprecated_lessons().await
             && count > 0 {
-                details.push(format!("purged {count} contaminated lesson nodes"));
+                details.push(format!("archived {count} contaminated lesson nodes (paso 1.1)"));
             }
 
         // H-51: retencion acotada de coloquio_memory (silva.coloquio_retention_turns,
@@ -37,7 +37,7 @@ impl Phase for DecayPhase {
         // (T2099). Solo corre aqui, en NightConsolidation.
         match ctx.silva.prune_coloquio_retention(ctx.coloquio_retention_turns).await {
             Ok(count) if count > 0 => details.push(format!(
-                "coloquio retention: {} nodos coloquio_memory eliminados (retencion {} turnos/canal)",
+                "coloquio retention: {} nodos coloquio_memory archivados (retencion {} turnos/canal, paso 1.1)",
                 count, ctx.coloquio_retention_turns
             )),
             Ok(_) => {}

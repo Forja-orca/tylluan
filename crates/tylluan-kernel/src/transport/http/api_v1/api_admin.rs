@@ -1122,6 +1122,16 @@ fn fingerprint_status_json(db: &crate::memory::silva::SilvaDB) -> serde_json::Va
     })
 }
 
+/// Si el motor de embeddings está cargado ahora mismo. Sin servidor, no lo está.
+async fn embeddings_engine_loaded(
+    server: Option<&std::sync::Arc<tokio::sync::RwLock<crate::transport::server::TylluanServer>>>,
+) -> bool {
+    match server {
+        Some(srv) => srv.read().await.matcher.peek_engine().is_some(),
+        None => false,
+    }
+}
+
 pub async fn system_status_handler(
     State(state): State<Arc<HttpState>>,
 ) -> impl IntoResponse {
@@ -1137,7 +1147,7 @@ pub async fn system_status_handler(
         "mailbox_healthy": state.mailbox.health_check().await.is_ok(),
         "curriculum_entries": curr_count,
         "uptime_secs": state.start_time.elapsed().as_secs(),
-        "embeddings_loaded": true,
+        "embeddings_loaded": embeddings_engine_loaded(state.server.as_ref()).await,
         "score": if report.status == "healthy" { 100 } else if report.status == "degraded" { 65 } else { 30 },
         "system": {
             "cpu_usage": report.system.cpu_usage_percent,
@@ -2583,16 +2593,32 @@ pub async fn maintenance_export_handler(State(state): State<Arc<HttpState>>) -> 
     ).into_response()
 }
 
+/// Purga total pedida por una persona (master token). Deja lápida por cada
+/// nodo y su historia, como `forget_memory`, para que no resucite. Las anclas
+/// de enrutado quedan fuera: son internas y el kernel las vuelve a sembrar.
+/// D-23: el índice FTS se vacía antes que los nodos.
+pub(crate) fn purge_all(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "INSERT OR REPLACE INTO node_tombstones (id, content_hash, reason, forgotten_at) \
+         SELECT id, COALESCE(content_hash, ''), 'admin purge', strftime('%s','now') FROM nodes \
+         WHERE type != 'routing_anchor'; \
+         INSERT OR REPLACE INTO node_tombstones (id, content_hash, reason, forgotten_at) \
+         SELECT node_id || '#v' || version, content_hash, 'admin purge', strftime('%s','now') \
+         FROM node_history WHERE content_hash != '' \
+         AND node_id NOT IN (SELECT id FROM nodes WHERE type = 'routing_anchor'); \
+         DELETE FROM node_history;",
+    )?;
+    crate::memory::silva::fts::fts_clear_all(conn)?;
+    conn.execute_batch("DELETE FROM edges; DELETE FROM nodes;")?;
+    Ok(())
+}
+
 pub async fn maintenance_purge_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
     tracing::warn!("⚠️ MANUAL PURGE REQUESTED via dashboard.");
     let conn = Arc::clone(&state.silva.conn_lock());
     let result = tokio::task::spawn_blocking(move || {
         let conn = conn.blocking_lock();
-        // D-23: vaciar el índice FTS antes que los nodos (`delete-all` es el
-        // comando canónico de FTS5 para tablas de contenido externo). Sin esto
-        // el purge dejaba el índice entero apuntando a filas inexistentes.
-        crate::memory::silva::fts::fts_clear_all(&conn)?;
-        conn.execute_batch("DELETE FROM edges; DELETE FROM nodes;")?;
+        purge_all(&conn)?;
         Ok::<_, anyhow::Error>(())
     }).await;
     match result {
@@ -2768,6 +2794,11 @@ pub async fn set_inference_llama_config_handler(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn sin_servidor_no_se_anuncian_embeddings_cargados() {
+        assert!(!super::embeddings_engine_loaded(None).await);
+    }
+
     use super::*;
 
     /// Helper: start a mock MCP server on a random port and return the URL.

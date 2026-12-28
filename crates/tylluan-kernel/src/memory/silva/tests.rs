@@ -720,7 +720,7 @@ async fn test_silva() -> SilvaDB {
         assert_eq!(pruned, 1);
         
         assert!(db.get_node("hot").await.unwrap().is_some());
-        assert!(db.get_node("cold").await.unwrap().is_none());
+        assert!(db.get_node("cold").await.unwrap().is_some(), "paso 1.1: archivado, no borrado");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -738,7 +738,7 @@ async fn test_silva() -> SilvaDB {
 
         let pruned = db.prune_by_salience(0.15).await.unwrap();
         assert_eq!(pruned, 1, "only the raw episode should be pruned");
-        assert!(db.get_node("episode:prunable").await.unwrap().is_none());
+        assert!(db.get_node("episode:prunable").await.unwrap().is_some(), "paso 1.1: archivado, no borrado");
         assert!(db.get_node("summary:agent").await.unwrap().is_some());
         assert!(db.get_node("digest:session").await.unwrap().is_some());
         assert!(db.get_node("summary:topic").await.unwrap().is_some());
@@ -1059,8 +1059,17 @@ async fn test_silva() -> SilvaDB {
         assert!(archived >= 1, "Should archive isolated low-weight old node");
 
         let node = db.get_node("orphan:old:node").await.unwrap().unwrap();
-        assert_eq!(node.node_type, "archived");
+        // Paso 1.1: archiva por lifecycle, sin reescribir el type.
+        assert_eq!(node.node_type, "episode");
         assert!(node.weight < 0.001);
+        let estado: String = {
+            let conn = db.conn.lock().await;
+            conn.query_row(
+                "SELECT lifecycle_state FROM nodes WHERE id = 'orphan:old:node'",
+                [], |r| r.get(0),
+            ).unwrap()
+        };
+        assert_eq!(estado, "archived");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1237,7 +1246,7 @@ async fn test_merge_node_into_with_colliding_edges() {
 
     db.merge_node_into("drop", "keep").await.expect("merge must survive edge collision");
 
-    assert!(db.get_node("drop").await.unwrap().is_none(), "src deleted");
+    assert!(db.get_node("drop").await.unwrap().is_some(), "paso 1.1: src archivado, no borrado");
     assert!(db.get_node("keep").await.unwrap().is_some(), "dst kept");
 }
 
@@ -1293,7 +1302,7 @@ async fn test_cleanup_orphan_nodes() {
     let remaining_orphans = db.orphan_node_count().await.unwrap();
     assert_eq!(remaining_orphans, 0); // All orphan-like nodes are filtered (protected + identity)
     
-    assert!(db.get_node("orphan_node").await.unwrap().is_none());
+    assert!(db.get_node("orphan_node").await.unwrap().is_some(), "paso 1.1: archivado, no borrado");
     assert!(db.get_node("protected_orphan").await.unwrap().is_some());
     assert!(db.get_node("identity_orphan").await.unwrap().is_some());
 }
@@ -1339,8 +1348,8 @@ async fn test_apply_cleanup_sweeps_orphan_node_embeddings() {
     }
 
     let deleted = db.apply_cleanup(0.05).await.unwrap();
-    assert_eq!(deleted, 1, "only the low-weight victim node must be deleted");
-    assert!(db.get_node("victim").await.unwrap().is_none());
+    assert_eq!(deleted, 1, "only the low-weight victim node must be archived");
+    assert!(db.get_node("victim").await.unwrap().is_some(), "paso 1.1: archivado, no borrado");
     assert!(db.get_node("keeper").await.unwrap().is_some());
 
     // THE fix under test: apply_cleanup must sweep BOTH satellite tables —
@@ -1958,7 +1967,7 @@ async fn lifecycle_archived_purges_embedding_and_invalidates_indexes() {
         let deleted = db.prune_superseded("agent_summary", 14).await.unwrap();
         assert_eq!(deleted, 1, "prune must remove exactly the old superseded node");
 
-        assert!(db.get_node("summary:old").await.unwrap().is_none(), "old superseded node must be gone");
+        assert!(db.get_node("summary:old").await.unwrap().is_some(), "paso 1.1: archivado, no borrado");
         assert!(db.get_node("summary:current").await.unwrap().is_some(), "active summary must never be pruned");
         assert!(db.get_node("summary:fresh").await.unwrap().is_some(), "fresh superseded node must survive the grace window");
 
@@ -2448,7 +2457,7 @@ async fn h51_coloquio_retention_por_canal_sin_huerfanos() {
     let left: i64 = c
         .query_row("SELECT COUNT(*) FROM nodes WHERE type='coloquio_memory'", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(left, 7, "deben quedar los 3 turnos mas recientes por canal + el legacy");
+    assert_eq!(left, 15, "paso 1.1: los 8 podados quedan archivados, no borrados (10+4+legacy)");
     let supervivientes: i64 = c
         .query_row(
             "SELECT COUNT(*) FROM nodes WHERE id IN ('coloquio_general_7', 'coloquio_general_8')",
@@ -2456,7 +2465,7 @@ async fn h51_coloquio_retention_por_canal_sin_huerfanos() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(supervivientes, 1, "t7 cae (turno <= 10-3) y t8 queda entre los 3 ultimos");
+    assert_eq!(supervivientes, 2, "paso 1.1: t7 archivado pero presente, t8 entre los 3 ultimos");
     let edges_huerfanos: i64 = c
         .query_row(
             "SELECT COUNT(*) FROM edges WHERE source NOT IN (SELECT id FROM nodes) OR target NOT IN (SELECT id FROM nodes)",
@@ -2576,3 +2585,291 @@ async fn test_save_embedding_skip_si_nodo_borrado_u_reindex_fk() {
         .expect_err("un error no-FK debe seguir siendo Err");
     assert!(err.to_string().contains("boom-test"), "error inesperado: {err}");
 }
+
+// ── Paso 1.1 (cierre 27-dic): nada se borra solo ─────────────────────────
+// Espejo sintético de la prueba del TL (86 perdidos: 70 prune_superseded +
+// 16 fusión DreamCycle) ampliado a TODOS los caminos automáticos del
+// informe BORRADO-arranque (A1-A9 + prune_cold_nodes + meta_cognitive +
+// cleanup_orphan). Hecho cuando: tras dos ciclos completos quedan los
+// mismos ids, lo podado está `archived` con transición registrada y el
+// segundo ciclo no archiva nada nuevo.
+#[tokio::test(flavor = "multi_thread")]
+async fn paso11_ciclos_automaticos_no_pierden_ningun_id() {
+    let db = test_silva().await;
+    let opts = || crate::memory::silva::NodeWriteOptions::new("test").drift_allowed(true);
+    // 70 resúmenes superseded viejos (A1) + su reemplazo vivo.
+    for i in 0..70 {
+        db.upsert_node_with_validity(
+            &format!("resumen-viejo-{i}"), "agent_summary", "resumen reemplazado",
+            r#"{"superseded_by":"resumen-nuevo"}"#, opts(),
+        ).await.unwrap();
+    }
+    db.upsert_node_with_validity("resumen-nuevo", "agent_summary", "resumen vigente", "{}", opts())
+        .await.unwrap();
+    for i in 0..16 {
+        db.add_edge(&format!("fusion-destino-{i}"), "resumen-nuevo", "related_to", 1.0, "{}").await.unwrap();
+    }
+    // 16 pares para fusión tipo DreamCycle (A8).
+    for i in 0..16 {
+        db.upsert_node(&format!("fusion-origen-{i}"), "concept", "duplicado", "{}").await.unwrap();
+        db.upsert_node(&format!("fusion-destino-{i}"), "concept", "duplicado", "{}").await.unwrap();
+    }
+    // Peso/salience bajos (A2/A3/A4/A7 + prune_cold), lecciones (A5),
+    // coloquio (A6), legacy GraphRAG (A9), huérfanos (admin), ya archivados.
+    for i in 0..5 {
+        db.upsert_node(&format!("peso-bajo-{i}"), "concept", "casi olvidado", "{}").await.unwrap();
+    }
+    for i in 0..3 {
+        db.upsert_node(&format!("lesson:intent:vieja-{i}"), "lesson", "leccion", "{}").await.unwrap();
+        db.upsert_node(
+            &format!("coloquio-{i}"), "coloquio_memory", "turno",
+            &format!(r#"{{"channel_id":"canal","turn":{}}}"#, i + 1),
+        ).await.unwrap();
+    }
+    db.upsert_node("graphrag_summary:cluster:graphrag_summary:cluster:x", "concept", "corrupto", "{}").await.unwrap();
+    db.upsert_node("huerfano-1", "concept", "sin aristas", "{}").await.unwrap();
+    db.upsert_node("ya-archivado", "concept", "archivado previo", "{}").await.unwrap();
+    db.upsert_node("protegido", "concept", "protegido", "{}").await.unwrap();
+    db.upsert_node("identidad", "identity", "quien soy", "{}").await.unwrap();
+    {
+        let conn = db.conn.lock().await;
+        conn.execute("UPDATE nodes SET updated_at = datetime('now','-90 days') WHERE id LIKE 'resumen-viejo-%'", []).unwrap();
+        conn.execute(
+            "UPDATE nodes SET weight = 0.01, salience_score = 0.01, fsrs_stability = 1.0,
+                fsrs_last_review = CAST(strftime('%s','now') AS INTEGER) - 7776000,
+                updated_at = datetime('now','-90 days')
+             WHERE id LIKE 'peso-bajo-%'", [],
+        ).unwrap();
+        conn.execute("UPDATE nodes SET weight = 0.1 WHERE id LIKE 'lesson:intent:%'", []).unwrap();
+        conn.execute("UPDATE nodes SET weight = 0.01, lifecycle_state = 'archived' WHERE id = 'ya-archivado'", []).unwrap();
+        conn.execute("UPDATE nodes SET weight = 0.01, protected = 1 WHERE id = 'protegido'", []).unwrap();
+        conn.execute("UPDATE nodes SET weight = 0.01 WHERE id = 'identidad'", []).unwrap();
+    }
+    async fn ids(db: &SilvaDB) -> Vec<String> {
+        let conn = db.conn.lock().await;
+        let mut stmt = conn.prepare("SELECT id FROM nodes ORDER BY id").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect()
+    }
+    let antes = ids(&db).await;
+    assert_eq!(antes.len(), 70 + 1 + 32 + 5 + 3 + 3 + 1 + 1 + 1 + 1 + 1, "semilla: {antes:?}");
+
+    for ciclo in 1..=2 {
+        let sup = db.prune_superseded("agent_summary", 14).await.unwrap();
+        for i in 0..16 {
+            db.merge_node_into(&format!("fusion-origen-{i}"), &format!("fusion-destino-{i}")).await.unwrap();
+        }
+        db.apply_decay().await.unwrap();
+        let limpieza = db.apply_cleanup(0.05).await.unwrap();
+        let muertos = db.prune_dead_nodes(0.05).await.unwrap();
+        let lecciones = db.purge_deprecated_lessons().await.unwrap();
+        let coloquio = db.prune_coloquio_retention(1).await.unwrap();
+        let saliencia = db.prune_by_salience(0.15).await.unwrap();
+        let frios = db.prune_cold_nodes(0.05).await.unwrap();
+        let (legacy, _, _) = db.purge_legacy_nested_graphrag_summaries().await.unwrap();
+        let huerfanos = db.cleanup_orphan_nodes().await.unwrap();
+        db.meta_cognitive_prune(0.15, 0, 0).unwrap();
+        if ciclo == 1 {
+            assert_eq!(sup, 70, "los 70 superseded se archivan, no se borran");
+        } else {
+            assert_eq!(
+                (sup, limpieza, muertos, lecciones, coloquio, saliencia, frios, legacy, huerfanos),
+                (0, 0, 0, 0, 0, 0, 0, 0, 0),
+                "segundo ciclo: nada nuevo que archivar (idempotente)"
+            );
+        }
+        let despues = ids(&db).await;
+        assert_eq!(despues, antes, "ciclo {ciclo}: mismos ids, 0 perdidos");
+    }
+    // Lo podado quedó archivado con transición; lo protegido/identidad/vigente no.
+    let conn = db.conn.lock().await;
+    let estado = |id: &str| -> String {
+        conn.query_row("SELECT lifecycle_state FROM nodes WHERE id = ?1", params![id], |r| r.get(0)).unwrap()
+    };
+    for id in ["resumen-viejo-0", "fusion-origen-0", "peso-bajo-0", "lesson:intent:vieja-0",
+               "coloquio-0", "graphrag_summary:cluster:graphrag_summary:cluster:x", "ya-archivado"] {
+        assert_eq!(estado(id), "archived", "{id} debe quedar archivado");
+    }
+    for id in ["resumen-nuevo", "protegido", "identidad", "fusion-destino-0"] {
+        assert_ne!(estado(id), "archived", "{id} no debe archivarse");
+    }
+    let transiciones: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM node_transitions WHERE to_state = 'archived'", [], |r| r.get(0),
+    ).unwrap();
+    assert!(transiciones >= 70 + 16, "cada archivado deja transición: {transiciones}");
+    let razon_sup: String = conn.query_row(
+        "SELECT reason FROM node_transitions WHERE node_id = 'resumen-viejo-0'", [], |r| r.get(0),
+    ).unwrap();
+    assert!(razon_sup.contains("prune_superseded"), "razón registrada: {razon_sup}");
+    let razon_merge: String = conn.query_row(
+        "SELECT reason FROM node_transitions WHERE node_id = 'fusion-origen-0'", [], |r| r.get(0),
+    ).unwrap();
+    assert!(razon_merge.contains("merge"), "razón registrada: {razon_merge}");
+    // Sin lápidas: archivar no es olvidar.
+    let lapidas: i64 = conn.query_row("SELECT COUNT(*) FROM node_tombstones", [], |r| r.get(0)).unwrap();
+    assert_eq!(lapidas, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paso11_archivado_excluido_de_podas_por_peso() {
+    // Doble cerradura: un nodo ya `archived` con peso ínfimo no vuelve al
+    // pool de poda (ni se re-archiva ni se borra) en ningún camino por peso.
+    let db = test_silva().await;
+    db.upsert_node("archivado-ligero", "concept", "ya archivado", "{}").await.unwrap();
+    {
+        let conn = db.conn.lock().await;
+        conn.execute(
+            "UPDATE nodes SET weight = 0.001, salience_score = 0.001, lifecycle_state = 'archived',
+                updated_at = datetime('now','-90 days'), fsrs_stability = 1.0,
+                fsrs_last_review = CAST(strftime('%s','now') AS INTEGER) - 7776000
+             WHERE id = 'archivado-ligero'", [],
+        ).unwrap();
+    }
+    assert_eq!(db.apply_cleanup(0.05).await.unwrap(), 0);
+    assert_eq!(db.prune_dead_nodes(0.05).await.unwrap(), 0);
+    assert_eq!(db.prune_by_salience(0.15).await.unwrap(), 0);
+    assert_eq!(db.prune_cold_nodes(0.05).await.unwrap(), 0);
+    db.apply_decay().await.unwrap();
+    let conn = db.conn.lock().await;
+    let (n, transiciones): (i64, i64) = conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM nodes WHERE id = 'archivado-ligero'),
+                (SELECT COUNT(*) FROM node_transitions WHERE node_id = 'archivado-ligero')",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!((n, transiciones), (1, 0), "archivado: ni borrado ni re-archivado");
+    drop(conn);
+    // Y fuera de los pools de mantenimiento (dedup/decay/autolink).
+    assert!(db.get_nodes_limited(10, 0.0).await.unwrap().is_empty(),
+        "un archivado no entra en get_nodes_limited");
+    assert!(db.get_nodes_by_types(&["concept"], 10).await.unwrap().is_empty(),
+        "un archivado no entra en get_nodes_by_types");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paso11_borrado_pedido_por_persona_deja_lapida() {
+    // Borrar solo lo pide una persona y deja lápida: forget_agent (REST
+    // operador) tombstonea cada nodo; el contenido no resucita.
+    let db = test_silva().await;
+    db.upsert_node("de-agente-1", "memory", "recuerdo uno", r#"{"agent":"deep"}"#).await.unwrap();
+    db.upsert_node("de-agente-2", "memory", "recuerdo dos", r#"{"agent":"deep"}"#).await.unwrap();
+    db.upsert_node("ajeno", "memory", "de otro", r#"{"agent":"otro"}"#).await.unwrap();
+    assert_eq!(db.forget_agent("deep").await.unwrap(), 2);
+    assert!(db.is_tombstoned("de-agente-1").await.unwrap(), "lápida de-agente-1");
+    assert!(db.is_tombstoned("de-agente-2").await.unwrap(), "lápida de-agente-2");
+    assert!(!db.is_tombstoned("ajeno").await.unwrap());
+    assert!(db.get_node("ajeno").await.unwrap().is_some());
+    assert!(db.get_node("de-agente-1").await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paso11_meta_cognitivo_archiva_sin_reescribir_tipo() {
+    // Antes: type='archived' irreversible y sin transición. Ahora:
+    // lifecycle_state='archived', type intacto, transición registrada.
+    let db = test_silva().await;
+    db.upsert_node("periferico", "episode", "episodio periferico", "{}").await.unwrap();
+    {
+        let conn = db.conn.lock().await;
+        conn.execute(
+            "UPDATE nodes SET weight = 0.1, created_at = datetime('now','-10 days')
+             WHERE id = 'periferico'", [],
+        ).unwrap();
+    }
+    assert_eq!(db.meta_cognitive_prune(0.15, 24, 0).unwrap(), 1);
+    let conn = db.conn.lock().await;
+    let (tipo, estado, razon): (String, String, String) = conn.query_row(
+        "SELECT type, lifecycle_state,
+                (SELECT reason FROM node_transitions WHERE node_id = 'periferico')
+         FROM nodes WHERE id = 'periferico'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).unwrap();
+    assert_eq!((tipo.as_str(), estado.as_str(), razon.as_str()),
+               ("episode", "archived", "meta_cognitive_prune"));
+}
+
+/// Paso 1, MEDIA TL 27-dic: reescribir un id archivado con contenido
+/// NUEVO no puede quedar oculto (upsert conservaba lifecycle_state).
+/// Reescribir el MISMO contenido es housekeeping idempotente y no
+/// resucita lo archivado (T160).
+#[tokio::test(flavor = "multi_thread")]
+async fn paso1_media_reescribir_archivado_con_contenido_nuevo_reactiva() {
+    let db = test_silva().await;
+    db.upsert_node("archivado-1", "note", "contenido viejo", "{}").await.unwrap();
+    {
+        let conn = db.conn.lock().await;
+        conn.execute("UPDATE nodes SET lifecycle_state = 'archived' WHERE id = 'archivado-1'", []).unwrap();
+    }
+    // Mismo contenido: sigue archivado.
+    db.upsert_node("archivado-1", "note", "contenido viejo", "{}").await.unwrap();
+    {
+        let conn = db.conn.lock().await;
+        let estado: String = conn.query_row(
+            "SELECT lifecycle_state FROM nodes WHERE id = 'archivado-1'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(estado, "archived", "reescribir lo mismo no resucita");
+    }
+    // Contenido nuevo: escritura real, vuelve a active y se ve en recall.
+    db.upsert_node("archivado-1", "note", "contenido nuevo y visible", "{}").await.unwrap();
+    {
+        let conn = db.conn.lock().await;
+        let (estado, reactivaciones): (String, i64) = conn.query_row(
+            "SELECT lifecycle_state, reactivation_count FROM nodes WHERE id = 'archivado-1'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(estado, "active", "contenido nuevo sobre archivado debe verse");
+        assert_eq!(reactivaciones, 1, "la reactivacion se cuenta");
+    }
+    let hits = db.search("contenido nuevo visible", 10, None).await.unwrap();
+    assert!(hits.iter().any(|n| n.id == "archivado-1"), "visible en recall: {hits:?}");
+}
+
+/// Paso 1, BAJA TL 27-dic: merge_node_into con origen ya archivado es
+/// no-op y NO cuenta como fusion (dream_cycle lo volvia a contar).
+#[tokio::test(flavor = "multi_thread")]
+async fn paso1_baja_merge_origen_archivado_no_cuenta() {
+    let db = test_silva().await;
+    db.upsert_node("origen-baja", "note", "duplicado", "{}").await.unwrap();
+    db.upsert_node("destino-baja", "note", "duplicado", "{}").await.unwrap();
+    assert!(db.merge_node_into("origen-baja", "destino-baja").await.unwrap(), "primera fusion cuenta");
+    assert!(
+        !db.merge_node_into("origen-baja", "destino-baja").await.unwrap(),
+        "origen ya archivado: no-op, no cuenta otra vez"
+    );
+    assert!(
+        !db.merge_node_into("no-existe-baja", "destino-baja").await.unwrap(),
+        "origen inexistente tampoco cuenta"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paso1_un_par_federado_no_reactiva_lo_archivado() {
+    let db = test_silva().await;
+    db.upsert_node("archivado-fed", "note", "contenido viejo", "{}").await.unwrap();
+    {
+        let conn = db.conn.lock().await;
+        conn.execute("UPDATE nodes SET lifecycle_state = 'archived' WHERE id = 'archivado-fed'", []).unwrap();
+    }
+    db.upsert_node_with_validity(
+        "archivado-fed", "note", "contenido nuevo del par", "{}",
+        crate::memory::silva::nodes::NodeWriteOptions::new("peer").federation_ingest(),
+    ).await.unwrap();
+    let conn = db.conn.lock().await;
+    let estado: String = conn.query_row(
+        "SELECT lifecycle_state FROM nodes WHERE id = 'archivado-fed'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(estado, "archived");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paso1_tras_purgar_las_anclas_se_vuelven_a_sembrar_y_lo_demas_no() {
+    let db = test_silva().await;
+    db.upsert_node("routing_anchor:g:1", "routing_anchor", "intencion", "{}").await.unwrap();
+    db.upsert_node("recuerdo-1", "note", "secreto purgado", "{}").await.unwrap();
+    {
+        let conn = db.conn.lock().await;
+        crate::transport::http::api_v1::purge_all(&conn).unwrap();
+    }
+    db.upsert_node("routing_anchor:g:1", "routing_anchor", "intencion", "{}").await.unwrap();
+    assert!(db.upsert_node("recuerdo-1", "note", "secreto purgado", "{}").await.is_err());
+    let conn = db.conn.lock().await;
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1, "solo vuelve el ancla");
+}
+

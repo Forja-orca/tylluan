@@ -1875,7 +1875,12 @@ pub fn resolve_key(auth_token: Option<&str>, dir: &std::path::Path) -> [u8; 32] 
         f.sync_all()
     })();
     match created {
-        Ok(()) => key,
+        Ok(()) => {
+            // Paso 1 alta 2: como identity/authority, la clave recien
+            // creada se endurece (Windows ACL; Unix ya nacio 0600).
+            crate::config::harden_new_secret(&key_path);
+            key
+        }
         Err(_) => {
             // Carrera: otro proceso la creó primero; manda la de disco.
             read_key(&key_path).unwrap_or(key)
@@ -2358,6 +2363,13 @@ mod tests {
         let constant: [u8; 32] =
             Sha256::digest(b"defense-shell:sin-token").into();
         assert_ne!(k1, constant);
+        // Paso 1 alta 2: en Windows debe endurecerse al crearla.
+        let src = include_str!("defense_shell.rs");
+        assert_eq!(
+            src.matches(concat!("harden_new_", "secret(&key_path)")).count(),
+            1,
+            "la clave de defensa recien creada se endurece como identity"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

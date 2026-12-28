@@ -53,7 +53,7 @@ impl SilvaDB {
     /// «olvidado» seguía legible vía `memory_history`/`memory_as_of`.
     /// Cada hash de versión queda tombstoneado (id sintético
     /// `{id}#v{version}`) para que una versión antigua tampoco resucite
-    /// bajo otro id; `operator_revive_tombstone` retira todas.
+    /// bajo otro id; el revive quita solo la marca del id, no las de version.
     pub async fn forget_memory(&self, id: &str, reason: &str) -> Result<bool> {
         let id_owned = id.to_string();
         let reason_owned = reason.to_string();
@@ -130,16 +130,17 @@ impl SilvaDB {
     }
 
     /// Única vuelta atrás de una tumba: decisión explícita del operador.
-    /// No restaura el contenido (se borró); permite volver a escribirlo.
+    /// No restaura el contenido (se borró); permite volver a escribirlo
+    /// con ese id. Paso 1, mejora media TL 28-dic: quita SOLO la marca
+    /// del id; las marcas por hash de las versiones (`{id}#vN`) quedan,
+    /// asi el texto borrado no se reintroduce con otro id.
     pub async fn operator_revive_tombstone(&self, id: &str) -> Result<bool> {
         let id = id.to_string();
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
-            // La tumba principal y las de cada versión purgada (`{id}#vN`).
-            let escaped = id.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
             let n = conn.execute(
-                "DELETE FROM node_tombstones WHERE id = ?1 OR id LIKE ?2 ESCAPE '\\'",
-                params![id, format!("{escaped}#v%")],
+                "DELETE FROM node_tombstones WHERE id = ?1",
+                params![id],
             )?;
             Ok::<bool, anyhow::Error>(n > 0)
         })
@@ -292,9 +293,13 @@ mod tests {
                 .is_err(),
             "el contenido olvidado no resucita con otro id"
         );
-        // Solo el operador revive la tumba, y entonces sí se puede escribir.
+        // Solo el operador revive la tumba (marca del id); guardar el
+        // mismo contenido con el mismo id va por la via atomica.
         assert!(db.operator_revive_tombstone("secreto").await.unwrap());
-        db.upsert_node("secreto", "note", "el código del portal es 1234", "{}").await.unwrap();
+        db.upsert_node_with_validity(
+            "secreto", "note", "el código del portal es 1234", "{}",
+            NodeWriteOptions::new("unverified").operator_revive(true),
+        ).await.unwrap();
         assert!(db.get_node("secreto").await.unwrap().is_some());
     }
 
@@ -317,9 +322,13 @@ mod tests {
             .is_err(),
             "el hash de la v1 purgada sigue tombstoneado"
         );
-        // Revive del operador retira tumba principal y de versiones.
+        // Revive del operador quita SOLO la marca del id (mejora media
+        // TL 28-dic): la version vieja sigue sin resucitar con otro id.
         assert!(db.operator_revive_tombstone("secreto").await.unwrap());
-        db.upsert_node("copia-vieja", "note", "el código viejo es 1111", "{}").await.unwrap();
+        assert!(
+            db.upsert_node("copia-vieja", "note", "el código viejo es 1111", "{}").await.is_err(),
+            "las marcas #vN quedan tras el revive"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -359,4 +368,80 @@ mod tests {
         assert!(!db.is_tombstoned("n1").await.unwrap());
         db.upsert_node("n1", "note", "de vuelta", "{}").await.unwrap();
     }
+    /// Paso 1, mejora media TL 28-dic (1): el revive quita SOLO la marca
+    /// del id; las marcas por hash de las versiones (`id#vN`) quedan, asi
+    /// el texto borrado no se reintroduce con otro id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paso1_mejora_revive_solo_quita_la_marca_del_id() {
+        let db = db().await;
+        db.upsert_node("skill:x", "note", "version uno", "{}").await.unwrap();
+        db.upsert_node("skill:x", "note", "version dos", "{}").await.unwrap();
+        assert!(db.forget_memory("skill:x", "operador").await.unwrap());
+        assert!(db.operator_revive_tombstone("skill:x").await.unwrap());
+        assert!(!db.is_tombstoned("skill:x").await.unwrap(), "la marca del id se quita");
+        assert!(
+            db.upsert_node_with_provenance("otro-id", "note", "version uno", "{}", "agent_generated")
+                .await
+                .is_err(),
+            "la v1 borrada no resucita con otro id: su marca por hash queda"
+        );
+        assert!(
+            db.upsert_node_with_provenance("otro-id-2", "note", "version dos", "{}", "agent_generated")
+                .await
+                .is_err(),
+            "la v2 borrada tampoco resucita con otro id"
+        );
+    }
+
+    /// Paso 1, mejora media TL 28-dic (2): revive + guardar en UNA
+    /// transaccion. Si el guardar falla (contenido tombstoneado por otro
+    /// id), la marca del id NO se pierde. Y guardar el mismo contenido
+    /// con el mismo id funciona aunque queden las marcas `#vN`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paso1_mejora_revive_y_guardar_es_atomico() {
+        let db = db().await;
+        db.upsert_node("skill:y", "note", "contenido propio", "{}").await.unwrap();
+        db.upsert_node("ajeno", "note", "contenido ajeno olvidado", "{}").await.unwrap();
+        assert!(db.forget_memory("skill:y", "operador").await.unwrap());
+        assert!(db.forget_memory("ajeno", "operador").await.unwrap());
+        // Guardar con contenido tombstoneado por OTRO id: falla y la
+        // marca de skill:y sigue puesta (rollback de la transaccion).
+        let r = db
+            .upsert_node_with_validity(
+                "skill:y",
+                "note",
+                "contenido ajeno olvidado",
+                "{}",
+                NodeWriteOptions::new("unverified").operator_revive(true),
+            )
+            .await;
+        assert!(r.is_err(), "contenido olvidado de otro id sigue bloqueado");
+        assert!(
+            db.is_tombstoned("skill:y").await.unwrap(),
+            "si el guardar falla, la marca no se pierde"
+        );
+        // Mismo id y mismo contenido: revive y guarda.
+        db.upsert_node_with_validity(
+            "skill:y",
+            "note",
+            "contenido propio",
+            "{}",
+            NodeWriteOptions::new("unverified").operator_revive(true),
+        )
+        .await
+        .unwrap();
+        assert!(!db.is_tombstoned("skill:y").await.unwrap());
+        assert_eq!(db.get_node("skill:y").await.unwrap().unwrap().content, "contenido propio");
+        // Las marcas #vN quedan: ese contenido no entra con otro id.
+        assert!(
+            db.upsert_node_with_provenance("copia-y", "note", "contenido propio", "{}", "agent_generated")
+                .await
+                .is_err(),
+            "revive atomico no retira las marcas de version"
+        );
+        // Sin la bandera, el mismo guardar sigue chocando con la tumba.
+        assert!(db.forget_memory("skill:y", "operador").await.unwrap());
+        assert!(db.upsert_node("skill:y", "note", "contenido propio", "{}").await.is_err());
+    }
+
 }

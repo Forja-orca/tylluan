@@ -5865,7 +5865,16 @@ pub fn sddl_is_too_open(sddl: &str) -> bool {
 /// duplicadas (`'` -> `''`). Sin esto, una ruta con `'` rompe el comando y permite inyectar
 /// texto en el script (por ejemplo un `TYLLUAN_DATA_DIR` malicioso).
 pub fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    // PowerShell cierra un literal '...' también con las comillas tipográficas.
+    let mut out = String::from("'");
+    for c in s.chars() {
+        out.push(c);
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// Y-01: SDDL del fichero via `Get-Acl` (independiente del idioma del sistema, que si rompe el
@@ -5897,12 +5906,24 @@ pub fn account_domain(domain: Option<&str>, computer: Option<&str>) -> Option<St
     }
 }
 
+/// SID del usuario actual con `whoami` (sin dependencias nuevas; el mismo patrón
+/// que `restrict_to_owner` en tylluan-cli/src/join.rs). La ruta sale de
+/// `SystemRoot`, no del PATH: el PATH no decide qué binario ejecuta una operación
+/// de seguridad (misma razón que la de `icacls` en Y-01). El SID no depende de
+/// variables de entorno del usuario: funciona igual con `USERNAME` mutado.
 #[cfg(windows)]
-fn icacls_domain() -> Option<String> {
-    account_domain(
-        std::env::var("USERDOMAIN").ok().as_deref(),
-        std::env::var("COMPUTERNAME").ok().as_deref(),
-    )
+fn current_user_sid() -> std::io::Result<String> {
+    let system32 = std::env::var_os("SystemRoot")
+        .map(|r| std::path::PathBuf::from(r).join("System32"))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no SystemRoot"))?;
+    let who = std::process::Command::new(system32.join("whoami.exe"))
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()?;
+    String::from_utf8_lossy(&who.stdout)
+        .rsplit('"')
+        .find(|part| part.starts_with("S-1-"))
+        .map(str::to_string)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "SID no encontrado"))
 }
 
 #[cfg(test)]
@@ -5932,20 +5953,11 @@ mod account_domain_tests {
 /// correctamente» sin haber cerrado (medido con una ACE explicita de `BUILTIN\Usuarios`).
 #[cfg(windows)]
 fn harden_secret_windows(path: &Path) -> std::io::Result<String> {
-    let usuario = match (icacls_domain(), std::env::var("USERNAME")) {
-        (Some(d), Ok(u)) if !u.trim().is_empty() => format!("{d}\\{u}:F"),
-        (_, Ok(u)) if !u.trim().is_empty() => format!("{u}:F"),
-        _ => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "no pude resolver el usuario actual: no endurezco",
-            ));
-        }
-    };
+    let sid = current_user_sid()?;
     let salida = std::process::Command::new(r"C:\Windows\System32\icacls.exe")
         .arg(path)
         .args(["/inheritance:r", "/grant:r"])
-        .arg(&usuario)
+        .arg(format!("*{sid}:F"))
         .arg("SYSTEM:F")
         .output()?;
     if !salida.status.success() {
@@ -5955,7 +5967,7 @@ fn harden_secret_windows(path: &Path) -> std::io::Result<String> {
         )));
     }
     verificar_dacl_cerrada(path, "fichero de secreto")
-        .map(|_| format!("solo {usuario} y SYSTEM, sin herencia"))
+        .map(|_| format!("solo *{sid} y SYSTEM, sin herencia"))
 }
 
 /// D5013 (AH01-R3): comprueba de verdad que la DACL quedo cerrada.
@@ -6032,20 +6044,11 @@ pub fn ensure_private_data_dir(path: &Path) -> std::io::Result<()> {
 /// imprimia con `info!`, igual que un cierre correcto. Ahora el llamador lo saca con `warn!`.
 #[cfg(windows)]
 fn harden_dir_windows(path: &Path) -> std::io::Result<String> {
-    let usuario = match (icacls_domain(), std::env::var("USERNAME")) {
-        (Some(d), Ok(u)) if !u.trim().is_empty() => format!("{d}\\{u}"),
-        (_, Ok(u)) if !u.trim().is_empty() => u,
-        _ => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "no pude resolver el usuario actual: no endurezco",
-            ));
-        }
-    };
+    let sid = current_user_sid()?;
     let salida = std::process::Command::new(r"C:\Windows\System32\icacls.exe")
         .arg(path)
         .args(["/inheritance:r", "/grant:r"])
-        .arg(format!("{usuario}:(OI)(CI)F"))
+        .arg(format!("*{sid}:(OI)(CI)F"))
         .arg("SYSTEM:(OI)(CI)F")
         .output()?;
     if !salida.status.success() {
@@ -6058,7 +6061,7 @@ fn harden_dir_windows(path: &Path) -> std::io::Result<String> {
     // y la DACL sigue abierta, esto es `Err` -> `warn!` en `ensure_private_data_dir`. Sigue sin
     // tumbar el arranque: la politica de Jose (T5266) es avisar, no fallar.
     verificar_dacl_cerrada(path, "directorio de datos")
-        .map(|_| format!("solo {usuario} y SYSTEM, con (OI)(CI), sin herencia del padre"))
+        .map(|_| format!("solo *{sid} y SYSTEM, con (OI)(CI), sin herencia del padre"))
 }
 
 /// Y-01/D206: mensaje de exposicion del secreto, o `None` si esta bien.
@@ -6085,7 +6088,8 @@ pub fn secret_file_exposure(path: &Path) -> Option<String> {
         }
         Some(format!(
             "{} tiene una ACL abierta ({}): «Usuarios autentificados» puede LEERLO y SOBRESCRIBIRLO. \
-             Arreglalo con: icacls \"{}\" /inheritance:r /grant:r \"%USERDOMAIN%\\%USERNAME%:F\" \"SYSTEM:F\" (no se rota nada)",
+             Arreglalo con: icacls \"{}\" /inheritance:r /grant:r \"*<SID-del-usuario>:F\" \"SYSTEM:F\" \
+             (no se rota nada; el SID del usuario actual sale de `whoami /user`)",
             path.display(),
             sddl,
             path.display()
@@ -8901,5 +8905,18 @@ mod bash_interpreters_tests {
             err.to_string().contains("exist_no_such_key"),
             "debe nombrar el campo desconocido: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod ps_comillas_tipograficas_tests {
+    use super::ps_single_quote;
+
+    #[test]
+    fn todas_las_comillas_de_powershell_se_duplican() {
+        for q in ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let dentro = ps_single_quote(&format!("a{q});x;#"));
+            assert_eq!(dentro, format!("'a{q}{q});x;#'"), "comilla U+{:04X}", q as u32);
+        }
     }
 }

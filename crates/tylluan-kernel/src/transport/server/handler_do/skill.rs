@@ -90,10 +90,25 @@ pub(crate) async fn handle_skill_prefix(
             return Some(Ok(error_result("@skill:delete:<name> requires a non-empty skill name.")));
         }
         let skill_id = format!("skill:project:{workspace_hash:x}:{name}");
-        match server.silva.delete_node(&skill_id).await {
+        // Paso 1 media (revision TL 2a08c13): una skill protegida no se
+        // borra por esta via. Antes de 1.1 lo garantizaba delete_node;
+        // forget_memory borra aunque este protegida, asi que la negativa
+        // se mantiene aqui, sin dejar lapida.
+        match server.silva.get_node(&skill_id).await {
+            Ok(Some(node)) if node.protected => {
+                return Some(Ok(error_result(&format!(
+                    "Skill '{name}' is protected and was not deleted."
+                ))));
+            }
+            Ok(_) => {}
+            Err(e) => return Some(Ok(error_result(&format!("delete failed: {e}")))),
+        }
+        // Paso 1.1: borrar lo pide una persona y deja lápida; delete_node
+        // a secas no dejaba tumba y el skill podía resucitar.
+        match server.silva.forget_memory(&skill_id, "skill delete").await {
             Ok(true) => return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!("Skill '{name}' deleted."))]))),
             Ok(false) => return Some(Ok(error_result(&format!(
-                "Skill '{name}' not found or is protected."
+                "Skill '{name}' not found."
             )))),
             Err(e) => return Some(Ok(error_result(&format!("delete failed: {e}")))),
         }
@@ -155,7 +170,19 @@ pub(crate) async fn handle_skill_prefix(
         );
         let meta = meta_value.to_string();
 
-        match server.silva.upsert_node(&skill_id, "project_skill", content, &meta).await {
+        // Paso 1 alta 1 + mejoras medias TL 28-dic: borrar dejo lapida
+        // (1.1) y guardar con el mismo nombre chocaba con ella. Guardar
+        // ya paso la puerta de clase operador de arriba: ese guardar
+        // explicito revive ESTA skill (solo la marca de su id; las de
+        // sus versiones quedan) en la MISMA transaccion que el guardar:
+        // si el guardar falla, la marca no se pierde.
+        match server.silva.upsert_node_with_validity(
+            &skill_id,
+            "project_skill",
+            content,
+            &meta,
+            crate::memory::silva::NodeWriteOptions::new("unverified").operator_revive(true),
+        ).await {
             Ok(()) => {
                 crate::security::write_gate::spawn_write_gate_judge(
                     server.silva.clone(),

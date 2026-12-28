@@ -253,9 +253,10 @@ enum Commands {
         /// Extra database to include (file name relative to the data dir, or a full path)
         #[arg(long)]
         db: Vec<String>,
-        /// Include the sensitive files identity.key, oauth_jwt_secret and
-        /// the .tylluan-db-key seed (without it encrypted DBs cannot open
-        /// on another machine; the OS keychain key never travels).
+        /// Include the sensitive files identity.key, oauth_jwt_secret,
+        /// the .tylluan-db-key seed, silva.authority.key and (if present)
+        /// .tylluan-defense-key. Without the authority key a restored
+        /// silva.db exists but search cannot find the old memories.
         /// Only to a trusted destination, preferably encrypted; never a repo
         #[arg(long = "with-secrets")]
         with_secrets: bool,
@@ -1129,7 +1130,8 @@ async fn main() -> Result<()> {
             if follow {
                 // Simplified tail -f
                 let mut cmd = Command::new("powershell");
-                cmd.args(["-Command", &format!("Get-Content -Path {} -Wait -Tail 20", log_file.display())]);
+                cmd.args(["-NoProfile", "-Command", "Get-Content -LiteralPath $env:TYLLUAN_LOG_PATH -Wait -Tail 20"])
+                    .env("TYLLUAN_LOG_PATH", &log_file);
                 cmd.spawn()?.wait()?;
             } else {
                 let content = std::fs::read_to_string(&log_file)?;

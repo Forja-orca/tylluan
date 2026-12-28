@@ -1,6 +1,7 @@
 use super::{Phase, PhaseContext, PhaseReport};
 
-/// Grace period (days) before a superseded summary node is physically pruned.
+/// Grace period (days) before a superseded summary node is archived
+/// (paso 1.1: archivado con transición, nunca borrado solo).
 /// The node must already carry metadata.superseded_by (set by the system when
 /// a newer summary replaced it) — see ADR-012 §2 D3.
 const SUPERSEDED_PRUNE_DAYS: u32 = 14;
@@ -29,7 +30,7 @@ impl Phase for LifecyclePhase {
             Ok((a2q, q2c, c2a, emb_purged)) => {
                 let mut parts = Vec::new();
                 if prunable > 0 { parts.push(format!("prunable-superseded:{prunable}")); }
-                if pruned > 0 { parts.push(format!("pruned-superseded:{pruned}")); }
+                if pruned > 0 { parts.push(format!("archived-superseded:{pruned}")); }
                 if a2q > 0 { parts.push(format!("active→quiet:{a2q}")); }
                 if q2c > 0 { parts.push(format!("quiet→consolidated:{q2c}")); }
                 if c2a > 0 { parts.push(format!("consolidated→archived:{c2a}")); }

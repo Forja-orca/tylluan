@@ -942,8 +942,8 @@ mod tests {
             report.detail
         );
         assert!(
-            report.detail.contains("pruned-superseded:1"),
-            "must report 1 pruned superseded node: {}",
+            report.detail.contains("archived-superseded:1"),
+            "must report 1 archived superseded node (paso 1.1): {}",
             report.detail
         );
     }

@@ -206,7 +206,7 @@ destino está arriba):
 
 ```bash
 tylluan-cli backup ~/backups/tylluan-$(date +%F)
-# --with-secrets incluye identity.key y oauth_jwt_secret:
+# --with-secrets incluye identity.key, oauth_jwt_secret, silva.authority.key y .tylluan-defense-key:
 # solo a destino de confianza cifrado, nunca a un repo.
 tylluan-cli backup ~/backups/tylluan-$(date +%F)-completo --with-secrets
 
