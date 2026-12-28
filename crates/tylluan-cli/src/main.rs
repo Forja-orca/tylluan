@@ -1131,7 +1131,8 @@ async fn main() -> Result<()> {
                 // Simplified tail -f
                 let mut cmd = Command::new("powershell");
                 cmd.args(["-NoProfile", "-Command", "Get-Content -LiteralPath $env:TYLLUAN_LOG_PATH -Wait -Tail 20"])
-                    .env("TYLLUAN_LOG_PATH", &log_file);
+                    .env("TYLLUAN_LOG_PATH", &log_file)
+                    .env_remove("PSModulePath");
                 cmd.spawn()?.wait()?;
             } else {
                 let content = std::fs::read_to_string(&log_file)?;

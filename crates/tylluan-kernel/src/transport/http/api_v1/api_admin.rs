@@ -857,6 +857,7 @@ fn config_abierto_antes(path: &std::path::Path) -> Option<bool> {
     );
     let salida = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .env_remove("PSModulePath")
         .output()
         .ok()?;
     if !salida.status.success() {
