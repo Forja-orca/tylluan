@@ -471,6 +471,22 @@ fn sid_de_alias_sddl(alias: &str) -> Option<&'static str> {
     }
 }
 
+/// Windows PowerShell 5.1 hereda `PSModulePath` cuando se lanza desde
+/// PowerShell 7 y entonces `Get-Acl` no carga: se quita para que use la suya.
+#[cfg(windows)]
+fn comando_sddl(path: &Path) -> std::process::Command {
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let mut cmd = std::process::Command::new(powershell);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:TYLLUAN_SDDL_PATH).Sddl"])
+        .env("TYLLUAN_SDDL_PATH", path)
+        .env_remove("PSModulePath");
+    cmd
+}
+
 /// SDDL del fichero via Get-Acl, espejo del `sddl_of` del kernel
 /// (independiente del idioma). Ruta entre comillas simples con la
 /// comilla interna duplicada: sin eso una ruta con `'` inyecta script.
@@ -478,17 +494,7 @@ fn sid_de_alias_sddl(alias: &str) -> Option<&'static str> {
 fn sddl_de(path: &Path) -> Option<String> {
     // La ruta viaja por variable de entorno: nunca forma parte del script,
     // así que ningún nombre de fichero puede ejecutarse.
-    let script = "(Get-Acl -LiteralPath $env:TYLLUAN_SDDL_PATH).Sddl";
-    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    let salida = std::process::Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("TYLLUAN_SDDL_PATH", path)
-        .output()
-        .ok()?;
+    let salida = comando_sddl(path).output().ok()?;
     if !salida.status.success() {
         return None;
     }
@@ -3833,6 +3839,18 @@ mod nombres_de_clave_tests {
             let _ = std::fs::remove_file(&f);
             let _ = std::fs::remove_dir(&dir);
             assert!(sddl.is_some_and(|s| s.contains("D:")));
+        }
+    }
+}
+
+#[cfg(test)]
+mod comando_sddl_tests {
+    #[test]
+    fn no_hereda_la_ruta_de_modulos_de_powershell_7() {
+        #[cfg(windows)]
+        {
+            let cmd = super::comando_sddl(std::path::Path::new("x"));
+            assert!(cmd.get_envs().any(|(k, v)| k == "PSModulePath" && v.is_none()));
         }
     }
 }

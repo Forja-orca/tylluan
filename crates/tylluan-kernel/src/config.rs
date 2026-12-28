@@ -5887,6 +5887,8 @@ pub fn sddl_of(path: &Path) -> Option<String> {
     let script = format!("(Get-Acl -LiteralPath {}).Sddl", ps_single_quote(&path.to_string_lossy()));
     let salida = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        // Heredada de PowerShell 7 impide cargar `Get-Acl` en 5.1.
+        .env_remove("PSModulePath")
         .output()
         .ok()?;
     if !salida.status.success() {
