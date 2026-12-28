@@ -48,7 +48,6 @@ vi.mock('../QuarantinePanel', () => ({ QuarantinePanel: () => <div /> }));
 vi.mock('../AuditTrailPanel', () => ({ default: () => <div /> }));
 vi.mock('../CoherenceGatePanel', () => ({ default: () => <div /> }));
 vi.mock('../FrictionPanel', () => ({ default: () => <div /> }));
-vi.mock('../DecisionServicePanel', () => ({ DecisionServicePanel: () => <div /> }));
 
 describe('Flujo de aprobaciones hold/withdraw con 401/403/409 (T4385)', () => {
   it('401 en GET /api/v1/approvals muestra aviso HTTP 401 y permite abrir Configurar Token', async () => {

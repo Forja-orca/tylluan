@@ -37,8 +37,7 @@ MEMORY = [
     (540, 70, 210, "memory", True, ("SilvaDB", "text, graph, vectors"), ("SilvaDB", "texto, grafo, vectores")),
     (780, 70, 200, "memory", False, ("Nothing deletes itself", "archive; only you delete"), ("Nada se borra solo", "se archiva; borras tú")),
     (20, 230, 200, "tool", True, ("tylluan_recall", "ask"), ("tylluan_recall", "preguntar")),
-    (270, 230, 220, "memory", True, ("Keyword search", "today: every word must match"), ("Búsqueda por palabras", "hoy: deben estar todas")),
-    (270, 340, 220, "memory", False, ("Ranked any-word search", "BM25, no model needed"), ("Cualquier palabra, ordenado", "BM25, sin modelos")),
+    (270, 230, 220, "memory", True, ("Ranked any-word search", "BM25, no model needed"), ("Cualquier palabra, ordenado", "BM25, sin modelos")),
     (540, 230, 210, "memory", True, ("Vectors and graph", "optional, with a model"), ("Vectores y grafo", "opcional, con modelo")),
     (780, 230, 200, "guard", True, ("Coherence gate", "filters what comes back"), ("Puerta de coherencia", "filtra lo que vuelve")),
 ]
@@ -87,7 +86,7 @@ def draw(boxes, arrows, title, lang, height, heads):
 def main():
     for lang, suffix in (("en", ""), ("es", ".es")):
         (OUT / f"how-it-fits{suffix}.svg").write_text(draw(MAP, MAP_ARROWS, TEXT[lang]["map"], lang, 530, True), encoding="utf-8", newline="\n")
-        (OUT / f"memory-flow{suffix}.svg").write_text(draw(MEMORY, MEMORY_ARROWS, TEXT[lang]["mem"], lang, 470, False), encoding="utf-8", newline="\n")
+        (OUT / f"memory-flow{suffix}.svg").write_text(draw(MEMORY, MEMORY_ARROWS, TEXT[lang]["mem"], lang, 360, False), encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

@@ -49,7 +49,6 @@ vi.mock('../QuarantinePanel', () => ({ QuarantinePanel: () => <div /> }));
 vi.mock('../AuditTrailPanel', () => ({ default: () => <div /> }));
 vi.mock('../CoherenceGatePanel', () => ({ default: () => <div /> }));
 vi.mock('../FrictionPanel', () => ({ default: () => <div /> }));
-vi.mock('../DecisionServicePanel', () => ({ DecisionServicePanel: () => <div /> }));
 
 describe('Flujo completo Aprobaciones + Token + Hold (T4368)', () => {
   it('sin token -> banner 401 -> Configurar Token -> guardar -> lista -> hold (400 sin motivo, 200 con motivo)', async () => {

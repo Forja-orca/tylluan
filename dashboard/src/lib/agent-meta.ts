@@ -1,6 +1,6 @@
 /**
- * Unified agent identity metadata — single source of truth for FleetTab,
- * ColoquioAgentsPanel, and ColoquioMessagesPanel.
+ * Unified agent identity metadata — single source of truth for
+ * ColoquioAgentsPanel and ColoquioMessagesPanel.
  *
  * If a new agent is added, this is the ONLY file to update.
  */
@@ -135,9 +135,6 @@ const FALLBACK: AgentStyle = {
   label: 'Unknown',
   initial: '?',
 };
-
-/** Ordered list of known agent IDs (used by FleetTab for deterministic ordering). */
-export const KNOWN_AGENTS = Object.keys(AGENTS);
 
 /**
  * Match an agent ID (e.g. "agent-mimo-3fa2") to its style by substring.

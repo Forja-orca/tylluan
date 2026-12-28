@@ -371,6 +371,94 @@ pub async fn set_inference_point_handler(
     }
 }
 
+/// PANEL-27dic: cuerpo de `POST /api/v1/inference/models/download`, la ruta
+/// que el primer arranque ya llamaba y no existia (404 siempre).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ModelDownloadPayload {
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub consent_granted: bool,
+}
+
+/// Decision pura de la descarga asistida. Dos llaves del operador, ninguna
+/// se salta desde el panel: el consentimiento explicito de esta peticion y
+/// el interruptor `[nexus] allow_hf_download` de su config (apagado por
+/// defecto; sale a internet). Sin una de las dos no se descarga nada.
+pub fn model_download_decision(
+    consent_granted: bool,
+    allow_hf_download: bool,
+) -> Result<(), (StatusCode, &'static str)> {
+    if !consent_granted {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "consentimiento explicito del operador requerido (consent_granted)",
+        ));
+    }
+    if !allow_hf_download {
+        return Err((
+            StatusCode::CONFLICT,
+            "descarga apagada por el operador: [nexus] allow_hf_download = false; activala en tylluan.toml o copia los pesos a la carpeta de modelos",
+        ));
+    }
+    Ok(())
+}
+
+static MODEL_DOWNLOAD_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `POST /api/v1/inference/models/download` — clase Operador. Descarga en
+/// segundo plano SOLO lo declarado en el manifiesto local
+/// (`<models_dir>/*/model.json`) y solo de hosts permitidos: es el mismo
+/// `ModelDownloader::download_missing` de `tylluan download-models`, con
+/// sus guardas. El panel sondea `GET /api/v1/models` para confirmar.
+pub async fn model_download_handler(
+    State(state): State<Arc<HttpState>>,
+    Json(payload): Json<ModelDownloadPayload>,
+) -> impl IntoResponse {
+    let allow = state.config.read().await.nexus.allow_hf_download;
+    if let Err((status, msg)) = model_download_decision(payload.consent_granted, allow) {
+        return (
+            status,
+            Json(serde_json::json!({ "status": "error", "error": msg })),
+        )
+            .into_response();
+    }
+    if MODEL_DOWNLOAD_RUNNING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Json(serde_json::json!({
+            "status": "downloading",
+            "model_id": payload.model_id,
+            "note": "ya hay una descarga en curso",
+        }))
+        .into_response();
+    }
+    tokio::spawn(async {
+        let models_dir = crate::models::models_root();
+        let downloader = crate::maintenance::ModelDownloader::new();
+        match downloader.download_missing(&models_dir).await {
+            Ok(downloaded) => {
+                tracing::info!("descarga asistida de modelos terminada: {downloaded:?}")
+            }
+            Err(e) => tracing::error!("descarga asistida de modelos fallo: {e}"),
+        }
+        MODEL_DOWNLOAD_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    Json(serde_json::json!({
+        "status": "downloading",
+        "model_id": payload.model_id,
+        "note": "descargando lo declarado en el manifiesto local; confirma en GET /api/v1/models",
+    }))
+    .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +521,18 @@ mod tests {
     #[test]
     fn available_models_single_path_must_exist() {
         assert!(available_models(Some(&PathBuf::from("E:/no/existe.gguf")), None).is_empty());
+    }
+
+    /// Mutaciones que mata: quitar la llave del consentimiento o la del
+    /// interruptor del operador dejaria descargar sin una de las dos.
+    #[test]
+    fn panel_descarga_modelos_exige_consentimiento_e_interruptor() {
+        assert!(model_download_decision(false, true).is_err(), "sin consentimiento no");
+        assert!(model_download_decision(true, false).is_err(), "con el interruptor apagado no");
+        assert!(model_download_decision(false, false).is_err());
+        assert!(model_download_decision(true, true).is_ok());
+        let (status, msg) = model_download_decision(true, false).unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(msg.contains("allow_hf_download"), "{msg}");
     }
 }

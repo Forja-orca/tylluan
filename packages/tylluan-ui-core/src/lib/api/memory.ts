@@ -384,40 +384,6 @@ export async function getRecentNodes(client: Fetcher, limit = 10): Promise<Graph
   }
 }
 
-export async function getCollectiveReputation(client: Fetcher): Promise<{ reputation: Array<{ agent_id: string; score: number }>; by_domain: Record<string, Array<{ agent_id: string; score: number }>> }> {
-  try {
-    return await client.fetch('/api/v1/collective/reputation');
-  } catch {
-    return { reputation: [], by_domain: {} };
-  }
-}
-
-export async function getCollectiveHeatmap(client: Fetcher): Promise<{ heatmap: { date: string; count: number }[], window_hours: number }> {
-  try {
-    return await client.fetch('/api/v1/collective/heatmap');
-  } catch {
-    return { heatmap: [], window_hours: 0 };
-  }
-}
-
-export interface CollectiveSuggestResult {
-  domain: string;
-  best_agent: string | null;
-  rate?: number;
-  total_calls?: number;
-  confidence?: number;
-  alternatives?: Array<{ agent_id: string; rate: number; total: number }>;
-  message?: string;
-}
-
-export async function getCollectiveSuggest(client: Fetcher, domain: string): Promise<CollectiveSuggestResult> {
-  try {
-    return await client.fetch(`/api/v1/collective/suggest?domain=${encodeURIComponent(domain)}`);
-  } catch {
-    return { domain, best_agent: null, message: 'Cannot reach kernel' };
-  }
-}
-
 export async function getCollectivePulse(client: Fetcher): Promise<CollectivePulse> {
   try {
     return await client.fetch('/api/v1/collective/pulse');

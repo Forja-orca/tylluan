@@ -880,7 +880,7 @@ impl super::SilvaDB {
 
     /// FTS5 query sanitizer. Non-alphanumeric characters become SPACES — never
     /// deleted — so hyphenated terms split into their real tokens
-    /// (`portability-roundtrip-marker` → "portability" AND "roundtrip" AND
+    /// (`portability-roundtrip-marker` → "portability" OR "roundtrip" OR
     /// "marker"). Deleting them glued words into single tokens that matched
     /// nothing in the document side of the FTS index (unicode61 splits on the
     /// same punctuation), silently zeroing the silva leg of recall for any
@@ -898,11 +898,11 @@ pub const LIKE_FALLBACK_WINDOW_ROWS: usize = 8000;
     /// CONSULTA de `search`. retrolink_orphans, auto_link_similar y search_hybrid
     /// pasan el CONTENIDO COMPLETO de un nodo como consulta; en silva.db hay
     /// sintesis de 18,7 MB (2,9 M de palabras) y la consulta FTS5 con tantos
-    /// terminos AND no termina (1000 terminos = 1,4 s). Con estos topes cualquier
+    /// terminos no termina (1000 terminos = 1,4 s). Con estos topes cualquier
     /// llamador queda acotado en milisegundos.
     pub const QUERY_MAX_CHARS: usize = 512;
     /// D5: 32 → 64 porque una racha CJK emite unigramas+bigramas (~2
-    /// términos por carácter); 64 términos AND sigue muy por debajo del
+    /// términos por carácter); 64 términos sigue muy por debajo del
     /// coste medido de 1000 (1,4 s).
     pub const QUERY_MAX_TERMS: usize = 64;
     /// Una busqueda que tarda mas de esto deja un warn! con el comienzo de la
@@ -919,9 +919,8 @@ pub const LIKE_FALLBACK_WINDOW_ROWS: usize = 8000;
             .into_iter()
             .take(Self::QUERY_MAX_TERMS)
             .collect();
-        // Bigramas CJK en OR (ver fts_match_query_terms): con AND, una
-        // consulta de palabras clave chinas concatenadas inventa bigramas
-        // de frontera y el recall cae a 0.
+        // Cierre 2.1: todo en OR sin vacías ES/EN y sin repetidas (ver
+        // fts_match_query_terms); BM25 ordena.
         tylluan_common::text_tokenizer::fts_match_query_terms(&terms)
     }
 
@@ -953,7 +952,7 @@ pub const LIKE_FALLBACK_WINDOW_ROWS: usize = 8000;
     ) -> Result<Vec<GraphNode>> {
         self.set_op_label("search");
         let fts_query = Self::sanitize_fts_query(query);
-        let n_terminos = if fts_query.is_empty() { 0 } else { fts_query.split(" AND ").count() };
+        let n_terminos = if fts_query.is_empty() { 0 } else { fts_query.split(" OR ").count() };
 
         // FTS5 BM25 primero (rapido: 0,02-0,16 s medido por el TL). El LIKE de
         // respaldo solo si FTS no encontro nada.
@@ -1019,11 +1018,12 @@ pub const LIKE_FALLBACK_WINDOW_ROWS: usize = 8000;
             return Ok(fts_results);
         }
 
-        // Con >= 2 terminos la consulta FTS es un AND; si dio 0, la frase exacta es
-        // subconjunto de ese AND y el LIKE '%q%' no puede aportar nada que justifique
+        // Con >= 2 terminos en OR, si FTS dio 0 ningun nodo contiene ni un
+        // termino; la frase exacta del LIKE '%q%' solo podria aportar
+        // substrings pegados dentro de otra palabra, nada que justifique
         // sus 2,8-3,1 s de barrido con el candado unico tomado (medido por el TL).
         if n_terminos >= 2 {
-            tracing::info!("🌲 SilvaDB::search: LIKE de respaldo omitido ({} terminos con AND, FTS vacio)", n_terminos);
+            tracing::info!("🌲 SilvaDB::search: LIKE de respaldo omitido ({} terminos en OR, FTS vacio)", n_terminos);
             return Ok(Vec::new());
         }
 
@@ -1412,7 +1412,7 @@ mod ci_roundtrip_regression {
         let q = SilvaDB::sanitize_fts_query("agent: ci-portability-test portability-roundtrip-marker");
         assert_eq!(
             q,
-            "\"agent\" AND \"ci\" AND \"portability\" AND \"test\" AND \"portability\" AND \"roundtrip\" AND \"mark\"",
+            "\"agent\" OR \"ci\" OR \"portability\" OR \"test\" OR \"roundtrip\" OR \"mark\"",
             "hyphens/colons must split words, not glue them into a single impossible token"
         );
     }
@@ -2066,7 +2066,7 @@ mod r3_tests {
 
     // ── U-KERNEL-COLGADO-R3 (TL): una consulta gigante se acota y NO cuelga `search` ──
     // MUTACION: quitar .take(QUERY_MAX_TERMS)/.take(QUERY_MAX_CHARS) de sanitize_fts_query
-    // deja a la consulta (480 000 terminos AND) sin terminar en el plazo -> este test en rojo.
+    // deja a la consulta (480 000 terminos) sin terminar en el plazo -> este test en rojo.
     #[tokio::test(flavor = "multi_thread")]
     async fn una_consulta_gigante_se_acota_y_no_cuelga_search() {
         let silva = silva_con_nodos().await;
@@ -2164,6 +2164,33 @@ mod d5_tokenizer_tests {
                 "consulta {consulta:?} debe encontrar {id}; resultados={ids:?}"
             );
         }
+    }
+
+    /// Cierre 2.1 (U98): pregunta en lenguaje normal con palabras que el
+    /// nodo diana NO contiene («zorro») debe encontrarlo igual (OR) y
+    /// BM25 debe ponerlo antes que un nodo que solo casa un término.
+    /// Con AND esta consulta daba 0 resultados.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn search_or_encuentra_diana_con_terminos_ausentes_y_bm25_ordena() {
+        let db = SilvaDB::in_memory().await.unwrap();
+        db.upsert_node("diana", "note", "la lechuza vigila siempre la memoria de la familia", "{}").await.unwrap();
+        db.upsert_node("parcial", "note", "la memoria del tren de la mañana", "{}").await.unwrap();
+        db.upsert_node("ajeno", "note", "el perro duerme en el jardín de la casa", "{}").await.unwrap();
+
+        let r = db.search("¿qué lechuza vigila la memoria del zorro?", 5, None).await.unwrap();
+        let ids: Vec<&str> = r.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids.first(), Some(&"diana"), "diana primero por BM25: {ids:?}");
+        assert!(ids.contains(&"parcial"), "un término basta para entrar: {ids:?}");
+        assert!(!ids.contains(&"ajeno"), "sin términos casados no entra: {ids:?}");
+
+        // Vacías EN fuera: «the/of/and» no deben arrastrar nodos ingleses
+        // que no casan ningún término con contenido.
+        db.upsert_node("en-diana", "note", "the owl watches over the family", "{}").await.unwrap();
+        db.upsert_node("en-ajeno", "note", "the dog sleeps in the garden of the house", "{}").await.unwrap();
+        let r = db.search("what does the owl watch over the family", 5, None).await.unwrap();
+        let ids: Vec<&str> = r.iter().map(|n| n.id.as_str()).collect();
+        assert!(ids.contains(&"en-diana"), "EN diana: {ids:?}");
+        assert!(!ids.contains(&"en-ajeno"), "las vacías EN no arrastran: {ids:?}");
     }
 
     /// Migración v30 → v31: una base con el índice viejo (texto crudo,

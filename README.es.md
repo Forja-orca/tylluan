@@ -47,7 +47,7 @@ Tylluan se está reduciendo a lo que puede hacer bien: **herramientas básicas, 
 
 **Problemas conocidos hoy**
 
-- **La búsqueda es floja.** La búsqueda por palabras exige que aparezcan todas las palabras de la consulta. En nuestro banco privado de 40 preguntas sobre notas reales, la búsqueda actual acierta 8. Una búsqueda ordenada por cualquier palabra acertó 25 en una prueba fuera del kernel; aún no está integrada.
+- **La búsqueda acaba de cambiar, aún sin medir de punta a punta.** Antes exigía que aparecieran todas las palabras de la consulta (8 de 40 en nuestro banco privado de preguntas sobre notas reales). Ahora casa cualquier palabra y ordena con BM25, sin palabras vacías en español e inglés; eso acertó 25 de 40 en una prueba fuera del kernel. El mismo banco dentro del kernel, comprobado por CI, sigue pendiente, así que el objetivo de abajo sigue abierto.
 - **El mantenimiento de arranque puede borrar memoria.** Sobre una copia de una base real, un arranque de una compilación de `main` eliminó 2.174 nodos. Copia la carpeta `data/` antes de actualizar.
 - **Un agente recién aprobado puede hacer poco.** [`tylluan-cli join`](docs/guides/JOIN.md) lo conecta sin copiar tokens, pero por defecto entra como `reader`: no puede guardar recuerdos ni usar la mayoría de los gremios hasta que le des un rol más amplio.
 - Un gremio (`repo_import`) no respondió en nuestra última comprobación; los otros 45 sí.
@@ -198,7 +198,7 @@ Con la configuración por defecto de la rama `main` actual, cada cliente conecta
 | `tylluan_decide` | Responde una pregunta acotada o se abstiene. **Está previsto retirarla.** |
 
 <p align="center">
-  <img src="docs/assets/memory-flow.es.svg" alt="Memoria. Existe hoy: tylluan_remember pasa un filtro de inyección y se guarda en SilvaDB; tylluan_recall hace una búsqueda por palabras en la que deben estar todas, opcionalmente vectores y grafo, y una puerta de coherencia filtra los resultados. Sin construir: una búsqueda ordenada por cualquier palabra y la regla de que nada se borra solo." width="100%">
+  <img src="docs/assets/memory-flow.es.svg" alt="Memoria. Existe hoy: tylluan_remember pasa un filtro de inyección y se guarda en SilvaDB; tylluan_recall hace una búsqueda ordenada por cualquier palabra (BM25, sin modelos), opcionalmente vectores y grafo, y una puerta de coherencia filtra los resultados. Sin construir: la regla de que nada se borra solo." width="100%">
 </p>
 
 ## Perfiles
@@ -258,7 +258,7 @@ Cómo informar de una vulnerabilidad: [SECURITY.md](SECURITY.md). Modelo de amen
 ## Estado
 
 - **Última release:** v0.17.4 (2026-11-23). El trabajo posterior vive en `main`; consulta [CHANGELOG.md](CHANGELOG.md).
-- **Tests:** 2660 tests entre el kernel de Rust (lib), `tylluan-link` y `tylluan-fsrs`, que CI ejecuta en cada push junto con clippy, `cargo-deny`, el lint de Python y la suite de auditoría de seguridad.
+- **Tests:** 2666 tests entre el kernel de Rust (lib), `tylluan-link` y `tylluan-fsrs`, que CI ejecuta en cada push junto con clippy, `cargo-deny`, el lint de Python y la suite de auditoría de seguridad.
 - **Qué está planificado y qué no:** [ROADMAP.md](ROADMAP.md). Estado actual de cada afirmación: [STATUS.md](STATUS.md).
 - **Plataformas:** Windows x86_64 y Linux x86_64 (WSL incluido) — las dos únicas que probamos y soportamos. CI ejecuta los tests en Linux x86_64 y el workflow de release construye solo esos dos destinos (macOS y Linux ARM64 se retiraron, D221). La medición de arranque de arriba se tomó en Windows x86_64.
 

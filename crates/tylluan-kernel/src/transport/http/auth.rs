@@ -390,6 +390,7 @@ fn operator_class_required_legacy(method: &str, path: &str) -> bool {
         || path.starts_with("/api/v1/security/guardian-")
         || path == "/api/v1/inference/llama/start"
         || path == "/api/v1/inference/llama/stop"
+        || path == "/api/v1/inference/models/download"
         || (m == "POST" && path.starts_with("/api/v1/inference/points/"))
         || path.starts_with("/api/v1/autoresearch/")
         || path.starts_with("/api/v1/a2a/agents")
@@ -467,6 +468,10 @@ fn operator_class_required_legacy(method: &str, path: &str) -> bool {
             || path == "/api/v1/security/scopes"
             || path == "/api/v1/skills")
     {
+        return true;
+    }
+    // PANEL-27dic: borrar una skill de proyecto es escritura de config.
+    if m == "DELETE" && path.starts_with("/api/v1/skills/") {
         return true;
     }
     // D-157: crear/borrar un proveedor externo es escritura de configuracion
@@ -560,6 +565,7 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("POST", "/api/v1/acl/enroll/claim", RouteClass::Public),
     ("POST", "/api/v1/acl/enroll/decide", RouteClass::Operator),
     ("GET", "/api/v1/acl/enroll/pending", RouteClass::Operator),
+    ("GET", "/api/v1/acl/tokens", RouteClass::Operator),
     ("POST", "/api/v1/acl/tokens", RouteClass::Operator),
     ("GET", "/api/v1/admin/audit", RouteClass::Operator),
     ("GET", "/api/v1/admin/audit/file", RouteClass::Operator),
@@ -711,6 +717,7 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("POST", "/api/v1/inference/llama/start", RouteClass::Operator),
     ("GET", "/api/v1/inference/llama/status", RouteClass::AgentRead),
     ("POST", "/api/v1/inference/llama/stop", RouteClass::Operator),
+    ("POST", "/api/v1/inference/models/download", RouteClass::Operator),
     ("GET", "/api/v1/inference/points", RouteClass::Operator),
     ("POST", "/api/v1/inference/points/{point}", RouteClass::Operator),
     ("GET", "/api/v1/inference/providers/discover", RouteClass::AgentRead),
@@ -873,6 +880,7 @@ pub const ROUTE_CLASSES: &[(&str, &str, RouteClass)] = &[
     ("GET", "/api/v1/skill", RouteClass::AgentRead),
     ("GET", "/api/v1/skills", RouteClass::AgentRead),
     ("POST", "/api/v1/skills", RouteClass::Operator),
+    ("DELETE", "/api/v1/skills/{name}", RouteClass::Operator),
     ("GET", "/api/v1/slo/summary", RouteClass::AgentRead),
     ("POST", "/api/v1/stigmergy/traces", RouteClass::AgentWrite),
     ("GET", "/api/v1/stigmergy/zones", RouteClass::AgentRead),
@@ -1155,6 +1163,11 @@ mod d5032_acl_token_operator_tests {
         );
         // No se cuela nada por prefijo: solo la ruta exacta registrada.
         assert!(!operator_class_required("POST", "/api/v1/acl/tokensXYZ"));
+        // PANEL-27dic: listar metadatos de tokens, borrar una skill y pedir
+        // la descarga de modelos tambien son clase Operador.
+        assert!(operator_class_required("GET", "/api/v1/acl/tokens"));
+        assert!(operator_class_required("DELETE", "/api/v1/skills/demo"));
+        assert!(operator_class_required("POST", "/api/v1/inference/models/download"));
         // Y el gate solo lo satisface el maestro por cabecera (o el bypass local
         // de dev_mode): un token de agente, jamas.
         assert!(!operator_gate_allows(Some(AclAuthKind::AgentToken)));
