@@ -12,7 +12,9 @@ interface MemoryConsolidatedProps {
 }
 
 export function MemoryConsolidated(props: MemoryConsolidatedProps) {
-  const [subTab, setSubTab] = useState<'graph' | 'nodes' | 'contradictions'>('graph');
+  const [subTab, setSubTab] = useState<'graph' | 'nodes' | 'contradictions'>(() =>
+    new URLSearchParams(window.location.search).get('section') === 'contradictions' ? 'contradictions' : 'graph',
+  );
   const stats = props.memoryStats as (MemoryStats & { contradicted_count?: number; conflicted_count?: number }) | null;
   const contradictedCount = stats?.contradicted_count ?? stats?.conflicted_count ?? null;
   const subTabOrder: Array<'graph' | 'nodes' | 'contradictions'> = ['graph', 'nodes', 'contradictions'];

@@ -27,6 +27,7 @@ interface OverviewConsolidatedProps {
   sloSummary: SloSummary | null;
   guilds: Guild[];
   approvals: Approval[];
+  approvalsUnknown?: boolean;
   memoryStats: MemoryStats | null;
   healthDetailed: Record<string, unknown> | null;
   sysStatus: { version?: string; [key: string]: unknown } | null;
@@ -157,6 +158,7 @@ export function OverviewConsolidated(props: OverviewConsolidatedProps) {
               sloSummary={props.sloSummary}
               guilds={props.guilds}
               approvals={props.approvals}
+              approvalsUnknown={props.approvalsUnknown}
               memoryStats={props.memoryStats}
               healthDetailed={props.healthDetailed}
               sysStatus={props.sysStatus}

@@ -57,6 +57,7 @@ interface OverviewTabProps {
   sloSummary: SloSummary | null;
   guilds: Guild[];
   approvals: Approval[];
+  approvalsUnknown?: boolean;
   memoryStats: MemoryStats | null;
   healthDetailed: HealthDetailedShape | null;
   sysStatus: SysStatusShape | null;
@@ -74,6 +75,7 @@ export function OverviewTab({
   sloSummary, 
   guilds = [], 
   approvals = [], 
+  approvalsUnknown = false,
   memoryStats,
   healthDetailed,
   sysStatus,
@@ -416,51 +418,8 @@ export function OverviewTab({
     tylluanStatus = { text: 'En espera', subtext: 'Sin agentes conectados en este momento. El sustrato permanece en reposo.', color: 'bg-white dark:bg-card border-[#ACA899] dark:border-border text-[#444444] dark:text-muted-foreground', pulse: false };
   }
 
-  const missingInstallItems: string[] = [];
-  if (sysStatus?.embeddings_loaded === false) {
-    missingInstallItems.push('modelo de búsqueda semántica (embeddings)');
-  }
-  if (guilds.length === 0) {
-    missingInstallItems.push('herramientas activas');
-  }
-
   return (
     <div className="space-y-3 font-sans">
-      {sysStatus && (
-        <div
-          role="status"
-          className={
-            missingInstallItems.length > 0
-              ? 'p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2'
-              : 'p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2'
-          }
-        >
-          <div className="text-xs text-foreground">
-            {missingInstallItems.length > 0 ? (
-              <>
-                <span className="font-bold text-amber-700 dark:text-amber-300">Falta por configurar: </span>
-                <span>{missingInstallItems.join(' y ')}.</span>
-              </>
-            ) : (
-              <>
-                <span className="font-bold text-emerald-700 dark:text-emerald-300">Configuración inicial: </span>
-                <span>todo listo (embeddings cargados y {guilds.length} herramientas activas).</span>
-              </>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => useAppStore.getState().setActiveTab('settings')}
-            className={
-              missingInstallItems.length > 0
-                ? 'px-2.5 py-1 rounded text-[11px] font-bold bg-amber-500/20 hover:bg-amber-500/30 text-amber-800 dark:text-amber-200 border border-amber-500/40 cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none'
-                : 'px-2.5 py-1 rounded text-[11px] font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-800 dark:text-emerald-200 border border-emerald-500/40 cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none'
-            }
-          >
-            Revisar en Ajustes
-          </button>
-        </div>
-      )}
 
       {/* What is Tylluan doing now — human-readable status */}
       <fieldset className="border border-border p-3 bg-card rounded-lg shadow-sm">
@@ -846,7 +805,9 @@ export function OverviewTab({
             <span className="text-xs font-bold text-foreground">Permisos pendientes</span>
           </div>
           <div className="flex-1 p-4 flex flex-col items-center justify-center text-center">
-            {approvals.length === 0 ? (
+            {approvals.length === 0 && approvalsUnknown ? (
+              <p className="text-xs font-semibold text-foreground">No se pudieron consultar las aprobaciones</p>
+            ) : approvals.length === 0 ? (
               <>
                 <p className="text-xs font-semibold text-foreground">Todo al día</p>
                 <p className="text-[11px] text-muted-foreground mt-0.5">No hay acciones esperando tu permiso.</p>

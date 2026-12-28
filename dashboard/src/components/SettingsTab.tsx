@@ -15,9 +15,10 @@ export interface SettingsTabProps {
   bridge: NexusBridge | null;
   notify: (msg: string, type?: 'info' | 'error') => void;
   onOpenAuthModal: () => void;
+  technical?: React.ReactNode;
 }
 
-export type SubSection = 'modes' | 'general' | 'inference' | 'security' | 'permissions' | 'connectors' | 'maintenance';
+export type SubSection = 'modes' | 'general' | 'inference' | 'security' | 'permissions' | 'connectors' | 'maintenance' | 'technical';
 
 interface TabItem {
   id: SubSection;
@@ -32,14 +33,15 @@ const TABS: TabItem[] = [
   { id: 'permissions', label: 'Permisos' },
   { id: 'connectors', label: 'Conectores' },
   { id: 'maintenance', label: 'Mantenimiento' },
+  { id: 'technical', label: 'Detalle técnico' },
 ];
 
-export function SettingsTab({ bridge, notify, onOpenAuthModal }: SettingsTabProps) {
+export function SettingsTab({ bridge, notify, onOpenAuthModal, technical }: SettingsTabProps) {
   const { t } = useT();
   const [section, setSection] = useState<SubSection>(() => {
     if (typeof window !== 'undefined') {
       const p = new URLSearchParams(window.location.search).get('section');
-      if (p === 'modes' || p === 'general' || p === 'inference' || p === 'security' || p === 'permissions' || p === 'connectors' || p === 'maintenance') {
+      if (p === 'modes' || p === 'general' || p === 'inference' || p === 'security' || p === 'permissions' || p === 'connectors' || p === 'maintenance' || p === 'technical') {
         return p;
       }
     }
@@ -53,6 +55,7 @@ export function SettingsTab({ bridge, notify, onOpenAuthModal }: SettingsTabProp
     permissions: null,
     connectors: null,
     maintenance: null,
+    technical: null,
   });
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, current: SubSection) => {
@@ -154,6 +157,7 @@ export function SettingsTab({ bridge, notify, onOpenAuthModal }: SettingsTabProp
           {section === 'maintenance' && (
             <MaintenanceTab bridge={bridge} notify={notify} />
           )}
+          {section === 'technical' && technical}
         </div>
       </div>
     </div>

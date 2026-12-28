@@ -207,11 +207,11 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
     } catch (e) {
       if (e instanceof Error && e.name === 'AbortError') return;
       console.error('Failed to fetch capabilities:', e);
-      notify('Failed to load server capabilities', 'error');
+      notify(t('tools.failed_to_load_server_capabilities'), 'error');
     } finally {
       setLocalLoading(false);
     }
-  }, [bridge, notify]);
+  }, [bridge, notify, t]);
 
   useEffect(() => {
     fetchCapabilities();
@@ -227,7 +227,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
       refreshData(),
       fetchCapabilities()
     ]);
-    notify('Connectors status updated', 'info');
+    notify(t('tools.connectors_status_updated'), 'info');
   };
 
   const handleRevoke = async (id: string) => {
@@ -240,11 +240,11 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
 
     try {
       await bridge.revokeSession(id);
-      notify(`Session ${id.slice(0, 8)} revoked`, 'info');
+      notify(t('tools.session_x_revoked').replace('{0}', String(id.slice(0, 8))), 'info');
       // Refresh local view immediately
       fetchCapabilities();
     } catch (e) {
-      notify(`Failed to revoke session: ${e instanceof Error ? e.message : 'Unknown error'}`, 'error');
+      notify(t('tools.failed_to_revoke_session_x').replace('{0}', String(e instanceof Error ? e.message : t('tools.unknown_error'))), 'error');
     } finally {
       setRevokingIds(prev => {
         const next = new Set(prev);
@@ -341,8 +341,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
             </div>
           </div>
           <p className="text-xs text-muted-foreground max-w-xl leading-relaxed">
-            TylluanNexus acts as a Sovereign MCP Hub. External client LLMs connect via standard MCP or REST APIs.
-            The client LLM discovers capabilities dynamically via Prompts & Resources, keeping contexts light.
+            {t('tools.connectors_intro')}
           </p>
         </div>
 
@@ -589,7 +588,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                         <tr className="bg-muted/60 border-b border-border text-foreground font-semibold">
                           <th className="px-3.5 py-2.5 border-r border-border/60">ID</th>
                           <th className="px-3.5 py-2.5 border-r border-border/60">{t('conectores.acl.col_agente')}</th>
-                          <th className="px-3.5 py-2.5 border-r border-border/60">Scope</th>
+                          <th className="px-3.5 py-2.5 border-r border-border/60">{t('tools.scope')}</th>
                           <th className="px-3.5 py-2.5 border-r border-border/60">{t('connectors.acl.denied_tools')}</th>
                           <th className="px-3.5 py-2.5">{t('conectores.acl.col_almacenamiento')}</th>
                         </tr>
@@ -918,7 +917,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                             ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30" 
                             : "bg-muted text-muted-foreground border-border"
                         )}>
-                          {g.running ? 'Running' : 'On-Demand'}
+                          {g.running ? t('tools.running') : 'On-Demand'}
                         </span>
                       </div>
 
@@ -971,7 +970,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                   "w-full text-left p-4 rounded border transition-colors font-semibold text-xs flex items-center justify-between cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none",
                   guideTab === 'cursor' 
                     ? "bg-primary/10 border-primary text-primary" 
-                    : "bg-slate-900/30 border-slate-800/80 text-slate-400 hover:text-slate-200 hover:bg-slate-850/30"
+                    : "bg-card border-border text-muted-foreground hover:text-foreground hover:bg-muted"
                 )}
               >
                 <span>{t('connectors.guides.cursor_title')}</span>
@@ -990,7 +989,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                   "w-full text-left p-4 rounded border transition-colors font-semibold text-xs flex items-center justify-between cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none",
                   guideTab === 'vscode' 
                     ? "bg-primary/10 border-primary text-primary" 
-                    : "bg-slate-900/30 border-slate-800/80 text-slate-400 hover:text-slate-200 hover:bg-slate-850/30"
+                    : "bg-card border-border text-muted-foreground hover:text-foreground hover:bg-muted"
                 )}
               >
                 <span>{t('connectors.guides.vscode_tab')}</span>
@@ -1009,7 +1008,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                   "w-full text-left p-4 rounded border transition-colors font-semibold text-xs flex items-center justify-between cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none",
                   guideTab === 'claude' 
                     ? "bg-primary/10 border-primary text-primary" 
-                    : "bg-slate-900/30 border-slate-800/80 text-slate-400 hover:text-slate-200 hover:bg-slate-850/30"
+                    : "bg-card border-border text-muted-foreground hover:text-foreground hover:bg-muted"
                 )}
               >
                 <span>{t('connectors.guides.claude_desktop_tab')}</span>
@@ -1028,7 +1027,7 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                   "w-full text-left p-4 rounded border transition-colors font-semibold text-xs flex items-center justify-between cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none",
                   guideTab === 'custom' 
                     ? "bg-primary/10 border-primary text-primary" 
-                    : "bg-slate-900/30 border-slate-800/80 text-slate-400 hover:text-slate-200 hover:bg-slate-850/30"
+                    : "bg-card border-border text-muted-foreground hover:text-foreground hover:bg-muted"
                 )}
               >
                 <span>{t('connectors.guides.custom_tab')}</span>
@@ -1037,15 +1036,15 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
             </div>
 
             {/* Guide Content */}
-            <div className="lg:col-span-3 bg-slate-900/30 border border-slate-800 rounded p-6 space-y-6">
+            <div className="lg:col-span-3 bg-card border border-border rounded p-6 space-y-6">
               {guideTab === 'cursor' && (
                 <div className="space-y-4">
                   <div className="space-y-1">
-                    <h3 className="text-base font-bold font-sans text-slate-50 tracking-tight">{t('connectors.guides.cursor_intro')}</h3>
-                    <p className="text-xs text-slate-400">{t('connectors.guides.cursor_desc')}</p>
+                    <h3 className="text-base font-bold font-sans text-foreground tracking-tight">{t('connectors.guides.cursor_intro')}</h3>
+                    <p className="text-xs text-muted-foreground">{t('connectors.guides.cursor_desc')}</p>
                   </div>
 
-                  <div className="p-4 rounded bg-amber-500/5 border border-amber-500/10 flex gap-3 text-xs text-slate-400 leading-normal">
+                  <div className="p-4 rounded bg-amber-500/5 border border-amber-500/10 flex gap-3 text-xs text-muted-foreground leading-normal">
                     <Info className="w-4 h-4 text-amber-500/80 shrink-0 mt-0.5" />
                     <div>
                       <span className="font-bold text-amber-400">{t('connectors.guides.cursor_security_key')}</span> {t('connectors.guides.cursor_token_local')} <code>TYLLUAN_TOKEN</code> {t('connectors.guides.cursor_or_in')} <code>.tylluan-token</code>{t('conectores.guias.cursor_post')}
@@ -1053,24 +1052,24 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
                   </div>
 
                   <div className="space-y-2">
-                    <div className="flex justify-between items-center text-xs text-slate-400">
+                    <div className="flex justify-between items-center text-xs text-muted-foreground">
                       <span>{t('connectors.guides.cursor_add_entry')} <code>project.json</code> {t('connectors.guides.cursor_or_global')}</span>
                       <button 
                         type="button"
                         onClick={() => handleCopy(cursorConfig, 'Configuración de Cursor')}
-                        className="flex items-center gap-1 hover:text-slate-50 transition-colors cursor-pointer rounded px-1.5 py-0.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
+                        className="flex items-center gap-1 hover:text-foreground transition-colors cursor-pointer rounded px-1.5 py-0.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
                       >
                         {copiedText === 'Configuración de Cursor' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                         <span>{t('connectors.guides.copy_code')}</span>
                       </button>
                     </div>
-                    <pre className="p-4 rounded bg-slate-950 border border-slate-850 text-xs font-mono text-slate-300 overflow-x-auto">
+                    <pre className="p-4 rounded bg-card border border-border text-xs font-mono text-foreground overflow-x-auto">
                       {cursorConfig}
                     </pre>
                   </div>
 
-                  <div className="text-xs text-slate-500 leading-relaxed">
-                    <span className="font-bold text-slate-400">{t('connectors.guides.cursor_discovery')}</span> {t('connectors.guides.cursor_desc_fragment_1')} <code>tylluan://metadata/guilds</code> {t('connectors.guides.cursor_desc_fragment_2')} <code>tylluan_do</code>.
+                  <div className="text-xs text-muted-foreground leading-relaxed">
+                    <span className="font-bold text-muted-foreground">{t('connectors.guides.cursor_discovery')}</span> {t('connectors.guides.cursor_desc_fragment_1')} <code>tylluan://metadata/guilds</code> {t('connectors.guides.cursor_desc_fragment_2')} <code>tylluan_do</code>.
                   </div>
                 </div>
               )}
@@ -1078,33 +1077,33 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               {guideTab === 'vscode' && (
                 <div className="space-y-4">
                   <div className="space-y-1">
-                    <h3 className="text-base font-bold font-sans text-slate-50 tracking-tight">{t('connectors.guides.vscode_config_title')}</h3>
-                    <p className="text-xs text-slate-400">{t('connectors.guides.vscode_desc')}</p>
+                    <h3 className="text-base font-bold font-sans text-foreground tracking-tight">{t('connectors.guides.vscode_config_title')}</h3>
+                    <p className="text-xs text-muted-foreground">{t('connectors.guides.vscode_desc')}</p>
                   </div>
 
                   <div className="space-y-2">
-                    <div className="flex justify-between items-center text-xs text-slate-400">
+                    <div className="flex justify-between items-center text-xs text-muted-foreground">
                       <span>{t('connectors.guides.vscode_add_file')} <code>cline_mcp_settings.json</code>:</span>
                       <button 
                         type="button"
                         onClick={() => handleCopy(clineConfig, 'Configuración de VS Code')}
-                        className="flex items-center gap-1 hover:text-slate-50 transition-colors cursor-pointer rounded px-1.5 py-0.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
+                        className="flex items-center gap-1 hover:text-foreground transition-colors cursor-pointer rounded px-1.5 py-0.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
                       >
                         {copiedText === 'Configuración de VS Code' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                         <span>{t('connectors.guides.copy_code')}</span>
                       </button>
                     </div>
-                    <pre className="p-4 rounded bg-slate-950 border border-slate-850 text-xs font-mono text-slate-300 overflow-x-auto">
+                    <pre className="p-4 rounded bg-card border border-border text-xs font-mono text-foreground overflow-x-auto">
                       {clineConfig}
                     </pre>
                   </div>
 
-                  <div className="text-xs text-slate-500 leading-relaxed space-y-2">
+                  <div className="text-xs text-muted-foreground leading-relaxed space-y-2">
                     <p>
                       {t('conectores.guias.vscode_puente_pre')}<code className="font-mono">tylluan_mcp_client.js</code>{t('conectores.guias.vscode_puente_post')}
                     </p>
                     <p>
-                      <span className="font-bold text-slate-400">{t('connectors.guides.vscode_contract')}</span> {t('connectors.guides.vscode_contract_fragment_1')} <code>tylluan_recall</code> {t('conectores.guias.vscode_contrato_o')} <code>tylluan_graph</code> {t('connectors.guides.vscode_contract_fragment_2')} <code>tylluan_do</code>.
+                      <span className="font-bold text-muted-foreground">{t('connectors.guides.vscode_contract')}</span> {t('connectors.guides.vscode_contract_fragment_1')} <code>tylluan_recall</code> {t('conectores.guias.vscode_contrato_o')} <code>tylluan_graph</code> {t('connectors.guides.vscode_contract_fragment_2')} <code>tylluan_do</code>.
                     </p>
                   </div>
                 </div>
@@ -1113,23 +1112,23 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               {guideTab === 'claude' && (
                 <div className="space-y-4">
                   <div className="space-y-1">
-                    <h3 className="text-base font-bold font-sans text-slate-50 tracking-tight">{t('connectors.guides.claude_title')}</h3>
-                    <p className="text-xs text-slate-400">{t('connectors.guides.claude_desc')}</p>
+                    <h3 className="text-base font-bold font-sans text-foreground tracking-tight">{t('connectors.guides.claude_title')}</h3>
+                    <p className="text-xs text-muted-foreground">{t('connectors.guides.claude_desc')}</p>
                   </div>
 
                   <div className="space-y-2">
-                    <div className="flex justify-between items-center text-xs text-slate-400">
+                    <div className="flex justify-between items-center text-xs text-muted-foreground">
                       <span>{t('connectors.guides.claude_add_entry')} <code>claude_desktop_config.json</code>:</span>
                       <button 
                         type="button"
                         onClick={() => handleCopy(claudeConfig, 'Configuración de Claude Desktop')}
-                        className="flex items-center gap-1 hover:text-slate-50 transition-colors cursor-pointer rounded px-1.5 py-0.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
+                        className="flex items-center gap-1 hover:text-foreground transition-colors cursor-pointer rounded px-1.5 py-0.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
                       >
                         {copiedText === 'Configuración de Claude Desktop' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                         <span>{t('connectors.guides.copy_code')}</span>
                       </button>
                     </div>
-                    <pre className="p-4 rounded bg-slate-950 border border-slate-850 text-xs font-mono text-slate-300 overflow-x-auto">
+                    <pre className="p-4 rounded bg-card border border-border text-xs font-mono text-foreground overflow-x-auto">
                       {claudeConfig}
                     </pre>
                   </div>
@@ -1139,35 +1138,35 @@ export function ConnectorsTab({ notify }: { notify: (msg: string, type?: 'info' 
               {guideTab === 'custom' && (
                 <div className="space-y-4">
                   <div className="space-y-1">
-                    <h3 className="text-base font-bold font-sans text-slate-50 tracking-tight">{t('connectors.guides.rest_title')}</h3>
-                    <p className="text-xs text-slate-400">{t('connectors.guides.rest_desc')}</p>
+                    <h3 className="text-base font-bold font-sans text-foreground tracking-tight">{t('connectors.guides.rest_title')}</h3>
+                    <p className="text-xs text-muted-foreground">{t('connectors.guides.rest_desc')}</p>
                   </div>
 
                   <div className="space-y-2">
-                    <div className="flex justify-between items-center text-xs text-slate-400">
+                    <div className="flex justify-between items-center text-xs text-muted-foreground">
                       <span>{t('connectors.guides.rest_curl_example')}</span>
                       <button 
                         type="button"
                         onClick={() => handleCopy(restCurl, 'Comando cURL')}
-                        className="flex items-center gap-1 hover:text-slate-50 transition-colors cursor-pointer rounded px-1.5 py-0.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
+                        className="flex items-center gap-1 hover:text-foreground transition-colors cursor-pointer rounded px-1.5 py-0.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
                       >
                         {copiedText === 'Comando cURL' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                         <span>{t('connectors.guides.copy_code')}</span>
                       </button>
                     </div>
-                    <pre className="p-4 rounded bg-slate-950 border border-slate-850 text-xs font-mono text-slate-300 overflow-x-auto">
+                    <pre className="p-4 rounded bg-card border border-border text-xs font-mono text-foreground overflow-x-auto">
                       {restCurl}
                     </pre>
                   </div>
 
-                  <div className="p-4 rounded bg-slate-950 border border-slate-850 space-y-2.5">
-                    <div className="text-xs font-bold text-slate-400">{t('connectors.guides.rest_headers')}</div>
+                  <div className="p-4 rounded bg-card border border-border space-y-2.5">
+                    <div className="text-xs font-bold text-muted-foreground">{t('connectors.guides.rest_headers')}</div>
                     <div className="grid grid-cols-3 gap-2 text-xs font-mono">
-                      <div className="text-slate-500 font-bold">Authorization</div>
-                      <div className="col-span-2 text-emerald-400">{t('connectors.guides.rest_bearer')} <span className="text-slate-500">{t('connectors.guides.rest_bearer_note')}</span></div>
+                      <div className="text-muted-foreground font-bold">Authorization</div>
+                      <div className="col-span-2 text-emerald-400">{t('connectors.guides.rest_bearer')} <span className="text-muted-foreground">{t('connectors.guides.rest_bearer_note')}</span></div>
 
-                      <div className="text-slate-500 font-bold">Content-Type</div>
-                      <div className="col-span-2 text-slate-300">application/json</div>
+                      <div className="text-muted-foreground font-bold">Content-Type</div>
+                      <div className="col-span-2 text-foreground">application/json</div>
                     </div>
                   </div>
                 </div>

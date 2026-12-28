@@ -225,10 +225,14 @@ describe('Dashboard Screens — Keyboard & Focus Accessibility (AG-27)', () => {
       expect(connectorsTab).toHaveAttribute('aria-selected', 'true');
       expect(document.activeElement).toBe(connectorsTab);
 
-      // End switches to maintenance
+      // End switches to the last section: Detalle técnico
+      const technicalTab = screen.getByRole('tab', { name: /^detalle técnico$/i });
       fireEvent.keyDown(connectorsTab, { key: 'End' });
+      expect(technicalTab).toHaveAttribute('aria-selected', 'true');
+      expect(document.activeElement).toBe(technicalTab);
+
+      fireEvent.keyDown(technicalTab, { key: 'ArrowLeft' });
       expect(maintenanceTab).toHaveAttribute('aria-selected', 'true');
-      expect(document.activeElement).toBe(maintenanceTab);
 
       // Home switches to modes (human layer first)
       fireEvent.keyDown(maintenanceTab, { key: 'Home' });

@@ -30,10 +30,27 @@ interface DynSite {
 
 const DYNAMIC_ALLOWLIST: DynSite[] = [
   {
-    file: 'components/runtime/AgentCardsCarousel.tsx',
-    snippet: 't(error)',
-    motive:
-      'variable con la clave/mensaje de error recibido en tiempo de ejecucion; sin literal en el tsx',
+    file: 'components/GuildsTab.tsx',
+    snippet: 't(statusStyle.label)',
+    motive: 'claves literales de la tabla STATUS_STYLE',
+    count: 1,
+  },
+  {
+    file: 'components/GuildsTab.tsx',
+    snippet: 't(statusStyle.tooltip)',
+    motive: 'claves literales de la tabla STATUS_STYLE',
+    count: 1,
+  },
+  {
+    file: 'components/HomeTab.tsx',
+    snippet: 't(`...`)',
+    motive: 'title, why y action de cada aviso; los ids son un tipo cerrado (Attention[\'id\'])',
+    count: 3,
+  },
+  {
+    file: 'components/ToolsList.tsx',
+    snippet: 't(failed)',
+    motive: 'una de dos claves literales segun se encienda o se apague',
     count: 1,
   },
 ];

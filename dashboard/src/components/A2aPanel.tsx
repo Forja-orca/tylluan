@@ -1,6 +1,7 @@
+import { useAppStore } from '../stores/useAppStore';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useNexus } from '../hooks/useNexus';
-import { Search, Check, X, ShieldCheck, Key, Globe, Layers, AlertCircle, RefreshCw, Clock } from 'lucide-react';
+import { Search, ShieldCheck, Key, Globe, Layers, AlertCircle, RefreshCw, Clock } from 'lucide-react';
 import { cn } from '../lib/utils';
 
 interface AgentCard {
@@ -24,8 +25,8 @@ interface Props {
   notify: (msg: string, type?: 'info' | 'error') => void;
 }
 
-export default function A2aPanel({ notify }: Props) {
-  const { approvals, bridge, refreshData } = useNexus();
+export default function A2aPanel(_props: Props) {
+  const { approvals, bridge } = useNexus();
   const [card, setCard] = useState<AgentCard | null>(null);
   const [loadingCard, setLoadingCard] = useState(false);
 
@@ -36,7 +37,6 @@ export default function A2aPanel({ notify }: Props) {
   const [taskError, setTaskError] = useState<string | null>(null);
 
   // Approval action loading states
-  const [actingApprovalId, setActingApprovalId] = useState<string | null>(null);
 
   const fetchAgentCard = useCallback(async () => {
     if (!bridge) return;
@@ -71,47 +71,6 @@ export default function A2aPanel({ notify }: Props) {
     }
   };
 
-  const handleApprove = async (id: string) => {
-    if (!bridge) return;
-    setActingApprovalId(id);
-    try {
-      const res = (await bridge.approveAction(id)) as { success?: boolean; message?: string } | null;
-      if (res?.success !== true) {
-        const msg = res?.message || 'el backend no confirmó la acción';
-        console.error(`Approval of '${id}' not confirmed:`, msg);
-        notify(`Approval failed: ${msg}`, 'error');
-        return;
-      }
-      notify(`Action approved successfully`, 'info');
-      await refreshData();
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e);
-      notify(`Approval error: ${msg}`, 'error');
-    } finally {
-      setActingApprovalId(null);
-    }
-  };
-
-  const handleReject = async (id: string) => {
-    if (!bridge) return;
-    setActingApprovalId(id);
-    try {
-      const res = (await bridge.rejectAction(id)) as { success?: boolean; message?: string } | null;
-      if (res?.success !== true) {
-        const msg = res?.message || 'el backend no confirmó la acción';
-        console.error(`Rejection of '${id}' not confirmed:`, msg);
-        notify(`Rejection failed: ${msg}`, 'error');
-        return;
-      }
-      notify(`Action rejected successfully`, 'info');
-      await refreshData();
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e);
-      notify(`Rejection error: ${msg}`, 'error');
-    } finally {
-      setActingApprovalId(null);
-    }
-  };
 
   useEffect(() => {
     fetchAgentCard();
@@ -330,22 +289,13 @@ export default function A2aPanel({ notify }: Props) {
                   </div>
                 </div>
 
-                <div className="flex gap-2 shrink-0">
-                  <button
-                    onClick={() => handleReject(app.id)}
-                    disabled={actingApprovalId !== null}
-                    className="px-3 py-1.5 bg-red-500/10 border border-red-500/20 hover:bg-red-500/20 disabled:opacity-50 text-red-400 text-xs font-bold rounded-lg transition-all flex items-center gap-1 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" /> Reject
-                  </button>
-                  <button
-                    onClick={() => handleApprove(app.id)}
-                    disabled={actingApprovalId !== null}
-                    className="px-3 py-1.5 bg-emerald-500/10 border border-emerald-500/20 hover:bg-emerald-500/20 disabled:opacity-50 text-emerald-400 text-xs font-bold rounded-lg transition-all flex items-center gap-1 cursor-pointer"
-                  >
-                    <Check className="w-3.5 h-3.5" /> Approve
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => useAppStore.getState().setActiveTab('approvals')}
+                  className="shrink-0 px-3 py-1.5 bg-primary/10 border border-primary/20 hover:bg-primary/20 text-primary text-xs font-bold rounded-lg cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
+                >
+                  Decidir en Aprobaciones
+                </button>
               </div>
             ))}
           </div>
