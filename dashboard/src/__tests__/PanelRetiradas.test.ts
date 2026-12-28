@@ -36,6 +36,10 @@ describe('PANEL-27dic pantallas muertas/retiradas y copias API', () => {
       'SessionsTab.tsx',
       'FederationTab.tsx',
       'DecisionServicePanel.tsx',
+      'RepoImporterMockup.tsx',
+      'runtime/RuntimeTab.tsx',
+      'runtime/AgentCardsCarousel.tsx',
+      'runtime/NodeSideCard.tsx',
     ]) {
       expect(fs.existsSync(path.join(SRC, 'components', name)), name).toBe(false);
     }

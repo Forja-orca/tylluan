@@ -22,9 +22,9 @@ describe('U-UI-I18N-TEST (ronin-2)', () => {
 
   it('al cambiar el idioma con una pestaña montada, todas las pestañas se re-renderizan en el idioma nuevo', () => {
     render(<><Changer /><Viewer /></>);
-    expect(screen.getByTestId('viewer')).toHaveTextContent('Estado y Salud');
+    expect(screen.getByTestId('viewer')).toHaveTextContent('Inicio');
     fireEvent.click(screen.getByText('EN'));
     expect(localStorage.getItem('tylluan-lang')).toBe('en');
-    expect(screen.getByTestId('viewer')).toHaveTextContent('Status & Health');
+    expect(screen.getByTestId('viewer')).toHaveTextContent('Home');
   });
 });

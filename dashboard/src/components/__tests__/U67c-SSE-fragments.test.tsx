@@ -127,7 +127,7 @@ describe('U67c fragmentos de conexion copiables sin SSE', () => {
     render(<McpRegistryPanel bridge={bridgeMock} notify={vi.fn()} />);
     await waitFor(() => expect(bridgeMock.listMcpExternal).toHaveBeenCalled());
 
-    const integrate = await screen.findByRole('button', { name: /Integrate with IDE/i });
+    const integrate = await screen.findByRole('button', { name: /Conectar mi editor/i });
     fireEvent.click(integrate);
 
     const tabs = ['Claude Desktop', 'Cursor IDE', 'VS Code (Cline/Roo)', 'Claude Code / CLI'];

@@ -5,12 +5,11 @@ import {
   ShieldCheck,
   Database,
   Settings,
-  Beaker,
-  Activity,
   Wifi,
   AlertTriangle,
   Zap,
   Radio,
+  Wrench,
   Bell,
   Sun,
   Moon,
@@ -25,7 +24,8 @@ import { useThemeManager } from './hooks/useThemeManager'
 import { useHitlGrants } from './hooks/useHitlGrants'
 import { useColoquioMentions } from './hooks/useColoquioMentions'
 import { useSSEBridgeEvents } from './hooks/useSSEBridgeEvents'
-import { RuntimeTab } from './components/runtime/RuntimeTab'
+import { HomeTab } from './components/HomeTab'
+import { resolveTab, setSection } from './lib/home'
 import { useAppStore } from './stores/useAppStore'
 import { cn } from './lib/utils'
 import { useT } from './i18n'
@@ -46,6 +46,7 @@ const ApprovalsAndSecurityTab = lazy(() => import('./components/ApprovalsAndSecu
 const MemoryConsolidated = lazy(() => import('./components/MemoryConsolidated'))
 const SettingsTab = lazy(() => import('./components/SettingsTab').then(m => ({ default: m.SettingsTab })))
 const DiagnosticTab = lazy(() => import('./components/DiagnosticTab').then(m => ({ default: m.DiagnosticTab })))
+const GuildsConsolidated = lazy(() => import('./components/GuildsConsolidated'))
 const VisualControlRoom = lazy(() => import('./components/VisualControlRoom').then(m => ({ default: m.VisualControlRoom })))
 
 function App() {
@@ -59,7 +60,7 @@ function App() {
   const { t, lang, setLang } = useT()
 
   const {
-    online, events, guilds, stats, memoryStats, approvals,
+    online, events, guilds, stats, memoryStats, approvals, approvalsUnknown,
     error,
     goldenSignals, guildsUtilization, memoryRetention, sloSummary,
     healthDetailed, sysStatus, interoception,
@@ -77,33 +78,27 @@ function App() {
   }, [sysStatus]);
   
   const handleTabChange = useCallback((id: string) => {
-    setActiveTab(id);
+    // Los nombres antiguos de las pantallas técnicas abren su subsección
+    if (id === 'control-room' || id === 'diagnostic' || id === 'lab') setSection('technical');
+    setActiveTab(resolveTab(id));
   }, [setActiveTab]);
+
+  // Una pestaña guardada que ya no existe no deja la pantalla en blanco
+  useEffect(() => {
+    if (resolveTab(activeTab) !== activeTab) setActiveTab(resolveTab(activeTab));
+  }, [activeTab, setActiveTab]);
 
   useEffect(() => {
     const onSwitchTab = (event: Event) => {
       const id = (event as CustomEvent<string>).detail;
-      if (id) {
-        // Map legacy tab names to the official tabs if triggered by old code
-        if (id === 'team') handleTabChange('coloquio');
-        else if (id === 'audit') handleTabChange('approvals');
-        else if (id === 'guilds' || id === 'models') handleTabChange('settings');
-        else if (id === 'lab') handleTabChange('diagnostic');
-        else handleTabChange(id);
-      }
+      if (id) handleTabChange(id);
     };
     window.addEventListener('nexus_switch_tab', onSwitchTab);
 
     // Support URL ?tab= query param for direct view access & headless audits
     const urlParams = new URLSearchParams(window.location.search);
     const queryTab = urlParams.get('tab');
-    if (queryTab) {
-      if (queryTab === 'models' || queryTab === 'guilds') {
-        handleTabChange('settings');
-      } else {
-        handleTabChange(queryTab);
-      }
-    }
+    if (queryTab) handleTabChange(queryTab);
 
     return () => window.removeEventListener('nexus_switch_tab', onSwitchTab);
   }, [handleTabChange]);
@@ -263,23 +258,18 @@ function App() {
       id: string;
       name: string;
       icon: React.ComponentType<{ className?: string }>;
-      badge?: number | null;
+      badge?: number | '?' | null;
     }> = [
       { id: 'overview', name: t('app.tabs.overview'), icon: LayoutDashboard },
-      { id: 'control-room', name: t('app.tabs.control_room'), icon: Activity },
-      { id: 'coloquio', name: t('app.tabs.coloquio'), icon: MessageSquare, badge: coloquioUnread > 0 ? coloquioUnread : null },
-      { id: 'approvals', name: t('app.tabs.approvals'), icon: ShieldCheck, badge: approvals.length > 0 ? approvals.length : null },
       { id: 'memory', name: t('app.tabs.memory'), icon: Database },
+      { id: 'coloquio', name: t('app.tabs.coloquio'), icon: MessageSquare, badge: coloquioUnread > 0 ? coloquioUnread : null },
+      { id: 'approvals', name: t('app.tabs.approvals'), icon: ShieldCheck, badge: approvalsUnknown ? '?' : approvals.length > 0 ? approvals.length : null },
+      { id: 'tools', name: t('app.tabs.tools'), icon: Wrench },
       { id: 'settings', name: t('app.tabs.settings'), icon: Settings },
-      { id: 'runtime', name: t('app.tabs.runtime'), icon: Radio },
     ];
 
-    if (devMode) {
-      baseTabs.push({ id: 'diagnostic', name: t('diagnostic.title'), icon: Beaker });
-    }
-
     return baseTabs;
-  }, [coloquioUnread, approvals.length, devMode, t]);
+  }, [coloquioUnread, approvals.length, approvalsUnknown, t]);
 
   return (
     <div className="min-h-screen bg-background text-foreground font-sans selection:bg-primary/20 overflow-x-hidden">
@@ -296,8 +286,8 @@ function App() {
           </button>
         </div>
 
-        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2 md:gap-4 lg:gap-6">
-          <div className="hidden lg:flex items-center gap-4 text-[11px] font-mono text-muted-foreground">
+        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2 md:gap-3">
+          <div className="hidden 2xl:flex items-center gap-4 text-[11px] font-mono text-muted-foreground">
              <div className="flex flex-col items-end">
                <span className="opacity-70 text-[11px]">Activo</span>
                <span className="text-foreground">{online ? formatUptime(((sysStatus as unknown as { uptime_secs?: number } | null)?.uptime_secs) ?? kernelUptime) : '—'}</span>
@@ -575,7 +565,7 @@ function App() {
           <div className="p-2 md:p-3 space-y-1">
             {tabs.map((tab) => {
               const Icon = tab.icon;
-              const active = activeTab === tab.id || (activeTab === 'team' && tab.id === 'coloquio') || (activeTab === 'audit' && tab.id === 'approvals');
+              const active = activeTab === tab.id;
               return (
                 <button
                   key={tab.id}
@@ -636,52 +626,39 @@ function App() {
 
           {/* Consolidated View Panels */}
           <Suspense fallback={<div className="flex-1 flex items-center justify-center font-mono text-xs text-slate-400">Cargando vista...</div>}>
-            <div className={cn("flex-1 min-h-0 flex flex-col", (activeTab === 'overview' || activeTab === 'control-room' || activeTab === 'approvals' || activeTab === 'audit' || activeTab === 'settings' || activeTab === 'diagnostic' || activeTab === 'runtime') ? "overflow-y-auto p-3 sm:p-6" : "p-3 sm:p-6")}>
-              {/* 1. Estado y Salud */}
+            <div className={cn("flex-1 min-h-0 flex flex-col", (activeTab === 'overview' || activeTab === 'tools' || activeTab === 'approvals' || activeTab === 'audit' || activeTab === 'settings') ? "overflow-y-auto p-3 sm:p-6" : "p-3 sm:p-6")}>
+              {/* 1. Inicio */}
               {activeTab === 'overview' && (
                 <ErrorBoundary>
-                  <OverviewConsolidated
-                    online={online}
+                  <HomeTab
                     bridge={bridge}
-                    goldenSignals={goldenSignals}
-                    guildsUtilization={guildsUtilization}
-                    memoryRetention={memoryRetention}
-                    sloSummary={sloSummary}
-                    guilds={guilds}
-                    approvals={approvals}
-                    memoryStats={memoryStats}
+                    online={online}
+                    contradictions={(memoryStats as { contradicted_count?: number; conflicted_count?: number } | null)?.contradicted_count ?? (memoryStats as { conflicted_count?: number } | null)?.conflicted_count ?? null}
                     healthDetailed={healthDetailed}
-                    sysStatus={sysStatus}
-                    events={events}
-                    interoception={interoception}
-                    notify={notify}
-                    onClearLogs={clearLogs}
-                    refreshData={refreshData}
+                    onOpen={(tab, section) => {
+                      setSection(section);
+                      handleTabChange(tab);
+                    }}
                   />
                 </ErrorBoundary>
               )}
 
-              {/* 1b. Sala de Control Visual (AG-17) */}
-              {activeTab === 'control-room' && (
+              {/* 1b. Herramientas */}
+              {activeTab === 'tools' && (
                 <ErrorBoundary>
-                  <VisualControlRoom
-                    bridge={bridge}
-                    online={online}
-                    healthDetailed={healthDetailed}
-                    sysStatus={sysStatus}
-                  />
+                  <GuildsConsolidated bridge={bridge} notify={notify} events={events} guilds={guilds} refresh={refreshData} />
                 </ErrorBoundary>
               )}
 
               {/* 2. Coloquio (First-class citizen) */}
-              {(activeTab === 'coloquio' || activeTab === 'team') && (
+              {activeTab === 'coloquio' && (
                 <ErrorBoundary>
                   <ColoquioTab bridge={bridge} />
                 </ErrorBoundary>
               )}
 
               {/* 3. Aprobaciones y Seguridad */}
-              {(activeTab === 'approvals' || activeTab === 'audit') && (
+              {activeTab === 'approvals' && (
                 <ErrorBoundary>
                   <ApprovalsAndSecurityTab
                     bridge={bridge}
@@ -691,10 +668,6 @@ function App() {
                 </ErrorBoundary>
               )}
 
-              {/* 3b. Pestana Runtime (ronin-2, U-UI-RUNTIME) */}
-              {activeTab === 'runtime' && (
-                <RuntimeTab bridge={bridge} />
-              )}
 
               {/* 4. Memoria SilvaDB */}
               {activeTab === 'memory' && (
@@ -715,21 +688,42 @@ function App() {
                     bridge={bridge}
                     notify={notify}
                     onOpenAuthModal={() => setAuthModalOpen(true)}
-                  />
-                </ErrorBoundary>
-              )}
-
-              {/* Diagnóstico (Dev Mode) */}
-              {activeTab === 'diagnostic' && (
-                <ErrorBoundary>
-                  <DiagnosticTab
+                    technical={
+                      <div className="space-y-4">
+                        <OverviewConsolidated
+                          approvalsUnknown={approvalsUnknown}
+                          online={online}
+                          bridge={bridge}
+                          goldenSignals={goldenSignals}
+                          guildsUtilization={guildsUtilization}
+                          memoryRetention={memoryRetention}
+                          sloSummary={sloSummary}
+                          guilds={guilds}
+                          approvals={approvals}
+                          memoryStats={memoryStats}
+                          healthDetailed={healthDetailed}
+                          sysStatus={sysStatus}
+                          events={events}
+                          interoception={interoception}
+                          notify={notify}
+                          onClearLogs={clearLogs}
+                          refreshData={refreshData}
+                        />
+                        <VisualControlRoom bridge={bridge} online={online} healthDetailed={healthDetailed} sysStatus={sysStatus} />
+                        {devMode && (
+                          <DiagnosticTab
                     bridge={bridge}
                     notify={notify}
                     events={events}
                     onClearLogs={clearLogs}
                   />
+                        )}
+                      </div>
+                    }
+                  />
                 </ErrorBoundary>
               )}
+
             </div>
           </Suspense>
         </main>

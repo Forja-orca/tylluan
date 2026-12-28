@@ -78,10 +78,16 @@ export async function getGuildHealth(client: Fetcher): Promise<Guild[]> {
   }
 }
 
-// Approval actions are handled via tylluan_do MCP tool (plan mode).
-// No dedicated HTTP endpoint for approvals exists.
-export async function getApprovals(_client: Fetcher): Promise<Approval[]> {
-  return []; // backend not wired — approvals go through tylluan_do plan mode
+// Lista real de permisos pendientes. Si falla, lanza: un 0 inventado ocultaría
+// que hay un agente esperando.
+export async function getApprovals(client: Fetcher): Promise<Approval[]> {
+  const data = await client.fetch<{ approvals?: Approval[] }>('/api/v1/approvals');
+  if (!Array.isArray(data?.approvals)) throw new Error('respuesta sin lista de aprobaciones');
+  // El kernel manda `tool_name` e `intent`; las pantallas leen `tool` y `params.intent`.
+  return data.approvals.map((a) => {
+    const raw = a as Approval & { tool_name?: string; intent?: string; summary?: string };
+    return { ...raw, tool: raw.tool ?? raw.tool_name, params: raw.params ?? { intent: raw.intent ?? raw.summary } };
+  });
 }
 
 export async function approveAction(_client: Fetcher, _id: string): Promise<{ success: boolean }> {

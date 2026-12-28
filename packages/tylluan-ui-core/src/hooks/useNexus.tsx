@@ -18,6 +18,7 @@ interface NexusContextType {
   stats: Record<string, unknown> | null;
   memoryStats: MemoryStats | null;
   approvals: Approval[];
+  approvalsUnknown: boolean;
   sessions: McpSession[];
   graph: { nodes: GraphNode[]; links: { source: string; target: string }[] };
   loading: boolean;
@@ -47,6 +48,7 @@ export const NexusProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [stats, setStats] = useState<Record<string, unknown> | null>(null);
   const [memoryStats, setMemoryStats] = useState<MemoryStats | null>(null);
   const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [approvalsUnknown, setApprovalsUnknown] = useState(false);
   const [sessions, setSessions] = useState<McpSession[]>([]);
   const [graph, setGraph] = useState<{ nodes: GraphNode[]; links: { source: string; target: string }[] }>({ nodes: [], links: [] });
   const [loading, setLoading] = useState(true);
@@ -94,7 +96,7 @@ export const NexusProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ]);
       const g = results[0].status === 'fulfilled' ? results[0].value : [];
       const s = results[1].status === 'fulfilled' ? results[1].value : null;
-      const a = results[2].status === 'fulfilled' ? results[2].value : [];
+      const a = results[2].status === 'fulfilled' ? results[2].value : null;
       const gu = results[3].status === 'fulfilled' ? results[3].value : null;
       const mr = results[4].status === 'fulfilled' ? results[4].value : null;
       const slo = results[5].status === 'fulfilled' ? results[5].value : null;
@@ -116,7 +118,9 @@ export const NexusProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setGuilds(Array.isArray(g) ? g : []);
       setStats(s);
       setMemoryStats(m);
-      setApprovals(Array.isArray(a) ? a : []);
+      // Si falla la consulta se conserva la última lista y se marca como desconocida.
+      if (Array.isArray(a)) setApprovals(a);
+      setApprovalsUnknown(!Array.isArray(a));
       setGoldenSignals(gs);
       setGuildsUtilization(gu);
       setMemoryRetention(mr);
@@ -252,7 +256,7 @@ export const NexusProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   return (
     <NexusContext.Provider value={{
-      online, events, guilds, stats, memoryStats, approvals, sessions, graph,
+      online, events, guilds, stats, memoryStats, approvals, approvalsUnknown, sessions, graph,
       loading, error,
       goldenSignals, guildsUtilization, memoryRetention, sloSummary,
       interoception, healthDetailed, sysStatus, agentProfiles,

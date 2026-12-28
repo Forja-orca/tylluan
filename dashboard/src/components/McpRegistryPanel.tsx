@@ -1,3 +1,4 @@
+import { useT } from '../i18n';
 import React, { useState, useEffect, useCallback } from 'react';
 import { 
  Plug, 
@@ -87,6 +88,7 @@ function parseArgs(input: string): string[] {
 }
 
 export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelProps) {
+  const { t } = useT();
  const [servers, setServers] = useState<McpServerInfo[]>([]);
  const [loading, setLoading] = useState(true);
  const [error, setError] = useState<string | null>(null);
@@ -166,7 +168,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  const hint = await bridge.fetchRaw('/api/v1/setup-hint');
  setSetupHint(hint);
  } catch (err: unknown) {
- const msg = err instanceof Error ? err.message : 'Failed to fetch integration setup hint.';
+ const msg = err instanceof Error ? err.message : t('tools.failed_to_fetch_integration_setup_hint');
  notify(msg, 'error');
  }
  };
@@ -175,7 +177,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  navigator.clipboard.writeText(text);
  setCopiedType(type);
  setTimeout(() => setCopiedType(null), 2000);
- notify(`${type} config snippet copied to clipboard!`, 'info');
+ notify(t('tools.x_config_snippet_copied_to_clipboard').replace('{0}', String(type)), 'info');
  };
 
  const downloadMcpJson = (content: string) => {
@@ -188,7 +190,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  a.click();
  document.body.removeChild(a);
  URL.revokeObjectURL(url);
- notify('Successfully downloaded mcp.json!', 'info');
+ notify(t('tools.successfully_downloaded_mcp_json'), 'info');
  };
 
  const fetchServers = useCallback(async (silent = false) => {
@@ -199,11 +201,11 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  setServers(Array.isArray(data) ? data : []);
  setError(null);
  } catch (err: unknown) {
- setError(err instanceof Error ? err.message : 'Failed to retrieve MCP registry.');
+ setError(err instanceof Error ? err.message : t('tools.failed_to_retrieve_mcp_registry'));
  } finally {
  if (!silent) setLoading(false);
  }
- }, [bridge]);
+ }, [bridge, t]);
 
  // Live status synchronization on guild/mcp process changes
  React.useEffect(() => {
@@ -222,7 +224,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  notify(`Successfully ${active ? 'activated' : 'deactivated'} MCP server: ${name}`, 'info');
  fetchServers(true);
  } catch (err: unknown) {
- notify(err instanceof Error ? err.message : `Failed to update MCP server status.`, 'error');
+ notify(err instanceof Error ? err.message : t('tools.failed_to_update_mcp_server_status'), 'error');
  } finally {
  setTogglingName(null);
  }
@@ -243,7 +245,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  e.preventDefault();
  if (!bridge) return;
  if (!newName.trim()) {
- notify('Server name is required.', 'error');
+ notify(t('tools.server_name_is_required'), 'error');
  return;
  }
 
@@ -263,14 +265,14 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  }
  if (serverType === 'url') {
  if (!newUrl.trim()) {
- notify('Server URL is required.', 'error');
+ notify(t('tools.server_url_is_required'), 'error');
  setSubmitting(false);
  return;
  }
  payload.url = newUrl.trim();
  } else {
  if (!newCommand.trim()) {
- notify('Command is required.', 'error');
+ notify(t('tools.command_is_required'), 'error');
  setSubmitting(false);
  return;
  }
@@ -281,7 +283,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  }
 
  await bridge.addMcpExternal(payload);
- notify(`Successfully added MCP server: ${newName}`, 'info');
+ notify(t('tools.successfully_added_mcp_server_x').replace('{0}', String(newName)), 'info');
  
  // Reset form and close
  setNewName('');
@@ -295,7 +297,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  // Refresh list
  fetchServers();
  } catch (err: unknown) {
- notify(err instanceof Error ? err.message : 'Failed to add MCP server.', 'error');
+ notify(err instanceof Error ? err.message : t('tools.failed_to_add_mcp_server'), 'error');
  } finally {
  setSubmitting(false);
  }
@@ -305,11 +307,11 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  if (!bridge) return;
  try {
  await bridge.removeMcpExternal(name);
- notify(`Removed MCP server: ${name}`, 'info');
+ notify(t('tools.removed_mcp_server_x').replace('{0}', String(name)), 'info');
  setConfirmDeleteName(null);
  fetchServers();
  } catch (err: unknown) {
- notify(err instanceof Error ? err.message : 'Failed to remove MCP server.', 'error');
+ notify(err instanceof Error ? err.message : t('tools.failed_to_remove_mcp_server'), 'error');
  }
  };
 
@@ -328,8 +330,8 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  <Plug className="w-5 h-5 text-emerald-400" />
  </div>
  <div>
- <h2 className="text-lg font-bold font-sans text-slate-50 tracking-tight uppercase">MCP External Registry</h2>
- <p className="text-xs text-slate-500 font-mono">Configure external Model Context Protocol server links</p>
+ <h2 className="text-lg font-bold font-sans text-foreground tracking-tight uppercase">{t('tools.mcp_external_registry')}</h2>
+ <p className="text-xs text-muted-foreground font-mono">{t('tools.configure_external_model_context_protoco')}</p>
  </div>
  </div>
 
@@ -337,8 +339,8 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  <button
  onClick={() => fetchServers()}
  disabled={loading}
- className="p-2.5 rounded border border-slate-800 hover:border-slate-700 bg-slate-900/50 hover:bg-slate-900 text-slate-400 hover:text-slate-200 transition-colors disabled:opacity-50"
- title="Refresh list"
+ className="p-2.5 rounded border border-border hover:border-border bg-card hover:bg-card text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
+ title={t('tools.refresh_list')}
  >
  <RefreshCw className={cn("w-4 h-4", loading && "animate-spin")} />
  </button>
@@ -348,16 +350,16 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  fetchSetupHint();
  setIsIntegrationModalOpen(true);
  }}
- className="flex items-center gap-2 px-4 py-2 bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-slate-700 text-slate-300 rounded text-xs font-bold transition-all active:scale-95"
+ className="flex items-center gap-2 px-4 py-2 bg-card hover:bg-muted border border-border hover:border-border text-foreground rounded text-xs font-bold transition-all active:scale-95"
  >
- <Share2 className="w-4 h-4 text-emerald-400" /> Integrate with IDE
+ <Share2 className="w-4 h-4 text-emerald-400" />{' '}{t('tools.integrate_with_ide')}
  </button>
 
  <button
  onClick={() => setIsModalOpen(true)}
- className="flex items-center gap-2 px-4 py-2 bg-emerald-500 hover:bg-emerald-600 text-slate-950 rounded text-xs font-bold transition-all active:scale-95"
+ className="flex items-center gap-2 px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded text-xs font-bold transition-all active:scale-95"
  >
- <Plus className="w-4 h-4" /> Add Server
+ <Plus className="w-4 h-4" />{' '}{t('tools.add_server')}
  </button>
  </div>
  </div>
@@ -367,47 +369,47 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  <div className="p-4 bg-red-500/10 border border-red-500/20 rounded flex items-start gap-3">
  <AlertTriangle className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
  <div>
- <h4 className="text-sm font-bold text-red-400">Registry Connection Error</h4>
+ <h4 className="text-sm font-bold text-red-400">{t('tools.registry_connection_error')}</h4>
  <p className="text-xs text-red-500/80 mt-1">{error}</p>
  </div>
  </div>
  )}
 
  {loading && servers.length === 0 ? (
- <div className="flex flex-col items-center justify-center py-20 text-slate-500">
+ <div className="flex flex-col items-center justify-center py-20 text-muted-foreground">
  <RefreshCw className="w-8 h-8 animate-spin text-emerald-500/50 mb-3" />
- <p className="text-xs font-mono">Scanning external MCP registry...</p>
+ <p className="text-xs font-mono">{t('tools.scanning_external_mcp_registry')}</p>
  </div>
  ) : servers.length === 0 ? (
- <div className="border border-dashed border-slate-800 rounded flex flex-col items-center justify-center py-16 px-4 bg-slate-900/10 text-center">
- <div className="w-12 h-12 bg-slate-900 border border-slate-800 rounded flex items-center justify-center text-slate-500 mb-3">
+ <div className="border border-dashed border-border rounded flex flex-col items-center justify-center py-16 px-4 bg-card text-center">
+ <div className="w-12 h-12 bg-card border border-border rounded flex items-center justify-center text-muted-foreground mb-3">
  <Server className="w-6 h-6" />
  </div>
- <h3 className="text-sm font-bold font-sans text-slate-300 uppercase">No External MCP Servers</h3>
- <p className="text-xs text-slate-500 max-w-sm mt-1">
- Connect public HTTP endpoints or local command-line tools to extend TylluanNexus capabilities.
+ <h3 className="text-sm font-bold font-sans text-foreground uppercase">{t('tools.no_external_mcp_servers')}</h3>
+ <p className="text-xs text-muted-foreground max-w-sm mt-1">
+ {t('tools.connect_public_http_endpoints_or_local_c')}
  </p>
  <button
  onClick={() => setIsModalOpen(true)}
- className="mt-4 flex items-center gap-2 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-slate-300 rounded text-xs border border-slate-800 transition-colors"
+ className="mt-4 flex items-center gap-2 px-4 py-2 bg-card hover:bg-muted text-foreground rounded text-xs border border-border transition-colors"
  >
- <Plus className="w-3.5 h-3.5" /> Register first server
+ <Plus className="w-3.5 h-3.5" />{' '}{t('tools.register_first_server')}
  </button>
  </div>
  ) : (
- <div className="border border-slate-800/80 bg-slate-900/30 rounded overflow-hidden ">
+ <div className="border border-border bg-card rounded overflow-hidden ">
  <div className="overflow-x-auto">
  <table className="w-full text-left border-collapse">
  <thead>
- <tr className="border-b border-slate-800/80 text-[11px] uppercase text-slate-500 font-mono font-bold bg-slate-950/40">
- <th className="py-3 px-5">Name</th>
- <th className="py-3 px-5">Type / Location</th>
- <th className="py-3 px-5">Status</th>
- <th className="py-3 px-5">Active</th>
- <th className="py-3 px-5 text-right">Actions</th>
+ <tr className="border-b border-border text-[11px] uppercase text-muted-foreground font-mono font-bold bg-card">
+ <th className="py-3 px-5">{t('tools.name')}</th>
+ <th className="py-3 px-5">{t('tools.type_location')}</th>
+ <th className="py-3 px-5">{t('tools.status')}</th>
+ <th className="py-3 px-5">{t('tools.active')}</th>
+ <th className="py-3 px-5 text-right">{t('tools.actions')}</th>
  </tr>
  </thead>
- <tbody className="divide-y divide-slate-800/40 text-sm">
+ <tbody className="divide-y divide-border text-sm">
  {servers.map((server) => {
  const isUrl = !!server.url;
  const hasTools = server.tools && server.tools.length > 0;
@@ -415,14 +417,14 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  
  return (
  <React.Fragment key={server.name}>
- <tr className="hover:bg-slate-900/25 transition-colors">
- <td className="py-4 px-5 font-mono font-bold text-slate-200">
+ <tr className="hover:bg-card transition-colors">
+ <td className="py-4 px-5 font-mono font-bold text-foreground">
  <div className="flex items-center gap-2">
  {hasTools && (
  <button
  type="button"
  onClick={() => toggleExpand(server.name)}
- className="p-1 rounded hover:bg-slate-800 text-slate-500 hover:text-slate-300 transition-colors"
+ className="p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
  >
  <ChevronDown className={cn("w-3.5 h-3.5 transition-transform duration-200", isExpanded && "rotate-180")} />
  </button>
@@ -434,7 +436,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  {isUrl ? (
  <div className="flex items-center gap-2">
  <Globe className="w-3.5 h-3.5 text-blue-400 flex-shrink-0" />
- <span className="text-xs text-slate-400 font-mono truncate max-w-[280px]" title={server.url}>
+ <span className="text-xs text-muted-foreground font-mono truncate max-w-[280px]" title={server.url}>
  {server.url}
  </span>
  </div>
@@ -442,14 +444,14 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  <div className="space-y-1">
  <div className="flex items-center gap-2">
  <Terminal className="w-3.5 h-3.5 text-violet-400 flex-shrink-0" />
- <span className="text-xs text-slate-300 font-mono truncate max-w-[200px]" title={server.command}>
+ <span className="text-xs text-foreground font-mono truncate max-w-[200px]" title={server.command}>
  {server.command}
  </span>
  </div>
  {server.args && server.args.length > 0 && (
  <div className="flex items-center gap-1 flex-wrap pl-5">
  {server.args.map((arg, idx) => (
- <span key={idx} className="px-1.5 py-0.5 rounded bg-slate-800 text-[11px] text-slate-500 font-mono border border-slate-700/50">
+ <span key={idx} className="px-1.5 py-0.5 rounded bg-muted text-[11px] text-muted-foreground font-mono border border-border">
  {arg}
  </span>
  ))}
@@ -460,19 +462,19 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  </td>
  <td className="py-4 px-5">
  {server.active === false ? (
- <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-black border tracking-tight uppercase bg-slate-800 text-slate-500 border-slate-700">
- <span className="w-1.5 h-1.5 rounded-full bg-slate-600" />
- Inactive
+ <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-black border tracking-tight uppercase bg-muted text-muted-foreground border-border">
+ <span className="w-1.5 h-1.5 rounded-full bg-muted" />
+ {t('tools.inactive_2')}
  </span>
  ) : server.running ? (
  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-black border tracking-tight uppercase bg-emerald-500/10 text-emerald-400 border-emerald-500/20 ">
  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
- Running
+ {t('tools.running')}
  </span>
  ) : (
  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-black border tracking-tight uppercase bg-amber-500/10 text-amber-400 border-amber-500/20">
  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
- Offline
+ {t('tools.offline_2')}
  </span>
  )}
  </td>
@@ -483,12 +485,12 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  disabled={togglingName === server.name}
  className={cn(
  "relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none disabled:opacity-50",
- server.active !== false ? "bg-emerald-500" : "bg-slate-800"
+ server.active !== false ? "bg-emerald-500" : "bg-muted"
  )}
  >
  <span
  className={cn(
- "pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full bg-slate-950 shadow ring-0 transition duration-200 ease-in-out",
+ "pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full bg-card shadow ring-0 transition duration-200 ease-in-out",
  server.active !== false ? "translate-x-4" : "translate-x-0"
  )}
  />
@@ -500,24 +502,24 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  <button
  type="button"
  onClick={() => handleDeleteServer(server.name)}
- className="px-2 py-1 bg-red-500 hover:bg-red-600 text-slate-950 font-bold rounded text-[11px] uppercase transition-colors"
+ className="px-2 py-1 bg-red-600 hover:bg-red-700 text-white font-bold rounded text-[11px] uppercase transition-colors"
  >
- Confirm
+ {t('tools.confirm')}
  </button>
  <button
  type="button"
  onClick={() => setConfirmDeleteName(null)}
- className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-400 rounded text-[11px] uppercase border border-slate-700 transition-colors"
+ className="px-2 py-1 bg-muted hover:bg-muted text-muted-foreground rounded text-[11px] uppercase border border-border transition-colors"
  >
- Cancel
+ {t('tools.cancel')}
  </button>
  </div>
  ) : (
  <button
  type="button"
  onClick={() => setConfirmDeleteName(server.name)}
- className="p-2 bg-slate-850 hover:bg-red-500/15 text-slate-500 hover:text-red-400 border border-slate-800/80 rounded transition-all active:scale-95"
- title="Delete server link"
+ className="p-2 bg-muted hover:bg-red-500/15 text-muted-foreground hover:text-red-400 border border-border rounded transition-all active:scale-95"
+ title={t('tools.delete_server_link')}
  >
  <Trash2 className="w-3.5 h-3.5" />
  </button>
@@ -525,16 +527,16 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  </td>
  </tr>
  {isExpanded && hasTools && (
- <tr className="bg-slate-950/20 border-b border-slate-800/40">
+ <tr className="bg-card border-b border-border">
  <td colSpan={5} className="py-3 px-8">
  <div className="space-y-2">
- <h4 className="text-[11px] font-bold uppercase text-slate-500 font-mono">Exposed Tools ({server.tools!.length})</h4>
+ <h4 className="text-[11px] font-bold uppercase text-muted-foreground font-mono">{t('tools.exposed_tools')} ({server.tools!.length})</h4>
  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
  {server.tools!.map((tool) => (
- <div key={tool.name} className="p-2.5 rounded bg-slate-950/40 border border-slate-850/80 font-mono">
+ <div key={tool.name} className="p-2.5 rounded bg-card border border-border font-mono">
  <div className="text-xs font-bold text-emerald-400">{tool.name}</div>
  {tool.description && (
- <div className="text-[11px] text-slate-400 mt-1 leading-relaxed">{tool.description}</div>
+ <div className="text-[11px] text-muted-foreground mt-1 leading-relaxed">{tool.description}</div>
  )}
  </div>
  ))}
@@ -553,55 +555,55 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  )}
 
  {/* Live External MCP Call Log */}
- <div className="border border-slate-800/80 bg-slate-900/30 rounded overflow-hidden p-5 space-y-4">
- <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+ <div className="border border-border bg-card rounded overflow-hidden p-5 space-y-4">
+ <div className="flex items-center justify-between border-b border-border pb-3">
  <div className="flex items-center gap-2">
  <RefreshCw className={cn("w-4 h-4 text-emerald-400", calls.length > 0 && "animate-pulse")} />
- <h3 className="text-sm font-bold text-slate-50 uppercase tracking-tight font-mono">Live External MCP Call Log</h3>
+ <h3 className="text-sm font-bold text-foreground uppercase tracking-tight font-mono">{t('tools.live_external_mcp_call_log')}</h3>
  </div>
  {calls.length > 0 && (
  <button
  onClick={() => setCalls([])}
- className="text-[11px] text-slate-500 hover:text-slate-300 font-mono font-bold uppercase transition-colors"
+ className="text-[11px] text-muted-foreground hover:text-foreground font-mono font-bold uppercase transition-colors"
  >
- Clear Log
+ {t('tools.clear_log')}
  </button>
  )}
  </div>
 
  {calls.length === 0 ? (
- <div className="flex flex-col items-center justify-center py-10 text-slate-600">
- <p className="text-xs font-mono">Waiting for external MCP server calls...</p>
+ <div className="flex flex-col items-center justify-center py-10 text-muted-foreground">
+ <p className="text-xs font-mono">{t('tools.waiting_for_external_mcp_server_calls')}</p>
  </div>
  ) : (
  <div className="overflow-x-auto">
  <table className="w-full text-left border-collapse">
  <thead>
- <tr className="border-b border-slate-800/50 text-[11px] uppercase text-slate-500 font-mono font-bold">
- <th className="py-2 px-3">Timestamp</th>
- <th className="py-2 px-3">Server</th>
- <th className="py-2 px-3">Tool called</th>
- <th className="py-2 px-3">Intent query</th>
- <th className="py-2 px-3">Client</th>
- <th className="py-2 px-3 text-right">Status</th>
+ <tr className="border-b border-border text-[11px] uppercase text-muted-foreground font-mono font-bold">
+ <th className="py-2 px-3">{t('tools.timestamp')}</th>
+ <th className="py-2 px-3">{t('tools.server')}</th>
+ <th className="py-2 px-3">{t('tools.tool_called')}</th>
+ <th className="py-2 px-3">{t('tools.intent_query')}</th>
+ <th className="py-2 px-3">{t('tools.client')}</th>
+ <th className="py-2 px-3 text-right">{t('tools.status')}</th>
  </tr>
  </thead>
- <tbody className="divide-y divide-slate-800/20 text-xs font-mono">
+ <tbody className="divide-y divide-border text-xs font-mono">
  {calls.map((call, idx) => (
- <tr key={idx} className="hover:bg-slate-900/10 transition-colors">
- <td className="py-2.5 px-3 text-[11px] text-slate-500">
+ <tr key={idx} className="hover:bg-card transition-colors">
+ <td className="py-2.5 px-3 text-[11px] text-muted-foreground">
  {new Date(call.ts || Date.now()).toLocaleTimeString()}
  </td>
- <td className="py-2.5 px-3 font-bold text-slate-300">
+ <td className="py-2.5 px-3 font-bold text-foreground">
  {call.server}
  </td>
  <td className="py-2.5 px-3 text-emerald-400">
  {call.tool}
  </td>
- <td className="py-2.5 px-3 text-slate-400 truncate max-w-[200px]" title={call.intent}>
+ <td className="py-2.5 px-3 text-muted-foreground truncate max-w-[200px]" title={call.intent}>
  {call.intent}
  </td>
- <td className="py-2.5 px-3 text-slate-500">
+ <td className="py-2.5 px-3 text-muted-foreground">
  {call.agent_id}
  </td>
  <td className="py-2.5 px-3 text-right">
@@ -624,11 +626,11 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  </div>
 
  {/* Sandbox Capability Grants History Log */}
- <div className="border border-slate-800/80 bg-slate-900/30 rounded overflow-hidden p-5 space-y-4">
- <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+ <div className="border border-border bg-card rounded overflow-hidden p-5 space-y-4">
+ <div className="flex items-center justify-between border-b border-border pb-3">
  <div className="flex items-center gap-2">
  <ShieldCheck className="w-4 h-4 text-amber-500 animate-pulse" />
- <h3 className="text-sm font-bold text-slate-50 uppercase tracking-tight font-mono">Sandbox Capability Grants Log</h3>
+ <h3 className="text-sm font-bold text-foreground uppercase tracking-tight font-mono">{t('tools.sandbox_capability_grants_log')}</h3>
  </div>
  {grants.length > 0 && (
  <button
@@ -636,46 +638,46 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  localStorage.removeItem('tylluan_sandbox_grants');
  setGrants([]);
  }}
- className="text-[11px] text-slate-500 hover:text-slate-300 font-mono font-bold uppercase transition-colors"
+ className="text-[11px] text-muted-foreground hover:text-foreground font-mono font-bold uppercase transition-colors"
  >
- Clear Log
+ {t('tools.clear_log')}
  </button>
  )}
  </div>
 
  {grants.length === 0 ? (
- <div className="flex flex-col items-center justify-center py-10 text-slate-600">
- <p className="text-xs font-mono">No grants approved in this session yet...</p>
+ <div className="flex flex-col items-center justify-center py-10 text-muted-foreground">
+ <p className="text-xs font-mono">{t('tools.no_grants_approved_in_this_session_yet')}</p>
  </div>
  ) : (
  <div className="overflow-x-auto">
  <table className="w-full text-left border-collapse">
  <thead>
- <tr className="border-b border-slate-800/50 text-[11px] uppercase text-slate-500 font-mono font-bold">
- <th className="py-2 px-3">Timestamp</th>
- <th className="py-2 px-3">Request ID</th>
- <th className="py-2 px-3">Guild</th>
- <th className="py-2 px-3">Tool</th>
- <th className="py-2 px-3">Approved By</th>
- <th className="py-2 px-3 text-right">Scope</th>
+ <tr className="border-b border-border text-[11px] uppercase text-muted-foreground font-mono font-bold">
+ <th className="py-2 px-3">{t('tools.timestamp')}</th>
+ <th className="py-2 px-3">{t('tools.request_id')}</th>
+ <th className="py-2 px-3">{t('tools.guild_2')}</th>
+ <th className="py-2 px-3">{t('tools.tool')}</th>
+ <th className="py-2 px-3">{t('tools.approved_by')}</th>
+ <th className="py-2 px-3 text-right">{t('tools.scope')}</th>
  </tr>
  </thead>
- <tbody className="divide-y divide-slate-800/20 text-xs font-mono">
+ <tbody className="divide-y divide-border text-xs font-mono">
  {grants.map((g, idx) => (
- <tr key={idx} className="hover:bg-slate-900/10 transition-colors">
- <td className="py-2.5 px-3 text-[11px] text-slate-500">
+ <tr key={idx} className="hover:bg-card transition-colors">
+ <td className="py-2.5 px-3 text-[11px] text-muted-foreground">
  {new Date(g.ts || Date.now()).toLocaleTimeString()}
  </td>
- <td className="py-2.5 px-3 text-slate-400">
+ <td className="py-2.5 px-3 text-muted-foreground">
  {g.id}
  </td>
- <td className="py-2.5 px-3 font-bold text-slate-300">
+ <td className="py-2.5 px-3 font-bold text-foreground">
  {g.guild}
  </td>
  <td className="py-2.5 px-3 text-amber-400">
  {g.tool}
  </td>
- <td className="py-2.5 px-3 text-slate-500">
+ <td className="py-2.5 px-3 text-muted-foreground">
  {g.approved_by}
  </td>
  <td className="py-2.5 px-3 text-right">
@@ -698,20 +700,20 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
 
  {/* Add Server Modal Dialog */}
  {isModalOpen && (
- <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 animate-in fade-in duration-200">
+ <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 animate-in fade-in duration-200">
  <div 
- className="w-full max-w-lg bg-slate-900 border border-slate-850 rounded p-6 relative flex flex-col space-y-4 animate-in zoom-in-95 duration-200"
+ className="w-full max-w-lg bg-card border border-border rounded p-6 relative flex flex-col space-y-4 animate-in zoom-in-95 duration-200"
  onClick={(e) => e.stopPropagation()}
  >
  {/* Modal Header */}
  <div className="flex items-center justify-between">
  <div className="flex items-center gap-2">
  <Plug className="w-5 h-5 text-emerald-400" />
- <h3 className="text-md font-bold font-sans text-slate-50 uppercase tracking-tight">Register MCP Server</h3>
+ <h3 className="text-md font-bold font-sans text-foreground uppercase tracking-tight">{t('tools.register_mcp_server')}</h3>
  </div>
  <button
  onClick={() => setIsModalOpen(false)}
- className="text-slate-500 hover:text-slate-300 font-mono text-sm px-2 py-1 rounded hover:bg-slate-800"
+ className="text-muted-foreground hover:text-foreground font-mono text-sm px-2 py-1 rounded hover:bg-muted"
  >
  ✕
  </button>
@@ -721,20 +723,20 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  <form onSubmit={handleAddServer} className="space-y-4">
  {/* Server Name */}
  <div className="space-y-1.5">
- <label className="block text-[11px] font-bold text-slate-500 uppercase font-mono">Server Alias</label>
+ <label className="block text-[11px] font-bold text-muted-foreground uppercase font-mono">{t('tools.server_alias')}</label>
  <input
  type="text"
  required
- placeholder="e.g., memory-service"
+ placeholder={t('tools.e_g_memory_service')}
  value={newName}
  onChange={(e) => setNewName(e.target.value)}
- className="w-full px-3.5 py-2 rounded bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-sm text-slate-200 font-mono"
+ className="w-full px-3.5 py-2 rounded bg-card border border-border focus:border-emerald-500 focus:outline-none text-sm text-foreground font-mono"
  />
  </div>
 
  {/* Server Type selector */}
  <div className="space-y-1.5">
- <label className="block text-[11px] font-bold text-slate-500 uppercase font-mono">Connection Protocol</label>
+ <label className="block text-[11px] font-bold text-muted-foreground uppercase font-mono">{t('tools.connection_protocol')}</label>
  <div className="grid grid-cols-2 gap-3">
  <button
  type="button"
@@ -743,7 +745,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  "flex items-center justify-center gap-2 p-3 rounded border font-bold text-xs uppercase transition-all",
  serverType === 'url'
  ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
- : "bg-slate-950 text-slate-500 border-slate-850 hover:border-slate-800"
+ : "bg-card text-muted-foreground border-border hover:border-border"
  )}
  >
  <Globe className="w-4 h-4" /> HTTP/SSE URL
@@ -755,10 +757,10 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  "flex items-center justify-center gap-2 p-3 rounded border font-bold text-xs uppercase transition-all",
  serverType === 'command'
  ? "bg-violet-500/10 text-violet-400 border-violet-500/30"
- : "bg-slate-950 text-slate-500 border-slate-850 hover:border-slate-800"
+ : "bg-card text-muted-foreground border-border hover:border-border"
  )}
  >
- <Terminal className="w-4 h-4" /> Stdio / Command
+ <Terminal className="w-4 h-4" />{' '}{t('tools.stdio_command')}
  </button>
  </div>
  </div>
@@ -766,84 +768,83 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  {/* Conditional Inputs */}
  {serverType === 'url' ? (
  <div className="space-y-1.5 animate-in slide-in-from-top-2 duration-150">
- <label className="block text-[11px] font-bold text-slate-500 uppercase font-mono">HTTP Server Endpoint URL</label>
+ <label className="block text-[11px] font-bold text-muted-foreground uppercase font-mono">{t('tools.http_server_endpoint_url')}</label>
  <input
  type="url"
  required={serverType === 'url'}
  placeholder="http://localhost:5678/mcp-server/http"
  value={newUrl}
  onChange={(e) => setNewUrl(e.target.value)}
- className="w-full px-3.5 py-2 rounded bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-sm text-slate-200 font-mono"
+ className="w-full px-3.5 py-2 rounded bg-card border border-border focus:border-emerald-500 focus:outline-none text-sm text-foreground font-mono"
  />
  </div>
  ) : (
  <div className="space-y-3 animate-in slide-in-from-top-2 duration-150">
  <div className="space-y-1.5">
- <label className="block text-[11px] font-bold text-slate-500 uppercase font-mono">Shell Executable Command</label>
+ <label className="block text-[11px] font-bold text-muted-foreground uppercase font-mono">{t('tools.shell_executable_command')}</label>
  <input
  type="text"
  required={serverType === 'command'}
- placeholder="e.g., node"
+ placeholder={t('tools.e_g_node')}
  value={newCommand}
  onChange={(e) => setNewCommand(e.target.value)}
- className="w-full px-3.5 py-2 rounded bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-sm text-slate-200 font-mono"
+ className="w-full px-3.5 py-2 rounded bg-card border border-border focus:border-emerald-500 focus:outline-none text-sm text-foreground font-mono"
  />
  </div>
  <div className="space-y-1.5">
  <div className="flex justify-between items-center">
- <label className="block text-[11px] font-bold text-slate-500 uppercase font-mono">Arguments (comma-separated)</label>
- <span className="text-[11px] text-slate-600 font-mono">Optional</span>
+ <label className="block text-[11px] font-bold text-muted-foreground uppercase font-mono">{t('tools.arguments_comma_separated')}</label>
+ <span className="text-[11px] text-muted-foreground font-mono">{t('tools.optional')}</span>
  </div>
  <input
  type="text"
- placeholder="e.g., /path/to/server.js, --db, tylluan"
+ placeholder={t('tools.e_g_path_to_server_js_db_tylluan')}
  value={newArgs}
  onChange={(e) => setNewArgs(e.target.value)}
- className="w-full px-3.5 py-2 rounded bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-sm text-slate-200 font-mono"
+ className="w-full px-3.5 py-2 rounded bg-card border border-border focus:border-emerald-500 focus:outline-none text-sm text-foreground font-mono"
  />
  </div>
  </div>
  )}
 
- <div className="space-y-2 border-t border-slate-850 pt-3">
- <p className="text-[11px] text-slate-500 font-mono leading-relaxed">
- First attempt returns <span className="text-amber-400">approval_required</span> with a nonce.
- Read the one-time code in the kernel console, then paste both here and register again.
+ <div className="space-y-2 border-t border-border pt-3">
+ <p className="text-[11px] text-muted-foreground font-mono leading-relaxed">
+ {t('tools.first_attempt_returns')}{' '}<span className="text-amber-400">approval_required</span>{' '}{t('tools.with_a_nonce_read_the_one_time_code_in_t')}
  </p>
  <div className="grid grid-cols-2 gap-2">
  <input
  type="text"
- placeholder="approval nonce"
+ placeholder={t('tools.approval_nonce')}
  value={approvalNonce}
  onChange={(e) => setApprovalNonce(e.target.value)}
- className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-xs text-slate-200 font-mono"
+ className="w-full px-3 py-2 rounded bg-card border border-border focus:border-emerald-500 focus:outline-none text-xs text-foreground font-mono"
  />
  <input
  type="text"
- placeholder="one-time code"
+ placeholder={t('tools.one_time_code')}
  value={approvalCode}
  onChange={(e) => setApprovalCode(e.target.value)}
- className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-xs text-slate-200 font-mono"
+ className="w-full px-3 py-2 rounded bg-card border border-border focus:border-emerald-500 focus:outline-none text-xs text-foreground font-mono"
  />
  </div>
  </div>
 
  {/* Action Buttons */}
- <div className="flex gap-3 justify-end pt-4 border-t border-slate-850">
+ <div className="flex gap-3 justify-end pt-4 border-t border-border">
  <button
  type="button"
  onClick={() => setIsModalOpen(false)}
- className="px-4 py-2 border border-slate-800 hover:border-slate-700 bg-slate-950 hover:bg-slate-900 text-slate-400 hover:text-slate-200 rounded text-xs font-bold transition-colors"
+ className="px-4 py-2 border border-border hover:border-border bg-card hover:bg-card text-muted-foreground hover:text-foreground rounded text-xs font-bold transition-colors"
  >
- Cancel
+ {t('tools.cancel')}
  </button>
  <button
  type="submit"
  disabled={submitting}
- className="px-5 py-2 bg-emerald-500 hover:bg-emerald-600 text-slate-950 rounded text-xs font-bold transition-all disabled:opacity-50 flex items-center gap-2"
+ className="px-5 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded text-xs font-bold transition-all disabled:opacity-50 flex items-center gap-2"
  >
  {submitting && <RefreshCw className="w-3 h-3 animate-spin" />}
- Register Server
+ {t('tools.register_server')}
  </button>
  </div>
  </form>
@@ -853,40 +854,40 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
 
  {/* MCP Integration Modal */}
  {isIntegrationModalOpen && (
- <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 animate-in fade-in duration-200">
+ <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 animate-in fade-in duration-200">
  <div 
- className="w-full max-w-2xl bg-slate-900 border border-slate-800 rounded p-6 relative flex flex-col space-y-4 animate-in zoom-in-95 duration-200 max-h-[90vh] overflow-y-auto text-left"
+ className="w-full max-w-2xl bg-card border border-border rounded p-6 relative flex flex-col space-y-4 animate-in zoom-in-95 duration-200 max-h-[90vh] overflow-y-auto text-left"
  onClick={(e) => e.stopPropagation()}
  >
  {/* Header */}
- <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+ <div className="flex items-center justify-between border-b border-border pb-3">
  <div className="flex items-center gap-3">
  <div className="w-10 h-10 bg-emerald-500/10 border border-emerald-500/20 rounded flex items-center justify-center">
  <Share2 className="w-5 h-5 text-emerald-400" />
  </div>
  <div>
- <h3 className="text-md font-bold font-sans text-slate-50 uppercase tracking-tight">Integrate Tylluan with your IDE / Client</h3>
- <p className="text-xs text-slate-500 font-mono">Set up Tylluan as a Model Context Protocol (MCP) server</p>
+ <h3 className="text-md font-bold font-sans text-foreground uppercase tracking-tight">{t('tools.integrate_tylluan_with_your_ide_client')}</h3>
+ <p className="text-xs text-muted-foreground font-mono">{t('tools.set_up_tylluan_as_a_model_context_protoc')}</p>
  </div>
  </div>
  <button
  onClick={() => setIsIntegrationModalOpen(false)}
- className="text-slate-500 hover:text-slate-300 font-mono text-sm px-2.5 py-1 rounded hover:bg-slate-800 transition-colors"
+ className="text-muted-foreground hover:text-foreground font-mono text-sm px-2.5 py-1 rounded hover:bg-muted transition-colors"
  >
  ✕
  </button>
  </div>
 
  {/* Token Info Banner */}
- <div className="p-3 bg-slate-950/60 border border-slate-800/80 rounded space-y-1">
- <div className="text-[11px] uppercase font-bold text-slate-500 font-mono ">Active Connection Properties</div>
+ <div className="p-3 bg-card border border-border rounded space-y-1">
+ <div className="text-[11px] uppercase font-bold text-muted-foreground font-mono ">{t('tools.active_connection_properties')}</div>
  <div className="grid grid-cols-2 gap-4 text-xs font-mono">
  <div>
- <span className="text-slate-500">Base URL:</span>{' '}
+ <span className="text-muted-foreground">{t('tools.base_url')}</span>{' '}
  <span className="text-emerald-400 font-bold">{bridge?.getBaseUrl() || window.location.origin}</span>
  </div>
  <div>
- <span className="text-slate-500">Token:</span>{' '}
+ <span className="text-muted-foreground">{t('tools.token')}</span>{' '}
  <span className="text-amber-400 font-bold">
  {bridge?.hasPanelSession() ? 'Sesión HttpOnly activa' : 'Sin sesión (dev_mode o login pendiente)'}
  </span>
@@ -930,21 +931,21 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  {/* Download button row */}
  <div className="flex items-center justify-between bg-emerald-500/5 border border-emerald-500/10 p-3.5 rounded">
  <div>
- <h4 className="text-xs font-bold text-emerald-400 uppercase">One-Click Configuration</h4>
- <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
- Download pre-filled configuration file containing connection settings and authorization tokens.
+ <h4 className="text-xs font-bold text-emerald-400 uppercase">{t('tools.one_click_configuration')}</h4>
+ <p className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
+ {t('tools.download_pre_filled_configuration_file_c')}
  </p>
  </div>
  <button
  onClick={() => downloadMcpJson(claudeDesktopSnippet)}
- className="flex items-center gap-2 px-3.5 py-2 bg-emerald-500 hover:bg-emerald-600 text-slate-950 rounded text-xs font-bold transition-all active:scale-95 shrink-0"
+ className="flex items-center gap-2 px-3.5 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded text-xs font-bold transition-all active:scale-95 shrink-0"
  >
- <Download className="w-3.5 h-3.5" /> Download mcp.json
+ <Download className="w-3.5 h-3.5" />{' '}{t('tools.download_mcp_json')}
  </button>
  </div>
 
  {/* Tabs Area */}
- <div className="grid grid-cols-2 md:grid-cols-4 gap-2 border-b border-slate-800 pb-3">
+ <div className="grid grid-cols-2 md:grid-cols-4 gap-2 border-b border-border pb-3">
  {[
  { id: 'desktop', label: 'Claude Desktop' },
  { id: 'cursor', label: 'Cursor IDE' },
@@ -959,7 +960,7 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  "py-2 px-3 text-xs font-bold uppercase rounded border font-mono transition-all text-center",
  (setupHint?.active_tab || 'desktop') === tab.id
  ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-400 "
- : "bg-slate-950 text-slate-500 border-slate-850 hover:border-slate-800 hover:text-slate-300"
+ : "bg-card text-muted-foreground border-border hover:border-border hover:text-foreground"
  )}
  >
  {tab.label}
@@ -971,21 +972,21 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  <div className="space-y-3 font-sans">
  {((setupHint?.active_tab || 'desktop') === 'desktop') && (
  <div className="space-y-2 animate-in fade-in duration-150">
- <div className="text-xs text-slate-400 leading-relaxed">
- Append this block to your Claude Desktop configuration file.
+ <div className="text-xs text-muted-foreground leading-relaxed">
+ {t('tools.append_this_block_to_your_claude_desktop')}
  </div>
- <div className="text-[11px] text-slate-500 font-mono">
- Location: <span className="text-slate-300">~/.claude/claude_desktop_config.json</span>
+ <div className="text-[11px] text-muted-foreground font-mono">
+ {t('tools.location')}{' '}<span className="text-foreground">~/.claude/claude_desktop_config.json</span>
  </div>
  <div className="relative group">
- <pre className="p-3 bg-slate-950 border border-slate-850 rounded font-mono text-[11px] overflow-x-auto text-emerald-400/90 max-h-40">
+ <pre className="p-3 bg-card border border-border rounded font-mono text-[11px] overflow-x-auto text-emerald-400/90 max-h-40">
  {claudeDesktopSnippet}
  </pre>
  <button
  type="button"
  onClick={() => copyToClipboard(claudeDesktopSnippet, 'Claude Desktop')}
- className="absolute top-2 right-2 p-1.5 bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-50 rounded transition-all"
- title="Copy config snippet"
+ className="absolute top-2 right-2 p-1.5 bg-card border border-border hover:border-border text-muted-foreground hover:text-foreground rounded transition-all"
+ title={t('tools.copy_config_snippet')}
  >
  {copiedType === 'Claude Desktop' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
  </button>
@@ -995,26 +996,26 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
 
  {((setupHint?.active_tab || 'desktop') === 'cursor') && (
  <div className="space-y-2 animate-in fade-in duration-150">
- <div className="text-xs text-slate-400 leading-relaxed">
- Add a new MCP server in Cursor under <span className="text-slate-50 font-bold">Settings → Features → MCP</span>:
+ <div className="text-xs text-muted-foreground leading-relaxed">
+ {t('tools.add_a_new_mcp_server_in_cursor_under')}{' '}<span className="text-foreground font-bold">Settings → Features → MCP</span>:
  </div>
- <div className="p-3 bg-slate-950/80 border border-slate-850 rounded space-y-2 text-xs">
+ <div className="p-3 bg-card border border-border rounded space-y-2 text-xs">
  <div>
- <span className="text-slate-500 block font-mono text-[11px]">NAME</span>
- <span className="text-slate-200 font-mono font-bold">Tylluan</span>
+ <span className="text-muted-foreground block font-mono text-[11px]">NAME</span>
+ <span className="text-foreground font-mono font-bold">Tylluan</span>
  </div>
  <div>
- <span className="text-slate-500 block font-mono text-[11px]">TYPE</span>
- <span className="text-slate-200 font-mono font-bold">HTTP</span>
+ <span className="text-muted-foreground block font-mono text-[11px]">TYPE</span>
+ <span className="text-foreground font-mono font-bold">HTTP</span>
  </div>
  <div className="relative group pr-8">
- <span className="text-slate-500 block font-mono text-[11px]">URL</span>
+ <span className="text-muted-foreground block font-mono text-[11px]">URL</span>
  <span className="text-emerald-400 font-mono font-bold break-all">{mcpUrl}</span>
  <button
  type="button"
  onClick={() => copyToClipboard(mcpUrl, 'Cursor URL')}
- className="absolute top-1 right-0 p-1.5 bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-50 rounded transition-all"
- title="Copy URL"
+ className="absolute top-1 right-0 p-1.5 bg-card border border-border hover:border-border text-muted-foreground hover:text-foreground rounded transition-all"
+ title={t('tools.copy_url')}
  >
  {copiedType === 'Cursor URL' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
  </button>
@@ -1025,18 +1026,18 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
 
  {((setupHint?.active_tab || 'desktop') === 'vscode') && (
  <div className="space-y-2 animate-in fade-in duration-150">
- <div className="text-xs text-slate-400 leading-relaxed">
- Add the server config into Cline or Roo Code settings (`config.json`):
+ <div className="text-xs text-muted-foreground leading-relaxed">
+ {t('tools.add_the_server_config_into_cline_or_roo_')}
  </div>
  <div className="relative group">
- <pre className="p-3 bg-slate-950 border border-slate-850 rounded font-mono text-[11px] overflow-x-auto text-emerald-400/90 max-h-40">
+ <pre className="p-3 bg-card border border-border rounded font-mono text-[11px] overflow-x-auto text-emerald-400/90 max-h-40">
  {vsCodeSnippet}
  </pre>
  <button
  type="button"
  onClick={() => copyToClipboard(vsCodeSnippet, 'VS Code')}
- className="absolute top-2 right-2 p-1.5 bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-50 rounded transition-all"
- title="Copy config snippet"
+ className="absolute top-2 right-2 p-1.5 bg-card border border-border hover:border-border text-muted-foreground hover:text-foreground rounded transition-all"
+ title={t('tools.copy_config_snippet')}
  >
  {copiedType === 'VS Code' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
  </button>
@@ -1047,18 +1048,18 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  {((setupHint?.active_tab || 'desktop') === 'cli') && (
  <div className="space-y-3 animate-in fade-in duration-150">
  <div>
- <div className="text-xs text-slate-400 leading-relaxed mb-1.5">
- Run this command in your terminal to integrate with <span className="text-slate-50 font-bold">Claude Code</span>:
+ <div className="text-xs text-muted-foreground leading-relaxed mb-1.5">
+ {t('tools.run_this_command_in_your_terminal_to_int')}{' '}<span className="text-foreground font-bold">Claude Code</span>:
  </div>
  <div className="relative group">
- <pre className="p-3 bg-slate-950 border border-slate-850 rounded font-mono text-[11px] overflow-x-auto text-emerald-400/90 break-all pr-10">
+ <pre className="p-3 bg-card border border-border rounded font-mono text-[11px] overflow-x-auto text-emerald-400/90 break-all pr-10">
  {claudeCodeCommand}
  </pre>
  <button
  type="button"
  onClick={() => copyToClipboard(claudeCodeCommand, 'Claude Code Command')}
- className="absolute top-2.5 right-2 p-1.5 bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-50 rounded transition-all"
- title="Copy Command"
+ className="absolute top-2.5 right-2 p-1.5 bg-card border border-border hover:border-border text-muted-foreground hover:text-foreground rounded transition-all"
+ title={t('tools.copy_command')}
  >
  {copiedType === 'Claude Code Command' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
  </button>
@@ -1066,17 +1067,17 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  </div>
 
  <div>
- <div className="text-xs text-slate-400 leading-relaxed mb-1.5">
- For <span className="text-slate-50 font-bold">LM Studio</span> client setup:
+ <div className="text-xs text-muted-foreground leading-relaxed mb-1.5">
+ {t('tools.for')}{' '}<span className="text-foreground font-bold">LM Studio</span>{' '}{t('tools.client_setup')}
  </div>
- <div className="p-3 bg-slate-950 border border-slate-850 rounded font-mono text-[11px] text-slate-300 break-all relative pr-10">
- <span className="text-slate-500 block text-[11px] uppercase font-mono mb-0.5">LM Studio Endpoint</span>
+ <div className="p-3 bg-card border border-border rounded font-mono text-[11px] text-foreground break-all relative pr-10">
+ <span className="text-muted-foreground block text-[11px] uppercase font-mono mb-0.5">{t('tools.lm_studio_endpoint')}</span>
  {mcpUrl}
  <button
  type="button"
  onClick={() => copyToClipboard(mcpUrl, 'LM Studio URL')}
- className="absolute top-2.5 right-2 p-1.5 bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-50 rounded transition-all"
- title="Copy Endpoint"
+ className="absolute top-2.5 right-2 p-1.5 bg-card border border-border hover:border-border text-muted-foreground hover:text-foreground rounded transition-all"
+ title={t('tools.copy_endpoint')}
  >
  {copiedType === 'LM Studio URL' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
  </button>
@@ -1090,13 +1091,13 @@ export function McpRegistryPanel({ bridge, notify, events }: McpRegistryPanelPro
  })()}
 
  {/* Footer */}
- <div className="flex justify-end pt-3 border-t border-slate-800">
+ <div className="flex justify-end pt-3 border-t border-border">
  <button
  type="button"
  onClick={() => setIsIntegrationModalOpen(false)}
- className="px-5 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-50 rounded text-xs font-bold transition-all border border-slate-700 active:scale-95"
+ className="px-5 py-2.5 bg-muted hover:bg-muted text-foreground rounded text-xs font-bold transition-all border border-border active:scale-95"
  >
- Close Panel
+ {t('tools.close_panel')}
  </button>
  </div>
  </div>
