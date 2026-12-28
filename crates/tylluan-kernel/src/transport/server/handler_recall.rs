@@ -619,6 +619,19 @@ if let Some(ref mut s) = stmt {
         }
     }
 
+    // PREFIJO-ARREGLO (base 04cc6068): effective_query lleva el prefijo
+    // «agent: {aid}» SOLO para lo que sirve más allá de las palabras: la
+    // clave de caché (:636/:948), el embedding denso (:666) y el reranker
+    // (:919) — más la clasificación LLM del CoherenceGate (:721/:975, opt-in)
+    // y los hashes de telemetría (:762/:1110). Las patas de recuperación
+    // (:843 dual, :874 cascada, :885 híbrida) reciben la consulta ORIGINAL:
+    // el prefijo entraba en la pata FTS y los términos raros del agent_id
+    // (banco, migrado…) reordenaban el bm25 — medido en PREFIJO-RECALL-
+    // strata3: 0 mejoras y hasta 12 de 60 preguntas empeoradas (hit@5 −1,
+    // hit@50 −3). Precedente interno: :800-802 ya usa la consulta original
+    // porque el prefijo «centraría en el agente».
+    // Excepción: la cascada (cascade_enabled, apagada por defecto) usa un solo
+    // texto para sus dos etapas, así que ahí el denso tampoco lleva prefijo.
     let effective_query = match &rec_agent_id {
         Some(aid) => format!("agent: {aid} {query}"),
         None => query.clone(),
@@ -840,7 +853,7 @@ if let Some(cached) = cached_docs {
     // M6: Dual-level retrieval (LightRAG pattern) — opt-in via mode="dual"
     let mut candidates = if mode == "dual" {
         match crate::memory::dual_retrieval::dual_retrieve(
-            &server.silva, &effective_query, query_embedding.as_deref(), limit * 3,
+            &server.silva, &query, query_embedding.as_deref(), limit * 3,
         ).await {
             Ok(mut r) => {
                 if !include_archived {
@@ -871,7 +884,7 @@ if let Some(cached) = cached_docs {
             // Two-stage cascade: lexical-first with agreement gate; stage 2
             // embeds internally and hands the embedding back for the gate.
             if let Ok((cands, emb)) = server.silva.search_recall_cascade(
-                &effective_query,
+                &query,
                 candidate_pool,
                 filter,
                 include_archived,
@@ -882,7 +895,7 @@ if let Some(cached) = cached_docs {
         }
         if candidates.is_empty()
             && let Ok((mut results, meta)) = server.silva.search_hybrid_for_recall_detailed(
-                    &effective_query,
+                    &query,
                     query_embedding.as_deref(),
                     candidate_pool,
                     filter,
@@ -2017,6 +2030,127 @@ mod tests {
         args.insert("agent_id".to_string(), serde_json::Value::String("test-agent-1".to_string()));
         let result = handle_tylluan_recall(&server, Some(args)).await.unwrap();
         assert!(!result.is_error.unwrap_or(false), "agent_id must not cause errors");
+    }
+
+    /// PREFIJO-ARREGLO (base 04cc6068): la pata FTS recibe la consulta
+    /// ORIGINAL, no effective_query (el prefijo «agent: {aid}» se queda solo
+    /// para la clave de caché, el embedding y el reranker). El prefijo
+    /// entra en la pata FTS y los términos raros del agent_id (banco,
+    /// migrado...) reordenan el bm25: medido en PREFIJO-RECALL-strata3, 0
+    /// mejoras y hasta 12 de 60 preguntas empeoradas. En este banco de
+    /// prueba los 5 candidatos con los términos raros del agent_id
+    /// (banco-migrado-estrategia) ganan por bm25 al dorado y lo sacan del
+    /// top-5 (limit=5); sin el prefijo en la pata FTS sale. El control sin
+    /// agent_id debe salir siempre: si también él cae, el fallo es del banco
+    /// (el arreglo no lo puede arreglar).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recall_agent_prefix_does_not_push_memory_out() {
+        const PREGUNTA: &str = "informe de ventas del trimestre zorba";
+        const AGENTE_RARO: &str = "banco-migrado-estrategia";
+
+        async fn seed(server: &TylluanServer) {
+            // 20 nodos con las palabras de la pregunta: frecuentes, idf bajo.
+            for i in 0..20 {
+                server.silva
+                    .upsert_node(
+                        &format!("prefijo_filler_{i}"),
+                        "lesson",
+                        "informe de ventas del trimestre",
+                        "{}",
+                    )
+                    .await
+                    .unwrap();
+            }
+            // 5 candidatos con las palabras raras del agent_id.
+            for i in 0..5 {
+                server.silva
+                    .upsert_node(
+                        &format!("prefijo_decoy_{i}"),
+                        "lesson",
+                        "banco migrado estrategia de salida",
+                        "{}",
+                    )
+                    .await
+                    .unwrap();
+            }
+            // El dorado: la pregunta más un término único (zorba).
+            server.silva
+                .upsert_node(
+                    "prefijo_gold",
+                    "lesson",
+                    "informe de ventas del trimestre con zorba",
+                    "{}",
+                )
+                .await
+                .unwrap();
+        }
+
+        // Control: sin agent_id la pata FTS ve solo las palabras de la
+        // pregunta y el dorado debe salir.
+        let server = test_server().await;
+        seed(&server).await;
+        let mut args = serde_json::Map::new();
+        args.insert("query".to_string(), serde_json::Value::String(PREGUNTA.to_string()));
+        let res = handle_tylluan_recall(&server, Some(args)).await.unwrap();
+        let text = res.content[0].as_text().unwrap().text.clone();
+        assert!(
+            text.contains("zorba"),
+            "control sin agent_id: el recuerdo debe salir; si no, el fallo es del banco: {text}"
+        );
+
+        // Con un agent_id de palabras raras el recuerdo NO debe caer: el
+        // prefijo puede quedarse en la caché/el embedding/el reranker, pero
+        // la pata FTS busca con las palabras de la pregunta.
+        let server = test_server().await;
+        seed(&server).await;
+        let mut args = serde_json::Map::new();
+        args.insert("query".to_string(), serde_json::Value::String(PREGUNTA.to_string()));
+        args.insert(
+            "agent_id".to_string(),
+            serde_json::Value::String(AGENTE_RARO.to_string()),
+        );
+        let res = handle_tylluan_recall(&server, Some(args)).await.unwrap();
+        let text = res.content[0].as_text().unwrap().text.clone();
+        assert!(
+            text.contains("zorba"),
+            "el recuerdo no debe caer con un agent_id de palabras raras: {text}"
+        );
+    }
+
+    /// PREFIJO-ARREGLO: la clave de caché conserva el agent_id
+    /// (effective_query = «agent: {aid} {query}»), así que dos agentes no
+    /// comparten entrada de caché: mismo agente → hit; agente distinto →
+    /// miss (jaccard entre claves <= 0.85).
+    #[test]
+    fn recall_cache_key_separates_agents() {
+        let mut cache = RecallCache::new(4);
+        let node = GraphNode {
+            id: "cache_sep_1".into(),
+            node_type: "lesson".into(),
+            content: "contenido".into(),
+            metadata: "{}".into(),
+            weight: 1.0,
+            protected: false,
+            conflicted: false,
+            topic_key: None,
+            created_at: None,
+            updated_at: None,
+            last_touched: chrono::Utc::now(),
+            valid_from: None,
+            valid_until: None,
+            shareable: false,
+            content_hash: String::new(),
+            provenance: "local".into(),
+        };
+        cache.put("agent: alpha informe de ventas".to_string(), false, vec![(node, 1.0)]);
+        assert!(
+            cache.get("agent: alpha informe de ventas", false).is_some(),
+            "mismo agente y misma consulta: debe ser hit de caché"
+        );
+        assert!(
+            cache.get("agent: beta informe de ventas", false).is_none(),
+            "agente distinto: la clave de caché debe separar agentes"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
