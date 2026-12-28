@@ -788,6 +788,11 @@ mod redaction_tests {
 
     #[test]
     fn audit_defaults_off_no_dir_created() {
+        // AISLAMIENTO: el default de audit_dir depende de TYLLUAN_DATA_DIR;
+        // sin la cerradura, un test paralelo con carpeta propia lo cambiaría.
+        let _guard = crate::test_env::serial();
+        let previo = std::env::var("TYLLUAN_DATA_DIR").ok();
+        unsafe { std::env::remove_var("TYLLUAN_DATA_DIR") };
         let d = crate::config::LoggingConfig::default();
         assert!(!d.audit_layer);
         assert_eq!(d.audit_dir, "./data/audit");
@@ -799,6 +804,10 @@ mod redaction_tests {
         // Writer devuelve None, no crea directorio
         let w = crate::logging::audit_writer(&p);
         assert!(w.is_none());
+        match previo {
+            Some(v) => unsafe { std::env::set_var("TYLLUAN_DATA_DIR", v) },
+            None => unsafe { std::env::remove_var("TYLLUAN_DATA_DIR") },
+        }
     }
 
     #[test]
@@ -1376,7 +1385,8 @@ mod tests_h36 {
 mod tests_panic_hook_wiring {
     /// U-PANIC-HOOK-TEST: verifica que el cableado del hook de panics existe en
     /// `crates/tylluan-kernel/src/main.rs` (alrededor de la linea 579):
-    ///   tylluan_kernel::logging::install_panic_hook(std::path::Path::new("./logs"));
+    ///   tylluan_kernel::logging::install_panic_hook(&tylluan_kernel::config::logs_dir());
+    /// (AISLAMIENTO: panic.log sigue a la carpeta de datos propia.)
     ///
     /// Si se QUITA la linea o se COMENTA con `//`, el test debe CAER: solo busca en
     /// lineas que no empiecen por `//` tras trim, asi un comentario no lo satisface.
@@ -1388,14 +1398,14 @@ mod tests_panic_hook_wiring {
         ))
         .expect("debe poder leer src/main.rs desde CARGO_MANIFEST_DIR");
 
-        let pattern = "install_panic_hook(std::path::Path::new";
+        let pattern = "install_panic_hook(&tylluan_kernel::config::logs_dir())";
         let found = main_src
             .lines()
             .any(|l| !l.trim().starts_with("//") && l.contains(pattern));
 
         assert!(
             found,
-            "cableado del panic hook ausente o comentado en main.rs: falta install_panic_hook(std::path::Path::new(\"./logs\"))"
+            "cableado del panic hook ausente o comentado en main.rs: falta install_panic_hook(&tylluan_kernel::config::logs_dir())"
         );
     }
 }

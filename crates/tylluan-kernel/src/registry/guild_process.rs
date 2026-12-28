@@ -2157,6 +2157,11 @@ pub struct GuildRegistry {
     pub tool_to_guild: HashMap<String, String>,
     /// Path to the guilds directory (for subprocess cwd)
     pub guilds_dir: PathBuf,
+    /// AISLAMIENTO (TL 27-dic): carpeta de estado propia de la instancia
+    /// (`TYLLUAN_DATA_DIR`). Si está, `registry.json` vive ahí y un kernel de
+    /// pruebas no modifica el de producción; si no, el histórico
+    /// `<guilds_dir>/registry.json` de la instalación normal.
+    pub state_dir: Option<PathBuf>,
     /// Inactivity timeout in seconds (from config)
     pub timeout_secs: u64,
     /// Handsake and call timeouts
@@ -2210,6 +2215,7 @@ impl GuildRegistry {
             guilds: HashMap::new(),
             tool_to_guild: HashMap::new(),
             guilds_dir,
+            state_dir: None,
             timeout_secs,
             timeouts,
             guild_timeouts: None,
@@ -2354,6 +2360,12 @@ impl GuildRegistry {
     /// fixes both: light guilds fail fast, heavy guilds keep real headroom.
     pub fn with_guild_timeouts(mut self, guild_timeouts: GuildTimeoutsConfig) -> Self {
         self.guild_timeouts = Some(guild_timeouts);
+        self
+    }
+
+    /// AISLAMIENTO: fija la carpeta de estado propia (ver `state_dir`).
+    pub fn with_state_dir(mut self, state_dir: Option<PathBuf>) -> Self {
+        self.state_dir = state_dir;
         self
     }
 
@@ -4518,6 +4530,72 @@ ok");
 
     /// Antes del arreglo este test se pone rojo: `save()` serializaba el launcher
     /// con los headers ya resueltos.
+    /// AISLAMIENTO (TL 27-dic): con carpeta de estado propia, `save()` y
+    /// `load()` usan `<data>/registry.json` y NO tocan el de la carpeta de
+    /// gremios compartida (el de producción). Sin carpeta propia, histórico.
+    #[test]
+    fn aislamiento_registry_json_en_carpeta_propia() {
+        let gremios = tempfile::tempdir().unwrap();
+        let datos = tempfile::tempdir().unwrap();
+        let mut registry = GuildRegistry::new(
+            gremios.path().to_path_buf(),
+            30,
+            TimeoutsConfig::default(),
+            3,
+        )
+        .with_state_dir(Some(datos.path().to_path_buf()));
+        registry.guilds.insert(
+            "externo_de_prueba".to_string(),
+            GuildProcess::new(
+                "externo_de_prueba",
+                GuildLauncher::Http {
+                    url: "https://example.invalid/mcp".to_string(),
+                    headers: HashMap::new(),
+                    timeout_ms: None,
+                    allowed_hosts: Vec::new(),
+                },
+                false,
+                None,
+                3,
+            ),
+        );
+        registry.save().expect("save");
+        assert!(datos.path().join("registry.json").exists(), "debe escribir en la carpeta propia");
+        assert!(
+            !gremios.path().join("registry.json").exists(),
+            "no debe tocar el registry.json compartido"
+        );
+        // load() lee de la misma carpeta propia.
+        let mut nuevo = GuildRegistry::new(
+            gremios.path().to_path_buf(),
+            30,
+            TimeoutsConfig::default(),
+            3,
+        )
+        .with_state_dir(Some(datos.path().to_path_buf()));
+        nuevo.load().expect("load");
+        assert!(nuevo.guilds.contains_key("externo_de_prueba"));
+        // Sin carpeta propia: ubicación histórica.
+        let historico = GuildRegistry::new(
+            gremios.path().to_path_buf(),
+            30,
+            TimeoutsConfig::default(),
+            3,
+        );
+        historico.save().expect("save historico");
+        assert!(gremios.path().join("registry.json").exists());
+    }
+
+    /// AISLAMIENTO: el arranque real pasa la carpeta propia al registry.
+    #[test]
+    fn aislamiento_main_pasa_state_dir_al_registry() {
+        let src = include_str!("../main.rs");
+        assert!(
+            src.contains("with_state_dir(tylluan_kernel::config::explicit_data_dir())"),
+            "main debe pasar TYLLUAN_DATA_DIR como state_dir del registry"
+        );
+    }
+
     #[test]
     fn d112_registry_json_no_guarda_credenciales() {
         const SECRETO: &str = "SecretoEnRegistryD112";
@@ -6168,7 +6246,10 @@ fn t8392_spawn_llama_a_apply_bash_optin() {
 impl GuildRegistry {
     /// Path to the registry persistence file
     fn persistence_path(&self) -> PathBuf {
-        self.guilds_dir.join("registry.json")
+        match &self.state_dir {
+            Some(dir) => dir.join("registry.json"),
+            None => self.guilds_dir.join("registry.json"),
+        }
     }
 
     /// Save registry state to disk (T27)
@@ -6242,7 +6323,17 @@ impl GuildRegistry {
             last_crash_unix: Option<i64>,
         }
 
-        let path = self.persistence_path();
+        // Solo al leer: una instancia que se actualiza recupera su registro
+        // histórico; `save` siempre escribe en la carpeta propia.
+        let path = match &self.state_dir {
+            Some(dir) => crate::config::legacy_if_upgrading(
+                self.persistence_path(),
+                &self.guilds_dir.join("registry.json"),
+                dir,
+                std::path::Path::new("."),
+            ),
+            None => self.persistence_path(),
+        };
         if !path.exists() {
             debug!("📦 [T27] No registry file found, starting fresh");
             return Ok(());

@@ -1120,7 +1120,7 @@ async fn main() -> Result<()> {
             run_sentinel(action, port.unwrap_or(inst_port), token).await?;
         }
         Commands::Logs { follow } => {
-            let log_file = PathBuf::from("logs/kernel.log");
+            let log_file = logs_file_path_from(std::env::var("TYLLUAN_DATA_DIR").ok().as_deref());
             if !log_file.exists() {
                 println!("⚠️ No log file found at {}", log_file.display());
                 return Ok(());
@@ -3414,8 +3414,50 @@ fn update_action(check: bool, install: bool) -> &'static str {
 /// no Authorization header", preserving the dev_mode=true behaviour.
 fn resolve_cli_token(flag: Option<String>) -> Option<String> {
     let env = std::env::var("TYLLUAN_TOKEN").ok();
-    let file = std::fs::read_to_string(".tylluan-token").ok();
+    let file = std::fs::read_to_string(token_file_path()).ok();
     pick_token(flag, env, file)
+}
+
+/// AISLAMIENTO (TL 27-dic): el token que el kernel escribió. Con carpeta de
+/// datos propia (`TYLLUAN_DATA_DIR`) vive dentro de ella; sin ella, el
+/// histórico `.tylluan-token` del directorio actual.
+fn token_file_path() -> std::path::PathBuf {
+    token_file_path_from(std::env::var("TYLLUAN_DATA_DIR").ok().as_deref())
+}
+
+/// AISLAMIENTO: `tylluan logs` lee el log de la instancia con carpeta
+/// propia si la hay; sin ella, el histórico `logs/kernel.log`.
+fn logs_file_path_from(data_dir: Option<&str>) -> std::path::PathBuf {
+    match data_dir.filter(|v| !v.trim().is_empty()) {
+        Some(dir) => std::path::PathBuf::from(dir).join("logs").join("kernel.log"),
+        None => std::path::PathBuf::from("logs").join("kernel.log"),
+    }
+}
+
+fn token_file_path_from(data_dir: Option<&str>) -> std::path::PathBuf {
+    token_file_in(data_dir, std::path::Path::new(".tylluan-token"))
+}
+
+/// La misma regla que `config::legacy_if_upgrading` del kernel: solo el `data/`
+/// de la propia instalación, sin fichero propio, sigue con el histórico.
+fn token_file_in(data_dir: Option<&str>, historico: &std::path::Path) -> std::path::PathBuf {
+    let Some(dir) = data_dir.filter(|v| !v.trim().is_empty()).map(std::path::PathBuf::from) else {
+        return historico.to_path_buf();
+    };
+    let propio = dir.join(".tylluan-token");
+    let instalacion = match historico.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let es_su_data = matches!(
+        (std::fs::canonicalize(&dir), std::fs::canonicalize(instalacion.join("data"))),
+        (Ok(a), Ok(b)) if a == b
+    );
+    if !propio.exists() && historico.is_file() && es_su_data {
+        historico.to_path_buf()
+    } else {
+        propio
+    }
 }
 
 /// Pure precedence helper (unit-tested): first non-empty value wins after trim.
@@ -3442,6 +3484,38 @@ fn with_optional_bearer(
 mod sandbox_token_tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn actualizar_instancia_cli_usa_el_fichero_historico() {
+        let raiz = std::env::temp_dir().join(format!("tylluan_cli_upg_{}", std::process::id()));
+        let datos = raiz.join("data");
+        std::fs::create_dir_all(&datos).expect("data");
+        let historico = raiz.join("estado");
+        std::fs::write(&historico, "x").expect("historico");
+        let dir = datos.to_str().expect("utf8");
+        assert_eq!(token_file_in(Some(dir), &historico), historico);
+        let otra = raiz.join("pruebas");
+        std::fs::create_dir_all(&otra).expect("pruebas");
+        std::fs::write(otra.join("silva.db"), "x").expect("db");
+        let ajena = otra.to_str().expect("utf8");
+        assert_eq!(token_file_in(Some(ajena), &historico), otra.join(".tylluan-token"));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn aislamiento_token_cli_sigue_al_data_dir_propio() {
+        assert_eq!(
+            token_file_path_from(Some("/tmp/instancia-aislada")),
+            std::path::PathBuf::from("/tmp/instancia-aislada/.tylluan-token")
+        );
+        assert_eq!(token_file_path_from(None), std::path::PathBuf::from(".tylluan-token"));
+        assert_eq!(token_file_path_from(Some("")), std::path::PathBuf::from(".tylluan-token"));
+        assert_eq!(
+            logs_file_path_from(Some("/tmp/instancia-aislada")),
+            std::path::PathBuf::from("/tmp/instancia-aislada/logs/kernel.log")
+        );
+        assert_eq!(logs_file_path_from(None), std::path::PathBuf::from("logs/kernel.log"));
+    }
 
     #[test]
     fn update_without_order_only_notifies() {

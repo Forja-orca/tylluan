@@ -167,13 +167,13 @@ pub async fn golden_signals_handler(State(state): State<Arc<HttpState>>) -> impl
 }
 
 pub async fn logs_handler() -> impl IntoResponse {
-    let log_path = "logs/kernel.log";
-    let content = fs::read_to_string(log_path).unwrap_or_else(|_| "No kernel log found".to_string());
+    let log_path = crate::config::logs_dir().join("kernel.log");
+    let content = fs::read_to_string(&log_path).unwrap_or_else(|_| "No kernel log found".to_string());
     let lines: Vec<&str> = content.lines().rev().take(200).collect();
     let reversed_lines: Vec<&str> = lines.into_iter().rev().collect();
     Json(serde_json::json!({
         "logs": reversed_lines,
-        "path": log_path,
+        "path": log_path.display().to_string(),
         "ts": chrono::Utc::now().to_rfc3339()
     }))
 }
