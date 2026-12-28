@@ -6000,9 +6000,8 @@ pub fn ensure_private_data_dir(path: &Path) -> std::io::Result<()> {
         match harden_dir_windows(path) {
             Ok(msg) => info!("ACL del DATA_DIR: {msg}"),
             Err(e) => early_warn!(
-                "No pude endurecer la ACL del DATA_DIR {}: {e}. Las bases que se creen dentro \
-                 heredaran la ACL del padre; arreglalo con `icacls` (ver aviso del doctor)",
-                path.display()
+                "No pude endurecer la ACL del DATA_DIR: {e}. Las bases que se creen dentro \
+                 heredaran la ACL del padre; arreglalo con `icacls` (ver aviso del doctor)"
             ),
         }
     }
@@ -6010,7 +6009,7 @@ pub fn ensure_private_data_dir(path: &Path) -> std::io::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
-            early_warn!("No pude poner 0700 en {}: {e}", path.display());
+            early_warn!("No pude poner 0700 en el DATA_DIR: {e}");
         }
     }
     Ok(())
