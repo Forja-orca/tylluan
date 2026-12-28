@@ -20,9 +20,6 @@ vi.mock('../CoherenceGatePanel', () => ({
 vi.mock('../FrictionPanel', () => ({
   default: () => <div data-testid="mock-friction-panel" />,
 }));
-vi.mock('../DecisionServicePanel', () => ({
-  DecisionServicePanel: () => <div data-testid="mock-decision-service" />,
-}));
 
 describe('ApprovalsAndSecurityTab', () => {
   it('muestra estado vacío cuando no hay aprobaciones pendientes', () => {

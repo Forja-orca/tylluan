@@ -8,10 +8,11 @@ export type {
   NodeTrace, Interoception, AgentMemory, AgentMemorySummary,
   ProjectSkill, BackgroundJob, AgentProfile, ProbeResult,
   DiagnosticReport, SetupHint, MetricsSnapshot, MetricsHistory,
-  DashboardSummary, AutoResearchSummary, CollectiveSuggestResult,
+  DashboardSummary, AutoResearchSummary,
   QuarantineNode, QuarantineResponse, ReleaseQuarantineResponse,
 } from './lib/api-client';
 export { NexusBridge } from './lib/api-client';
+export type { CoherenceGateStats, RecallFeedbackStats, FrictionStats, DeviceStatus } from './lib/api/security';
 export {
   getCsrfToken, setCsrfToken, purgeLegacyMasterToken,
   rememberPeerMdnsMarker, peerHasMdnsMarker, forgetPeerMarker,

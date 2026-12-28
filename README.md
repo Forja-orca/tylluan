@@ -47,7 +47,7 @@ Tylluan is being narrowed to what it can do well: **basic tools, a protected mem
 
 **Known problems today**
 
-- **Search is weak.** The keyword search requires every word of the query to match. On our own private bank of 40 questions about real notes, current search answers 8. A ranked any-word search answered 25 in a test outside the kernel; it is not integrated yet.
+- **Search just changed, not yet measured end to end.** The keyword search used to require every word of the query to match (8 of 40 on our private bank of questions about real notes). It now matches any word and ranks with BM25, ignoring Spanish/English stopwords; that answered 25 of 40 in a test outside the kernel. The same bank inside the kernel, checked by CI, is still pending, so the goal below stays open.
 - **Startup maintenance can delete memory.** On a copy of a real database, one start of a `main` build removed 2,174 memory nodes. Back up the `data/` folder before you upgrade.
 - **A newly approved agent can do little.** [`tylluan-cli join`](docs/guides/JOIN.md) connects it without copying tokens, but by default it enters as `reader`: it cannot save memories or use most guilds until you give it a wider role.
 - One guild (`repo_import`) did not answer in our last check; the other 45 did.
@@ -183,7 +183,7 @@ curl -X POST http://127.0.0.1:47004/api/v1/memory/write \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"content": "Tylluan keeps my notes in a local SQLite file."}'
 
-# Retrieve it (the default `portable` profile matches keywords only, and every word must appear)
+# Retrieve it (the default `portable` profile matches keywords only, ranked by BM25)
 curl "http://127.0.0.1:47004/api/v1/memory/search?q=notes" \
   -H "Authorization: Bearer $TOKEN"
 ```
@@ -204,7 +204,7 @@ With the default configuration of the current `main` branch, every connected cli
 | `tylluan_decide` | Answers a bounded question or abstains. **It is scheduled for removal.** |
 
 <p align="center">
-  <img src="docs/assets/memory-flow.svg" alt="Memory. Exists today: tylluan_remember passes an injection filter and is stored in SilvaDB; tylluan_recall runs a keyword search where every word must match, optionally vectors and graph, and a coherence gate filters the results. Not built yet: a ranked any-word search and a rule that nothing is deleted on its own." width="100%">
+  <img src="docs/assets/memory-flow.svg" alt="Memory. Exists today: tylluan_remember passes an injection filter and is stored in SilvaDB; tylluan_recall runs a ranked any-word keyword search (BM25, no model needed), optionally vectors and graph, and a coherence gate filters the results. Not built yet: a rule that nothing is deleted on its own." width="100%">
 </p>
 
 ## Profiles
@@ -263,7 +263,7 @@ How to report a vulnerability: [SECURITY.md](SECURITY.md). Threat model: [docs/c
 
 ## Status
 
-2660 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
+2666 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
 
 - **Latest release:** v0.17.4 (2026-11-23). Work since then lives on `main`; see [CHANGELOG.md](CHANGELOG.md).
 - **What is planned and what is not:** [ROADMAP.md](ROADMAP.md). Current state of every claim: [STATUS.md](STATUS.md).

@@ -10,7 +10,6 @@ import { DefenseIncidentsPanel } from './DefenseIncidentsPanel';
 import AuditTrailPanel from './AuditTrailPanel';
 import CoherenceGatePanel from './CoherenceGatePanel';
 import FrictionPanel from './FrictionPanel';
-import { DecisionServicePanel } from './DecisionServicePanel';
 
 export interface UnifiedApprovalItem extends Approval {
   kind?: 'grant' | 'plan' | string;
@@ -42,7 +41,7 @@ interface ApprovalsAndSecurityTabProps {
   onOpenAuthModal?: () => void;
 }
 
-type SubSection = 'all' | 'incidents' | 'trust' | 'quarantine' | 'audit' | 'decision';
+type SubSection = 'all' | 'incidents' | 'trust' | 'quarantine' | 'audit' | 'coherence';
 
 export function ApprovalsAndSecurityTab({
   bridge,
@@ -199,7 +198,7 @@ export function ApprovalsAndSecurityTab({
             { id: 'trust' as SubSection, label: 'Consola de Confianza' },
             { id: 'quarantine' as SubSection, label: t('approvals.quarantine.title') },
             { id: 'audit' as SubSection, label: 'Registro de Auditoría' },
-            { id: 'decision' as SubSection, label: 'Servicio de Decisión' },
+            { id: 'coherence' as SubSection, label: 'Coherencia y fricción' },
           ].map((tab) => {
             const isActive = activeSection === tab.id;
             return (
@@ -461,9 +460,8 @@ export function ApprovalsAndSecurityTab({
           </section>
         )}
 
-        {(activeSection === 'all' || activeSection === 'decision') && (
-          <section aria-labelledby="decision-heading" className="space-y-6">
-            <DecisionServicePanel bridge={bridge} />
+        {(activeSection === 'all' || activeSection === 'coherence') && (
+          <section aria-labelledby="coherence-heading" className="space-y-6">
             <CoherenceGatePanel bridge={bridge} />
             <FrictionPanel bridge={bridge} />
           </section>

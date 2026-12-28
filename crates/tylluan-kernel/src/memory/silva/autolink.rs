@@ -226,6 +226,25 @@ mod tests {
         }
     }
 
+    /// Cierre 2.1 (U98): OR amplía los CANDIDATOS de auto_link_similar
+    /// (con AND sobre el contenido entero casi nunca había candidato),
+    /// pero el criterio de enlace sigue siendo el umbral Jaccard: un
+    /// nodo que solo comparte una palabra no se enlaza.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_link_or_candidatos_pero_umbral_jaccard_manda() {
+        let db = SilvaDB::in_memory().await.unwrap();
+        db.init().await.unwrap();
+        db.upsert_node("similar", "note", "lechuza vigila memoria familia casa jardin", "{}").await.unwrap();
+        db.upsert_node("ajeno", "note", "lechuza duerme tren estacion manana mercado pueblo rio arboles", "{}").await.unwrap();
+        db.upsert_node("nuevo", "note", "lechuza vigila memoria familia zorro", "{}").await.unwrap();
+
+        let enlaces = db
+            .auto_link_similar("nuevo", "lechuza vigila memoria familia zorro", 3, 0.25)
+            .await
+            .unwrap();
+        assert_eq!(enlaces, 1, "solo el similar supera el umbral Jaccard");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn retrograde_extract_caps_consecutive_failures() {
         let db = SilvaDB::in_memory().await.unwrap();

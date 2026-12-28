@@ -9,7 +9,6 @@ vi.mock('../QuarantinePanel', () => ({ QuarantinePanel: () => <div /> }));
 vi.mock('../AuditTrailPanel', () => ({ default: () => <div /> }));
 vi.mock('../CoherenceGatePanel', () => ({ default: () => <div /> }));
 vi.mock('../FrictionPanel', () => ({ default: () => <div /> }));
-vi.mock('../DecisionServicePanel', () => ({ DecisionServicePanel: () => <div /> }));
 
 // Regresion 14-dic-2026: el kernel responde 400 "Failed to parse the request body
 // as JSON: EOF" a POST /approvals/{id}/approve sin cuerpo (curl lo reproduce), asi que

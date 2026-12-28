@@ -30,20 +30,6 @@ interface DynSite {
 
 const DYNAMIC_ALLOWLIST: DynSite[] = [
   {
-    file: 'components/FederationTab.tsx',
-    snippet: 't(meshError)',
-    motive:
-      'variable con el codigo de error de la malla ya resuelto a clave en tiempo de ejecucion; sin literal en el tsx',
-    count: 2,
-  },
-  {
-    file: 'components/FederationTab.tsx',
-    snippet: 't(fedNodesError)',
-    motive:
-      'variable con el codigo de error de nodos ya resuelto a clave en tiempo de ejecucion; sin literal en el tsx',
-    count: 2,
-  },
-  {
     file: 'components/runtime/AgentCardsCarousel.tsx',
     snippet: 't(error)',
     motive:

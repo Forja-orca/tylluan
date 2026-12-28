@@ -2416,6 +2416,57 @@ pub async fn project_skills_save_handler(
     }
 }
 
+/// PANEL-27dic: borra los `<name>.md` de las carpetas que lista
+/// `GET /api/v1/skills`. Antes el panel llamaba `DELETE /api/v1/skills/{name}`,
+/// ruta inexistente, y caia al fallback `@skill:delete` (nodo Silva), dejando
+/// el fichero vivo y la skill visible. Solo ficheros `.md`: una carpeta de
+/// skill no se borra recursivamente por esta ruta. Devuelve cuantos borro.
+fn delete_project_skill_files(
+    skill_dirs: &[&std::path::Path],
+    name: &str,
+) -> Result<usize, String> {
+    validate_skill_name(name)?;
+    let mut deleted = 0usize;
+    for dir in skill_dirs {
+        let candidate = dir.join(format!("{name}.md"));
+        // symlink_metadata: un enlace se borra a si mismo, nunca su destino.
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+            && !meta.is_dir()
+        {
+            std::fs::remove_file(&candidate).map_err(|e| e.to_string())?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
+/// DELETE /api/v1/skills/{name} — clase Operador (auth::ROUTE_CLASSES).
+pub async fn project_skills_delete_handler(Path(name): Path<String>) -> impl IntoResponse {
+    let name = name.trim().to_string();
+    let dirs: Vec<&std::path::Path> = [".agents/skills", ".tylluan/skills", "skills"]
+        .iter()
+        .map(std::path::Path::new)
+        .collect();
+    match delete_project_skill_files(&dirs, &name) {
+        Ok(0) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "success": false, "message": format!("Habilidad '{name}' no encontrada como fichero .md") })),
+        )
+            .into_response(),
+        Ok(deleted) => Json(serde_json::json!({
+            "success": true,
+            "deleted_files": deleted,
+            "message": format!("Habilidad '{name}' borrada"),
+        }))
+        .into_response(),
+        Err(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "success": false, "message": message })),
+        )
+            .into_response(),
+    }
+}
+
 // --- BACKGROUND JOBS (Point 6) ---
 
 // Response struct for background jobs list (excludes payload for security)
@@ -3867,6 +3918,44 @@ pub fn upsert_acl_token_toml(
     Ok((nuevo_raw, diff, huella))
 }
 
+/// PANEL-27dic: metadatos de `[security.acl.tokens]` para Conectores.
+/// El panel pedia `GET /api/v1/acl/tokens` y solo existia el POST: 405.
+/// NUNCA sale el valor: una clave en claro se resume como `legacy` con
+/// `plaintext_stored: true` (para que el operador la migre a hash), y una
+/// clave `sha256:<hex>` sale tal cual porque ya es solo la huella.
+pub fn acl_tokens_metadata(acl: &crate::config::AclConfig) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Value> = acl
+        .tokens
+        .iter()
+        .map(|(key, role)| {
+            let hashed = key.starts_with("sha256:");
+            let agent_id = acl.token_agent_bindings.get(key).cloned().unwrap_or_default();
+            let perms = acl.agent_permissions.get(&agent_id);
+            serde_json::json!({
+                "id": if hashed { key.clone() } else { "legacy".to_string() },
+                "agent_id": agent_id,
+                "role": role,
+                "scope": perms.map(|p| p.scope.clone()).unwrap_or_else(|| "read-write".to_string()),
+                "denied_tools": perms.map(|p| p.denied_tools.clone()).unwrap_or_default(),
+                "plaintext_stored": !hashed,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        (a["agent_id"].as_str(), a["id"].as_str()).cmp(&(b["agent_id"].as_str(), b["id"].as_str()))
+    });
+    out
+}
+
+/// GET /api/v1/acl/tokens — solo metadatos. Clase Operador: la lista de
+/// agentes con credencial y sus ambitos no es lectura de agente.
+pub async fn list_acl_tokens_handler(
+    State(state): State<Arc<HttpState>>,
+) -> impl IntoResponse {
+    let acl = state.config.read().await.security.acl.clone();
+    Json(serde_json::json!({ "tokens": acl_tokens_metadata(&acl) }))
+}
+
 /// POST /api/v1/acl/tokens — emitir un token de agente. Clase Operador.
 ///
 /// Orden igual que `create_external_provider_handler` (D-157): validar, calcular y
@@ -4113,5 +4202,58 @@ enabled = false
             a["tyll-agent-".len()..].chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
             "el cuerpo del token es hex en minuscula: {a}"
         );
+    }
+}
+
+#[cfg(test)]
+mod panel_rutas_tests {
+    use super::*;
+
+    /// Mutacion que mata: devolver la clave tal cual filtraria el token en
+    /// claro de una entrada legacy; quitar `plaintext_stored` lo ocultaria.
+    #[test]
+    fn panel_acl_tokens_solo_metadatos_nunca_el_valor() {
+        let mut acl = crate::config::AclConfig::default();
+        acl.tokens.insert("sha256:deadbeef".to_string(), "writer".to_string());
+        acl.tokens.insert("token-en-claro-secreto".to_string(), "reader".to_string());
+        acl.token_agent_bindings
+            .insert("sha256:deadbeef".to_string(), "deep".to_string());
+        acl.agent_permissions.insert(
+            "deep".to_string(),
+            crate::config::AgentPermission {
+                scope: "read-only".to_string(),
+                denied_tools: vec!["tylluan_do".to_string()],
+                memory_isolation: false,
+            },
+        );
+        let out = acl_tokens_metadata(&acl);
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains("token-en-claro-secreto"), "el valor en claro no sale: {json}");
+        let deep = out.iter().find(|t| t["agent_id"] == "deep").expect("deep");
+        assert_eq!(deep["id"], "sha256:deadbeef");
+        assert_eq!(deep["scope"], "read-only");
+        assert_eq!(deep["denied_tools"][0], "tylluan_do");
+        assert_eq!(deep["plaintext_stored"], false);
+        let legacy = out.iter().find(|t| t["id"] == "legacy").expect("legacy");
+        assert_eq!(legacy["plaintext_stored"], true);
+        assert_eq!(legacy["role"], "reader");
+    }
+
+    /// Mutacion que mata: sin `validate_skill_name`, `../fuera` borraria el
+    /// `.md` de fuera de la carpeta de skills.
+    #[test]
+    fn panel_delete_skill_borra_md_y_no_sale_de_la_carpeta() {
+        let base = std::env::temp_dir().join(format!("tylluan-panel-skills-{}", std::process::id()));
+        let dir = base.join("skills");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("demo.md"), "x").unwrap();
+        std::fs::write(base.join("fuera.md"), "x").unwrap();
+        let dirs: Vec<&std::path::Path> = vec![dir.as_path()];
+        assert_eq!(delete_project_skill_files(&dirs, "demo").unwrap(), 1);
+        assert!(!dir.join("demo.md").exists());
+        assert_eq!(delete_project_skill_files(&dirs, "demo").unwrap(), 0, "segunda vez: 404 en el handler");
+        assert!(delete_project_skill_files(&dirs, "../fuera").is_err());
+        assert!(base.join("fuera.md").exists(), "fuera de la carpeta no se toca");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -3,7 +3,7 @@ import { ShieldAlert, RefreshCw, Gauge, Ban, TrendingDown, Cpu, Activity, CheckC
 import { NexusBridge } from '../lib/nexus-bridge';
 import { cn } from '../lib/utils';
 import { usePolling } from '../hooks/usePolling';
-import type { CoherenceGateStats, RecallFeedbackStats } from '../lib/api/security';
+import type { CoherenceGateStats, RecallFeedbackStats } from '../lib/api-client';
 
 export interface CoherenceGatePanelProps {
   bridge: NexusBridge | null;

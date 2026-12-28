@@ -521,15 +521,39 @@ pub fn fts_index_text(text: &str) -> String {
     out.join(" ")
 }
 
+/// Stopwords inglesas de la CONSULTA (las españolas ya las quita
+/// [`normalize_es_token`] en índice y consulta). Solo se quitan al
+/// consultar: el índice puede seguir conteniéndolas, nadie las busca, y
+/// así no hace falta reindexar ni subir `NORM_VERSION`. Negación fuera
+/// de la lista a propósito, como en las ES: «not/no» cargan significado.
+/// Se comprueban sobre el token crudo en minúsculas, antes del stemming
+/// español (this→thi si no). Misma lista que usa el centrado de ventana
+/// de recall: una sola fuente para las dos.
+pub const STOPWORDS_EN: &[&str] = &[
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with",
+    "is", "are", "was", "were", "be", "been", "at", "by", "from", "as",
+    "it", "its", "this", "that", "these", "those", "i", "you", "he", "she",
+    "we", "they", "my", "your", "his", "her", "our", "their", "me", "him",
+    "us", "them", "what", "when", "where", "who", "how", "which", "do",
+    "does", "did", "have", "has", "had", "will", "would", "can", "could",
+    "should", "over", "under", "about", "into", "through", "after",
+    "before", "between",
+];
+
 /// Consulta FTS5 MATCH sobre el índice pre-tokenizado.
 ///
-/// Palabras y unigramas CJK van con AND (semántica de palabras clave,
-/// igual que ES/EN). Los bigramas CJK van en un grupo OR: exigirlos todos
-/// con AND rompe la consulta de palabras clave concatenadas
-/// («猫头鹰守护记忆» genera los bigramas de frontera 鹰守/护记, que no
-/// existen en un documento donde esas palabras no son adyacentes), pero
-/// como grupo OR aportan precisión vía bm25 — el documento con la frase
-/// contigua casa más bigramas y ordena antes.
+/// Cierre 2.1 (U98): todos los términos van en OR y BM25 ordena. Con
+/// AND, una pregunta en lenguaje normal exigía TODAS sus palabras en el
+/// nodo y el banco del TL daba 0/40 (con OR sin vacías, 25/40 fuera del
+/// kernel). Las palabras vacías ES/EN no entran: con OR, «the/of» o
+/// «de/la» casarían en casi cualquier nodo y diluirían el ranking.
+/// Los bigramas CJK también van en OR, como ya iban: el documento con
+/// la frase contigua casa más bigramas y BM25 lo pone antes; exigir
+/// cada unigrama con AND rompía las palabras clave concatenadas
+/// («猫头鹰守护记忆» genera bigramas de frontera 鹰守/护记 que no
+/// existen si las palabras no son adyacentes en el documento).
+/// Términos repetidos entran una sola vez: no inflan BM25 ni gastan el
+/// tope de términos del llamador.
 pub fn fts_match_query(text: &str) -> String {
     fts_match_query_terms(&tokenize(text))
 }
@@ -537,26 +561,23 @@ pub fn fts_match_query(text: &str) -> String {
 /// Igual que [`fts_match_query`] desde tokens ya calculados (para que el
 /// llamador pueda acotar el número de términos antes).
 pub fn fts_match_query_terms(tokens: &[String]) -> String {
-    let mut required: Vec<String> = Vec::new();
-    let mut bigrams: Vec<String> = Vec::new();
-    let normalized: Vec<String> = tokens.iter().filter_map(|t| normalize_es_token(t)).collect();
-    for tok in &normalized {
-        let mut chars = tok.chars();
-        let is_bigram = match (chars.next(), chars.next(), chars.next()) {
-            (Some(a), Some(b), None) => is_cjk(a) && is_cjk(b),
-            _ => false,
+    let mut terms: Vec<String> = Vec::new();
+    for tok in tokens {
+        if STOPWORDS_EN.contains(&tok.as_str()) {
+            continue;
+        }
+        let Some(normalized) = normalize_es_token(tok) else {
+            continue;
         };
-        if is_bigram {
-            bigrams.push(format!("\"{tok}\""));
-        } else {
-            required.push(format!("\"{tok}\""));
+        if !terms.contains(&normalized) {
+            terms.push(normalized);
         }
     }
-    let mut parts = required;
-    if !bigrams.is_empty() {
-        parts.push(format!("({})", bigrams.join(" OR ")));
-    }
-    parts.join(" AND ")
+    terms
+        .iter()
+        .map(|tok| format!("\"{tok}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ")
 }
 
 /// Segmentación en grafemas aproximada a UAX #29 (sin dependencia):
@@ -704,21 +725,47 @@ mod tests {
     }
 
     #[test]
-    fn fts_match_query_bigramas_en_or_no_en_and() {
-        // Palabras clave CJK concatenadas: unigramas AND, bigramas OR.
-        // Con AND de bigramas, 鹰守/护记 (fronteras inventadas) daban
-        // recall 0 contra «猫头鹰始终守护着家庭的记忆».
-        assert_eq!(
-            fts_match_query("猫头鹰守护记忆"),
-            "\"猫\" AND \"头\" AND \"鹰\" AND \"守\" AND \"护\" AND \"记\" AND \"忆\" \
-             AND (\"猫头\" OR \"头鹰\" OR \"鹰守\" OR \"守护\" OR \"护记\" OR \"记忆\")"
-        );
-        // ES: sin grupo OR; con BM25-es (1.7) los términos van con stem,
-        // igual que en el índice (lechuza→lechuz, vigila→vigil).
-        assert_eq!(fts_match_query("lechuza vigila"), "\"lechuz\" AND \"vigil\"");
-        assert_eq!(fts_match_query("उल्लू स्मृति"), "\"उल्लू\" AND \"स्मृति\"");
+    fn fts_match_query_terminos_en_or() {
+        // Cierre 2.1: todo en OR (el caso CJK completo va en el test
+        // siguiente). Con BM25-es (1.7) los términos van con stem, igual
+        // que en el índice (lechuza→lechuz, vigila→vigil).
+        assert_eq!(fts_match_query("lechuza vigila"), "\"lechuz\" OR \"vigil\"");
+        assert_eq!(fts_match_query("उल्लू स्मृति"), "\"उल्लू\" OR \"स्मृति\"");
         assert_eq!(fts_match_query(""), "");
         assert_eq!(fts_match_query("猫"), "\"猫\"");
+    }
+
+    /// Cierre 2.1 (U98): la consulta FTS va en OR y sin palabras vacías
+    /// ES/EN; BM25 ordena (más términos casados = antes). Con AND, una
+    /// pregunta en lenguaje normal exigía TODAS sus palabras en el nodo
+    /// y el recall caía a 0/40 en el banco del TL.
+    #[test]
+    fn fts_match_query_or_sin_vacias_ni_repetidas() {
+        // ES: «qué/la/del» fuera; el resto en OR, con stem como el índice.
+        assert_eq!(
+            fts_match_query("¿qué lechuza vigila la memoria del zorro?"),
+            "\"lechuz\" OR \"vigil\" OR \"memor\" OR \"zorr\""
+        );
+        // EN: «what/does/the/over» fuera (antes solo salían las ES y con
+        // OR habrían casado en casi cualquier nodo inglés).
+        assert_eq!(
+            fts_match_query("what does the owl watch over the family"),
+            "\"owl\" OR \"watch\" OR \"family\""
+        );
+        // Negación se queda, como en el índice.
+        assert_eq!(fts_match_query("no puede comer"), "\"no\" OR \"pued\" OR \"com\"");
+        // Repetidas una sola vez: no inflan BM25 ni gastan el tope.
+        assert_eq!(fts_match_query("memoria memoria memoria"), "\"memor\"");
+        // CJK: unigramas y bigramas todos en OR (la frase contigua casa
+        // más bigramas y BM25 la pone antes; sin grupo AND que exija
+        // cada unigrama).
+        assert_eq!(
+            fts_match_query("猫头鹰守护记忆"),
+            "\"猫\" OR \"猫头\" OR \"头\" OR \"头鹰\" OR \"鹰\" OR \"鹰守\" OR \"守\" \
+             OR \"守护\" OR \"护\" OR \"护记\" OR \"记\" OR \"记忆\" OR \"忆\""
+        );
+        // Solo vacías = consulta vacía (el llamante decide el respaldo).
+        assert_eq!(fts_match_query("de la que the of and"), "");
     }
 
     /// Banco léxico mínimo por idioma: 8 documentos, 4 consultas-subfrase
@@ -885,7 +932,7 @@ mod tests {
         assert_eq!(normalize_es_token("猫头").as_deref(), Some("猫头"));
         // Índice y consulta simétricos.
         assert_eq!(fts_index_text("La revisión del niño"), "revision niño niñ");
-        assert_eq!(fts_match_query("revision nino"), "\"revision\" AND \"nin\"");
+        assert_eq!(fts_match_query("revision nino"), "\"revision\" OR \"nin\"");
         assert_ne!(fts_match_query("año"), fts_match_query("ano"));
     }
 }

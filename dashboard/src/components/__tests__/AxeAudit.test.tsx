@@ -92,25 +92,6 @@ const fetchRaw = vi.fn().mockImplementation((url: string) => {
       },
     });
   }
-  if (url.includes('/api/v1/decide/shadow')) {
-    return Promise.resolve({
-      rows: [
-        {
-          id: 1,
-          ts: '2026-10-20T00:00:00Z',
-          contract: 'recall_gate',
-          request_hash: 'hash-1',
-          rules_value: 'allow',
-          model_value: 'allow',
-          agreed: 1,
-          mode: 'shadow',
-          model_identity: 'laya',
-        },
-      ],
-      summary: [{ contract: 'recall_gate', n: 1, n_agreed: 1, n_disagreed: 0, n_null: 0 }],
-      total: 1,
-    });
-  }
   if (url.includes('/api/v1/audit/trail')) {
     return Promise.resolve({
       entries: [
@@ -137,30 +118,6 @@ const fetchRaw = vi.fn().mockImplementation((url: string) => {
       ],
       total_conflicted: 1,
       limit: 50,
-    });
-  }
-  if (url.includes('/api/v1/mesh/peers') || url.includes('/api/v1/federation/mesh/peers')) {
-    return Promise.resolve({
-      peers: [
-        {
-          peer_id: 'peer-alpha',
-          address: '192.168.1.50:47004',
-          connected: true,
-          last_seen: '2026-10-20T00:00:00Z',
-        },
-      ],
-    });
-  }
-  if (url.includes('/api/v1/federation/nodes')) {
-    return Promise.resolve({
-      nodes: [
-        {
-          id: 'node-1',
-          title: 'Remote Node 1',
-          origin_peer: 'peer-alpha',
-          synced_at: '2026-10-20T00:00:00Z',
-        },
-      ],
     });
   }
   if (url.includes('/api/v1/audit/verify')) {
@@ -208,12 +165,6 @@ const mockBridge = {
     ],
     total: 1,
   }),
-  listFederationPeers: vi.fn().mockResolvedValue([
-    { name: 'peer-alpha', url: 'http://192.168.1.50:47004', allowed: true }
-  ]),
-  getFederationNodes: vi.fn().mockResolvedValue([
-    { id: 'node-1', node_type: 'memory', origin_peer: 'peer-alpha', title: 'Remote Note' }
-  ]),
 } as unknown as NexusBridge;
 
 vi.mock('../../hooks/useNexus', () => ({
@@ -230,17 +181,15 @@ vi.mock('../../hooks/useNexus', () => ({
 
 import { OverviewTab } from '../OverviewTab';
 import { ColoquioTab } from '../ColoquioTab';
-import { DecisionServicePanel } from '../DecisionServicePanel';
 import AuditTrailPanel from '../AuditTrailPanel';
 import { ContradictionsPanel } from '../ContradictionsPanel';
-import { FederationTab } from '../FederationTab';
 import { TrustConsoleTab } from '../TrustConsoleTab';
 
 // En JSDOM axe-core NO puede evaluar color-contrast ni renderizado layout real responsive a 390px
 // (vitest corre sin Tailwind CSS cargado ni motor de layout de navegador).
 // Esta suite valida la estructura a11y en jsdom (nombres accesibles, roles ARIA, labels, semántica).
 // El contraste visual y responsive completo se verifican en navegador real con arnés headless.
-describe('Axe-Core Accessibility Audit — 7 Views (estructura a11y en jsdom; contraste y responsive se miden en navegador real con arnés headless)', { timeout: 30_000 }, () => {
+describe('Axe-Core Accessibility Audit — 5 Views (estructura a11y en jsdom; contraste y responsive se miden en navegador real con arnés headless)', { timeout: 30_000 }, () => {
   beforeEach(() => {
     fetchRaw.mockClear();
   });
@@ -272,20 +221,12 @@ describe('Axe-Core Accessibility Audit — 7 Views (estructura a11y en jsdom; co
       render: () => <ColoquioTab bridge={mockBridge} />,
     },
     {
-      name: 'Decision',
-      render: () => <DecisionServicePanel bridge={mockBridge} />,
-    },
-    {
       name: 'Audit',
       render: () => <AuditTrailPanel bridge={mockBridge} />,
     },
     {
       name: 'Contradictions',
       render: () => <ContradictionsPanel bridge={mockBridge} notify={vi.fn()} />,
-    },
-    {
-      name: 'Federation',
-      render: () => <FederationTab bridge={mockBridge} notify={vi.fn()} />,
     },
     {
       name: 'TrustConsole (System)',

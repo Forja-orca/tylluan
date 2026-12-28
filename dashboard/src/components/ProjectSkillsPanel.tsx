@@ -20,7 +20,7 @@ interface ProjectSkillsPanelProps {
 
 export default function ProjectSkillsPanel({ bridge, notify }: ProjectSkillsPanelProps) {
   // Real backend: /api/v1/skills lists names; content is fetched lazily per
-  // skill via the @skill:get:<name> intent when a skill is opened (see lib/api/memory.ts).
+  // skill via the @skill:get:<name> intent when a skill is opened (see packages/tylluan-ui-core/src/lib/api/memory.ts).
   const [skills, setSkills] = useState<Pick<ProjectSkill, 'name'>[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);

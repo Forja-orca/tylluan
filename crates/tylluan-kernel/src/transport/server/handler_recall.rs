@@ -1261,20 +1261,9 @@ fn sqlite_wait_delta(
     ((w1.saturating_sub(w0)) / 1_000_000, a1.saturating_sub(a0))
 }
 
-/// Stopwords inglesas para centrar la ventana (las españolas ya las quita
-/// `normalize_es_token`). Negación fuera de la lista a propósito, como en
-/// el índice: "not/no" cargan significado. Se comprueban sobre el token
-/// crudo en minúsculas, antes del stemming español (this→thi si no).
-const STOPWORDS_EN: &[&str] = &[
-    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with",
-    "is", "are", "was", "were", "be", "been", "at", "by", "from", "as",
-    "it", "its", "this", "that", "these", "those", "i", "you", "he", "she",
-    "we", "they", "my", "your", "his", "her", "our", "their", "me", "him",
-    "us", "them", "what", "when", "where", "who", "how", "which", "do",
-    "does", "did", "have", "has", "had", "will", "would", "can", "could",
-    "should", "over", "under", "about", "into", "through", "after",
-    "before", "between",
-];
+/// Stopwords inglesas para centrar la ventana: la misma lista que quita
+/// la consulta FTS (cierre 2.1), una sola fuente en tylluan-common.
+use tylluan_common::text_tokenizer::STOPWORDS_EN;
 
 /// Términos de consulta normalizados para centrar la ventana de recall
 /// (oleada 3-B). Misma normalización que el índice FTS

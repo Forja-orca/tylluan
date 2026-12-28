@@ -562,10 +562,11 @@ impl HybridMemory {
 
 /// Construye la consulta FTS5 con los mismos tokens que el índice
 /// pre-tokenizado (D5: CJK bigramas, hindi entero, árabe sin harakat),
-/// entrecomillados y unidos con AND. Antes era la frase tal cual, que en
+/// entrecomillados y unidos con OR (cierre 2.1; BM25 ordena). Antes era
+/// la frase tal cual, que en
 /// FTS5 exige adyacencia: una subfrase china nunca coincidía.
 fn sanitize_fts_query(query: &str) -> String {
-    // Bigramas CJK en OR, resto AND (ver fts_match_query en tylluan-common).
+    // Todo en OR sin vacías ES/EN (ver fts_match_query en tylluan-common).
     tylluan_common::text_tokenizer::fts_match_query(query)
 }
 
@@ -656,16 +657,16 @@ mod tests {
         // BM25-es (1.7): la consulta va con stem, igual que el índice.
         assert_eq!(
             sanitize_fts_query("hello world"),
-            "\"hell\" AND \"world\""
+            "\"hell\" OR \"world\""
         );
         assert_eq!(sanitize_fts_query("test(){}*"), "\"test\"");
         assert_eq!(sanitize_fts_query("  spaces  "), "\"spaz\"");
         // D5: subfrase china = unigramas+bigramas; hindi entero.
         assert_eq!(
             sanitize_fts_query("猫头鹰"),
-            "\"猫\" AND \"头\" AND \"鹰\" AND (\"猫头\" OR \"头鹰\")"
+            "\"猫\" OR \"猫头\" OR \"头\" OR \"头鹰\" OR \"鹰\""
         );
-        assert_eq!(sanitize_fts_query("उल्लू स्मृति"), "\"उल्लू\" AND \"स्मृति\"");
+        assert_eq!(sanitize_fts_query("उल्लू स्मृति"), "\"उल्लू\" OR \"स्मृति\"");
     }
 
     /// D5: subfrase china (bigramas) e hindi entero en el FTS heredado;

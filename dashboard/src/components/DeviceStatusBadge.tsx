@@ -3,7 +3,7 @@ import { Cpu, Zap, HelpCircle } from 'lucide-react';
 import { NexusBridge } from '../lib/nexus-bridge';
 import { cn } from '../lib/utils';
 import { usePolling } from '../hooks/usePolling';
-import type { DeviceStatus } from '../lib/api/security';
+import type { DeviceStatus } from '../lib/api-client';
 
 export interface DeviceStatusBadgeProps {
   bridge: NexusBridge | null;

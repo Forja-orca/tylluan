@@ -961,14 +961,19 @@ if ($NoStart) {
 }
 
 Write-Host ""
+# El token esta en la raiz de la instancia (versiones publicadas y actualizaciones)
+# o en data\ (instalacion nueva con nombre desde el aislamiento del data dir):
+# se mira donde esta en vez de suponerlo.
+$TokenPathHint = "$DataDir\.tylluan-token"
+if (($Instance -ne "default") -and -not (Test-Path -LiteralPath $TokenPathHint)) { $TokenPathHint = "$DataDir\data\.tylluan-token" }
 Write-Host "Connect your MCP client:" -ForegroundColor White
 Write-Host ""
 Write-Host "  Claude Code (run this in PowerShell):" -ForegroundColor White
-Write-Host ("    claude mcp add --transport http tylluan http://127.0.0.1:$Port/mcp --header `"Authorization: Bearer `$(Get-Content '$DataDir\.tylluan-token')`"")
+Write-Host ("    claude mcp add --transport http tylluan http://127.0.0.1:$Port/mcp --header `"Authorization: Bearer `$(Get-Content '$TokenPathHint')`"")
 Write-Host ""
 Write-Host "  Other MCP clients: add a Streamable HTTP server (not SSE) with" -ForegroundColor White
 Write-Host "    URL:    http://127.0.0.1:$Port/mcp"
-Write-Host "    Header: Authorization: Bearer <contents of $DataDir\.tylluan-token>"
+Write-Host "    Header: Authorization: Bearer <contents of $TokenPathHint>"
 Write-Host "  Keep that file private: anyone who has it can use your Tylluan." -ForegroundColor White
 Write-Host ""
 Write-Host "  curl (verify):" -ForegroundColor White

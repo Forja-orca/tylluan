@@ -112,6 +112,7 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/inference/points/{point}", post(api_inference::set_inference_point_handler))
         .route("/api/v1/inference/llama/start", post(api_inference::llama_start_handler))
         .route("/api/v1/inference/llama/stop", post(api_inference::llama_stop_handler))
+        .route("/api/v1/inference/models/download", post(api_inference::model_download_handler))
         .route("/api/v1/security/friction/stats", get(api_security::friction_stats_handler))
         .route("/api/v1/security/scopes", get(get_security_scopes_handler).post(save_security_scopes_handler))
         .route("/api/v1/memory/recall-feedback/stats", get(api_security::recall_feedback_stats))
@@ -134,6 +135,7 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/setup-hint", get(setup_hint_handler))
         .route("/api/v1/setup-hint/apply", post(setup_hint_apply_handler))
         .route("/api/v1/skills", get(project_skills_list_handler).post(project_skills_save_handler))
+        .route("/api/v1/skills/{name}", delete(project_skills_delete_handler))
         .route("/api/v1/jobs", get(background_jobs_list_handler))
         .route("/api/v1/bash", post(bash_execute_handler)) // DEPRECATED - usar tylluan_do
 
@@ -394,7 +396,7 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         // Clase Operador obligatoria: un token de agente no puede emitirse a si
         // mismo. El valor en claro sale UNA vez en la respuesta; al config solo
         // va su hash (`sha256:<hex>`).
-        .route("/api/v1/acl/tokens", post(issue_acl_token_handler))
+        .route("/api/v1/acl/tokens", get(list_acl_tokens_handler).post(issue_acl_token_handler))
         // S01: enrolment with operator approval. `enroll` and `claim` are loopback only.
         .route("/api/v1/acl/enroll", post(super::api_enroll::enroll_request_handler))
         .route("/api/v1/acl/enroll/claim", post(super::api_enroll::enroll_claim_handler))

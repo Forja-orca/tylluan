@@ -29,9 +29,6 @@ const bridgeMock = {
       };
     }
     if (url === '/api/v1/collective/pulse') return {};
-    if (url === '/api/v1/collective/timeline') return { events: [] };
-    if (url === '/api/v1/collective/heatmap') return { heatmap: [] };
-    if (url === '/api/v1/collective/reputation') return { reputation: [] };
     if (url === '/api/v1/acl/tokens') return { tokens: [] };
     if (url === '/api/v1/mcp/external') return [];
     if (url === '/api/v1/capabilities') return { status: 'ok', version: 'test', guilds: [], sessions: [] };
@@ -155,12 +152,4 @@ describe('U67c fragmentos de conexion copiables sin SSE', () => {
     expect(src).not.toMatch(/SSE Server Endpoint URL/);
   });
 
-  it('CollectiveTab: el bloque vacío no contiene /sse ni --transport sse', () => {
-    // El componente arranca un estado de error en jsdom (falta un provider); la
-    // verificación behavioral de ConnectorsTab y McpRegistryPanel cubre el flujo.
-    // Aquí se comprueba el literal del bloque, que es el único punto del componente.
-    const src = readFileSync(resolve(__dirname, '../CollectiveTab.tsx'), 'utf8');
-    expect(src).not.toMatch(NO_SSE);
-    expect(src).not.toMatch(/HTTP Streamable \+ SSE/);
-  });
 });

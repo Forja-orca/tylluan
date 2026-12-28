@@ -398,10 +398,29 @@ impl AgentMemoryManager {
     /// Uses FTS search for agent_id in content/metadata, filtered by
     /// the `agent_memory` node type.
     pub async fn get_memories(&self, agent_id: &str, limit: usize) -> Vec<GraphNode> {
+        // Se pide el triple porque el filtro por agente de abajo descarta
+        // las ajenas que el OR haya traído (mismo patrón que
+        // get_relevant_critiques).
         let mut results = self.silva
-            .search(agent_id, limit, Some(&["agent_memory"]))
+            .search(agent_id, limit.saturating_mul(3), Some(&["agent_memory"]))
             .await
             .unwrap_or_default();
+
+        // Cierre 2.1 (U98): la consulta FTS va en OR, así que buscar por
+        // agent_id («claude-code» → claude OR code) casa también memorias
+        // de otro agente que comparta un token («claude-desktop»). Esto
+        // alimenta decay_agent_memories y consolidate_if_needed: sin este
+        // filtro el OR ensancharía el decay/borrado a memorias ajenas.
+        // Propia = metadata agent_id exacto o prefijo [agent_id] que
+        // record_memory escribe en el contenido.
+        let prefix = format!("[{agent_id}]");
+        results.retain(|n| {
+            n.content.starts_with(&prefix)
+                || serde_json::from_str::<serde_json::Value>(&n.metadata)
+                    .ok()
+                    .and_then(|v| v.get("agent_id").and_then(|a| a.as_str()).map(str::to_string))
+                    .is_some_and(|owner| owner == agent_id)
+        });
 
         // Sort by weight descending (search may return in any order)
         results.sort_by(|a, b| b.weight.partial_cmp(&a.weight).unwrap_or(std::cmp::Ordering::Equal));
@@ -778,6 +797,23 @@ mod tests {
         mgr.create_session_digest(agent_id, "session-empty").await;
 
         assert!(mgr.get_summary(agent_id).await.is_none());
+    }
+
+    /// Cierre 2.1 (U98): con la consulta FTS en OR, buscar por agent_id
+    /// («claude-code» → claude OR code) casaría memorias de otro agente
+    /// que comparta un token («claude-desktop»). get_memories alimenta
+    /// decay y consolidación: sin filtro por agente, el OR ensancharía
+    /// el borrado/decay a memorias ajenas. Debe devolver solo las propias.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_memories_no_mezcla_agentes_que_comparten_token() {
+        let silva = Arc::new(SilvaDB::in_memory().await.unwrap());
+        let mgr = AgentMemoryManager::new(silva, 1000);
+        mgr.record_memory("claude-code", "episodio propio de codigo", 0.6).await;
+        mgr.record_memory("claude-desktop", "episodio ajeno de escritorio", 0.6).await;
+
+        let propias = mgr.get_memories("claude-code", 10).await;
+        assert_eq!(propias.len(), 1, "solo las propias: {:?}", propias.iter().map(|n| &n.content).collect::<Vec<_>>());
+        assert!(propias[0].content.contains("episodio propio"));
     }
 
     /// get_summary must not leak another agent's digest across the agent_id

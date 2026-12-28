@@ -1,7 +1,7 @@
 import React from 'react';
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
-import { deleteNode } from '../../lib/api/memory';
+import { NexusBridge } from '../../lib/api-client';
 import { WelcomeEmptyState } from '../WelcomeEmptyState';
 
 // Mock useNexus hook for WelcomeEmptyState tests
@@ -40,12 +40,10 @@ describe('LOTE AF — Auditoría de Cableado y Correcciones Frontend', () => {
   describe('Corrección 1: deleteNode path routing (routes.rs:49)', () => {
     it('invoca /api/v1/silva/nodes/{nodeId} con método DELETE (plural, coincidente con Axum)', async () => {
       const mockFetch = vi.fn().mockResolvedValue({ success: true });
-      const client = {
-        fetch: mockFetch,
-        fetchRaw: vi.fn(),
-      };
+      const bridge = new NexusBridge(vi.fn(), vi.fn(), 'http://127.0.0.1:47004');
+      bridge.fetch = mockFetch as typeof bridge.fetch;
 
-      await deleteNode(client, 'node-xyz-789');
+      await bridge.deleteNode('node-xyz-789');
 
       expect(mockFetch).toHaveBeenCalledTimes(1);
       expect(mockFetch).toHaveBeenCalledWith('/api/v1/silva/nodes/node-xyz-789', {

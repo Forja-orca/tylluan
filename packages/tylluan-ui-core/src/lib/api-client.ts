@@ -3,7 +3,7 @@
  * Main class base for TylluanNexus Dashboard.
  */
 
-import * as federation from './api/federation';
+import * as mcpExternal from './api/mcp-external';
 import * as coloquio from './api/coloquio';
 import * as a2a from './api/a2a';
 import * as scopes from './api/scopes';
@@ -11,7 +11,6 @@ import * as system from './api/system';
 import * as memory from './api/memory';
 import * as security from './api/security';
 import { getCsrfToken, purgeLegacyMasterToken, setCsrfToken } from './token-storage';
-export type { CollectiveSuggestResult } from './api/memory';
 
 // ============ CONTRACTS (TypeScript Interfaces) ============
 export interface Session {
@@ -700,16 +699,11 @@ export class NexusBridge {
   async getAgentCard() { return a2a.getAgentCard(this); }
   async getA2aTaskStatus(taskId: string) { return a2a.getA2aTaskStatus(this, taskId); }
 
-  // --- Federation ---
-  async listMcpExternal() { return federation.listMcpExternal(this); }
-  async addMcpExternal(req: any) { return federation.addMcpExternal(this, req); }
-  async removeMcpExternal(name: string) { return federation.removeMcpExternal(this, name); }
-  async toggleMcpExternal(name: string, active: boolean) { return federation.toggleMcpExternal(this, name, active); }
-  async listFederationPeers() { return federation.listFederationPeers(this); }
-  async addFederationPeer(req: any) { return federation.addFederationPeer(this, req); }
-  async removeFederationPeer(name: string) { return federation.removeFederationPeer(this, name); }
-  async federationSync(peerName: string) { return federation.federationSync(this, peerName); }
-  async setSilvaShareable(nodeId: string, shareable: boolean) { return federation.setSilvaShareable(this, nodeId, shareable); }
+  // --- MCP externo ---
+  async listMcpExternal() { return mcpExternal.listMcpExternal(this); }
+  async addMcpExternal(req: any) { return mcpExternal.addMcpExternal(this, req); }
+  async removeMcpExternal(name: string) { return mcpExternal.removeMcpExternal(this, name); }
+  async toggleMcpExternal(name: string, active: boolean) { return mcpExternal.toggleMcpExternal(this, name, active); }
 
   // --- Coloquio ---
   async getColoquioChannels() { return coloquio.getColoquioChannels(this); }
@@ -808,10 +802,7 @@ export class NexusBridge {
   async recall(query: string, limit = 10) { return memory.recall(this, query, limit); }
   async deleteNode(nodeId: string) { return memory.deleteNode(this, nodeId); }
   async getRecentNodes(limit = 10) { return memory.getRecentNodes(this, limit); }
-  async getCollectiveReputation() { return memory.getCollectiveReputation(this); }
-  async getCollectiveHeatmap() { return memory.getCollectiveHeatmap(this); }
   async getCollectivePulse() { return memory.getCollectivePulse(this); }
-  async getCollectiveSuggest(domain: string) { return memory.getCollectiveSuggest(this, domain); }
   async getQuarantine(limit = 50, offset = 0) { return memory.getQuarantine(this, limit, offset); }
   async releaseQuarantine(id: string) { return memory.releaseQuarantine(this, id); }
 }
@@ -820,11 +811,6 @@ export class NexusBridge {
 export async function listMcpExternal(bridge: NexusBridge) { return bridge.listMcpExternal(); }
 export async function addMcpExternal(bridge: NexusBridge, req: any) { return bridge.addMcpExternal(req); }
 export async function removeMcpExternal(bridge: NexusBridge, name: string) { return bridge.removeMcpExternal(name); }
-export async function listFederationPeers(bridge: NexusBridge) { return bridge.listFederationPeers(); }
-export async function addFederationPeer(bridge: NexusBridge, req: any) { return bridge.addFederationPeer(req); }
-export async function removeFederationPeer(bridge: NexusBridge, name: string) { return bridge.removeFederationPeer(name); }
-export async function federationSync(bridge: NexusBridge, peerName: string) { return bridge.federationSync(peerName); }
-export async function setSilvaShareable(bridge: NexusBridge, nodeId: string, shareable: boolean) { return bridge.setSilvaShareable(nodeId, shareable); }
 
 export async function startGuild(name: string): Promise<{ status: string }> {
   const BASE = window.location.origin;
