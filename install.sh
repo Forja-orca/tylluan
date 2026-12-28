@@ -873,13 +873,13 @@ u54_health_gate() {
 fi
 say ""
 
+say "Connect your MCP client:"
 # El token esta en la raiz de la instancia (versiones publicadas y actualizaciones)
 # o en data/ (instalacion nueva con nombre): se mira donde esta.
 TOKEN_PATH_HINT="${DATA_DIR}/.tylluan-token"
-if [ "$INSTANCE" != "default" ] && [ ! -f "$TOKEN_PATH_HINT" ]; then
+if [ "${INSTANCE:-default}" != "default" ] && [ ! -f "$TOKEN_PATH_HINT" ]; then
   TOKEN_PATH_HINT="${DATA_DIR}/data/.tylluan-token"
 fi
-say "Connect your MCP client:"
 say ""
 say "  Claude Code (run this in your terminal):"
 echo "    claude mcp add --transport http tylluan http://127.0.0.1:${PORT}/mcp --header \"Authorization: Bearer \$(cat '${TOKEN_PATH_HINT}')\""
