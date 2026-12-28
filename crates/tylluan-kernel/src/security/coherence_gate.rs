@@ -143,12 +143,15 @@ pub(crate) fn resolve_self_auth_token() -> Option<String> {
         && !token.trim().is_empty() {
             return Some(token);
         }
-    let token = std::fs::read_to_string(".tylluan-token")
+    // AISLAMIENTO: el mismo fichero que escribió el kernel (carpeta propia
+    // si la hay), nunca el del cwd de otra instancia.
+    let token_path = crate::config::master_token_path();
+    let token = std::fs::read_to_string(&token_path)
         .map_err(|error| {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(
                     error = %error,
-                    path = ".tylluan-token",
+                    path = %token_path.display(),
                     "Layer 4: no se pudo leer el token self para la self-call del juez"
                 );
             }

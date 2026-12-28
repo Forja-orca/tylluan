@@ -472,7 +472,13 @@ fn default_audit_layer() -> bool {
 }
 
 fn default_audit_dir() -> String {
-    "./data/audit".to_string()
+    // AISLAMIENTO (TL 27-dic): con carpeta de datos propia la auditoría vive
+    // dentro de ella; sin ella, el histórico `./data/audit` exacto. Un
+    // `audit_dir` explícito en el TOML del operador manda siempre.
+    match explicit_data_dir() {
+        Some(dir) => dir.join("audit").to_string_lossy().into_owned(),
+        None => "./data/audit".to_string(),
+    }
 }
 
 fn default_audit_max_mb() -> u64 {
@@ -2725,6 +2731,11 @@ fn mismo_sitio(a: &std::path::Path, b: &std::path::Path) -> bool {
     };
     norm(a) == norm(b)
 }
+/// Aviso que no puede perderse aunque los logs aún no estén montados.
+macro_rules! early_warn {
+    ($($t:tt)*) => {{ eprintln!($($t)*); tracing::warn!($($t)*); }};
+}
+
 /// T-DSH-168: directorio de datos efectivo del kernel.
 /// `TYLLUAN_DATA_DIR` manda; sin el, el historico `./data`.
 pub fn data_dir() -> std::path::PathBuf {
@@ -2738,6 +2749,79 @@ pub fn data_dir() -> std::path::PathBuf {
 /// `./data` fijo y queden fuera del backup de una instancia con DATA_DIR propio.
 pub fn data_file(name: &str) -> std::path::PathBuf {
     data_dir().join(name)
+}
+
+/// AISLAMIENTO (TL 27-dic): carpeta de datos **propia** de esta instancia,
+/// solo si el operador la fijó con `TYLLUAN_DATA_DIR`. Sin ella es la
+/// instalación normal y cada ruta conserva su ubicación histórica exacta.
+pub fn explicit_data_dir() -> Option<std::path::PathBuf> {
+    std::env::var("TYLLUAN_DATA_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// AISLAMIENTO: logs del kernel. Con carpeta propia, dentro de ella
+/// (`<data>/logs`); sin ella, el histórico `./logs` de la instalación.
+pub fn logs_dir() -> std::path::PathBuf {
+    match explicit_data_dir() {
+        Some(dir) => dir.join("logs"),
+        None => std::path::PathBuf::from("./logs"),
+    }
+}
+
+/// AISLAMIENTO: token maestro. Con carpeta propia, dentro de ella
+/// (`<data>/.tylluan-token`), nunca en el cwd compartido con producción;
+/// sin ella, el histórico `.tylluan-token` junto a la instalación.
+pub fn master_token_path() -> std::path::PathBuf {
+    let historico = std::path::Path::new(".tylluan-token");
+    match explicit_data_dir() {
+        Some(dir) => legacy_if_upgrading(dir.join(historico), historico, &dir, std::path::Path::new(".")),
+        None => historico.to_path_buf(),
+    }
+}
+
+/// Actualización de una instalación cuya carpeta de datos es su propio `data/`:
+/// si aún no tiene fichero de estado propio, sigue usando el histórico (no se
+/// copia ni se regenera nada). Cualquier otra carpeta (pruebas, rutas externas)
+/// nunca toma el estado de la instalación desde la que se lanza.
+pub fn legacy_if_upgrading(
+    own: std::path::PathBuf,
+    legacy: &std::path::Path,
+    data_dir: &std::path::Path,
+    install_dir: &std::path::Path,
+) -> std::path::PathBuf {
+    if !own.exists() && legacy.is_file() && same_dir(data_dir, &install_dir.join("data")) {
+        legacy.to_path_buf()
+    } else {
+        own
+    }
+}
+
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Carpeta de logs lista para escribir. Con carpeta de datos propia, esta se
+/// crea **cerrada** antes de que el escritor de logs la cree abierta.
+pub fn prepare_logs_dir() -> std::path::PathBuf {
+    prepare_logs_dir_in(explicit_data_dir())
+}
+
+fn prepare_logs_dir_in(data_dir: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    match data_dir {
+        Some(dir) => {
+            // Antes de que haya logs: el aviso va a stderr.
+            if let Err(e) = ensure_private_data_dir(&dir) {
+                eprintln!("WARN: DATA_DIR {}: {e}", dir.display());
+            }
+            dir.join("logs")
+        }
+        None => std::path::PathBuf::from("./logs"),
+    }
 }
 
 /// D-159 (F2): nombre de la variable con la que el kernel exporta la carpeta de
@@ -5625,7 +5709,9 @@ impl TylluanConfig {
     pub fn ensure_auth_token(&self) -> anyhow::Result<Option<String>> {
         // D226 (hallazgo H_token_maestro_en_cwd): el fichero se resuelve contra el cwd,
         // asi que arrancar desde otro directorio deja el token maestro donde nadie lo espera.
-        if let Ok(cwd) = std::env::current_dir() {
+        // Con carpeta propia el token ya no va al cwd: el aviso D226 no aplica.
+        if explicit_data_dir().is_none()
+            && let Ok(cwd) = std::env::current_dir() {
             let cfg_dir = Self::find_config_file().and_then(|p| p.parent().map(|d| d.to_path_buf()));
             if let Some(aviso) = aviso_token_en_cwd(&cwd, &data_dir(), cfg_dir.as_deref()) {
                 warn!("{aviso}");
@@ -5646,16 +5732,17 @@ impl TylluanConfig {
             }
         }
 
-        // 2. Check .tylluan-token file
-        let token_path = Path::new(".tylluan-token");
+        // 2. Check .tylluan-token file (AISLAMIENTO: dentro de la carpeta
+        // propia si la hay; si no, el histórico junto a la instalación).
+        let token_path = master_token_path();
         if token_path.exists() {
             // D206 (P1 del TL): un token existente con permisos de más se AVISA, no se rota
             // (rotarlo dejaría fuera a los clientes ya configurados). En Windows no hay
             // permisos POSIX: la ACL heredada del directorio es la que manda y esto es no-op.
-            if let Some(aviso) = secret_file_exposure(token_path) {
+            if let Some(aviso) = secret_file_exposure(&token_path) {
                 warn!("⚠️ {aviso}");
             }
-            let content = std::fs::read_to_string(token_path)?;
+            let content = std::fs::read_to_string(&token_path)?;
             let trimmed = content.trim();
             if !trimmed.is_empty() {
                 info!("🔒 Auth: Using token from .tylluan-token file");
@@ -5674,7 +5761,10 @@ impl TylluanConfig {
             .map(char::from)
             .collect();
 
-        if let Err(e) = write_secret_file(token_path, &new_token) {
+        if let Some(parent) = token_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = write_secret_file(&token_path, &new_token) {
             error!("❌ Failed to write .tylluan-token: {}. Security compromised.", e);
             anyhow::bail!("Security violation: cannot persist auth token");
         }
@@ -5797,6 +5887,38 @@ pub fn sddl_of(path: &Path) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+/// Dominio de la cuenta para `icacls`: `WORKGROUP` no es una autoridad de
+/// cuentas, así que en ese caso manda el nombre del equipo.
+pub fn account_domain(domain: Option<&str>, computer: Option<&str>) -> Option<String> {
+    let limpio = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty()).map(String::from);
+    match limpio(domain) {
+        Some(d) if d.eq_ignore_ascii_case("WORKGROUP") => limpio(computer),
+        otro => otro,
+    }
+}
+
+#[cfg(windows)]
+fn icacls_domain() -> Option<String> {
+    account_domain(
+        std::env::var("USERDOMAIN").ok().as_deref(),
+        std::env::var("COMPUTERNAME").ok().as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod account_domain_tests {
+    use super::account_domain;
+
+    #[test]
+    fn workgroup_no_es_un_dominio_de_cuentas() {
+        assert_eq!(account_domain(Some("WORKGROUP"), Some("PC1")).as_deref(), Some("PC1"));
+        assert_eq!(account_domain(Some("EMPRESA"), Some("PC1")).as_deref(), Some("EMPRESA"));
+        assert_eq!(account_domain(Some("PC1"), Some("PC1")).as_deref(), Some("PC1"));
+        assert_eq!(account_domain(Some("workgroup"), None), None);
+        assert_eq!(account_domain(None, Some("PC1")), None);
+    }
+}
+
 /// Y-01: corta la herencia y deja el fichero para el usuario que lo crea y SYSTEM.
 ///
 /// `icacls` es de Windows y vive en `System32` (ruta absoluta: el `PATH` no decide que binario
@@ -5810,8 +5932,8 @@ pub fn sddl_of(path: &Path) -> Option<String> {
 /// correctamente» sin haber cerrado (medido con una ACE explicita de `BUILTIN\Usuarios`).
 #[cfg(windows)]
 fn harden_secret_windows(path: &Path) -> std::io::Result<String> {
-    let usuario = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
-        (Ok(d), Ok(u)) if !d.trim().is_empty() && !u.trim().is_empty() => format!("{d}\\{u}:F"),
+    let usuario = match (icacls_domain(), std::env::var("USERNAME")) {
+        (Some(d), Ok(u)) if !u.trim().is_empty() => format!("{d}\\{u}:F"),
         (_, Ok(u)) if !u.trim().is_empty() => format!("{u}:F"),
         _ => {
             return Err(std::io::Error::new(
@@ -5877,7 +5999,7 @@ pub fn ensure_private_data_dir(path: &Path) -> std::io::Result<()> {
     {
         match harden_dir_windows(path) {
             Ok(msg) => info!("ACL del DATA_DIR: {msg}"),
-            Err(e) => warn!(
+            Err(e) => early_warn!(
                 "No pude endurecer la ACL del DATA_DIR {}: {e}. Las bases que se creen dentro \
                  heredaran la ACL del padre; arreglalo con `icacls` (ver aviso del doctor)",
                 path.display()
@@ -5888,7 +6010,7 @@ pub fn ensure_private_data_dir(path: &Path) -> std::io::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
-            warn!("No pude poner 0700 en {}: {e}", path.display());
+            early_warn!("No pude poner 0700 en {}: {e}", path.display());
         }
     }
     Ok(())
@@ -5911,8 +6033,8 @@ pub fn ensure_private_data_dir(path: &Path) -> std::io::Result<()> {
 /// imprimia con `info!`, igual que un cierre correcto. Ahora el llamador lo saca con `warn!`.
 #[cfg(windows)]
 fn harden_dir_windows(path: &Path) -> std::io::Result<String> {
-    let usuario = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
-        (Ok(d), Ok(u)) if !d.trim().is_empty() && !u.trim().is_empty() => format!("{d}\\{u}"),
+    let usuario = match (icacls_domain(), std::env::var("USERNAME")) {
+        (Some(d), Ok(u)) if !u.trim().is_empty() => format!("{d}\\{u}"),
         (_, Ok(u)) if !u.trim().is_empty() => u,
         _ => {
             return Err(std::io::Error::new(
@@ -8394,6 +8516,17 @@ mod d5012_tests {
         assert!(
             !sddl_is_too_open(&sddl_db),
             "la base creada dentro debe heredar el cierre, SDDL: {sddl_db}"
+        );
+
+        // Los logs se abren antes que las bases: preparar su carpeta no puede
+        // dejar el DATA_DIR nuevo creado sin cerrar.
+        let aislado = base.join("aislado");
+        let logs = super::prepare_logs_dir_in(Some(aislado.clone()));
+        std::fs::create_dir_all(&logs).expect("lo que hace el escritor de logs");
+        let sddl_aislado = sddl_of(&aislado).expect("Get-Acl del aislado");
+        assert!(
+            !sddl_is_too_open(&sddl_aislado),
+            "preparar los logs debe dejar el DATA_DIR cerrado: {sddl_aislado}"
         );
 
         let _ = std::fs::remove_dir_all(&base);

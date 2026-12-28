@@ -1088,8 +1088,8 @@ pub async fn save_config_handler(State(state): State<Arc<HttpState>>, Json(req):
 // --- SYSTEM ---
 
 pub async fn audit_logs_handler() -> impl IntoResponse {
-    let log_path = "logs/kernel.log";
-    let content = fs::read_to_string(log_path).unwrap_or_default();
+    let log_path = crate::config::logs_dir().join("kernel.log");
+    let content = fs::read_to_string(&log_path).unwrap_or_default();
     let events: Vec<serde_json::Value> = content.lines().rev().take(100).map(|line| {
         let parts: Vec<&str> = line.splitn(4, ' ').collect();
         let ts = parts.first().cloned().unwrap_or("");
@@ -2282,9 +2282,11 @@ pub async fn maintenance_onnx_clean_handler() -> impl IntoResponse {
 
 pub async fn maintenance_logs_compact_handler() -> impl IntoResponse {
     let mut count = 0;
-    let log_dir = std::path::Path::new("./logs");
+    // AISLAMIENTO: compacta SOLO los logs de esta instancia, nunca los de
+    // producción cuando hay carpeta de datos propia.
+    let log_dir = crate::config::logs_dir();
     if log_dir.exists()
-        && let Ok(entries) = std::fs::read_dir(log_dir)
+        && let Ok(entries) = std::fs::read_dir(&log_dir)
     {
         for e in entries.flatten() {
             if e.path().extension().and_then(|ext| ext.to_str()) == Some("log")

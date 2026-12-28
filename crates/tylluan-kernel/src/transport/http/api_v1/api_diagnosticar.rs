@@ -190,7 +190,8 @@ fn lineas_log_recientes(
     token: Option<&str>,
     allow_operator: bool,
 ) -> Vec<serde_json::Value> {
-    let content = read_log_tail_from("logs/kernel.log", LOG_TAIL_BYTES);
+    let log_path = crate::config::logs_dir().join("kernel.log");
+    let content = read_log_tail_from(&log_path.to_string_lossy(), LOG_TAIL_BYTES);
     filtrar_lineas(&content, filtro, limit, token, allow_operator)
 }
 

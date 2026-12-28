@@ -43,17 +43,23 @@ fn init_logging(args: &[String]) -> bool {
     let logging = tylluan_kernel::config::TylluanConfig::load()
         .map(|c| c.logging)
         .unwrap_or_default();
+    // AISLAMIENTO: con carpeta de datos propia los logs viven dentro de
+    // ella; sin ella, el histórico `./logs`.
+    let logs_dir = tylluan_kernel::config::prepare_logs_dir();
     let log_writer = tylluan_kernel::logging::RotatingFileWriter::open(
-        std::path::Path::new("./logs"),
+        &logs_dir,
         "kernel.log",
         logging.max_file_size_bytes(),
         logging.max_files,
     )
     .or_else(|first_err| {
         let fallback = format!("kernel_{}.log", std::process::id());
-        eprintln!("WARN: cannot open ./logs/kernel.log ({first_err}); falling back to ./{fallback}");
+        // El fallback tampoco sale de la carpeta propia si la hay.
+        let fallback_dir = tylluan_kernel::config::explicit_data_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        eprintln!("WARN: cannot open {}/kernel.log ({first_err}); falling back to {}/{fallback}", logs_dir.display(), fallback_dir.display());
         tylluan_kernel::logging::RotatingFileWriter::open(
-            std::path::Path::new("."),
+            &fallback_dir,
             &fallback,
             logging.max_file_size_bytes(),
             logging.max_files,
@@ -98,7 +104,7 @@ fn init_logging(args: &[String]) -> bool {
     if is_stdio {
         eprintln!("INFO: TylluanNexus kernel started (stdio mode)");
     } else {
-        info!("TylluanNexus kernel started (headless mode) - logs written to ./logs/kernel.log");
+        info!("TylluanNexus kernel started (headless mode) - logs written to {}/kernel.log", tylluan_kernel::config::logs_dir().display());
     }
 
     is_stdio
@@ -576,7 +582,7 @@ async fn main() -> anyhow::Result<()> {
 
     // U76: dejar rastro de los panics en logs/panic.log. Con panic="abort" en
     // release el proceso muere (0xc0000409) sin escribir nada en kernel.log.
-    tylluan_kernel::logging::install_panic_hook(std::path::Path::new("./logs"));
+    tylluan_kernel::logging::install_panic_hook(&tylluan_kernel::config::logs_dir());
 
     // Logging must come up before anything else logs; is_stdio also gates stdout usage below.
     let is_stdio = init_logging(&args);
@@ -654,7 +660,7 @@ async fn main() -> anyhow::Result<()> {
         eprintln!();
         eprintln!("TylluanNexus o3 — Sovereign Kernel");
         eprintln!("  Version : {}", env!("CARGO_PKG_VERSION"));
-        eprintln!("  Logs    : ./logs/kernel.log");
+        eprintln!("  Logs    : {}/kernel.log", tylluan_kernel::config::logs_dir().display());
         eprintln!("  Config  : tylluan.toml");
         eprintln!("  Ready   : waiting for transports...");
         eprintln!();
@@ -1335,7 +1341,9 @@ async fn main() -> anyhow::Result<()> {
         config.guilds.core.lazy_load_timeout_secs,
         config.nexus.timeouts.clone(),
         config.guilds.guild_max_concurrent_calls,
-    ).with_guild_timeouts(config.timeouts.clone());
+    ).with_guild_timeouts(config.timeouts.clone())
+    // AISLAMIENTO: con carpeta propia, registry.json vive en ella.
+    .with_state_dir(tylluan_kernel::config::explicit_data_dir());
 
     if let Err(e) = registry_raw.load() {
         warn!("⚠️ [T27] Failed to load registry: {}", e);
