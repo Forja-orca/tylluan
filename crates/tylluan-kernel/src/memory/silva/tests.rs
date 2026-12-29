@@ -1897,6 +1897,110 @@ async fn lifecycle_archived_purges_embedding_and_invalidates_indexes() {
     assert!(hnsw.is_none(), "HNSW index must be invalidated");
 }
 
+/// IVF-REHACER (TL 29-dic): el tiering de lifecycle purga los vectores de los
+/// archivados e invalida los indices; sin reconstruccion inmediata el kernel
+/// sirve SIN indice hasta la pasada de 6 h o el siguiente arranque (medido en
+/// produccion: mediana 7,0 s contra 4,4 y maximo 52 s contra 6). La pasada que
+/// purga debe reconstruir el indice UNA vez. FALLA SIN EL ARREGLO: tras la
+/// purga el .fjv1 esta borrado y el searcher queda None.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lifecycle_purge_rebuilds_ivf_index_once() {
+    let dir = std::env::temp_dir().join(format!("silva_ivf_rebuilder_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("silva.db");
+    let fjv1_path = dir.join("silva.fjv1");
+    let db = SilvaDB::open(db_path.to_str().unwrap()).unwrap();
+    db.init_schema().await.unwrap();
+    // 60 nodos activos con embedding: supera IVF_MIN_VECTORS (50).
+    for i in 0..60usize {
+        let id = format!("live{i}");
+        db.upsert_node(&id, "note", &format!("contenido {i}"), "{}").await.unwrap();
+        let mut emb = vec![0.0f32; 32];
+        emb[i % 32] = 1.0 + i as f32 * 0.01;
+        db.save_embedding(&id, &emb, "test", None).await.unwrap();
+    }
+    let first = db.consolidate_ivf_index().await.unwrap();
+    assert!(!first.skipped, "la primera construye con 60 embeddings");
+    assert!(fjv1_path.exists(), ".fjv1 existe tras la construccion");
+    assert!(db.ivf_searcher.read().unwrap().is_some(), "hay searcher IVF tras construir");
+
+    // Candidato a archivado: 'consolidated' con 95 dias de edad -> la pasada lo
+    // archiva (consolidated->archived a los 90 dias) y purga su embedding.
+    db.upsert_node("arch_cand", "note", "candidato a archivado", "{}").await.unwrap();
+    let mut cand_emb = vec![0.0f32; 32];
+    cand_emb[31] = 1.0;
+    db.save_embedding("arch_cand", &cand_emb, "test", None).await.unwrap();
+    let old = chrono::Utc::now().timestamp() - 95 * 86_400;
+    tokio::task::block_in_place(|| {
+        db.conn.blocking_lock()
+            .execute(
+                "UPDATE nodes SET last_agent_access = ?1, lifecycle_state = 'consolidated' WHERE id = 'arch_cand'",
+                rusqlite::params![old],
+            )
+            .unwrap();
+    });
+
+    let (a2q, q2c, c2a, purged) = db.apply_lifecycle_transitions().await.unwrap();
+    assert_eq!((a2q, q2c, c2a), (0, 0, 1), "el candidato pasa consolidated->archived");
+    assert_eq!(purged, 1, "el embedding del archivado se purga");
+
+    // CON EL ARREGLO: la pasada que purga reconstruye el indice una vez.
+    // SIN EL ARREGLO: .fjv1 borrado y searcher/mmap None hasta la pasada de 6 h.
+    assert!(fjv1_path.exists(), "IVF-REHACER: el .fjv1 se reconstruye tras la purga");
+    assert!(db.mmap_store.read().unwrap().is_some(), "el almacen mmap se reconstruye");
+    assert!(db.ivf_searcher.read().unwrap().is_some(), "el searcher IVF se reconstruye");
+
+    // Sin vectores fantasma: el vector del archivado purgado no vuelve al indice.
+    let got: Vec<String> = db
+        .search_vector_ivf(&cand_emb, 5)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| n.id)
+        .collect();
+    assert!(!got.contains(&"arch_cand".to_string()), "vector fantasma del archivado: {got:?}");
+
+    // Indice reconstruido y estable: sin cambios no se reconstruye.
+    let second = db.consolidate_ivf_index().await.unwrap();
+    assert!(second.skipped, "el indice reconstruido es estable: no se reconstruye");
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// IVF-REHACER: sin purga no se reconstruye (ni se invalida). El guard
+/// "purged > 0" de apply_lifecycle_transitions debe dejar el indice intacto
+/// cuando la pasada no purga nada.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lifecycle_without_purge_leaves_ivf_index_alone() {
+    let dir = std::env::temp_dir().join(format!("silva_ivf_nopurge_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = SilvaDB::open(dir.join("silva.db").to_str().unwrap()).unwrap();
+    db.init_schema().await.unwrap();
+    for i in 0..60usize {
+        let id = format!("fresh{i}");
+        db.upsert_node(&id, "note", &format!("fresh {i}"), "{}").await.unwrap();
+        let mut emb = vec![0.0f32; 32];
+        emb[i % 32] = 1.0;
+        db.save_embedding(&id, &emb, "test", None).await.unwrap();
+    }
+    let first = db.consolidate_ivf_index().await.unwrap();
+    assert!(!first.skipped, "la primera construye con 60 embeddings");
+    let fjv1 = dir.join("silva.fjv1");
+    assert!(fjv1.exists(), ".fjv1 existe tras la construccion");
+
+    // Todos recien creados (last_agent_access = 0, created_at = ahora): ninguna
+    // transicion de lifecycle y ninguna purga de vectores.
+    let (_, _, _, purged) = db.apply_lifecycle_transitions().await.unwrap();
+    assert_eq!(purged, 0, "sin candidatos viejos la pasada no purga nada");
+
+    assert!(fjv1.exists(), "sin purga el .fjv1 no se toca");
+    assert!(db.ivf_searcher.read().unwrap().is_some(), "sin purga el searcher sigue vivo");
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
     // Smoke test for the cluster_summaries bug class (found 2026-08-31, commit
     // 7648a7a): a fresh database must have cluster_summaries EXISTING after the
     // full production init path -- migrations run first (stamped-but-skipped on
@@ -3073,6 +3177,48 @@ async fn ivf_excludes_anchors_and_does_not_rebuild_because_of_them() {
         .unwrap();
     let upgraded = db.consolidate_ivf_index().await.unwrap();
     assert!(!upgraded.skipped, "un almacen anterior se reconstruye una vez");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Una construccion en curso no puede resucitar el indice que una purga acaba de invalidar:
+/// la invalidacion espera a que termine y borra despues. MUTACION: quitar el cerrojo de
+/// `invalidate_vector_indexes` deja el .fjv1 viejo en disco.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalidation_waits_for_a_running_ivf_build() {
+    let dir = std::env::temp_dir().join(format!("silva_ivf_race_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = std::sync::Arc::new(SilvaDB::open(dir.join("silva.db").to_str().unwrap()).unwrap());
+    db.init_schema().await.unwrap();
+    for i in 0..60usize {
+        let id = format!("race{i}");
+        db.upsert_node(&id, "note", &format!("race {i}"), "{}").await.unwrap();
+        let mut emb = vec![0.0f32; 32];
+        emb[i % 32] = 1.0 + i as f32 * 0.01;
+        db.save_embedding(&id, &emb, "test", None).await.unwrap();
+    }
+    let (in_compute_tx, in_compute_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let builder = db.clone();
+    let build = tokio::spawn(async move {
+        builder
+            .consolidate_ivf_index_with(move |vectors, nlist| {
+                in_compute_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                crate::memory::ivf_index::kmeans_plus_plus(vectors, nlist, 10)
+            })
+            .await
+            .unwrap()
+    });
+    tokio::task::block_in_place(|| in_compute_rx.recv().unwrap());
+    let purger = db.clone();
+    let invalidation = tokio::spawn(async move { purger.invalidate_vector_indexes().await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    release_tx.send(()).unwrap();
+    build.await.unwrap();
+    invalidation.await.unwrap();
+    assert!(!dir.join("silva.fjv1").exists(), "la invalidacion debe ir despues de la construccion");
+    assert!(db.mmap_store.read().unwrap().is_none(), "no queda almacen con vectores purgados");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

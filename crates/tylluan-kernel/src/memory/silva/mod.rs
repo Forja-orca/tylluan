@@ -255,6 +255,9 @@ pub struct SilvaDB {
     pub(crate) ivf_searcher: Arc<RwLock<Option<crate::memory::ivf_index::IVFSearcher>>>,
     /// Path to the .fjv1 mmap file (derived from SQLite db_path)
     pub(crate) mmap_path: Option<PathBuf>,
+    /// Un solo constructor o invalidador del indice a la vez: sin esto, una construccion que
+    /// leyo antes de una purga reescribia el .fjv1 con los vectores purgados.
+    pub(crate) index_build_lock: tokio::sync::Mutex<()>,
     /// HNSW index for approximate nearest neighbor search (built at >= 12k nodes)
     pub(crate) hnsw: tokio::sync::RwLock<Option<crate::memory::silva::hnsw::HnswIndex>>,
     /// Query embedding cache (TTL 5min, LRU 256). Caches recall-path embeddings
@@ -395,6 +398,7 @@ impl SilvaDB {
             mmap_store: Arc::new(RwLock::new(None)),
             ivf_searcher: Arc::new(RwLock::new(None)),
             mmap_path: Some(mmap_path),
+            index_build_lock: tokio::sync::Mutex::new(()),
             hnsw: tokio::sync::RwLock::new(None),
             query_embed_cache: Arc::new(query_cache::QueryEmbeddingCache::new()),
             sparse_engine: std::sync::Mutex::new(None),
@@ -582,6 +586,7 @@ impl SilvaDB {
             mmap_store: Arc::new(RwLock::new(None)),
             ivf_searcher: Arc::new(RwLock::new(None)),
             mmap_path: None,
+            index_build_lock: tokio::sync::Mutex::new(()),
             hnsw: tokio::sync::RwLock::new(None),
             query_embed_cache: Arc::new(query_cache::QueryEmbeddingCache::new()),
             sparse_engine: std::sync::Mutex::new(None),
@@ -728,12 +733,15 @@ impl SilvaDB {
     /// query serves a ghost vector after node_embeddings rows are purged.
     ///
     /// Used by vector tiering (ADR-012 archived transition). The .fjv1 file is
-    /// DELETED here so no ghost vector survives invalidation: the next startup's
-    /// `consolidate_ivf_index` sees the file missing and rebuilds from SQLite,
-    /// which is the source of truth (missing file = stale by definition). The
-    /// DB-persisted HNSW blob is likewise rebuilt from the surviving rows by
+    /// DELETED here so no ghost vector survives invalidation: `consolidate_ivf_index`
+    /// sees the file missing and rebuilds from SQLite, which is the source of
+    /// truth (missing file = stale by definition). IVF-REHACER: the caller
+    /// (`apply_lifecycle_transitions`) triggers that rebuild immediately after
+    /// invalidating, instead of waiting for the next startup or the 6 h pass.
+    /// The DB-persisted HNSW blob is likewise rebuilt from the surviving rows by
     /// `rebuild_hnsw_if_needed`.
     pub(crate) async fn invalidate_vector_indexes(&self) {
+        let _build = self.index_build_lock.lock().await;
         *self.mmap_store.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         *self.ivf_searcher.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         *self.hnsw.write().await = None;
