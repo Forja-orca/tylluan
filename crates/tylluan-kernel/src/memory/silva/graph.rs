@@ -558,17 +558,22 @@ impl super::SilvaDB {
             let fjv1_exists = self.mmap_path.as_ref().map(|p| p.exists()).unwrap_or(false);
 
             if centroid_count > 0 && fjv1_exists {
+                // Misma poblacion que la carga de abajo: contar tambien las anclas daria
+                // el indice por viejo en cada arranque cuando superan el 10 %.
                 let current_embeddings: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM node_embeddings",
+                    "SELECT COUNT(*) FROM node_embeddings ne JOIN nodes n ON n.id = ne.node_id \
+                     WHERE n.type NOT IN ('routing_anchor', 'routing_anchor_archived')",
                     [],
                     |r| r.get(0),
                 ).unwrap_or(0);
                 let last_build_count: i64 = conn.query_row(
-                    "SELECT CAST(value AS INTEGER) FROM silva_kv WHERE key = 'ivf_last_build_count'",
+                    "SELECT CAST(value AS INTEGER) FROM silva_kv WHERE key = 'ivf_last_build_count_v2'",
                     [],
                     |r| r.get(0),
                 ).unwrap_or(0);
 
+                // _v2: un almacen anterior (contado con anclas) no tiene la clave y
+                // por tanto se reconstruye una vez al actualizar.
                 let is_stale = last_build_count == 0
                     || current_embeddings > last_build_count + (last_build_count / 10)
                     // ADR-012 guard: a significant shrink means embeddings were
@@ -597,8 +602,17 @@ impl super::SilvaDB {
             }
 
             // 2. Load all embeddings
+            // BUSQUEDA-FIX (TL 29-dic): las anclas se excluyen AL CONSTRUIR el
+            // indice — el almacen IVF no debe llevar vectores que el recuerdo
+            // no debe ver (en produccion 2000 routing_anchor_archived
+            // re-embebidos). node_embeddings no guarda el tipo: se une con
+            // nodes. El contador ivf_last_build_count queda con los vectores
+            // que entran al almacen (los filtrados).
             let mut stmt = conn.prepare(
-                "SELECT node_id, embedding FROM node_embeddings LIMIT 100000"
+                "SELECT ne.node_id, ne.embedding FROM node_embeddings ne \
+                 JOIN nodes n ON n.id = ne.node_id \
+                 WHERE n.type NOT IN ('routing_anchor', 'routing_anchor_archived') \
+                 LIMIT 100000"
             )?;
             let rows = stmt.query_map([], |row| {
                 let id: String = row.get(0)?;
@@ -658,7 +672,7 @@ impl super::SilvaDB {
                 ])?;
             }
             let _ = conn.execute(
-                "INSERT OR REPLACE INTO silva_kv (key, value) VALUES ('ivf_last_build_count', ?1)",
+                "INSERT OR REPLACE INTO silva_kv (key, value) VALUES ('ivf_last_build_count_v2', ?1)",
                 params![vectors.len().to_string()],
             );
             Ok(())
