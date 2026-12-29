@@ -676,9 +676,11 @@ impl super::SilvaDB {
     ///
     /// Vector tiering: transitioning to `archived` purges the node's embedding
     /// row (preserving node + FTS5 + edges) and invalidates the in-memory
-    /// IVF/HNSW indexes so no ghost vector is served. The .fjv1 is rebuilt at
-    /// next startup — `consolidate_ivf_index` now also treats a >1/3 shrink
-    /// as stale.
+    /// IVF/HNSW indexes so no ghost vector is served. IVF-REHACER: the purge
+    /// triggers an immediate rebuild (one `consolidate_ivf_index`), so the
+    /// index is only missing while it is being rebuilt, not until the next
+    /// consolidate; the 6 h pass and the next startup remain fallbacks —
+    /// `consolidate_ivf_index` also treats a >1/3 shrink as stale.
     ///
     /// Returns (active→quiet, quiet→consolidated, consolidated→archived,
     /// embeddings_purged).
@@ -791,6 +793,24 @@ impl super::SilvaDB {
 
         if purged > 0 {
             self.invalidate_vector_indexes().await;
+            // IVF-REHACER (TL 29-dic): invalidate_vector_indexes borra el .fjv1
+            // y los indices en memoria (IVF/HNSW) para no servir vectores
+            // fantasma; sin reconstruccion inmediata el kernel sirve SIN indice
+            // hasta la pasada de 6 h o el siguiente arranque (medido en
+            // produccion: mediana 7,0 s contra 4,4 y maximo 52 s contra 6).
+            // Reconstruir aqui UNA vez, tras la purga que lo invalido: el
+            // k-means corre sin el candado de la conexion (arreglo del 15-dic),
+            // asi que el recuerdo no se bloquea; esta pasada corre en el bucle
+            // de NightConsolidation (fondo, primer ciclo a los 600 s del boot),
+            // no en el arranque. Sin purga (guard de arriba) no se reconstruye.
+            match self.consolidate_ivf_index().await {
+                Ok(r) if !r.skipped => info!(
+                    "🔬 IVF reconstruido tras la purga de vectores: {} centroides en {}ms",
+                    r.n_centroids, r.elapsed_ms
+                ),
+                Ok(_) => {}
+                Err(e) => warn!("🔬 La reconstruccion IVF tras la purga fallo: {e}"),
+            }
         }
 
         Ok((a2q, q2c, c2a, purged as usize))

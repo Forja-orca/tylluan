@@ -541,6 +541,7 @@ impl super::SilvaDB {
             Vectors(Vec<String>, Vec<Vec<f32>>),
         }
 
+        let _build = self.index_build_lock.lock().await;
         let start = std::time::Instant::now();
         const IVF_MIN_VECTORS: usize = 50;
 
