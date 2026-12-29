@@ -159,9 +159,13 @@ pub async fn memory_search_handler(State(state): State<Arc<HttpState>>, Query(p)
         .bound_agent_id
         .clone()
         .unwrap_or_else(|| principal.canonical_agent_id());
+    // BUSQUEDA-FIX (TL 29-dic): la secuencia de nodos activos (sobre-muestreo
+    // x3 + filtro lifecycle ANTES del corte por limite) vive en
+    // `search_hybrid_active` de SilvaDB: el manejador y el test de la secuencia
+    // comparten el mismo codigo (el test ejecuta el metodo, no una copia).
     let mut results = state
         .silva
-        .search_hybrid(query, query_embedding.as_deref(), limit, None, false)
+        .search_hybrid_active(query, query_embedding.as_deref(), limit)
         .await
         .unwrap_or_default();
     if !principal.is_operator() {

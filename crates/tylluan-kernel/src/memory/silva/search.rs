@@ -199,8 +199,16 @@ impl super::SilvaDB {
         let expected = self.expected_embedding_snapshot();
         let result = tokio::task::block_in_place(|| {
             let conn = self.conn_timed();
+            // BUSQUEDA-FIX (TL 29-dic): las anclas se excluyen ANTES de la
+            // ventana de 5000. node_embeddings no guarda el tipo, asi que se
+            // une con nodes; en produccion 2000 routing_anchor_archived
+            // re-embebidos ocupaban los 5000 vectores mas recientes (+71
+            // routing_anchor activas) y consumian puestos del recall.
             let mut stmt = conn.prepare(
-                "SELECT node_id, embedding, model_name, model_hash FROM node_embeddings ORDER BY rowid DESC LIMIT 5000"
+                "SELECT ne.node_id, ne.embedding, ne.model_name, ne.model_hash FROM node_embeddings ne \
+                 JOIN nodes n ON n.id = ne.node_id \
+                 WHERE n.type NOT IN ('routing_anchor', 'routing_anchor_archived') \
+                 ORDER BY ne.rowid DESC LIMIT 5000"
             )?;
 
             let q_norm_sq: f32 = query_embedding.iter().map(|&v| v * v).sum();
@@ -513,6 +521,25 @@ impl super::SilvaDB {
             }
         }
 
+        // BUSQUEDA-FIX (TL 29-dic): las anclas de enrutamiento no son recuerdo.
+        // Capa 1 (la que carga): exclusion ANTES del corte por limite de cada
+        // fuente -- en el SQL de `search_impl` (ramas FTS y LIKE, sin tipos;
+        // ahi las anclas consumian 107 de 300 puestos en el top-5 medido,
+        // DOLOR-BUSQUEDA-tl/INFORME.md), en el SQL de `search_vector_linear`
+        // (ventana de 5000), al construir el indice IVF (el almacen no lleva
+        // anclas) y en el SQL de la fuente sparse (ventana de 20000). Capa 2
+        // (esta, red de seguridad): aqui se descartan tambien la fuente graph
+        // y cualquier ancla de un almacen IVF viejo que aun lleve anclas, antes
+        // de ordenar y cortar por limite. Se cubren AMBOS tipos:
+        // `routing_anchor` y `routing_anchor_archived` (3.154 archivadas en
+        // produccion, verificadas en silva.db). Los lectores dedicados
+        // (`match_by_anchors`, `get_routing_anchors`) y las busquedas con tipos
+        // explicitos no cambian.
+        final_results.retain(|(node, _)| {
+            let t = node.node_type.to_lowercase();
+            t != "routing_anchor" && t != "routing_anchor_archived"
+        });
+
         // Apply post-RRF type filter if provided
         if let Some(filter) = type_filter {
             final_results.retain(|(node, _)| node.node_type.to_lowercase() == filter.to_lowercase());
@@ -523,6 +550,35 @@ impl super::SilvaDB {
 
         let meta = graph_meta.unwrap_or_default();
         Ok((final_results, meta))
+    }
+
+    /// BUSQUEDA-FIX (TL 29-dic): busqueda hibrida para la API de memoria con
+    /// politica de nodos activos: sobre-muestreo x3, filtro lifecycle ANTES del
+    /// corte por limite, corte. Vive aqui (no en el handler) para que el test
+    /// de la secuencia ejecute el mismo codigo que llama
+    /// `memory_search_handler`: mutar el filtro dentro de este metodo hace
+    /// fallar el test.
+    pub async fn search_hybrid_active(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<(GraphNode, f32)>> {
+        let source_limit = limit.saturating_mul(3).max(limit);
+        let mut results = self
+            .search_hybrid(query, query_embedding, source_limit, None, false)
+            .await
+            .unwrap_or_default();
+        let candidate_ids: Vec<String> = results.iter().map(|(n, _)| n.id.clone()).collect();
+        let archived_ids = self
+            .archived_lifecycle_ids_among(&candidate_ids)
+            .await
+            .unwrap_or_default();
+        if !archived_ids.is_empty() {
+            results.retain(|(n, _)| !archived_ids.contains(&n.id));
+        }
+        results.truncate(limit);
+        Ok(results)
     }
 
     /// Agent-facing hybrid recall with an explicit archived-node policy.
@@ -818,6 +874,9 @@ impl super::SilvaDB {
     /// Single JOINed query (no N+1); dot product over shared indices; returns
     /// only nodes with a positive score, best first. Lifecycle/quarantine
     /// filtering stays post-fusion in search_hybrid (same as the other sources).
+    /// BUSQUEDA-FIX (TL 29-dic): los tipos de ancla se excluyen AQUI, antes de
+    /// la ventana de 20000 — la fuente sparse no debe consumar puestos del
+    /// limite (mismo criterio que la via lineal).
     pub(crate) async fn search_sparse_candidates(
         &self,
         query: &crate::router::embeddings::SparseVec,
@@ -833,7 +892,9 @@ impl super::SilvaDB {
                         s.indices, s.vals
                  FROM node_sparse_embeddings s
                  JOIN nodes n ON n.id = s.node_id
-                 WHERE n.weight > 0.005 LIMIT 20000"
+                 WHERE n.weight > 0.005
+                   AND n.type NOT IN ('routing_anchor', 'routing_anchor_archived')
+                 LIMIT 20000"
             )?;
             let mapped = stmt.query_map([], |row| {
                 let node = Self::map_node_row(row)?;
@@ -987,6 +1048,7 @@ pub const LIKE_FALLBACK_WINDOW_ROWS: usize = 8000;
                              FROM nodes_fts f
                              JOIN nodes n ON n.rowid = f.rowid
                              WHERE nodes_fts MATCH ?1
+                               AND n.type NOT IN ('routing_anchor', 'routing_anchor_archived')
                              ORDER BY bm25(nodes_fts, 10.0, 5.0, 5.0)
                              LIMIT {max_results}"
                         ),
@@ -1073,6 +1135,7 @@ pub const LIKE_FALLBACK_WINDOW_ROWS: usize = 8000;
                     "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, created_at, updated_at, valid_from, valid_until, shareable, provenance FROM nodes
                      WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) - ?2 FROM nodes)
                        AND (LOWER(content) LIKE ?1 OR LOWER(metadata) LIKE ?1)
+                       AND type NOT IN ('routing_anchor', 'routing_anchor_archived')
                      ORDER BY weight DESC
                      LIMIT {max_results}"
                 );

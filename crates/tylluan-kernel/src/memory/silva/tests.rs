@@ -2873,3 +2873,206 @@ async fn paso1_tras_purgar_las_anclas_se_vuelven_a_sembrar_y_lo_demas_no() {
     assert_eq!(n, 1, "solo vuelve el ancla");
 }
 
+/// BUSQUEDA-FIX (TL 29-dic): las anclas de enrutamiento no salen en la busqueda
+/// hibrida de recuerdo. Con mas anclas que el limite (5 > 2), el recuerdo real
+/// sigue saliendo. La exclusion que carga vive en el SQL de `search_impl`
+/// (rama FTS sin tipos, ANTES del LIMIT); el retain de fusion es red de
+/// seguridad para vector/graph/sparse. Mutacion: quitar el
+/// `AND n.type NOT IN (...)` del FTS -> las anclas (termino repetido -> BM25
+/// mas alto) llenan el top-2, el recuerdo real desaparece y este test falla.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_hybrid_excludes_routing_anchors_before_limit() {
+    let db = test_silva().await;
+    for i in 0..5 {
+        db.upsert_node(
+            &format!("routing_anchor:coloquio:{i}"),
+            "routing_anchor",
+            "zebraquery publicar en coloquio zebraquery zebraquery",
+            "{}",
+        )
+        .await
+        .unwrap();
+    }
+    db.upsert_node(
+        "routing_anchor:arch:1",
+        "routing_anchor_archived",
+        "zebraquery ancla archivada zebraquery zebraquery",
+        "{}",
+    )
+    .await
+    .unwrap();
+    db.upsert_node("recuerdo-real", "note", "despliegue del kernel zebraquery", "{}")
+        .await
+        .unwrap();
+
+    let results = db.search_hybrid("zebraquery", None, 2, None, false).await.unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|(n, _)| n.node_type != "routing_anchor"
+                && n.node_type != "routing_anchor_archived"),
+        "ninguna ancla debe salir en el recuerdo hibrido"
+    );
+    assert!(
+        results.iter().any(|(n, _)| n.id == "recuerdo-real"),
+        "con mas anclas que el limite, el recuerdo real sigue saliendo"
+    );
+}
+
+/// BUSQUEDA-FIX (TL 29-dic): GET/POST /api/v1/memory/search excluye los nodos
+/// lifecycle-archived. La secuencia vive en `SilvaDB::search_hybrid_active`
+/// (sobre-muestreo x3 -> archived_lifecycle_ids_among -> retain -> truncate),
+/// que es exactamente lo que llama `memory_search_handler`: el test ejecuta el
+/// metodo que usa el manejador, no una copia suya. Mutacion: quitar el retain
+/// de `search_hybrid_active` -> el archivado sale y este test falla.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_search_sequence_excludes_archived_nodes() {
+    let db = test_silva().await;
+    db.upsert_node("mf-activo", "note", "despliegue zebraquery activo", "{}")
+        .await
+        .unwrap();
+    db.upsert_node("mf-archivado", "note", "despliegue zebraquery archivado", "{}")
+        .await
+        .unwrap();
+    {
+        let conn = db.conn.lock().await;
+        conn.execute(
+            "UPDATE nodes SET lifecycle_state = 'archived' WHERE id = 'mf-archivado'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let results = db.search_hybrid_active("zebraquery", None, 5).await.unwrap();
+    assert!(
+        results.iter().any(|(n, _)| n.id == "mf-activo"),
+        "el recuerdo activo sigue saliendo"
+    );
+    assert!(
+        results.iter().all(|(n, _)| n.id != "mf-archivado"),
+        "el recuerdo archivado no sale"
+    );
+}
+
+/// BUSQUEDA-FIX (TL 29-dic): la fuente vectorial lineal excluye los dos tipos
+/// de ancla ANTES de la ventana de 5000 (JOIN con nodes + WHERE en el SQL).
+/// Con mas anclas que el limite (3 > 2) y mayor similitud que el recuerdo
+/// real, sin el filtro las anclas llenan el top-2 y el recuerdo real
+/// desaparece. Embeddings guardados a mano (sin motor de embeddings).
+/// Mutacion: quitar el `WHERE n.type NOT IN (...)` del SQL lineal -> este
+/// test falla.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_vector_linear_excludes_routing_anchors() {
+    let db = test_silva().await;
+    db.upsert_node("lin-real", "note", "recuerdo vectorial real", "{}")
+        .await
+        .unwrap();
+    for i in 0..2 {
+        db.upsert_node(&format!("lin-anchor:{i}"), "routing_anchor", "ancla vectorial", "{}")
+            .await
+            .unwrap();
+    }
+    db.upsert_node("lin-anchor-arch", "routing_anchor_archived", "ancla archivada", "{}")
+        .await
+        .unwrap();
+    // Las anclas van pegadas a la consulta; el recuerdo real ligeramente
+    // girado: las anclas ganan en similitud (sin filtro ocuparian el top-2).
+    db.save_embedding("lin-real", &[0.95, 0.312, 0.0, 0.0], "mxbai", None)
+        .await
+        .unwrap();
+    db.save_embedding("lin-anchor:0", &[1.0, 0.0, 0.0, 0.0], "mxbai", None)
+        .await
+        .unwrap();
+    db.save_embedding("lin-anchor:1", &[1.0, 0.0, 0.0, 0.0], "mxbai", None)
+        .await
+        .unwrap();
+    db.save_embedding("lin-anchor-arch", &[1.0, 0.0, 0.0, 0.0], "mxbai", None)
+        .await
+        .unwrap();
+
+    // Sin HNSW ni almacen IVF instalados: search_vector cae en la via lineal.
+    let results = db.search_vector(&[1.0, 0.0, 0.0, 0.0], 2).await.unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|(n, _)| n.node_type != "routing_anchor"
+                && n.node_type != "routing_anchor_archived"),
+        "ninguna ancla debe salir en la via vectorial"
+    );
+    assert!(
+        results.iter().any(|(n, _)| n.id == "lin-real"),
+        "con mas anclas que el limite, el recuerdo real sigue saliendo"
+    );
+}
+
+/// BUSQUEDA-FIX (TL 29-dic): el default de `reindex_skip_types` incluye
+/// `routing_anchor_archived` — el re-embedder deja de re-embeder las anclas
+/// archivadas (en produccion 2000 re-embebidos ocupaban la ventana de 5000 del
+/// busco lineal). `routing_anchor` y el resto de tipos NO cambian.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_embeddings_default_skips_archived_anchors() {
+    let db = test_silva().await;
+    db.upsert_node("def-arch", "routing_anchor_archived", "a", "{}")
+        .await
+        .unwrap();
+    db.upsert_node("def-anchor", "routing_anchor", "a", "{}").await.unwrap();
+    db.upsert_node("def-note", "note", "n", "{}").await.unwrap();
+
+    let skip = crate::config::MemoryConfig::default().reindex_skip_types;
+    assert_eq!(
+        skip,
+        vec!["routing_anchor_archived".to_string()],
+        "el default debe incluir solo las anclas archivadas"
+    );
+    let stale = db
+        .get_stale_embeddings("mxbai", Some("sha256:x"), &skip)
+        .await
+        .unwrap();
+    assert!(
+        !stale.contains(&"def-arch".to_string()),
+        "la ancla archivada queda fuera del listado stale"
+    );
+    assert!(
+        stale.contains(&"def-anchor".to_string()),
+        "routing_anchor sigue entrando en stale (no cambia)"
+    );
+    assert!(
+        stale.contains(&"def-note".to_string()),
+        "note sigue entrando en stale (no cambia)"
+    );
+}
+
+/// El indice IVF no lleva anclas, y que las anclas superen el 10 % de los
+/// vectores no lo da por viejo en la siguiente comprobacion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ivf_excludes_anchors_and_does_not_rebuild_because_of_them() {
+    let dir = std::env::temp_dir().join(format!("silva_ivf_anchor_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = SilvaDB::open(dir.join("silva.db").to_str().unwrap()).unwrap();
+    db.init_schema().await.unwrap();
+    for i in 0..80usize {
+        let id = format!("n{i}");
+        let kind = if i < 60 { "memory" } else { "routing_anchor" };
+        db.upsert_node(&id, kind, &format!("contenido {i}"), "{}").await.unwrap();
+        let mut emb = vec![0.0f32; 32];
+        emb[i % 8] = 1.0 + i as f32 * 0.01;
+        db.save_embedding(&id, &emb, "test", None).await.unwrap();
+    }
+    let first = db.consolidate_ivf_index().await.unwrap();
+    assert!(!first.skipped, "la primera construye");
+    let built: i64 = db.conn.lock().await
+        .query_row("SELECT CAST(value AS INTEGER) FROM silva_kv WHERE key LIKE 'ivf_last_build_count%'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(built, 60, "las anclas no entran en el indice");
+    let second = db.consolidate_ivf_index().await.unwrap();
+    assert!(second.skipped, "sin cambios no se reconstruye");
+    // Actualizacion: el almacen antiguo solo tiene la clave vieja, contada con anclas (80).
+    db.conn.lock().await
+        .execute_batch("DELETE FROM silva_kv WHERE key LIKE 'ivf_last_build_count%'; \
+                        INSERT INTO silva_kv (key, value) VALUES ('ivf_last_build_count', '80')")
+        .unwrap();
+    let upgraded = db.consolidate_ivf_index().await.unwrap();
+    assert!(!upgraded.skipped, "un almacen anterior se reconstruye una vez");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -14,6 +14,37 @@ use super::handle_tylluan_do;
 use super::routing::{maybe_auto_extract_triples, record_activity_trace, run_agent_handshake};
 use crate::transport::server::utils::extract_path_from_intent;
 
+/// BUSQUEDA-FIX (TL 29-dic): cabecera de una orden para la ancla aprendida.
+/// La ancla guarda solo la cabecera, nunca el mensaje: corta en el primer ':'
+/// seguido de espacio o de final de linea, o en el primer salto de linea; como
+/// mucho 120 caracteres (por caracteres, no por bytes). El ':' de una ruta
+/// Windows (E:\x) o de una URL (http://...) no corta porque va seguido de '/',
+/// no de espacio. Antes se guardaba la orden entera con el mensaje incluido
+/// (mediana 523 caracteres en produccion; DOLOR-BUSQUEDA-tl/INFORME.md).
+fn anchor_header(intent: &str) -> String {
+    let intent = intent.trim();
+    let chars: Vec<char> = intent.chars().collect();
+    let mut cut = chars.len();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\n' {
+            cut = i;
+            break;
+        }
+        if c == ':' && (i + 1 >= chars.len() || chars[i + 1].is_whitespace()) {
+            cut = i;
+            break;
+        }
+    }
+    let header = chars[..cut].iter().collect::<String>();
+    let header = header.trim();
+    if header.is_empty() {
+        // Sin cabecera util (p. ej. la orden empieza por ':'): cae al texto
+        // recortado, nunca vacio.
+        return intent.trim().chars().take(120).collect();
+    }
+    header.chars().take(120).collect()
+}
+
 /// Auto-capture friction events from guild tool call results.
 /// Parses common error patterns and logs them to the friction tracking system.
 fn capture_friction_from_result(intent: &str, guild: &str, tool: &str, result_text: &str) {
@@ -216,7 +247,7 @@ pub(super) async fn post_process_outcome(
 
         let silva_anchor = server.silva.clone();
         let engine_anchor = server.matcher.engine_arc();
-        let intent_anchor = intent.to_string();
+        let intent_anchor = anchor_header(intent);
         let guild_anchor = guild_name.to_string();
         tokio::spawn(async move {
             let embedding = engine_anchor.as_ref()
@@ -397,4 +428,48 @@ pub(super) async fn persist_remember(
         "label": trace.chars().take(100).collect::<String>(),
         "ts": chrono::Utc::now().timestamp_millis()
     }));
+}
+
+#[cfg(test)]
+mod outcome_anchor_header_tests {
+    use super::anchor_header;
+
+    /// Prueba del encargo: la ancla aprendida guarda solo la cabecera, nunca el mensaje.
+    #[test]
+    fn learned_anchor_keeps_only_header_before_colon() {
+        let intent = format!("publica en coloquio general: {}", "mensaje largo ".repeat(20));
+        assert_eq!(anchor_header(&intent), "publica en coloquio general");
+    }
+
+    /// Prueba del encargo: una ruta tipo "E:/x" no deja el ancla en "lee E".
+    #[test]
+    fn windows_path_colon_does_not_cut_the_header() {
+        assert_eq!(
+            anchor_header("lee E:/tylluan/registry.json"),
+            "lee E:/tylluan/registry.json"
+        );
+    }
+
+    /// Un salto de linea inicial no puede acabar guardando el mensaje.
+    #[test]
+    fn leading_newline_still_keeps_only_the_header() {
+        assert_eq!(anchor_header("\npublica en coloquio: mensaje"), "publica en coloquio");
+    }
+
+    #[test]
+    fn newline_cuts_the_header() {
+        assert_eq!(
+            anchor_header("publica en coloquio\ntodo el mensaje"),
+            "publica en coloquio"
+        );
+    }
+
+    /// El techo son 120 CARACTERES, no bytes (la n-tilde cuenta como 1 caracter).
+    #[test]
+    fn header_is_capped_at_120_characters_not_bytes() {
+        let intent = format!("{}ñ{}", "a".repeat(119), "b".repeat(50));
+        let header = anchor_header(&intent);
+        assert_eq!(header.chars().count(), 120);
+        assert_eq!(header, format!("{}ñ", "a".repeat(119)));
+    }
 }
