@@ -68,7 +68,23 @@ pub async fn dream_status_handler(State(state): State<Arc<HttpState>>) -> impl I
     let nodes_with_topic = state.silva.count_nodes_with_topic_key().await.unwrap_or(0);
 
     let contradiction_pct = (100 * contradictions).checked_div(total_edges).unwrap_or(0);
-    let embedding_coverage = (100 * nodes_with_embedding).checked_div(total_nodes).unwrap_or(0);
+    // REEMBED-ARCHIVADOS (TL 29-dic, segunda pasada): la cobertura dividia por
+    // TODOS los nodos, archivados incluidos; el mantenimiento purga sus
+    // vectores en cada ciclo, asi que el porcentaje salia mas bajo que el del
+    // endpoint de re-embed y los dos numeros no cuadran. Ahora es la misma
+    // funcion embedding_coverage (excluye archivados): cuadran por
+    // construccion, igual que el endpoint D3 de mod.rs.
+    let skip_types = state
+        .config
+        .try_read()
+        .map(|c| c.memory.reindex_skip_types.clone())
+        .unwrap_or_default();
+    let embedding_coverage = state
+        .silva
+        .embedding_coverage(&skip_types)
+        .await
+        .map(|c| (100 * c.con_vector).checked_div(c.total).unwrap_or(0))
+        .unwrap_or(0);
     let topic_key_coverage = (100 * nodes_with_topic).checked_div(total_nodes).unwrap_or(0);
 
     let canary_assertions = serde_json::json!({

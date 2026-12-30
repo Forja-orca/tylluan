@@ -99,11 +99,16 @@ impl SilvaDB {
         let skip_types = skip_types.to_vec();
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
+            // REEMBED-ARCHIVADOS (TL 29-dic): fuera del recuento van los
+            // archivados; el mantenimiento purga sus vectores en cada ciclo y
+            // contarlos infla la cobertura. COALESCE: un lifecycle_state NULL
+            // (el esquema lo prohíbe, NOT NULL DEFAULT 'active') cuenta como
+            // activo en vez de perderse con != (logica de tres valores).
             let sql = format!(
                 "SELECT COUNT(*), \
                         COALESCE(SUM(CASE WHEN e.node_id IS NOT NULL THEN 1 ELSE 0 END), 0) \
                  FROM nodes n LEFT JOIN node_embeddings e ON e.node_id = n.id \
-                 WHERE 1 = 1{}",
+                 WHERE 1 = 1 AND COALESCE(n.lifecycle_state, '') != 'archived'{}",
                 skip_clause(&skip_types, 1)
             );
             let params_ref: Vec<&dyn rusqlite::ToSql> = skip_types
@@ -137,10 +142,15 @@ impl SilvaDB {
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
             // ?1 = cursor, ?2 = límite, skip_types desde ?3.
+            // REEMBED-ARCHIVADOS (TL 29-dic): fuera de la pagina van los
+            // archivados sin vector; re-embeberlos es churn (el mantenimiento
+            // purga sus vectores en el ciclo siguiente; medido en produccion:
+            // 8.528 de 8.829 archivados entraban al barrido en cada arranque).
+            // Mismo COALESCE que embedding_coverage para los NULL.
             let sql = format!(
                 "SELECT n.id, n.content, n.metadata FROM nodes n \
                  LEFT JOIN node_embeddings e ON e.node_id = n.id \
-                 WHERE e.node_id IS NULL AND n.id > ?1{} \
+                 WHERE e.node_id IS NULL AND COALESCE(n.lifecycle_state, '') != 'archived' AND n.id > ?1{} \
                  ORDER BY n.id ASC LIMIT ?2",
                 skip_clause(&skip_types, 3)
             );
@@ -487,5 +497,60 @@ mod tests {
         assert!(resto.completado);
         assert_eq!(resto.guardados, 4);
         assert_eq!(resto.cobertura_despues.sin_vector, 0);
+    }
+
+    /// REEMBED-ARCHIVADOS (TL 29-dic): los archivados quedan fuera de la pagina
+    /// y del recuento. El mantenimiento purga el vector de los archivados en
+    /// cada ciclo (maintenance.rs: DELETE FROM node_embeddings WHERE
+    /// lifecycle_state = 'archived'), asi que re-embeberlos es churn puro:
+    /// en produccion 8.528 de 8.829 archivados entraban al barrido en cada
+    /// arranque. lifecycle_state NULL: el esquema es NOT NULL DEFAULT 'active'
+    /// (schema.rs), pero COALESCE lo cuenta como activo en vez de perderlo
+    /// en silencio (la logica de tres valores de != descartaria las filas NULL).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn d3_archivados_fuera_de_pagina_y_recuento() {
+        let db = db_con_nodos().await;
+        let skip = vec!["session_digest".to_string()];
+        // Archivar 2 de los 7 sin vector y 1 con vector ya guardado.
+        tokio::task::block_in_place(|| {
+            let conn = db.conn.blocking_lock();
+            conn.execute(
+                "UPDATE nodes SET lifecycle_state = 'archived' WHERE id IN ('viejo:0', 'viejo:1', 'viejo:con-vector')",
+                [],
+            )
+            .unwrap();
+        });
+
+        // El recuento excluye los 3 archivados: quedan 5 lesson activos
+        // (7 - 2 archivados; con-vector archivado; excluido fuera por tipo).
+        let antes = db.embedding_coverage(&skip).await.unwrap();
+        assert_eq!((antes.total, antes.con_vector, antes.sin_vector), (5, 0, 5));
+
+        let vistos = std::sync::Arc::new(AtomicUsize::new(0));
+        let report = reembed_sin_vector_por_lotes(
+            &db,
+            "modelo-test",
+            None,
+            &skip,
+            3,
+            None,
+            std::time::Duration::ZERO,
+            embed_falso(vistos.clone()),
+        )
+        .await
+        .unwrap();
+
+        // La pagina solo entrega los 5 activos sin vector: sin churn de archivados.
+        assert_eq!(report.guardados, 5);
+        assert_eq!(vistos.load(Ordering::SeqCst), 5);
+        assert!(report.completado);
+        assert_eq!(report.cobertura_despues.sin_vector, 0);
+        // Los archivados siguen sin vector (el mantenimiento los purgaria igual).
+        for id in ["viejo:0", "viejo:1"] {
+            assert!(
+                db.get_node_embedding(id).await.unwrap().is_none(),
+                "{id} archivado no debe re-embeberse"
+            );
+        }
     }
 }

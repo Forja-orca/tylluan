@@ -1167,6 +1167,12 @@ impl super::SilvaDB {
     /// sparse signature at the same choke point. This is what makes
     /// `[silva] hybrid_sparse_enabled` safe to enable on an existing DB —
     /// signatures backfill automatically within one reindex tick.
+    ///
+    /// REEMBED-ARCHIVADOS (TL 29-dic, segunda pasada): los archivados quedan
+    /// fuera del listado. main.rs (reindexador cada 600 s) y api_memory.rs
+    /// (POST /memory/reindex) los re-vectorizaban en cada tick y el
+    /// mantenimiento los purgaba otra vez; al reactivarlos
+    /// (record_agent_access) vuelven a entrar solos.
     pub async fn get_stale_embeddings(
         &self,
         current_model: &str,
@@ -1190,12 +1196,19 @@ impl super::SilvaDB {
             };
             // U-VECTORES: lo reciente primero. El reindexador toma solo los primeros de
             // cada vuelta y, sin orden, un recuerdo nuevo esperaba detras de miles.
+            // REEMBED-ARCHIVADOS (TL 29-dic, segunda pasada): los archivados
+            // quedan fuera del listado stale; el mantenimiento purga sus
+            // vectores en cada ciclo y re-vectorizarlos era churn (medido en
+            // produccion: 8.528 de 8.829 archivados entraban al barrido).
+            // Mismo COALESCE que reembed.rs: un lifecycle_state NULL cuenta
+            // como activo en vez de perderse con != (logica de tres valores).
             let sql = format!(
                 "SELECT DISTINCT n.id FROM nodes n
                  LEFT JOIN node_embeddings e ON n.id = e.node_id
                  WHERE (e.node_id IS NULL
                     OR e.model_name != ?1
-                    OR (e.model_hash IS NOT NULL AND e.model_hash != ?3 AND ?2 IS NOT NULL AND e.model_hash != ?2){extra_missing_sparse}){skip_clause} \
+                    OR (e.model_hash IS NOT NULL AND e.model_hash != ?3 AND ?2 IS NOT NULL AND e.model_hash != ?2){extra_missing_sparse})
+                    AND COALESCE(n.lifecycle_state, '') != 'archived'{skip_clause} \
                  ORDER BY n.created_at DESC"
             );
             let mut stmt = conn.prepare(&sql)?;

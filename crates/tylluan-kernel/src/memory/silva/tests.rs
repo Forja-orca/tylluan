@@ -2406,6 +2406,61 @@ async fn stale_embeddings_skip_types_filters_only_listed_types() {
     assert!(filtered.contains(&"skip:episode".to_string()));
 }
 
+/// REEMBED-ARCHIVADOS (TL 29-dic, segunda pasada): el reindexador agnostico
+/// (main.rs cada 600 s y el endpoint /memory/reindex de api_memory.rs) tenia
+/// el mismo agujero que el re-embed: los archivados con vector desfasado o
+/// ausente entraban al listado stale y se re-vectorizaban en cada tick, solo
+/// para que el mantenimiento los purgara otra vez (churn medido en produccion:
+/// 8.528 de 8.829 archivados entraban al barrido en cada arranque).
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_embeddings_excludes_archived_nodes() {
+    let db = SilvaDB::in_memory().await.unwrap();
+    // Activo con hash viejo: stale, debe entrar.
+    db.upsert_node("ex:active", "note", "a", "{}").await.unwrap();
+    db.save_embedding("ex:active", &vec![0.0f32; 1024], "mxbai", Some("sha256:old")).await.unwrap();
+    // Archivado con hash viejo: fuera (sin el arreglo entra -> churn).
+    db.upsert_node("ex:arch-hash", "note", "b", "{}").await.unwrap();
+    db.save_embedding("ex:arch-hash", &vec![0.0f32; 1024], "mxbai", Some("sha256:old")).await.unwrap();
+    // Archivado sin vector: fuera (sin el arreglo entra por e.node_id IS NULL).
+    db.upsert_node("ex:arch-novec", "note", "c", "{}").await.unwrap();
+    db.conn.lock().await
+        .execute(
+            "UPDATE nodes SET lifecycle_state = 'archived' WHERE id IN ('ex:arch-hash', 'ex:arch-novec')",
+            [],
+        )
+        .unwrap();
+
+    let stale = db.get_stale_embeddings("mxbai", Some("sha256:new"), &[]).await.unwrap();
+    assert!(stale.contains(&"ex:active".to_string()), "activo con hash distinto sigue stale");
+    assert!(!stale.contains(&"ex:arch-hash".to_string()), "archivado con hash distinto NO entra (churn)");
+    assert!(!stale.contains(&"ex:arch-novec".to_string()), "archivado sin vector NO entra");
+}
+
+/// REEMBED-ARCHIVADOS (TL 29-dic, segunda pasada), punto 3: el caso real
+/// "restaurar de archivo -> el reindexador recupera el vector". record_agent_access
+/// reactiva el archivado (nodes.rs); al estar activo otra vez, el listado stale
+/// debe volver a recogerlo y el vector desfasado se re-vectoriza.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_embeddings_reactivated_archived_node_returns_to_reindexer() {
+    let db = SilvaDB::in_memory().await.unwrap();
+    db.upsert_node("rc:node", "note", "r", "{}").await.unwrap();
+    db.save_embedding("rc:node", &vec![0.0f32; 1024], "mxbai", Some("sha256:old")).await.unwrap();
+    db.conn.lock().await
+        .execute("UPDATE nodes SET lifecycle_state = 'archived' WHERE id = 'rc:node'", [])
+        .unwrap();
+
+    // Archivado: fuera del reindexador (churn evitado).
+    let stale = db.get_stale_embeddings("mxbai", Some("sha256:new"), &[]).await.unwrap();
+    assert!(!stale.contains(&"rc:node".to_string()), "archivado queda fuera del reindexado");
+
+    // Restauracion por acceso de agente: reactivacion (archived -> active).
+    db.record_agent_access("rc:node", 1_767_000_000).await.unwrap();
+
+    // El reindexador lo recupera: el vector desfasado se re-vectoriza.
+    let stale2 = db.get_stale_embeddings("mxbai", Some("sha256:new"), &[]).await.unwrap();
+    assert!(stale2.contains(&"rc:node".to_string()), "reactivado vuelve al reindexado");
+}
+
 /// T16 (ADR-019 step 2): federation peer ingestion must NEVER change
 /// `protected` nor the weight of an existing node; new peer nodes enter
 /// protected=0 / weight=1.0; other callers keep the standard semantics.
