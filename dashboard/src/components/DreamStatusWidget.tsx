@@ -130,7 +130,7 @@ export function DreamStatusWidget({ bridge }: DreamStatusWidgetProps) {
                 <Database className="w-3 h-3 text-muted-foreground" aria-hidden="true" /> Cobertura Embeddings
               </span>
               <span className="text-foreground font-mono">
-                {dreamStatus.graph?.embedding_coverage ?? 0}% ({dreamStatus.graph?.nodes_with_embedding ?? 0} / {dreamStatus.graph?.nodes ?? 0})
+                {dreamStatus.graph?.embedding_coverage ?? 0}%
               </span>
             </div>
             {(dreamStatus.graph?.embedding_coverage ?? 0) > 50 ? (
