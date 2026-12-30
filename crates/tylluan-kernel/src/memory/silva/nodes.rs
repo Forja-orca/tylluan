@@ -496,8 +496,16 @@ impl super::SilvaDB {
             // last_agent_access/reactivation_count en cada re-upsert.
             // Conservar es referenciar `nodes.` directamente.
             // Un par federado nunca reactiva: lo archivado aquí sigue archivado.
+            // Paso 1 media TL 28-dic 18:11 (2): el guardar explicito
+            // del operador (`operator_revive`, @skill:save tras su
+            // puerta) tambien revive lo archivado aunque el contenido
+            // sea el mismo; antes decia "saved" y seguia invisible.
+            // El housekeeping sin esa bandera conserva el estado.
             let contenido_nuevo = !federation_ingest
-                && existing.as_ref().map(|e| e.0 != content_hash).unwrap_or(false);
+                && existing
+                    .as_ref()
+                    .map(|e| e.0 != content_hash || operator_revive)
+                    .unwrap_or(false);
             let lifecycle_set = if contenido_nuevo {
                 "CASE WHEN nodes.lifecycle_state = 'archived' THEN 'active' ELSE nodes.lifecycle_state END"
             } else {
