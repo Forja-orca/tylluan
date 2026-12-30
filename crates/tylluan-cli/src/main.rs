@@ -2204,10 +2204,41 @@ async fn run_stop(
             } else {
                 None
             };
+            // La carpeta solo cuenta si se indico (flag, instancia o entorno);
+            // sin ella el kernel escribe el token en su directorio de trabajo.
+            let carpeta_explicita = data_dir.is_some()
+                || std::env::var("TYLLUAN_DATA_DIR").is_ok_and(|v| !v.trim().is_empty());
+            let token = token_de_parada(
+                token,
+                std::env::var("TYLLUAN_TOKEN").ok(),
+                carpeta_explicita.then_some(data_dir_resolved.as_path()),
+                pid_from_file == Some(pid),
+            );
             stop_instance(pid, graceful_port, token, &pid_file, pid_from_file, &mut sys).await?;
         }
     }
     Ok(())
+}
+
+/// Token del apagado ordenado. `--token` manda siempre. El de la instalación
+/// (entorno o fichero de ESA carpeta de datos) solo se envía si el proceso a
+/// parar es el del PID file: así no acaba en quien ocupe el puerto. Sin él,
+/// con `dev_mode=false` el kernel rechazaba la parada y se mataba el proceso.
+fn token_de_parada(
+    flag: Option<String>,
+    env: Option<String>,
+    carpeta: Option<&std::path::Path>,
+    pid_del_pid_file: bool,
+) -> Option<String> {
+    if !pid_del_pid_file {
+        return flag;
+    }
+    let ruta = match carpeta {
+        Some(dir) => token_file_path_from(dir.to_str()),
+        None => token_file_path(),
+    };
+    let fichero = std::fs::read_to_string(ruta).ok();
+    pick_token(flag, env, fichero)
 }
 
 async fn stop_instance(
@@ -2225,8 +2256,11 @@ async fn stop_instance(
     //    kernel's own hot-swap path uses).
     if let Some(p) = graceful_port {
         let url = format!("http://127.0.0.1:{p}/api/v1/admin/shutdown");
+        // Loopback con credencial: ni proxy del sistema ni redirecciones.
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let mut req = client.post(&url).header("host", "127.0.0.1");
         if let Some(t) = token.as_deref().filter(|t| !t.is_empty()) {
@@ -3576,6 +3610,20 @@ mod sandbox_token_tests {
             .get_arguments()
             .any(|arg| arg.get_long() == Some("token"));
         assert!(has_token, "`tylluan sandbox` debe aceptar --token");
+    }
+
+    #[test]
+    fn la_parada_solo_manda_el_token_de_su_propia_instancia() {
+        let dir = std::env::temp_dir().join(format!("tylluan-parada-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".tylluan-token"), "de-la-carpeta\n").unwrap();
+        let de_su_carpeta = token_de_parada(None, None, Some(&dir), true);
+        let proceso_ajeno = token_de_parada(None, Some("env".into()), Some(&dir), false);
+        let con_flag = token_de_parada(Some("flag".into()), None, Some(&dir), false);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(de_su_carpeta.as_deref(), Some("de-la-carpeta"));
+        assert_eq!(proceso_ajeno, None);
+        assert_eq!(con_flag.as_deref(), Some("flag"));
     }
 }
 
