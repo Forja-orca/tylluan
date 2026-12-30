@@ -4713,6 +4713,15 @@ mod tests {
             fs::write(&clave, "ab".repeat(32)).unwrap();
             let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
                 .join("System32");
+            // En un proceso elevado (CI) el fichero nace con dueno BA y la
+            // guarda de dueno no lo toca: aqui se prueba la clave propia.
+            let propio = sid_usuario_actual().expect("SID propio");
+            let dueno = std::process::Command::new(system32.join("icacls.exe"))
+                .arg(&clave)
+                .args(["/setowner", &format!("*{propio}")])
+                .output()
+                .unwrap();
+            assert!(dueno.status.success(), "fijar dueno: {}", dueno.status);
             let salida = std::process::Command::new(system32.join("icacls.exe"))
                 .arg(&clave)
                 .args(["/grant", "*S-1-5-32-545:(R)"])
