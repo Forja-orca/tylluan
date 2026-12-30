@@ -1827,10 +1827,16 @@ mod tests {
 
     /// Inventario real de rutas + config por defecto: 0 falsos positivos.
     /// Una ruta mutante nueva de clase baja sin puerta nombrada lo rompe.
+    /// El estado local (diario, planes, peers) NO entra: en una maquina con
+    /// historia el diario acumulado en data/ dava hallazgos (G-05) y bloqueaba
+    /// los push. Data_dir temporal vacio; las rutas (ROUTE_CLASSES + puertas
+    /// nombradas) y la config se comprueban igual que antes.
     #[test]
     fn inventario_real_sin_hallazgos_con_config_segura() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_db = dir.path().join("guild_audit.db");
         let cfg = crate::config::TylluanConfig::default();
-        let report = kernel_report(Some(&cfg));
+        let report = evaluate(&kernel_snapshot_at(Some(&cfg), dir.path(), &audit_db));
         assert!(report.findings.is_empty(), "hallazgos en estado limpio real: {:#?}", report.findings);
     }
 
