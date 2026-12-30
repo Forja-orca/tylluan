@@ -1477,7 +1477,8 @@ fn test_hnsw_serialize_roundtrip() {
     let points = vec![EmbPoint(vec![1.0f32, 0.0, 0.0]), EmbPoint(vec![0.0, 1.0, 0.0])];
     let values = vec!["n1".to_string(), "n2".to_string()];
     let map = Builder::default().build(points.clone(), values);
-    let index = HnswIndex { map, node_ids: vec!["n1".into(), "n2".into()], points };
+    // IVF-DIMS3 (ALTO 1): el indice ahora lleva la dimension con la que se construyo.
+    let index = HnswIndex { map, node_ids: vec!["n1".into(), "n2".into()], points, dim: 3 };
     let bytes = serialize_hnsw_data(&index).unwrap();
     assert!(!bytes.is_empty());
     let restored = deserialize_hnsw_rebuild(&bytes).unwrap();
@@ -3257,7 +3258,7 @@ async fn invalidation_waits_for_a_running_ivf_build() {
     let builder = db.clone();
     let build = tokio::spawn(async move {
         builder
-            .consolidate_ivf_index_with(move |vectors, nlist| {
+            .consolidate_ivf_index_with(None, move |vectors, nlist| {
                 in_compute_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
                 crate::memory::ivf_index::kmeans_plus_plus(vectors, nlist, 10)

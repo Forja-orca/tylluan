@@ -61,12 +61,19 @@ impl IVFSearcher {
 }
 
 /// Compute Euclidean (L2) distance squared.
+///
+/// IVF-DIMS: vectores de tamanos distintos NO se truncan al prefijo comun (el `min()`
+/// de antes comparaba, p.ej., una consulta 1024d contra un centroide 384d y devolvia una
+/// distancia finita engañosa). Un desajuste de longitud devuelve `INFINITY` para que el
+/// llamante vea que no son comparables y caiga a la busqueda lineal en vez de fiarse de
+/// una distancia truncada. En la construccion los vectores ya llegan filtrados por la
+/// dimension activa (graph.rs), asi que durante el k-means no hay desajuste.
 pub fn l2_distance(a: &[f32], b: &[f32]) -> f32 {
-    let len = a.len().min(b.len());
-    let a = &a[..len];
-    let b = &b[..len];
+    if a.len() != b.len() {
+        return f32::INFINITY;
+    }
     let mut dist = 0.0f32;
-    for i in 0..len {
+    for i in 0..a.len() {
         let diff = a[i] - b[i];
         dist += diff * diff;
     }
@@ -184,4 +191,26 @@ pub fn kmeans_plus_plus(vectors: &[Vec<f32>], nlist: u32, max_iterations: usize)
 
     let final_assignments = assign_to_centroids(vectors, &centroids);
     (centroids, final_assignments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::l2_distance;
+
+    // IVF-DIMS (rojo->verde): la busqueda no debe comparar vectores de tamanos distintos.
+    // Antes l2_distance truncaba al prefijo comun (min()); 1024d vs 384d daba 0.0 (engano).
+    // Ahora un desajuste de tamanos devuelve INFINITY para que el llamante caiga a la busqueda
+    // lineal en vez de fiarse de una distancia truncada.
+    #[test]
+    fn l2_distance_mismatched_dims_is_infinity_not_truncated() {
+        let a = vec![1.0f32; 1024];
+        let b = vec![1.0f32; 384];
+        assert_eq!(
+            l2_distance(&a, &b),
+            f32::INFINITY,
+            "tamanos distintos -> INFINITY, no truncar al prefijo comun"
+        );
+        let c = vec![1.0f32; 384];
+        assert_eq!(l2_distance(&b, &c), 0.0, "tamanos iguales -> distancia normal (0)");
+    }
 }
