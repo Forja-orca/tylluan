@@ -985,7 +985,7 @@ def test_herramientas_que_escriben_no_sobrescriben_codigo(entorno, monkeypatch):
     biome/captura/database/pdf escribian con la puerta de lectura y el
     restringido sobrescribia codigo que file_write deniega. Cada una
     con su pleno. Mutacion: volver una a lectura enrojece su caso."""
-    from guilds.builders.plugins import screenshot_tools
+    from guilds.builders.plugins import ffmpeg_tools, screenshot_tools
     from guilds.builders.plugins.database import db_export_csv
     from guilds.builders.plugins.ffmpeg_tools import video_trim
     from guilds.builders.plugins.formatter import format_code
@@ -1080,6 +1080,10 @@ def test_herramientas_que_escriben_no_sobrescriben_codigo(entorno, monkeypatch):
         assert "Renamed" in out, out[:300]
         out = seed_export(output_path=str(raiz / "guilds" / "seed.json"))
         assert "BLOCKED" not in out, out[:300]
+        # Solo se prueba la puerta: el CI no tiene ffmpeg instalado.
+        async def _sin_ffmpeg(cmd):
+            return 0, "", ""
+        monkeypatch.setattr(ffmpeg_tools, "_run_ffmpeg", _sin_ffmpeg)
         out = _run(video_trim(file_path=str(raiz / "clip.mp4"), start="0",
                               end="1",
                               output=str(raiz / "guilds" / "salida.mp4")))
@@ -1128,10 +1132,17 @@ def test_token_y_claves_denegados_para_todos(entorno):
         assert motivo, ruta
     # Ni por escaneo de contenido (rg/grep) sale la clave, a nadie.
     from guilds.scholars.plugins.search import search_content
+    # La clave tiene que estar dentro de lo que se escanea.
+    for nombre in ("identity.key", "otra.key"):
+        (raiz / nombre).write_text(CANARIO_CLAVE, encoding="utf-8")
     for veredicto in ("pleno", "restringido"):
         with _veredicto(veredicto):
             out = _run(search_content(query=CANARIO_CLAVE, path=str(raiz)))
-            assert CANARIO_CLAVE not in out, (veredicto, out[:300])
+            # El aviso "sin resultados" repite la consulta: se descuenta.
+            hallado = out.replace(f"'{CANARIO_CLAVE}'", "")
+            assert CANARIO_CLAVE not in hallado, (veredicto, out[:300])
+            assert ".tylluan-token" not in out and "otra.key" not in out, (
+                veredicto, out[:300])
             out = _run(search_content(query="legitimo", path=str(raiz)))
             assert "ok.txt" in out, (veredicto, out[:300])
 

@@ -477,10 +477,10 @@ fn exec_like_heuristic_measured_over_real_core_tools() {
         "coloquio_digest:279 _run_reasoning_background",
         "scheduler:132 _run_at_for",
         "scheduler:211 _run_deepeval_once",
-        "utils:85 run_command",
-        "utils:269 find_executable",
-        "utils:286 truncate_output",
-        "utils:381 safe_mcp_run",
+        "utils:87 run_command",
+        "utils:392 find_executable",
+        "utils:409 truncate_output",
+        "utils:504 safe_mcp_run",
         "vision:357 _run_vision",
     ];
     let fragile_keys: Vec<String> = fragile
