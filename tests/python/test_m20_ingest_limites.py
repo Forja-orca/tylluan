@@ -57,6 +57,11 @@ def _stubs():
     core_mod = types.ModuleType("guilds.core")
     utils_mod = types.ModuleType("guilds.core.utils")
     utils_mod.safe_mcp_run = lambda mcp: None
+    # U-GUILD-RUTAS: la puerta real se prueba en test_u_guild_rutas; aqui el
+    # stub la deja pasar para medir solo los limites de tamano (M20).
+    utils_mod.ruta_lectura_permitida = (
+        lambda ruta, raiz=None, permitir_exts=(): (pathlib.Path(ruta).resolve(), None)
+    )
     silva_mod = types.ModuleType("guilds.core.silva_utils")
     calls = []
 

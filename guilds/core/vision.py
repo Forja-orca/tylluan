@@ -356,6 +356,19 @@ def _build_prompt_text(prompt: str, n_image_tokens: int) -> str:
 
 async def _run_vision(image_path: str, prompt: str, max_tokens: int = None) -> str:
     """Run vision inference and write to SilvaDB. Shared by all three tools."""
+    # U-GUILD-RUTAS: OCR/analisis de cualquier imagen de fuera de la raiz.
+    from guilds.core import utils as _utils
+
+    _permitida, _motivo = _utils.ruta_lectura_permitida(
+        image_path,
+        permitir_exts={".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff"},
+    )
+    if _motivo:
+        return json.dumps(
+            {"description": "[vision: blocked]", "error": _motivo, "status": "error"},
+            ensure_ascii=False,
+        )
+    image_path = str(_permitida)
     _load_vision_model()
     if not _MODEL_AVAILABLE:
         return _degraded_response()

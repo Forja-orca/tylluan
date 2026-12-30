@@ -28,11 +28,46 @@ from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 from guilds.core import utils
+from guilds.core._security import veredicto_rutas_restringido
 
 mcp = FastMCP("tylluan-comfy_ui")
 
 _BASE       = os.environ.get("COMFY_BASE_URL", "http://127.0.0.1:8188").rstrip("/")
 _OUTPUT_DIR = Path("data/outputs/comfy")
+
+
+def _puerta_salida(output_path: str):
+    """Puerta de la ruta de salida que pide el llamante (TL 2026-12-30).
+
+    Sin puerta, el restringido sobrescribia fuera de la raiz con el
+    `output_path` de generate_short/generate_documentary_video; con la
+    de lectura sobrescribia codigo dentro (MEDIO1). Puerta de
+    escritura: contencion, sensibles, ocultos y codigo; pleno como hoy.
+    """
+    if not output_path:
+        return "", None
+    permitida, motivo = utils.ruta_escritura_permitida(
+        output_path, permitir_exts={".mp4", ".mov", ".mkv", ".webm"})
+    if motivo:
+        return None, motivo
+    return str(permitida), None
+
+
+def _destino_descarga(fname: str, permitir_exts) -> Path | None:
+    """Destino de una descarga de ComfyUI dentro de la carpeta de salida.
+
+    El nombre viene del servidor; con `../` el restringido haria escribir
+    fuera de la carpeta (y de la raiz). Pleno: como hoy.
+    """
+    dest = _OUTPUT_DIR / fname
+    if not veredicto_rutas_restringido():
+        return dest
+    permitida, motivo = utils.ruta_escritura_permitida(
+        str(dest), raiz=str(_OUTPUT_DIR.resolve()), permitir_exts=permitir_exts)
+    if motivo:
+        logging.warning("Descarga de ComfyUI denegada por la puerta: %s", fname)
+        return None
+    return permitida
 _CLIENT_ID  = str(uuid.uuid4())[:8]
 
 # ── FFmpeg detection ──────────────────────────────────────────────────────────
@@ -308,7 +343,11 @@ def _save_outputs(prompt_id: str, outputs: dict) -> list[str]:
                 continue
             params = urllib.parse.urlencode({"filename": fname, "subfolder": subfolder, "type": ftype})
             url  = f"{_BASE}/view?{params}"
-            dest = _OUTPUT_DIR / fname
+            dest = _destino_descarga(
+                fname, {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
+                        ".tiff", ".mp4", ".webm", ".mov"})
+            if dest is None:
+                continue
             try:
                 urllib.request.urlretrieve(url, dest)
                 saved.append(str(dest))
@@ -330,7 +369,10 @@ def _save_audio_outputs(prompt_id: str, outputs: dict) -> list[str]:
                 continue
             params = urllib.parse.urlencode({"filename": fname, "subfolder": subfolder, "type": ftype})
             url  = f"{_BASE}/view?{params}"
-            dest = _OUTPUT_DIR / fname
+            dest = _destino_descarga(
+                fname, {".wav", ".mp3", ".flac", ".ogg", ".m4a"})
+            if dest is None:
+                continue
             try:
                 urllib.request.urlretrieve(url, dest)
                 saved.append(str(dest))
@@ -688,6 +730,16 @@ async def img2img(
         seed: Random seed (-1 for random).
         intent: Natural language description of the transformation goal.
     """
+    # U-GUILD-RUTAS: subia a ComfyUI cualquier imagen de fuera de la raiz.
+    from guilds.core import utils as _utils
+
+    _permitida, _motivo = _utils.ruta_lectura_permitida(
+        image_path,
+        permitir_exts={".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff"},
+    )
+    if _motivo:
+        return f"🚫 {_motivo}"
+    image_path = str(_permitida)
     try:
         if not os.path.exists(image_path):
             return f"❌ Image not found: {image_path}"
@@ -868,6 +920,9 @@ async def generate_short(
         voice: Kokoro TTS voice (af_heart, af_sky, am_adam, am_michael, bf_emma, bm_george).
         intent: Natural language generation goal.
     """
+    output_path, _motivo = _puerta_salida(output_path)
+    if _motivo:
+        return f"🚫 {_motivo}"
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     _OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     log_lines: list[str] = []
@@ -1041,6 +1096,9 @@ async def generate_documentary_video(
         intent: Natural language generation goal.
     """
     # Delegate to generate_short with landscape dimensions
+    output_path, _motivo = _puerta_salida(output_path)
+    if _motivo:
+        return f"🚫 {_motivo}"
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     _OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 

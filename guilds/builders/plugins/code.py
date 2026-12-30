@@ -24,6 +24,7 @@ from mcp.server.fastmcp import FastMCP
 
 from guilds.builders.plugins import utils
 from guilds.core._root import raiz_permitida
+from guilds.core._security import veredicto_rutas_restringido
 
 mcp = FastMCP("tylluan-code")
 
@@ -95,14 +96,14 @@ async def code_parse(
     if not file_path or not os.path.isfile(file_path):
         return f"❌ File not found: {file_path or 'none provided'}"
     
-    # B-24 (2026-11-01): this tool read ANY path handed to it - filesystem.py
-    # has the containment guard, code.py never did. Resolve the root per call
-    # (not at import) so an operator can relocate it without restarting.
-    _root = raiz_permitida()
-    if not utils.validate_path(_root, os.path.abspath(file_path)):
-        return f"🚫 BLOCKED: Path '{file_path}' is outside the allowed root '{_root}'."
+    # B-24 (2026-11-01) cerro la contencion; U-GUILD-RUTAS (ronda6-33) suma
+    # los sensibles dentro de la raiz: `code_parse(identity.key)` devolvia
+    # sus primeras lineas (canario medido). Misma puerta que filesystem.
+    _permitida, _motivo = utils.ruta_lectura_permitida(file_path)
+    if _motivo:
+        return f"🚫 {_motivo}"
 
-    content = utils.safe_read_file(file_path)
+    content = utils.safe_read_file(str(_permitida))
     if content is None:
         return "⚠️ File too large or unreadable"
     
@@ -263,7 +264,9 @@ async def code_stats(
     # and read any tree on the machine (`path="E:/"`), which is the same hole B-24
     # closed for code_parse. Same root and same message, so the refusal is uniform.
     _root = raiz_permitida()
-    if not utils.validate_path(_root, os.path.abspath(path)):
+    # U-GUILD-RUTAS solo-remotos: la contencion B-30 solo frena al
+    # restringido; el pleno analiza otros proyectos como con su arnes.
+    if veredicto_rutas_restringido() and not utils.validate_path(_root, os.path.abspath(path)):
         return f"🚫 BLOCKED: Path '{path}' is outside the allowed root '{_root}'."
 
     # If path resolves to a file, delegate to code_parse
@@ -294,7 +297,10 @@ async def code_stats(
             lang = utils.detect_language(str(file_path))
             if lang == "Unknown":
                 continue
-            
+            # U-GUILD-RUTAS: symlink/sensible por entrada resuelta.
+            if utils.ruta_lectura_permitida(str(file_path), _root)[1]:
+                continue
+
             try:
                 with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                     lines = len(f.readlines())
@@ -366,7 +372,9 @@ async def code_todos(
     # and read any tree on the machine (`path="E:/"`), which is the same hole B-24
     # closed for code_parse. Same root and same message, so the refusal is uniform.
     _root = raiz_permitida()
-    if not utils.validate_path(_root, os.path.abspath(path)):
+    # U-GUILD-RUTAS solo-remotos: la contencion B-30 solo frena al
+    # restringido; el pleno analiza otros proyectos como con su arnes.
+    if veredicto_rutas_restringido() and not utils.validate_path(_root, os.path.abspath(path)):
         return f"🚫 BLOCKED: Path '{path}' is outside the allowed root '{_root}'."
 
     if not os.path.exists(path):
@@ -385,6 +393,8 @@ async def code_todos(
             files = [f for f in root.rglob("*") if f.is_file() and utils.detect_language(f.name) != "Unknown"]
         
         for file_path in files[:200]:
+            if utils.ruta_lectura_permitida(str(file_path), _root)[1]:
+                continue
             try:
                 with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                     for i, line in enumerate(f, 1):
@@ -438,7 +448,9 @@ async def code_security_scan(
     # and read any tree on the machine (`path="E:/"`), which is the same hole B-24
     # closed for code_parse. Same root and same message, so the refusal is uniform.
     _root = raiz_permitida()
-    if not utils.validate_path(_root, os.path.abspath(path)):
+    # U-GUILD-RUTAS solo-remotos: la contencion B-30 solo frena al
+    # restringido; el pleno analiza otros proyectos como con su arnes.
+    if veredicto_rutas_restringido() and not utils.validate_path(_root, os.path.abspath(path)):
         return f"🚫 BLOCKED: Path '{path}' is outside the allowed root '{_root}'."
 
     if not os.path.exists(path):
@@ -471,6 +483,8 @@ async def code_security_scan(
             files = [f for f in root.rglob("*") if f.is_file()]
         
         for file_path in files[:100]:
+            if utils.ruta_lectura_permitida(str(file_path), _root)[1]:
+                continue
             try:
                 with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                     for i, line in enumerate(f, 1):

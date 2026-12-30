@@ -27,6 +27,7 @@ from typing import Optional
 from mcp.server.fastmcp import FastMCP
 
 from guilds.core import utils
+from guilds.core._security import veredicto_rutas_restringido
 
 mcp = FastMCP("tylluan-pdf")
 
@@ -126,6 +127,22 @@ def _permitido(ruta: str) -> Path:
         "ruta fuera de las raices permitidas: %s (permitidas: %s)"
         % (candidata, ", ".join(str(r) for r in raices))
     )
+
+
+def _permitido_escritura(ruta: str, ext: str) -> Path:
+    """Salida de pdf_render/pdf_merge: raiz permitida y, para el
+    restringido, puerta de escritura sobre esa raiz (MEDIO1)."""
+    destino = _permitido(ruta)
+    if veredicto_rutas_restringido():
+        raiz = next(
+            (r for r in _raices_permitidas() if destino.is_relative_to(r)), None)
+        _salida, _motivo = utils.ruta_escritura_permitida(
+            str(destino), raiz=str(raiz) if raiz else None,
+            permitir_exts={ext})
+        if _motivo:
+            raise PdfError(_motivo)
+        return _salida
+    return destino
 
 
 def _abrir(ruta: str):
@@ -259,13 +276,13 @@ def pdf_search(ruta: str, aguja: str, max_hits: int = 20) -> dict:
 @mcp.tool()
 def pdf_render(ruta: str, pagina: int, salida: str, escala: float = 1.5) -> dict:
     """Renderiza UNA pagina a PNG. La salida tambien tiene que caer dentro de las raices."""
+    destino = _permitido_escritura(salida, ".png")
     _p, lector = _abrir(ruta)
     total = len(lector.pages)
     if pagina < 1 or pagina > total:
         raise PdfError("pagina %d fuera del documento (%d paginas)" % (pagina, total))
     if escala not in RENDER_SCALES:
         raise PdfError("escala %s no permitida (usa %s)" % (escala, list(RENDER_SCALES)))
-    destino = _permitido(salida)
     if destino.suffix.lower() != ".png":
         raise PdfError("la salida tiene que ser .png (pedido %s)" % destino.suffix)
     if destino.exists():
@@ -303,7 +320,7 @@ def pdf_merge(rutas: list[str], salida: str) -> dict:
     if not rutas:
         raise PdfError("lista de PDF vacia")
     destinos = [_permitido(r) for r in rutas]
-    out = _permitido(salida)
+    out = _permitido_escritura(salida, ".pdf")
     if out.suffix.lower() != ".pdf":
         raise PdfError("la salida tiene que ser .pdf (pedido %s)" % out.suffix)
     if out.exists():

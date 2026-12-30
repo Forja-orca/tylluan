@@ -43,6 +43,7 @@ try:
     from mcp.server.fastmcp import FastMCP
     from guilds.core import utils
     from guilds.core._root import raiz_o_deniega
+    from guilds.core._security import veredicto_rutas_restringido
     _MCP_AVAILABLE = True
 except ImportError as e:
     _MCP_AVAILABLE = False
@@ -365,6 +366,15 @@ async def db_export_csv(
                     "🚫 BLOCKED: CSV output path is outside the confined data root "
                     f"({', '.join(str(r) for r in raices)})"
                 )
+            if veredicto_rutas_restringido():
+                # MEDIO1: la salida del restringido pasa la puerta de
+                # escritura sobre su raiz de datos (codigo/ocultos no).
+                _raiz_datos = next(r for r in raices if destino.is_relative_to(r))
+                _salida, _motivo = utils.ruta_escritura_permitida(
+                    str(destino), raiz=str(_raiz_datos), permitir_exts={".csv"})
+                if _motivo:
+                    return f"🚫 {_motivo}"
+                destino = _salida
         with safe_db(db_path, read_only=True) as conn:
             cursor = conn.cursor()
             cursor.execute(f"SELECT * FROM {_tabla_validada(conn, table)}")

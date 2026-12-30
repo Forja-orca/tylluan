@@ -24,7 +24,7 @@ _MCP_AVAILABLE = False
 try:
     from mcp.server.fastmcp import FastMCP
     from guilds.core import utils
-    from guilds.core._security import SKIP_DIRS, SKIP_FILES, SKIP_EXTENSIONS, rg_exclude_flags
+    from guilds.core._security import SKIP_DIRS, SKIP_FILES, SKIP_EXTENSIONS, grep_exclude_args, rg_exclude_flags, veredicto_rutas_restringido
     from guilds.core.silva_utils import add_node
     _MCP_AVAILABLE = True
 except ImportError as e:
@@ -82,6 +82,12 @@ async def search_content(
             if words:
                 query = words[0]
 
+    # U-GUILD-RUTAS: sin guarda buscaba contenido en cualquier directorio.
+    _permitida, _motivo = utils.ruta_lectura_permitida(path)
+    if _motivo:
+        return f"🚫 {_motivo}"
+    path = str(_permitida)
+
     rg_path = utils.find_executable("rg") or utils.find_executable("ripgrep")
     grep_path = utils.find_executable("grep")
 
@@ -101,21 +107,18 @@ async def search_content(
         args.extend(rg_exclude_flags())
         if file_pattern != "*":
             args.extend(["-g", file_pattern])
-        args.append(path)
+        args.extend(["--", path])
     else:
         args = [grep_path, "-n", "-r"]
         if not case_sensitive:
             args.append("-i")
         # Use centralized security exclusions for grep
-        for name in SKIP_FILES:
-            args.append(f"--exclude={name}")
-        for ext in SKIP_EXTENSIONS:
-            args.append(f"--exclude=*{ext}")
-        for excl_dir in SKIP_DIRS:
-            args.append(f"--exclude-dir={excl_dir}")
+        args.extend(grep_exclude_args())
         if file_pattern != "*":
             args.extend(["--include", file_pattern])
-        args.extend([query, path])
+        # -e/--: la consulta del llamante nunca es una opcion de grep
+        # (devolucion TL 2026-12-30: sin esto admitia --include propio).
+        args.extend(["-e", query, "--", path])
 
     try:
         returncode, stdout, stderr = await utils.run_command(args, timeout_secs=30)
@@ -130,7 +133,10 @@ async def search_content(
         if rg_path:
             return parse_rg_output(stdout, max_results)
         else:
-            return stdout[:10000]
+            # El --include del llamante va detras de las exclusiones y en
+            # grep gana el ultimo patron que casa: las exclusiones no son
+            # la autoridad, la puerta sobre cada resultado si (TL 2026-12-30).
+            return _filtrar_salida_grep(stdout, path)[:10000]
 
     except asyncio.TimeoutError:
         return "⏱️ Search timed out after 30 seconds"
@@ -160,6 +166,8 @@ def _python_search(query: str, path: str, file_pattern: str, case_sensitive: boo
             if file_pattern != "*" and not fnmatch.fnmatch(filename, file_pattern):
                 continue
             filepath = Path(dirpath) / filename
+            if utils.ruta_lectura_permitida(str(filepath), str(root))[1]:
+                continue
             try:
                 text = filepath.read_text(encoding="utf-8", errors="ignore")
                 lines = text.splitlines()
@@ -180,6 +188,37 @@ def _python_search(query: str, path: str, file_pattern: str, case_sensitive: boo
     return f"🔍 Found {len(results)} matches:\n\n" + "\n\n".join(results[:max_results])
 
 
+def _filtrar_salida_grep(stdout: str, raiz: str) -> str:
+    """Deja solo las lineas `ruta:linea:texto` cuya ruta pasa la puerta.
+
+    La puerta deniega sensibles a todo llamante (ALTO1 TL 2026-12-30)
+    y el trabajo normal del pleno pasa. Una linea que no se puede
+    atribuir a una ruta se descarta solo para el restringido: sin ruta
+    comprobable no hay resultado que entregar.
+    """
+    import re as _re
+
+    restringido = veredicto_rutas_restringido()
+    lineas = []
+    for linea in stdout.splitlines():
+        m = _re.match(r"^(.+?):(\d+):", linea)
+        if m:
+            ruta = m.group(1)
+        elif linea.startswith("Binary file ") and linea.endswith(" matches"):
+            ruta = linea[len("Binary file "):-len(" matches")]
+        elif restringido:
+            continue
+        else:
+            lineas.append(linea)
+            continue
+        if utils.ruta_lectura_permitida(ruta, raiz)[1]:
+            continue
+        lineas.append(linea)
+    if not lineas and restringido:
+        return "🔍 No matches found"
+    return "\n".join(lineas)
+
+
 def parse_rg_output(output: str, max_results: int) -> str:
     """Parse ripgrep JSON output into readable format."""
     lines = output.strip().split("\n")
@@ -195,6 +234,16 @@ def parse_rg_output(output: str, max_results: int) -> str:
             if data.get("type") == "match":
                 match = data.get("data", {})
                 file_path = match.get("path", {}).get("text", "unknown")
+                # Misma autoridad que en grep: la puerta decide sobre
+                # cada resultado, para todo llamante (ALTO1 TL
+                # 2026-12-30: el pleno veia la clave por rg porque el
+                # filtro solo actuaba para el restringido; el -g del
+                # llamante tampoco reabre un sensible).
+                if (
+                    veredicto_rutas_restringido()
+                    and not os.path.isabs(file_path)
+                ) or utils.ruta_lectura_permitida(file_path)[1]:
+                    continue
                 line_num = match.get("line_number", 0)
                 match_text = match.get("lines", {}).get("text", "").strip()
                 results.append(f"📄 {file_path}:{line_num}\n   {match_text}")
@@ -255,8 +304,13 @@ async def find_files(
                 else:
                     name_pattern = "*"
 
-    path = os.path.abspath(path) if path and path not in (".", "") else path
-    
+    # U-GUILD-RUTAS: listaba nombres de cualquier directorio, sensibles
+    # incluidos (sin el filtro que filesystem.find_files ya tenia).
+    _permitida, _motivo = utils.ruta_lectura_permitida(path)
+    if _motivo:
+        return f"🚫 {_motivo}"
+    path = str(_permitida)
+
     if not os.path.isdir(path):
         return f"❌ Directory not found: {path}"
     
@@ -271,7 +325,7 @@ async def find_files(
         # Filter and limit
         files = []
         for m in matches:
-            if m.is_file():
+            if m.is_file() and not utils.ruta_lectura_permitida(str(m), str(root))[1]:
                 try:
                     files.append(str(m.relative_to(root)))
                 except ValueError:

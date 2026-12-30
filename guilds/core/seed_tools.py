@@ -54,15 +54,23 @@ def seed_export(output_path: str = "", min_weight: float = 0.5, max_nodes: int =
         min_weight: Minimum node weight to include (0-1). Default 0.5.
         max_nodes: Maximum nodes to export. Default 500.
     """
-    silva_db = DATA_DIR / "silva.db"
-    if not silva_db.exists():
-        return json.dumps({"error": "SilvaDB not found — no data to export"})
-
     if not output_path:
         seeds_dir = DATA_DIR / "seeds"
         seeds_dir.mkdir(parents=True, exist_ok=True)
         from datetime import datetime
         output_path = str(seeds_dir / f"seed_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
+
+    # U-GUILD-RUTAS: exportar nodos a una ruta de fuera es exfiltrar a fichero.
+    from guilds.core import utils as _utils
+
+    _salida, _motivo = _utils.ruta_escritura_permitida(output_path)
+    if _motivo:
+        return json.dumps({"error": _motivo})
+    output_path = str(_salida)
+
+    silva_db = DATA_DIR / "silva.db"
+    if not silva_db.exists():
+        return json.dumps({"error": "SilvaDB not found — no data to export"})
 
     conn = sqlite3.connect(str(silva_db))
     cur = conn.cursor()
@@ -124,6 +132,12 @@ def seed_import(seed_path: str, dry_run: bool = True) -> str:
     """
     import urllib.request as _urllib
 
+    from guilds.core import utils as _utils
+
+    _permitida, _motivo = _utils.ruta_lectura_permitida(seed_path)
+    if _motivo:
+        return json.dumps({"error": _motivo})
+    seed_path = str(_permitida)
     if not os.path.exists(seed_path):
         return json.dumps({"error": f"Seed file not found: {seed_path}"})
 

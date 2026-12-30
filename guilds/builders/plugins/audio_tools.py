@@ -29,7 +29,13 @@ async def audio_transcribe(
     model: str = "base",
 ) -> str:
     """Transcribe audio to text using Whisper via ComfyUI. Requires ComfyUI with Whisper node."""
-    ap = Path(audio_path)
+    # U-GUILD-RUTAS: subia a ComfyUI cualquier fichero de fuera de la raiz.
+    ap, _motivo = utils.ruta_lectura_permitida(
+        audio_path,
+        permitir_exts={".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".opus", ".webm"},
+    )
+    if _motivo:
+        return f"🚫 {_motivo}"
     if not ap.exists():
         return f"Error: audio file not found: {audio_path}"
 

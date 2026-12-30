@@ -142,7 +142,15 @@ async def ingest_file(path: str, create_node: bool = True) -> str:
     Returns:
         JSON with status, metadata, and node_id if created.
     """
-    file_path = Path(path).resolve()
+    # U-GUILD-RUTAS: sin guarda ingeria (y devolvia preview de) cualquier
+    # fichero de fuera. La exencion de extension es solo para los formatos
+    # que este guild existe para ingerir (PDF/media); nombres sensibles no.
+    _permitida, _motivo = utils.ruta_lectura_permitida(
+        path, permitir_exts=ALLOWED_EXTENSIONS
+    )
+    if _motivo:
+        return json.dumps({"status": "error", "error": _motivo})
+    file_path = _permitida
 
     if not file_path.exists():
         return json.dumps({"status": "error", "error": f"File not found: {path}"})
@@ -196,7 +204,10 @@ async def ingest_directory(
     Returns:
         JSON summary with counts and per-file results.
     """
-    dir_path = Path(directory).resolve()
+    _permitida, _motivo = utils.ruta_lectura_permitida(directory)
+    if _motivo:
+        return json.dumps({"status": "error", "error": _motivo})
+    dir_path = _permitida
     if not dir_path.exists() or not dir_path.is_dir():
         return json.dumps({"status": "error", "error": f"Directory not found: {directory}"})
 
@@ -204,6 +215,9 @@ async def ingest_directory(
     candidates = [
         p for p in glob
         if p.is_file() and _is_allowed(p) and not _should_ignore(p)
+        and not utils.ruta_lectura_permitida(
+            str(p), str(dir_path), permitir_exts=ALLOWED_EXTENSIONS
+        )[1]
     ][:max_files]
 
     results = []

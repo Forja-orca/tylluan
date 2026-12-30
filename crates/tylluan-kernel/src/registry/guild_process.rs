@@ -1898,7 +1898,12 @@ GuildLauncher::Python { module_path } => {
 
     /// Internal call with proxy - for use when lock is already held
     /// Returns a valid CallToolResult in ALL cases — never propagates errors.
-    pub async fn call_tool_with_proxy(&self, params: CallToolRequestParams) -> CallToolResult {
+    pub async fn call_tool_with_proxy(&self, mut params: CallToolRequestParams) -> CallToolResult {
+        // U-GUILD-RUTAS: veredicto de rutas decidido en el kernel con el
+        // principal de ESTA tarea y sellado en el `_meta` MCP; el guild
+        // no puede saber quien llama ni el llamante puede falsificarlo.
+        crate::transport::http::auth::principal::sellar_veredicto_rutas_actual(&mut params)
+            .await;
         // Capability enforcement check with grant loop
         // If blocked, the grant engine (M30-P3) offers three escalation paths:
         //   this_time: run once without persisting

@@ -32,6 +32,11 @@ if _MCP_AVAILABLE:
             path: Absolute path to the file.
             lang: Language of the file (python, javascript, typescript, rust, go).
         """
+        # U-GUILD-RUTAS: formateaba (reescribia) cualquier fichero de fuera.
+        _permitida, _motivo = utils.ruta_escritura_permitida(path)
+        if _motivo:
+            return f"🚫 {_motivo}"
+        path = str(_permitida)
         if not os.path.exists(path):
             return f"❌ Error: File not found: {path}"
 

@@ -72,7 +72,10 @@ _need_mcp = pytest.mark.skipif(
 )
 
 
-def _sin_rg(monkeypatch):
+def _sin_rg(monkeypatch, tmp_path=None):
+    # U-GUILD-RUTAS: la raiz permitida es el tmp del test (decision del operador).
+    if tmp_path is not None:
+        monkeypatch.setenv("TYLLUAN_ROOT", str(tmp_path))
     """search_codebase intenta primero ripgrep (`rg` esta en el PATH local y en los
     runners de CI, y ahi NO toca el fallback con el try parcheado). Forzar el camino
     del fallback como si rg no existiera: el propio codigo trata FileNotFoundError con
@@ -84,7 +87,7 @@ def _sin_rg(monkeypatch):
 
 @_need_mcp
 def test_d145_keyboardinterrupt_no_queda_tragada_en_search_codebase(tmp_path, monkeypatch):
-    _sin_rg(monkeypatch)
+    _sin_rg(monkeypatch, tmp_path)
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     real_open = builtins.open
 
@@ -100,7 +103,7 @@ def test_d145_keyboardinterrupt_no_queda_tragada_en_search_codebase(tmp_path, mo
 
 @_need_mcp
 def test_d145_systemexit_no_queda_tragada_en_search_codebase(tmp_path, monkeypatch):
-    _sin_rg(monkeypatch)
+    _sin_rg(monkeypatch, tmp_path)
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     real_open = builtins.open
 
@@ -116,7 +119,7 @@ def test_d145_systemexit_no_queda_tragada_en_search_codebase(tmp_path, monkeypat
 
 @_need_mcp
 def test_d145_fichero_ilegible_sigue_saltandose_sin_tumbar_la_herramienta(tmp_path, monkeypatch):
-    _sin_rg(monkeypatch)
+    _sin_rg(monkeypatch, tmp_path)
     # a.py legible y con coincidencia; b.py lanza OSError al abrirse -> sigue saltandose (comportamiento viejo)
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     (tmp_path / "b.py").write_text("y = 2\n", encoding="utf-8")
