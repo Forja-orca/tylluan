@@ -26,6 +26,21 @@ from guilds.builders.plugins.utils import is_windows_device_path, validate_path
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+
+
+@pytest.fixture(autouse=True)
+def _restringido():
+    """U-GUILD-RUTAS solo-remotos: estas guardas frenan al llamante que el
+    kernel sella restringido; el pleno se prueba en test_u_guild_rutas."""
+    import types
+
+    from mcp.server.lowlevel.server import request_ctx
+    from mcp.types import RequestParams
+
+    meta = RequestParams.Meta.model_validate({"tylluan/rutas": "restringido"})
+    token = request_ctx.set(types.SimpleNamespace(meta=meta))
+    yield
+    request_ctx.reset(token)
 SECRET = "B30-CANARY-4c1d92-DO-NOT-READ"
 
 

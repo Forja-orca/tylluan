@@ -54,6 +54,8 @@ __all__ = [
     "run_command",
     "safe_mcp_run",
     "safe_read_file",
+    "ruta_escritura_permitida",
+    "ruta_lectura_permitida",
     "truncate_output",
     "validate_path",
     "warn_with_log",
@@ -213,6 +215,127 @@ def validate_path(base_dir: str, target_path: str) -> bool:
         return target.is_relative_to(base)
     except Exception:
         return False
+
+
+def ruta_lectura_permitida(target_path, raiz=None, permitir_exts=()):
+    """Puerta unica de lectura guild (U-GUILD-RUTAS, rehecha solo-remotos).
+
+    Devuelve `(Path resuelta, None)` si la ruta del llamante se puede leer,
+    o `(None, motivo)` si no.
+
+    La contencion solo frena al llamante que el kernel sello restringido
+    en el `_meta` MCP de la llamada (`_security.veredicto_rutas_restringido`):
+    invitado, reader, bypass publico, sin principal o modo menor. Para el
+    operador y sus agentes plenos (writer/admin/stdio/dev) no hay
+    contencion: fuera de la raiz se lee como antes de la ronda6-33, que
+    el TL rechazo por encerrar tambien al local. Pero token, claves y
+    sensibles se deniegan a TODO llamante, pleno incluido (ALTO1 TL
+    2026-12-30: la base lo negaba a todos y la serie lo quito), con los
+    directorios denegados de la base para el pleno (ALTO2: logs/,
+    target/, dist/, node_modules/, backups/ y .venv/ son trabajo
+    normal). Para el restringido, dos comprobaciones en este orden:
+    1. Contencion: la ruta RESUELTA (symlinks y `..` normalizados) queda
+       dentro de la raiz permitida (`validate_path`: `is_relative_to`, no
+       prefijo de texto, asi que un hermano `root-evil` no entra).
+    2. Sensibles: `motivo_lectura_denegada` sobre la ruta resuelta (claves,
+       tokens, `.env*`, config del kernel, directorios de credenciales),
+       aunque este dentro de la raiz.
+    La raiz se resuelve EN CADA LLAMADA (`raiz_o_deniega`): es decision del
+    operador (TYLLUAN_ROOT) y cambiarla no exige reiniciar el guild. Sin
+    raiz utilizable se deniega al restringido, no se asume otra.
+    """
+    from guilds.core._root import raiz_o_deniega
+    from guilds.core._security import motivo_lectura_denegada, veredicto_rutas_restringido
+
+    if not target_path or not str(target_path).strip():
+        return None, "BLOCKED: ruta vacia."
+    if not veredicto_rutas_restringido():
+        resuelta = Path(os.path.abspath(str(target_path))).resolve()
+        motivo = motivo_lectura_denegada(resuelta, raiz, permitir_exts,
+                                         pleno=True)
+        if motivo:
+            return None, f"BLOCKED: no se lee: {motivo}."
+        return resuelta, None
+    if raiz is None:
+        raiz, error = raiz_o_deniega()
+        if raiz is None:
+            return None, error or "BLOCKED: no hay raiz permitida configurada."
+    # validate_path rechaza UNC/dispositivos ANTES de resolver (sin tocar red).
+    if not validate_path(raiz, str(target_path)):
+        return None, (
+            f"BLOCKED: Path '{target_path}' is outside the allowed root '{raiz}'."
+        )
+    resuelta = Path(os.path.abspath(str(target_path))).resolve()
+    motivo = motivo_lectura_denegada(resuelta, raiz, permitir_exts)
+    if motivo:
+        return None, f"BLOCKED: no se lee: {motivo}."
+    # Enlace duro: el nombre inocente puede ser la clave con otro nombre
+    # (devolucion TL 2026-12-30) y el otro nombre no se puede enumerar de
+    # forma fiable; para el restringido, un fichero con mas de un enlace
+    # duro no se lee ni se sobrescribe. El pleno no tiene esta puerta.
+    try:
+        if resuelta.is_file() and resuelta.stat().st_nlink > 1:
+            return None, (
+                "BLOCKED: no se lee: el fichero tiene mas de un enlace "
+                "duro y podria ser un sensible con otro nombre."
+            )
+    except OSError:  # silent-ok: sin stat no hay enlace que contar; el nombre ya paso
+        pass
+    return resuelta, None
+
+
+def ruta_escritura_permitida(target_path, raiz=None, permitir_exts=()):
+    """Puerta de ESCRITURA para el restringido (MEDIO1, TL 2026-12-30).
+
+    Las tools que escriben usaban la puerta de lectura y el restringido
+    sobrescribia codigo dentro de la raiz (guilds/crates, ocultos) que
+    `file_write` deniega. Esta puerta iguala a `file_write`: contencion
+    en la raiz, sensibles por raiz de copia, ocultos y codigo, con el
+    mismo interruptor del operador TYLLUAN_FS_ALLOW_CODE_WRITE=1 para
+    ocultos/codigo. Para el pleno no hay contencion ni puerta de
+    ocultos/codigo, pero token/claves/sensibles se deniegan como a
+    todos (ALTO1 TL 2026-12-30), con directorios de la base (ALTO2).
+    Devuelve `(Path resuelta, None)` o `(None, motivo)`.
+    """
+    from guilds.core._root import raiz_o_deniega
+    from guilds.core._security import (
+        motivo_escritura_denegada,
+        veredicto_rutas_restringido,
+    )
+
+    if not target_path or not str(target_path).strip():
+        return None, "BLOCKED: ruta vacia."
+    if not veredicto_rutas_restringido():
+        resuelta = Path(os.path.abspath(str(target_path))).resolve()
+        motivo = motivo_escritura_denegada(
+            resuelta, raiz, permitir_exts, pleno=True, solo_sensibles=True)
+        if motivo:
+            return None, f"BLOCKED: no se escribe: {motivo}."
+        return resuelta, None
+    if raiz is None:
+        raiz, error = raiz_o_deniega()
+        if raiz is None:
+            return None, error or "BLOCKED: no hay raiz permitida configurada."
+    if not validate_path(raiz, str(target_path)):
+        return None, (
+            f"BLOCKED: Path '{target_path}' is outside the allowed root '{raiz}'."
+        )
+    resuelta = Path(os.path.abspath(str(target_path))).resolve()
+    motivo = motivo_escritura_denegada(
+        resuelta, raiz, permitir_exts,
+        permitir_codigo=os.environ.get("TYLLUAN_FS_ALLOW_CODE_WRITE") == "1",
+    )
+    if motivo:
+        return None, f"BLOCKED: no se escribe: {motivo}."
+    try:
+        if resuelta.is_file() and resuelta.stat().st_nlink > 1:
+            return None, (
+                "BLOCKED: no se escribe: el fichero tiene mas de un enlace "
+                "duro y podria ser un sensible con otro nombre."
+            )
+    except OSError:  # silent-ok: sin stat no hay enlace que contar; el nombre ya paso
+        pass
+    return resuelta, None
 
 
 def _is_unc_path(path: str) -> bool:

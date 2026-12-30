@@ -12,8 +12,8 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 from guilds.core import utils
-from guilds.core._security import SKIP_DIRS, SKIP_FILES, SKIP_EXTENSIONS
-from guilds.builders.plugins.utils import validate_path
+from guilds.core._security import DENY_READ_DIRS, SKIP_DIRS, SKIP_FILES, SKIP_EXTENSIONS, motivo_escritura_denegada, veredicto_rutas_restringido
+from guilds.builders.plugins.utils import ruta_lectura_permitida, validate_path
 from guilds.core._root import raiz_o_deniega
 
 mcp = FastMCP("tylluan-filesystem")
@@ -50,33 +50,9 @@ def _denegado() -> str:
 # La ruta llega ya resuelta (`Path.resolve()`: symlinks y `..` normalizados
 # ANTES de comprobar), asi que un enlace a un sensible se deniega por su
 # destino real, no por el nombre del enlace.
-_WRITE_DENY_NAMES = frozenset(
-    {n.lower() for n in SKIP_FILES}
-    | {
-        "tylluan.toml",
-        "agents.toml",
-        "identity.key",
-        "authorized_keys",
-        "credentials",
-        ".gitconfig",
-        ".netrc",
-    }
-)
-_WRITE_DENY_EXTS = frozenset(
-    {e.lower() for e in SKIP_EXTENSIONS}
-    | {".key", ".pem", ".p12", ".pfx", ".token", ".secret", ".sqlite3"}
-)
-# Directorios bajo la raiz donde nunca se escribe: control de versiones,
-# estado/config del kernel, credenciales y los SKIP compartidos.
-_WRITE_DENY_DIRS = frozenset(
-    {d.lower() for d in SKIP_DIRS} | {".tylluan", ".ssh", ".gnupg", ".aws"}
-)
-# Codigo ejecutable: si la raiz es el repo, escribir ahi es plantar codigo que
-# el kernel/guilds ejecutaran despues. Solo aplica si el directorio existe
-# bajo la raiz (en una raiz de datos sin codigo, `guilds/` es un nombre mas).
-_WRITE_DENY_CODE_DIRS = ("guilds", "crates")
-# Unicos ficheros ocultos escribibles: metadatos inofensivos y habituales.
-_WRITE_ALLOW_HIDDEN = frozenset({".gitignore", ".dockerignore", ".editorconfig"})
+# La lista vive en `_security.motivo_escritura_denegada` (una sola
+# fuente, TL 2026-12-30): sensibles tambien por raiz de copia
+# (identity.key.backup), ocultos y codigo guilds/crates.
 
 # ─── Interruptor del operador: escritura de codigo (TAREA A, lote 59, T7659) ───
 # Por defecto NO activo. Con TYLLUAN_FS_ALLOW_CODE_WRITE=1 el operador permite
@@ -98,41 +74,18 @@ def _motivo_escritura_denegada(file_path: Path, raiz: str) -> str | None:
     """Motivo de denegacion de escritura, o None si se puede escribir.
 
     `file_path` debe venir resuelto y dentro de `raiz` (lo garantiza
-    `validate_path` antes de llamar aqui).
+    `validate_path` antes de llamar aqui). Decide la fuente unica
+    `_security.motivo_escritura_denegada` (sensibles tambien por raiz
+    de copia, ocultos y codigo); el interruptor del operador solo
+    relaja ocultos/codigo, nunca sensibles ni protegidos.
     """
-    try:
-        rel = file_path.relative_to(Path(raiz).resolve())
-    except ValueError:
-        return "la ruta resuelta queda fuera de la raiz permitida"
-    # Win32 ignora puntos/espacios finales y el sufijo `:stream` (ADS): el
-    # nombre que se comprueba es el que el sistema de ficheros abrira.
-    name = file_path.name.split(":")[0].rstrip(" .").lower()
-    if name in _WRITE_DENY_NAMES or name.startswith(".env"):
-        return f"'{file_path.name}' es un fichero sensible (token, clave o configuracion del kernel)"
-    if name.startswith("tylluan.") and name.endswith(".toml"):
-        return f"'{file_path.name}' es configuracion del kernel (tylluan*.toml)"
-    if name.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")):
-        return f"'{file_path.name}' parece una clave privada SSH"
-    suffix = Path(name).suffix
-    if suffix in _WRITE_DENY_EXTS or name.endswith((".db-wal", ".db-shm", ".db-journal")):
-        return f"'{file_path.name}' tiene una extension sensible o binaria ({suffix or 'sidecar de BD'})"
-    if name.startswith(".") and name not in _WRITE_ALLOW_HIDDEN and not _opt_in_activo():
-        return f"'{file_path.name}' es un fichero oculto; no se escribe"
-    parts = [part.lower() for part in rel.parts[:-1]]
-    for part in parts:
-        if part in _WRITE_DENY_DIRS:
-            return f"el directorio '{part}/' esta protegido (estado, credenciales o control de versiones)"
-    if (
-        parts
-        and parts[0] in _WRITE_DENY_CODE_DIRS
-        and (Path(raiz) / parts[0]).is_dir()
-        and not _opt_in_activo()
-    ):
-        return (
-            f"'{parts[0]}/' es codigo de guilds/kernel dentro de la raiz; "
-            "escribir ahi plantaria codigo ejecutable"
-        )
-    return None
+    # Pleno: directorios solo los cinco clasicos de la base, no
+    # logs/target/dist/... (ALTO2 TL 2026-12-30); ocultos/codigo y
+    # sensibles como siempre (H-04), restringido con la lista entera.
+    return motivo_escritura_denegada(
+        file_path, raiz, permitir_codigo=_opt_in_activo(),
+        pleno=not veredicto_rutas_restringido())
+
 
 # ─── FS-FIND-FILES-IGNORA-RUTA-DEL-INTENT (encargo TL T4147) ────────────────
 # A natural-language intent can name the very directory that has to be listed
@@ -221,20 +174,16 @@ async def file_read(
                     start_line = int(m.group(1))
                     end_line = int(m.group(1))
 
-    file_path = Path(path).resolve()
-    raiz = _raiz()
-    if raiz is None:
-        return _denegado()
-    if not validate_path(raiz, str(file_path)):
-        return f"🚫 BLOCKED: Path '{file_path}' is outside the allowed root '{raiz}'."
-    # SEGURIDAD (Deep, 2026-11-21): `file_search` ya filtraba con los SKIP compartidos de
-    # `guilds/core/_security.py`, pero `file_read` NO: su unica barrera era `validate_path`,
-    # cuya raiz cae a `os.getcwd()` -- en produccion, la raiz del repo. Con eso, `.tylluan-token`
-    # (33 B, clase OPERADOR), `.env`, `id_rsa` y `data/*.db` se devolvian: un `tylluan_do`
-    # ("lee el fichero .tylluan-token") bastaba para exfiltrar el token maestro.
-    # Se reutiliza la MISMA lista que usa `file_search`, no una copia.
-    if file_path.name in _FS_SKIP_NAMES or file_path.suffix.lower() in _FS_SKIP_EXTS:
-        return f"🚫 BLOCKED: '{file_path.name}' es un fichero sensible (token, clave o base de datos); no se lee."
+    # U-GUILD-RUTAS (ronda6-33): puerta unica de lectura. Antes la contencion
+    # era correcta (`../`, absoluta, prefijo hermano y symlink directo se
+    # denegaban) pero el filtro de sensibles era exacto y sensible a
+    # mayusculas: `identity.key`, `.ENV`, `id_ecdsa` y `.ssh/config` dentro
+    # de la raiz se devolvian (canarios medidos). Ahora decide
+    # `ruta_lectura_permitida` sobre la ruta resuelta, la misma puerta que
+    # usan el resto de guilds que leen rutas del llamante.
+    file_path, motivo = ruta_lectura_permitida(path)
+    if motivo:
+        return f"🚫 {motivo}"
 
     if not file_path.exists():
         return f"❌ File not found: {file_path}"
@@ -422,9 +371,11 @@ async def find_files(
         root = Path(directory).resolve()
         named = " (named in your request)" if named_dir else ""
         raiz = _raiz()
-        if raiz is None:
+        if raiz is None:  # TYLLUAN_ROOT_REQUIRED=1 sin raiz: deniega a todos, tambien pleno
             return _denegado()
-        if not validate_path(raiz, str(root)):
+        # U-GUILD-RUTAS solo-remotos: la contencion de lectura solo frena
+        # al restringido; el pleno trabaja sobre otros proyectos.
+        if veredicto_rutas_restringido() and not validate_path(raiz, str(root)):
             return (
                 f"🚫 BLOCKED: Directory '{directory}'{named} is outside the allowed root "
                 f"'{raiz}'. The search did NOT fall back to the kernel's working "
@@ -443,9 +394,10 @@ async def find_files(
             if any(part in SKIP_DIRS for part in f.relative_to(root).parts):
                 continue
             # H-HER-M-06 (Hermes, 2026-11-22): `find_files` solo filtraba DIRECTORIOS, asi que
-            # devolvia los NOMBRES de `.tylluan-token` y `.env` (18 llamadas ok, 26-jul a 22-oct en
-            # guild_audit.db). `file_search` y `file_list` ya filtraban nombres; esto las iguala.
-            if f.name in SKIP_FILES or f.suffix.lower() in SKIP_EXTENSIONS:
+            # devolvia los NOMBRES de `.tylluan-token` y `.env`. U-GUILD-RUTAS:
+            # la puerta por entrada resuelta tambien tapa el symlink dentro de
+            # la raiz que apunta fuera y los sensibles con otra capitalizacion.
+            if ruta_lectura_permitida(str(f), raiz)[1]:
                 continue
             try:
                 files.append(str(f.relative_to(root)))
@@ -540,9 +492,10 @@ async def file_search(
     dir_path = Path(directory).resolve()
     named = " (named in your request)" if named_dir else ""
     raiz = _raiz()
-    if raiz is None:
+    if raiz is None:  # TYLLUAN_ROOT_REQUIRED=1 sin raiz: deniega a todos, tambien pleno
         return _denegado()
-    if not validate_path(raiz, str(dir_path)):
+    # U-GUILD-RUTAS solo-remotos: ver find_files.
+    if veredicto_rutas_restringido() and not validate_path(raiz, str(dir_path)):
         return (
             f"🚫 BLOCKED: Directory '{directory}'{named} is outside the allowed root "
             f"'{raiz}'. The search did NOT fall back to the kernel's working "
@@ -569,10 +522,10 @@ async def file_search(
         # Skip sensitive directories
         if any(part in _FS_SKIP_DIRS for part in rel.parts):
             continue
-        # Skip sensitive files
-        if file_path.name in _FS_SKIP_NAMES:
-            continue
-        if file_path.suffix.lower() in _FS_SKIP_EXTS:
+        # U-GUILD-RUTAS: por entrada RESUELTA. Antes un symlink dentro de la
+        # raiz a un fichero de fuera se leia (el nombre del enlace pasaba el
+        # filtro y el contenido era el de fuera; canario medido).
+        if ruta_lectura_permitida(str(file_path), raiz)[1]:
             continue
         if file_path.name.startswith(".") and file_path.name not in (".gitignore", ".dockerignore"):
             continue
@@ -642,9 +595,10 @@ async def file_list(
     dir_path = Path(directory).resolve()
     named = " (named in your request)" if named_dir else ""
     raiz = _raiz()
-    if raiz is None:
+    if raiz is None:  # TYLLUAN_ROOT_REQUIRED=1 sin raiz: deniega a todos, tambien pleno
         return _denegado()
-    if not validate_path(raiz, str(dir_path)):
+    # U-GUILD-RUTAS solo-remotos: ver find_files.
+    if veredicto_rutas_restringido() and not validate_path(raiz, str(dir_path)):
         return (
             f"🚫 BLOCKED: Directory '{directory}'{named} is outside the allowed root "
             f"'{raiz}'. The listing did NOT fall back to the kernel's working "
@@ -657,12 +611,12 @@ async def file_list(
         )
 
     lines: list[str] = [f"📁 {dir_path}/"]
-    _tree(dir_path, lines, depth=depth, prefix="")
+    _tree(dir_path, lines, depth=depth, prefix="", raiz=raiz)
 
     return "\n".join(lines)
 
 
-def _tree(path: Path, lines: list[str], depth: int, prefix: str) -> None:
+def _tree(path: Path, lines: list[str], depth: int, prefix: str, raiz: str) -> None:
     if depth <= 0:
         return
 
@@ -673,9 +627,13 @@ def _tree(path: Path, lines: list[str], depth: int, prefix: str) -> None:
         return
 
     # BUG-05: Filter noise before iterating to ensure correct connectors (├──/└──)
+    # U-GUILD-RUTAS: ademas, ningun nombre sensible ni symlink que salga de la
+    # raiz se lista (antes `linkdir/` -> fuera se recorria y `.ssh/config`
+    # salia en el arbol; canario medido).
+    restringido = veredicto_rutas_restringido()
     filtered = [e for e in entries if not (
-        (e.is_dir() and e.name in _FS_SKIP_DIRS) or
-        (e.is_file() and e.name in _FS_SKIP_NAMES)
+        (restringido and e.is_dir() and e.name.lower() in DENY_READ_DIRS)
+        or ruta_lectura_permitida(str(e), raiz)[1]
     )]
 
     for i, entry in enumerate(filtered):
@@ -687,7 +645,7 @@ def _tree(path: Path, lines: list[str], depth: int, prefix: str) -> None:
 
         if entry.is_dir():
             extension = "    " if is_last else "│   "
-            _tree(entry, lines, depth - 1, prefix + extension)
+            _tree(entry, lines, depth - 1, prefix + extension, raiz)
 
 # SECURITY: file_search MUST skip .env, *.key, *.pem — verified 2026-05-04
 # _FS_SKIP_NAMES and _FS_SKIP_EXTS are module-level constants (lines 224-226)

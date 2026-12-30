@@ -41,6 +41,17 @@ _SECURITY_PATTERNS = [
 _SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
 
+def _leer_fichero(file_path: str):
+    """(codigo, None) o (None, motivo). U-GUILD-RUTAS: las tres tools leian
+    cualquier ruta de fuera; la puerta es la compartida."""
+    permitida, motivo = utils.ruta_lectura_permitida(file_path)
+    if motivo:
+        return None, f"🚫 {motivo}"
+    if not permitida.exists():
+        return None, f"❌ File not found: {file_path}"
+    return permitida.read_text(encoding="utf-8", errors="replace"), None
+
+
 def _severity(finding: str) -> int:
     for k, v in _SEVERITY_ORDER.items():
         if k in finding:
@@ -68,11 +79,10 @@ async def review_code(
     try:
         # Resolve source
         if not code and file_path:
-            p = Path(file_path)
-            if not p.exists():
-                return f"❌ File not found: {file_path}"
-            code = p.read_text(encoding="utf-8", errors="replace")
-            language = language or _infer_language(p.suffix)
+            code, _error = _leer_fichero(file_path)
+            if _error:
+                return _error
+            language = language or _infer_language(Path(file_path).suffix)
 
         if not code.strip():
             return "❌ No code provided. Pass `code` or `file_path`."
@@ -137,10 +147,9 @@ async def suggest_refactoring(
     """
     try:
         if not code and file_path:
-            p = Path(file_path)
-            if not p.exists():
-                return f"❌ File not found: {file_path}"
-            code = p.read_text(encoding="utf-8", errors="replace")
+            code, _error = _leer_fichero(file_path)
+            if _error:
+                return _error
 
         if not code.strip():
             return "❌ No code provided."
@@ -226,10 +235,9 @@ async def check_coverage(
     """
     try:
         if not code and file_path:
-            p = Path(file_path)
-            if not p.exists():
-                return f"❌ File not found: {file_path}"
-            code = p.read_text(encoding="utf-8", errors="replace")
+            code, _error = _leer_fichero(file_path)
+            if _error:
+                return _error
 
         if not code.strip():
             return "❌ No code provided."

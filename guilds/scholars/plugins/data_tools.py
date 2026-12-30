@@ -51,6 +51,11 @@ if _MCP_AVAILABLE:
             path: Absolute path to the JSON file.
             query: Dot-separated path (e.g., 'users.0.name').
         """
+        # U-GUILD-RUTAS: sin guarda leia cualquier JSON de fuera de la raiz.
+        _permitida, _motivo = utils.ruta_lectura_permitida(path)
+        if _motivo:
+            return f"🚫 {_motivo}"
+        path = str(_permitida)
         if not os.path.exists(path):
             return f"❌ Error: File not found: {path}"
 
@@ -83,13 +88,19 @@ if _MCP_AVAILABLE:
         try:
             result: dict = {}
             for path in paths:
-                if not os.path.exists(path):
+                _permitida, _motivo = utils.ruta_lectura_permitida(path)
+                if _motivo:
+                    return f"🚫 {_motivo}"
+                if not os.path.exists(_permitida):
                     return f"❌ Error: File not found: {path}"
-                with open(path, "r", encoding="utf-8") as f:
+                with open(_permitida, "r", encoding="utf-8") as f:
                     data = yaml.safe_load(f) or {}
                     _deep_merge(result, data)
 
-            with open(output_path, "w", encoding="utf-8") as f:
+            _salida, _motivo = utils.ruta_escritura_permitida(output_path)
+            if _motivo:
+                return f"🚫 {_motivo}"
+            with open(_salida, "w", encoding="utf-8") as f:
                 yaml.safe_dump(result, f, default_flow_style=False)
 
             return f"✅ Successfully merged {len(paths)} YAMLs into {output_path}."
@@ -111,6 +122,10 @@ if _MCP_AVAILABLE:
             filter_val: Value to search for in that column.
             limit: Maximum number of rows to return (default: 20).
         """
+        _permitida, _motivo = utils.ruta_lectura_permitida(path)
+        if _motivo:
+            return f"🚫 {_motivo}"
+        path = str(_permitida)
         if not os.path.exists(path):
             return f"❌ Error: File not found: {path}"
 

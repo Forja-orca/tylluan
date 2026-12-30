@@ -312,7 +312,12 @@ async def analyze_file(path: str) -> str:
     Args:
         path: Absolute path to the code file.
     """
-    file_path = Path(path).resolve()
+    # U-GUILD-RUTAS: sin guarda analizaba y guardaba en SilvaDB cualquier
+    # .py/.rs de fuera de la raiz.
+    _permitida, _motivo = utils.ruta_lectura_permitida(path)
+    if _motivo:
+        return json.dumps({"status": "error", "error": _motivo})
+    file_path = _permitida
     if not file_path.exists():
         return json.dumps({"status": "error", "error": f"File not found: {path}"})
     if not file_path.is_file():
@@ -341,7 +346,10 @@ async def analyze_repo(root_path: str, max_files: int = 100) -> str:
         root_path: Path to the repository root.
         max_files: Max files to analyze to prevent resource exhaustion (default 100).
     """
-    dir_path = Path(root_path).resolve()
+    _permitida, _motivo = utils.ruta_lectura_permitida(root_path)
+    if _motivo:
+        return json.dumps({"status": "error", "error": _motivo})
+    dir_path = _permitida
     if not dir_path.exists() or not dir_path.is_dir():
         return json.dumps({"status": "error", "error": f"Not a directory: {root_path}"})
         
@@ -351,7 +359,9 @@ async def analyze_repo(root_path: str, max_files: int = 100) -> str:
         dirs[:] = [d for d in dirs if d not in (".venv", "venv", "node_modules", "target", ".git", "build", "dist")]
         for file in files:
             p = Path(root) / file
-            if p.suffix.lower() in (".py", ".rs"):
+            if p.suffix.lower() in (".py", ".rs") and not utils.ruta_lectura_permitida(
+                str(p), str(dir_path)
+            )[1]:
                 candidates.append(p)
                 if len(candidates) >= max_files:
                     break

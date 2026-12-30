@@ -17,18 +17,30 @@ mcp = FastMCP("tylluan-ast-surgeon")
 
 
 def _read_file(path: str) -> str | None:
-    fp = Path(path).resolve()
-    if not fp.exists():
+    # U-GUILD-RUTAS: sin guarda leia (y rename escribia) fuera de la raiz.
+    permitida, motivo = utils.ruta_lectura_permitida(path)
+    if motivo or not permitida.exists():
         return None
     try:
-        return fp.read_text(encoding="utf-8")
+        return permitida.read_text(encoding="utf-8")
     except Exception:
         return None
 
 
+def _motivo(path: str) -> str | None:
+    return utils.ruta_lectura_permitida(path)[1]
+
+
+def _motivo_escritura(path: str) -> str | None:
+    return utils.ruta_escritura_permitida(path)[1]
+
+
 def _write_file(path: str, content: str) -> bool:
+    permitida, motivo = utils.ruta_escritura_permitida(path)
+    if motivo:
+        return False
     try:
-        Path(path).write_text(content, encoding="utf-8")
+        permitida.write_text(content, encoding="utf-8")
         return True
     except Exception:
         return False
@@ -50,6 +62,8 @@ _TS_KEYWORDS = {
 @mcp.tool()
 async def ast_get_file_outline(file_path: str) -> str:
     """Returns a structural syntax outline of a TypeScript/JavaScript file."""
+    if _motivo(file_path):
+        return f"🚫 {_motivo(file_path)}"
     content = _read_file(file_path)
     if content is None:
         return f"File not found: {file_path}"
@@ -88,6 +102,8 @@ async def ast_get_file_outline(file_path: str) -> str:
 @mcp.tool()
 async def ast_rename_symbol(file_path: str, old_name: str, new_name: str) -> str:
     """Renames an identifier across the file using regex-based replacement."""
+    if _motivo_escritura(file_path):
+        return f"🚫 {_motivo_escritura(file_path)}"
     content = _read_file(file_path)
     if content is None:
         return f"File not found: {file_path}"
@@ -106,6 +122,8 @@ async def ast_rename_symbol(file_path: str, old_name: str, new_name: str) -> str
 @mcp.tool()
 async def ast_find_references(file_path: str, symbol_name: str) -> str:
     """Finds all references to an identifier in a file using regex."""
+    if _motivo(file_path):
+        return f"🚫 {_motivo(file_path)}"
     content = _read_file(file_path)
     if content is None:
         return f"File not found: {file_path}"

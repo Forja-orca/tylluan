@@ -273,7 +273,17 @@ async def sandbox_ingest(
 
     if not repo_path:
         repo_path = path or directory or intent or ""
-    repo = _Path(repo_path).resolve()
+    # U-GUILD-RUTAS: aunque sandbox es experimental y no esta registrado,
+    # montar en el contenedor un repo de fuera de la raiz es leerlo.
+    _permitida, _motivo = utils.ruta_lectura_permitida(repo_path)
+    if _motivo:
+        return _json.dumps({
+            "guild_type": "unknown",
+            "entry_point": "",
+            "evidence": [],
+            "error": _motivo,
+        })
+    repo = _permitida
     if not repo.is_dir():
         return _json.dumps({
             "guild_type": "unknown",

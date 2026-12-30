@@ -26,7 +26,10 @@ def _biome_cmd() -> str:
 @mcp.tool()
 async def biome_format_file(file_path: str) -> str:
     """Format a file instantly using BiomeJS."""
-    fp = Path(file_path).resolve()
+    # U-GUILD-RUTAS: --write sobre cualquier fichero de fuera de la raiz.
+    fp, _motivo = utils.ruta_escritura_permitida(file_path)
+    if _motivo:
+        return f"🚫 {_motivo}"
     if not fp.exists():
         return f"File not found: {file_path}"
     rc, out, err = await utils.run_command([_biome_cmd(), "format", "--write", str(fp)], timeout_secs=30)
@@ -38,7 +41,10 @@ async def biome_format_file(file_path: str) -> str:
 @mcp.tool()
 async def biome_lint_file(file_path: str) -> str:
     """Lint and apply safe automatic fixes to a file using BiomeJS."""
-    fp = Path(file_path).resolve()
+    # U-GUILD-RUTAS: --write sobre cualquier fichero de fuera de la raiz.
+    fp, _motivo = utils.ruta_escritura_permitida(file_path)
+    if _motivo:
+        return f"🚫 {_motivo}"
     if not fp.exists():
         return f"File not found: {file_path}"
     rc, out, err = await utils.run_command([_biome_cmd(), "check", "--write", str(fp)], timeout_secs=30)

@@ -616,9 +616,14 @@ impl RegistryHandle {
     pub async fn call_tool_as(
         &self,
         guild_name: &str,
-        params: rmcp::model::CallToolRequestParams,
+        mut params: rmcp::model::CallToolRequestParams,
         requested_by: Option<String>,
     ) -> Result<rmcp::model::CallToolResult> {
+        // U-GUILD-RUTAS: sellar el veredicto de rutas AQUI, en la tarea
+        // del llamante; dentro del actor los task-locals del principal
+        // ya no existen y la llamada llegaria sin identidad al guild.
+        crate::transport::http::auth::principal::sellar_veredicto_rutas_actual(&mut params)
+            .await;
         tracing::info!(
             gen_ai.operation.name = "tool_call",
             gen_ai.request.model = %guild_name,

@@ -13,6 +13,22 @@ from pathlib import Path
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _restringido():
+    """U-GUILD-RUTAS solo-remotos: estas guardas frenan al llamante que el
+    kernel sella restringido; el pleno (local/writer) lee como hoy y se
+    prueba en test_u_guild_rutas.py."""
+    import types
+
+    from mcp.server.lowlevel.server import request_ctx
+    from mcp.types import RequestParams
+
+    meta = RequestParams.Meta.model_validate({"tylluan/rutas": "restringido"})
+    token = request_ctx.set(types.SimpleNamespace(meta=meta))
+    yield
+    request_ctx.reset(token)
+
 CANARY = "CANARIO-FUERA-DEL-ROOT"
 SECRET_NAME = "secreto.key"
 WORD = "marcador"

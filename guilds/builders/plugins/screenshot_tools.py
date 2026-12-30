@@ -23,7 +23,17 @@ async def screenshot_capture(filename: str = "") -> str:
     """Capture a screenshot of the current screen. Returns the file path and image data."""
     SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
     fname = filename or f"screenshot_{int(__import__('time').time() * 1000)}.png"
-    output = str(SCREENSHOTS_DIR / fname)
+    # U-GUILD-RUTAS: `filename="../../x.png"` escribia y releia fuera de la
+    # carpeta de capturas; la raiz aqui es esa carpeta (decision del operador
+    # via SCREENSHOTS_DIR).
+    _permitida, _motivo = utils.ruta_escritura_permitida(
+        str(SCREENSHOTS_DIR / fname),
+        raiz=str(SCREENSHOTS_DIR.resolve()),
+        permitir_exts={".png", ".jpg", ".jpeg"},
+    )
+    if _motivo:
+        return f"🚫 {_motivo}"
+    output = str(_permitida)
 
     platform = sys.platform
     try:

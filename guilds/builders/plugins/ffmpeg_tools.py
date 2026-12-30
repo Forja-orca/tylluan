@@ -32,10 +32,34 @@ async def _run_ffmpeg(cmd: list[str], timeout: int = 120) -> tuple[int, str, str
     return await utils.run_command(cmd, timeout_secs=timeout)
 
 
+# U-GUILD-RUTAS: ffmpeg leia y escribia cualquier ruta de fuera de la raiz.
+_MEDIA_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".mp3", ".wav",
+               ".ogg", ".m4a", ".flac", ".aac"}
+
+
+def _guardia(file_path: str, output: str = ""):
+    """(entrada, salida, None) o (None, None, motivo)."""
+    entrada, motivo = utils.ruta_lectura_permitida(
+        file_path, permitir_exts=_MEDIA_EXTS
+    )
+    if motivo:
+        return None, None, motivo
+    if output:
+        salida, motivo = utils.ruta_escritura_permitida(
+            output, permitir_exts=_MEDIA_EXTS
+        )
+        if motivo:
+            return None, None, motivo
+        return entrada, str(salida), None
+    return entrada, "", None
+
+
 @mcp.tool()
 async def media_probe(file_path: str) -> str:
     """Get technical info about a media file (duration, resolution, codec, bitrate)."""
-    fp = Path(file_path).resolve()
+    fp, _, _motivo = _guardia(file_path)
+    if _motivo:
+        return f"🚫 {_motivo}"
     if not fp.exists():
         return f"File not found: {file_path}"
     rc, out, err = await _run_ffmpeg([FFPROBE, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(fp)], timeout=15)
@@ -70,8 +94,14 @@ async def media_probe(file_path: str) -> str:
 @mcp.tool()
 async def video_trim(file_path: str, start: str, end: str, output: str = "") -> str:
     """Trim a video to a specific time range. Creates a new file."""
-    fp = Path(file_path).resolve()
-    out = output or _auto_output(str(fp), "trimmed")
+    fp, out, _motivo = _guardia(file_path, output)
+    if _motivo:
+        return f"🚫 {_motivo}"
+    out = out or _auto_output(str(fp), "trimmed")
+    _salida, _motivo = utils.ruta_escritura_permitida(out, permitir_exts=_MEDIA_EXTS)
+    if _motivo:
+        return f"🚫 {_motivo}"
+    out = str(_salida)
     rc, _, err = await _run_ffmpeg([FFMPEG, "-y", "-i", str(fp), "-ss", start, "-to", end, "-c", "copy", out])
     if rc != 0:
         return f"Trim failed: {err}"
@@ -81,8 +111,22 @@ async def video_trim(file_path: str, start: str, end: str, output: str = "") -> 
 @mcp.tool()
 async def video_concat(files: list[str], output: str = "") -> str:
     """Concatenate multiple video files into one."""
-    resolved = [str(Path(f).resolve()) for f in files]
-    out = output or _auto_output(resolved[0], "concat")
+    if not files:
+        return "No files to concatenate"
+    resolved = []
+    for _f in files:
+        _entrada, _, _motivo = _guardia(_f)
+        if _motivo:
+            return f"🚫 {_motivo}"
+        resolved.append(str(_entrada))
+    _, out, _motivo = _guardia(files[0], output)
+    if _motivo:
+        return f"🚫 {_motivo}"
+    out = out or _auto_output(resolved[0], "concat")
+    _salida, _motivo = utils.ruta_escritura_permitida(out, permitir_exts=_MEDIA_EXTS)
+    if _motivo:
+        return f"🚫 {_motivo}"
+    out = str(_salida)
     with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
         for fp in resolved:
             escaped = fp.replace("'", "'\\''")
@@ -100,10 +144,16 @@ async def video_concat(files: list[str], output: str = "") -> str:
 @mcp.tool()
 async def video_resize(file_path: str, width: int = -1, height: int = -1, output: str = "") -> str:
     """Resize a video to a different resolution."""
-    fp = Path(file_path).resolve()
+    fp, out, _motivo = _guardia(file_path, output)
+    if _motivo:
+        return f"🚫 {_motivo}"
     w = width if width != -1 else -1
     h = height if height != -1 else -1
-    out = output or _auto_output(str(fp), f"{w}x{h}")
+    out = out or _auto_output(str(fp), f"{w}x{h}")
+    _salida, _motivo = utils.ruta_escritura_permitida(out, permitir_exts=_MEDIA_EXTS)
+    if _motivo:
+        return f"🚫 {_motivo}"
+    out = str(_salida)
     scale = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2"
     rc, _, err = await _run_ffmpeg([FFMPEG, "-y", "-i", str(fp), "-vf", scale, out])
     if rc != 0:
@@ -114,8 +164,14 @@ async def video_resize(file_path: str, width: int = -1, height: int = -1, output
 @mcp.tool()
 async def audio_extract(file_path: str, format: str = "mp3", output: str = "") -> str:
     """Extract audio track from a video file as MP3/WAV/AAC."""
-    fp = Path(file_path).resolve()
-    out = output or _auto_output(str(fp), "audio", f".{format}")
+    fp, out, _motivo = _guardia(file_path, output)
+    if _motivo:
+        return f"🚫 {_motivo}"
+    out = out or _auto_output(str(fp), "audio", f".{format}")
+    _salida, _motivo = utils.ruta_escritura_permitida(out, permitir_exts=_MEDIA_EXTS)
+    if _motivo:
+        return f"🚫 {_motivo}"
+    out = str(_salida)
     codec_map = {"mp3": "libmp3lame", "wav": "pcm_s16le", "aac": "aac"}
     codec = codec_map.get(format, "libmp3lame")
     rc, _, err = await _run_ffmpeg([FFMPEG, "-y", "-i", str(fp), "-vn", "-acodec", codec, out])
@@ -127,8 +183,14 @@ async def audio_extract(file_path: str, format: str = "mp3", output: str = "") -
 @mcp.tool()
 async def video_add_text(file_path: str, text: str, position: str = "bottom", font_size: int = 24, output: str = "") -> str:
     """Add text overlay (subtitle/watermark) to a video."""
-    fp = Path(file_path).resolve()
-    out = output or _auto_output(str(fp), "text")
+    fp, out, _motivo = _guardia(file_path, output)
+    if _motivo:
+        return f"🚫 {_motivo}"
+    out = out or _auto_output(str(fp), "text")
+    _salida, _motivo = utils.ruta_escritura_permitida(out, permitir_exts=_MEDIA_EXTS)
+    if _motivo:
+        return f"🚫 {_motivo}"
+    out = str(_salida)
     y_positions = {"top": "30", "center": "(h-text_h)/2", "bottom": "h-text_h-30"}
     y_pos = y_positions.get(position, "h-text_h-30")
     escaped_text = text.replace("'", "'\\''").replace(":", "\\:")

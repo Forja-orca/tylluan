@@ -43,6 +43,21 @@ def _load_fs(monkeypatch, root: Path):
     return filesystem
 
 
+@pytest.fixture(autouse=True)
+def _restringido():
+    """U-GUILD-RUTAS solo-remotos: la contencion frena al restringido que
+    sella el kernel; el pleno se prueba en test_u_guild_rutas."""
+    import types
+
+    from mcp.server.lowlevel.server import request_ctx
+    from mcp.types import RequestParams
+
+    meta = RequestParams.Meta.model_validate({"tylluan/rutas": "restringido"})
+    token = request_ctx.set(types.SimpleNamespace(meta=meta))
+    yield
+    request_ctx.reset(token)
+
+
 @pytest.fixture
 def tree(tmp_path, monkeypatch):
     root = tmp_path / "repo"

@@ -40,7 +40,13 @@ from mcp.server.fastmcp import FastMCP
 
 from guilds.builders.plugins import utils
 from guilds.core._root import raiz_permitida
-from guilds.core._security import SKIP_EXTENSIONS, SKIP_FILES
+from guilds.core._security import (
+    DENY_READ_NAMES,
+    grep_exclude_args,
+    motivo_lectura_denegada,
+    rg_exclude_flags,
+    veredicto_rutas_restringido,
+)
 
 CAPABILITIES = {"process_execution": True}
 
@@ -157,31 +163,47 @@ _DANGEROUS_FLAGS: dict[str, frozenset[str]] = {
     "tail": frozenset({"-f", "--follow"}),
 }
 
-# Sensitive names an argument (or a glob pattern) must never reach: the same
-# denylist the filesystem guild applies, plus kernel config.
-_SENSITIVE_NAMES = frozenset(
-    {n.lower() for n in SKIP_FILES}
-    | {"tylluan.toml", "agents.toml", "identity.key", "authorized_keys"}
-)
-_SENSITIVE_EXTS = frozenset(
-    {e.lower() for e in SKIP_EXTENSIONS} | {".key", ".pem", ".sqlite3"}
-)
-_SENSITIVE_DIRS = frozenset({".tylluan", ".git", ".ssh", ".gnupg", ".aws"})
+# Sensibles: UNICA fuente en guilds/core/_security.py (MEDIO2 TL
+# 2026-12-30: la lista propia de bash no conocia las copias .bak y
+# `cat identity.key.bak` pasaba). La puerta de bash vale para todo
+# llamante, como hoy; lo que cambia es que decide la misma lista que
+# la puerta de rutas. Para el pleno los directorios denegados son
+# solo los cinco clasicos de la base (ALTO2 TL 2026-12-30: `cat
+# logs/a.log` salia BLOCKED para el operador); el restringido
+# conserva la lista entera.
 _SENSITIVE_SAMPLES = (
-    ".tylluan-token", ".forja-token", ".env", "identity.key",
-    "tylluan.toml", "agents.toml", "peers.db", "clave.key", "id_rsa",
+    ".tylluan-token", ".tylluan-token.bak", ".forja-token", ".env",
+    "identity.key", "identity.key.bak", "identity.key.backup",
+    "tylluan.toml", "tylluan.toml.bak", "agents.toml", "peers.db",
+    "clave.key", "id_rsa",
+    # RUTAS-ARREGLO2 (hallazgo 1): un representante por clase sensible.
+    # El ultimo glob de rg gana a las exclusiones inyectadas, asi que
+    # *.token*, *.pem*, credentials.*, *.p12/*.pfx, .secret y .sqlite
+    # volvia a incluir sensibles sin casar ninguna muestra anterior.
+    ".token", "cert.pem", "key.pem", "server.p12", "client.pfx",
+    "app.secret", "data.sqlite", "credentials.json", "credentials.toml",
+    ".npmrc", ".pypirc", "authorized_keys", "id_ed25519",
 )
 
 
-def _es_sensible(path: Path) -> bool:
-    name = path.name.split(":")[0].rstrip(" .").lower()
-    if name in _SENSITIVE_NAMES or name.startswith(".env"):
-        return True
-    if name.startswith("tylluan.") and name.endswith(".toml"):
-        return True
-    if Path(name).suffix in _SENSITIVE_EXTS:
-        return True
-    return any(part.lower() in _SENSITIVE_DIRS for part in path.parts)
+def _es_sensible(path: Path, raiz=None) -> bool:
+    return motivo_lectura_denegada(
+        path, raiz, pleno=not veredicto_rutas_restringido()) is not None
+
+
+def _glob_cubre_sensible(valor: str) -> bool:
+    """True si el glob del llamante puede volver a incluir un sensible.
+
+    RUTAS-ARREGLO2 (hallazgo 1): en rg gana el ultimo glob que casa, asi
+    que el --glob/--iglob/-g del llamante (y el --include de grep)
+    anulan las exclusiones inyectadas por _build_argv. Una negacion
+    (`!...`) refuerza la exclusion y pasa; el resto se compara con las
+    mismas muestras sensibles del check de patrones.
+    """
+    pattern = valor.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if pattern.startswith("!"):
+        return False
+    return any(fnmatch.fnmatchcase(sample, pattern) for sample in _SENSITIVE_SAMPLES)
 
 
 def _first_token(command: str) -> str | None:
@@ -238,6 +260,23 @@ def _validate_arguments(
                 f"🚫 BLOCKED: flag '{flag}' turns '{command_name}' into "
                 "execution or writing and is not allowed."
             )
+        # RUTAS-ARREGLO2 (hallazgo 1): el `-gX` pegado de rg llegaba como
+        # token que empieza por "-" y se saltaba el check de glob; el
+        # ultimo glob del llamante gana a las exclusiones inyectadas por
+        # _build_argv, asi que un valor sensible se rechaza igual que en
+        # la forma separada.
+        if (
+            command_name.lower() == "rg"
+            and arg.startswith("-g")
+            and len(arg) > 2
+            and "=" not in arg
+        ):
+            if _glob_cubre_sensible(arg[2:]):
+                return (
+                    f"🚫 BLOCKED: pattern '{arg[2:]}' can match sensitive "
+                    "files (tokens, keys, databases)."
+                )
+            continue
         value = arg.split("=", 1)[1] if arg.startswith("--") and "=" in arg else arg
         if value.startswith("-") and value not in ("-", "--"):
             continue  # plain flag; its `=value` form was checked above
@@ -245,8 +284,7 @@ def _validate_arguments(
         # Glob patterns: no shell expands them now, but `find -name '*.db'`
         # and friends must not be usable to enumerate sensitive files.
         if any(ch in value for ch in "*?["):
-            pattern = value.replace("\\", "/").rsplit("/", 1)[-1].lower()
-            if any(fnmatch.fnmatchcase(sample, pattern) for sample in _SENSITIVE_SAMPLES):
+            if _glob_cubre_sensible(value):
                 return (
                     f"🚫 BLOCKED: pattern '{value}' can match sensitive files "
                     "(tokens, keys, databases)."
@@ -254,7 +292,7 @@ def _validate_arguments(
             continue
         looks_like_path = (
             "/" in value or "\\" in value or "." in value
-            or value.lower() in _SENSITIVE_NAMES
+            or value.lower() in DENY_READ_NAMES
             or value.startswith("~")
             or (cwd / value).exists()
         )
@@ -267,7 +305,7 @@ def _validate_arguments(
                 f"🚫 BLOCKED: argument '{value}' resolves outside the allowed "
                 f"root '{root}'."
             )
-        if _es_sensible(resolved):
+        if _es_sensible(resolved, root):
             return (
                 f"🚫 BLOCKED: argument '{value}' is a sensitive file "
                 "(token, key, kernel config or database)."
@@ -405,18 +443,12 @@ def _check_allowlist(
 
 
 # Exclusions injected into recursive text search so `rg <patron>` /
-# `grep -r <patron> .` cannot read tokens/keys/databases by walking the tree.
-_RG_EXCLUDES = [
-    "-g", "!.tylluan-token", "-g", "!.forja-token", "-g", "!.env*",
-    "-g", "!*.db", "-g", "!*.sqlite*", "-g", "!*.key", "-g", "!*.pem",
-    "-g", "!.tylluan/**", "-g", "!tylluan*.toml",
-]
-_GREP_EXCLUDES = [
-    "--exclude=.tylluan-token", "--exclude=.forja-token", "--exclude=.env*",
-    "--exclude=*.db", "--exclude=*.sqlite*", "--exclude=*.key",
-    "--exclude=*.pem", "--exclude=tylluan*.toml",
-    "--exclude-dir=.tylluan", "--exclude-dir=.git",
-]
+# `grep -r <patron> .` cannot read tokens/keys/databases by walking the
+# tree. Mismos patrones que search/code_analysis (una sola fuente en
+# _security); en bash se fuerzan porque su puerta vale para todos.
+# Se calculan por llamada: para el pleno los directorios excluidos son
+# solo los cinco clasicos, no logs/target/dist/... (ALTO2 TL
+# 2026-12-30); el restringido conserva la lista entera.
 
 
 def _build_argv(command: str, platform: str | None = None) -> list[str]:
@@ -435,10 +467,13 @@ def _build_argv(command: str, platform: str | None = None) -> list[str]:
             return ["powershell", "-NoProfile", "-Command", payload]
         if name.lower() in {c.lower() for c in _allowed_cmdlets()}:
             return ["powershell", "-NoProfile", "-Command", command]
+    pleno = not veredicto_rutas_restringido()
     if parts and parts[0] == "rg":
-        return [parts[0], *_RG_EXCLUDES, *parts[1:]]
+        return [parts[0], *rg_exclude_flags(forzar=True, pleno=pleno),
+                *parts[1:]]
     if parts and parts[0] == "grep":
-        return [parts[0], *_GREP_EXCLUDES, *parts[1:]]
+        return [parts[0], *grep_exclude_args(forzar=True, pleno=pleno),
+                *parts[1:]]
     return parts
 
 

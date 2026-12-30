@@ -78,6 +78,10 @@ async def sovereign_structural_mapper(refresh: bool = False) -> str:
 
     # 2. Parse dependencies
     for file_path in code_files:
+        # U-GUILD-RUTAS: un symlink de codigo dentro del proyecto que apunte
+        # fuera no se lee; la raiz aqui es la del propio proyecto.
+        if utils.ruta_lectura_permitida(str(file_path), str(root))[1]:
+            continue
         rel_path = str(file_path.relative_to(root))
         lang = utils.detect_language(file_path.name)
         

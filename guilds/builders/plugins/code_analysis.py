@@ -15,6 +15,7 @@ _MCP_AVAILABLE = False
 try:
     from mcp.server.fastmcp import FastMCP
     from guilds.core import utils
+    from guilds.core._security import rg_exclude_flags, veredicto_rutas_restringido
     _MCP_AVAILABLE = True
 except ImportError:  # silent-ok: import opcional; _MCP_AVAILABLE se inicializa a False antes
     pass
@@ -140,6 +141,11 @@ if _MCP_AVAILABLE:
     @mcp.tool()
     async def analyze_file(path: str, analysis_type: str = "full") -> str:
         """Analyze a file (.rs, .py, .ts, .tsx) and return structural insights."""
+        # U-GUILD-RUTAS: sin guarda leia cualquier ruta absoluta de fuera.
+        _permitida, _motivo = utils.ruta_lectura_permitida(path)
+        if _motivo:
+            return json.dumps({"error": _motivo})
+        path = str(_permitida)
         try:
             if not os.path.exists(path):
                 return json.dumps({"error": f"File not found: {path}"})
@@ -161,22 +167,52 @@ if _MCP_AVAILABLE:
         except Exception as e:
             return json.dumps({"error": str(e), "partial": True})
 
+def _filtrar_rg_json(stdout: str, directory: str) -> str:
+    """JSON de rg sin los eventos de ficheros que la puerta deniega.
+
+    RUTAS-ARREGLO MEDIO: la puerta vale para todo llamante, no solo para
+    el restringido (ALTO1). Antes el pleno devolvia el JSON crudo y veia
+    identity.key y *.pem; ahora la puerta decide sobre cada resultado.
+    """
+    lineas = []
+    for linea in stdout.splitlines():
+        try:
+            evento = json.loads(linea)
+        except ValueError:
+            continue
+        if evento.get("type") == "summary":
+            lineas.append(linea)
+            continue
+        ruta = evento.get("data", {}).get("path", {}).get("text", "")
+        if ruta and not utils.ruta_lectura_permitida(ruta, directory)[1]:
+            lineas.append(linea)
+    return "\n".join(lineas)
+
+
 # --- TOOL 2: search_codebase ---
 
 if _MCP_AVAILABLE:
     @mcp.tool()
     async def search_codebase(query: str, directory: str = ".", file_type: str = None) -> str:
         """Search for a pattern in the codebase using ripgrep with fallback."""
+        _permitida, _motivo = utils.ruta_lectura_permitida(directory)
+        if _motivo:
+            return json.dumps({"error": _motivo})
+        directory = str(_permitida)
         try:
-            # Try ripgrep
-            rg_cmd = ["rg", "--json", "-C", "2", "-m", "10", query, directory]
+            # Try ripgrep (con las exclusiones de sensibles compartidas)
+            rg_cmd = ["rg", "--json", "-C", "2", "-m", "10"] + rg_exclude_flags()
             if file_type:
                 rg_cmd.extend(["-g", f"*.{file_type}"])
-            
+            rg_cmd.extend(["-e", query, "--", directory])
+
             try:
                 proc = subprocess.run(rg_cmd, capture_output=True, text=True, check=False)
                 if proc.returncode in [0, 1] and proc.stdout:
-                    return proc.stdout
+                    # La puerta sobre cada resultado, no solo las
+                    # exclusiones: un hardlink a la clave con nombre
+                    # inocente no casa con ningun glob (TL 2026-12-30).
+                    return _filtrar_rg_json(proc.stdout, directory)
             except FileNotFoundError:  # silent-ok: ripgrep no instalado: hay fallback explicito
                 pass # rg not installed, use fallback
             
@@ -191,6 +227,8 @@ if _MCP_AVAILABLE:
                 for file in files:
                     if ext_filter and not file.endswith(ext_filter): continue
                     fpath = os.path.join(root, file)
+                    if utils.ruta_lectura_permitida(fpath, directory)[1]:
+                        continue
                     try:
                         with open(fpath, 'r', encoding='utf-8', errors='replace') as f:
                             lines = f.readlines()
@@ -217,16 +255,72 @@ if _MCP_AVAILABLE:
     @mcp.tool()
     async def git_context(directory: str = ".") -> str:
         """Get recent git activity and status."""
+        _permitida, _motivo = utils.ruta_lectura_permitida(directory)
+        if _motivo:
+            return _motivo
+        directory = str(_permitida)
         cmds = [
             ["git", "log", "--oneline", "-10"],
             ["git", "diff", "--stat", "HEAD~1"],
             ["git", "status", "--short"],
         ]
+        # Restringido: mismo techo que el guild git (no descubrir un repo
+        # padre sobre la raiz) y sin nombres de sensibles en stat/status.
+        env = None
+        if veredicto_rutas_restringido():
+            from pathlib import Path as _Path
+
+            from guilds.core._root import raiz_o_deniega
+
+            env = os.environ.copy()
+            raiz, _error = raiz_o_deniega()
+            if raiz is None:
+                return f"BLOCKED: {_error}"
+            env["GIT_CEILING_DIRECTORIES"] = str(_Path(raiz).resolve().parent)
+            env["GIT_DISCOVERY_ACROSS_FILESYSTEM"] = "0"
+            for nombre in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                           "GIT_OBJECT_DIRECTORY",
+                           "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                           "GIT_COMMON_DIR", "GIT_NAMESPACE"):
+                env.pop(nombre, None)
+            # ALTO1: rev-parse que falla deniega; el repo (toplevel y
+            # common-dir, worktree incluido) vive dentro de la raiz.
+            try:
+                _rp = subprocess.run(
+                    ["git", "rev-parse", "--show-toplevel",
+                     "--git-common-dir"],
+                    capture_output=True, text=True, timeout=5,
+                    cwd=directory, env=env)
+            except Exception:
+                return "BLOCKED: no se pudo comprobar el repositorio."
+            _lineas = [ln.strip() for ln in _rp.stdout.splitlines() if ln.strip()]
+            if _rp.returncode != 0 or len(_lineas) < 2:
+                return "BLOCKED: no se pudo comprobar el repositorio (rev-parse fallo)."
+            _comun = _lineas[1]
+            if not os.path.isabs(_comun):
+                _comun = str(_Path(directory) / _comun)
+            for _ruta in (_lineas[0], _comun):
+                if not utils.validate_path(raiz, _ruta):
+                    return "BLOCKED: el repositorio esta fuera de la raiz permitida."
         output = []
         for cmd in cmds:
             try:
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, cwd=directory)
-                output.append(f"--- {' '.join(cmd)} ---\n{res.stdout or res.stderr}")
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, cwd=directory, env=env)
+                texto = res.stdout or res.stderr
+                if env is not None and cmd[1] in ("diff", "status"):
+                    lineas = []
+                    for linea in texto.splitlines():
+                        if cmd[1] == "diff":
+                            candidata = linea.split(" | ")[0].strip()
+                        else:
+                            candidata = linea[3:].strip().split(" -> ")[-1]
+                        if candidata and utils.ruta_lectura_permitida(
+                            os.path.join(directory, candidata), directory
+                        )[1]:
+                            continue
+                        lineas.append(linea)
+                    texto = "\n".join(lineas)
+                output.append(f"--- {' '.join(cmd)} ---\n{texto}")
             except Exception as e:
                 output.append(f"--- {' '.join(cmd)} ERROR ---\n{str(e)}")
         return "\n".join(output)
@@ -237,12 +331,16 @@ if _MCP_AVAILABLE:
     @mcp.tool()
     async def find_dead_code(directory: str = ".", language: str = "rust") -> str:
         """Heuristic-based dead code detection."""
+        _permitida, _motivo = utils.ruta_lectura_permitida(directory)
+        if _motivo:
+            return json.dumps({"error": _motivo})
+        directory = str(_permitida)
         try:
             results = {"language": language, "findings": []}
             if language == "rust":
                 # Find #[allow(dead_code)]
                 try:
-                    proc = subprocess.run(["rg", "-rn", "#\\[allow\\(dead_code\\)\\]", directory], capture_output=True, text=True)
+                    proc = subprocess.run(["rg", "-rn"] + rg_exclude_flags() + ["#\\[allow\\(dead_code\\)\\]", directory], capture_output=True, text=True)
                     for line in proc.stdout.splitlines():
                         results["findings"].append(f"Explicit dead_code allow: {line}")
                 except (OSError, subprocess.SubprocessError): pass  # rg ausente o fallo: sin hallazgos rg, seguir (D-145)  # silent-ok: ripgrep best-effort; el hallazgo es opcional
@@ -256,6 +354,8 @@ if _MCP_AVAILABLE:
                     for file in files:
                         if file.endswith(".py"):
                             fpath = os.path.join(root, file)
+                            if utils.ruta_lectura_permitida(fpath, directory)[1]:
+                                continue
                             try:
                                 with open(fpath, 'r') as f:
                                     tree = ast.parse(f.read())
@@ -274,6 +374,8 @@ if _MCP_AVAILABLE:
                             if file.endswith(".py"):
                                 fpath = os.path.join(root, file)
                                 if fpath == path: continue
+                                if utils.ruta_lectura_permitida(fpath, directory)[1]:
+                                    continue
                                 try:
                                     with open(fpath, 'r') as f:
                                         if func in f.read():

@@ -30,6 +30,8 @@ def temp_repo(tmp_path, monkeypatch):
     las llamadas del plugin, que copia os.environ al ejecutar git.
     """
     temp_dir = str(tmp_path)
+    # U-GUILD-RUTAS: el repo temporal es la raiz permitida del operador.
+    monkeypatch.setenv("TYLLUAN_ROOT", temp_dir)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.path.join(temp_dir, ".gitconfig"))
 

@@ -159,6 +159,51 @@ impl Principal {
         }
     }
 
+    /// U-GUILD-RUTAS (rehacer ronda6-33, rechazo TL 2026-12-27): ¿la
+    /// puerta de rutas de los guilds (contencion en la raiz + sensibles)
+    /// se aplica a este llamante?
+    ///
+    /// La ronda6-33 la aplicaba a TODOS y encerraba al operador local
+    /// (~17 guilds limitados a la raiz de Tylluan; trabajar sobre otros
+    /// proyectos, bloqueado). Criterio Jose/TL: Tylluan no mas estricto
+    /// que un arnes; los agentes del operador sin trabas nuevas, lo
+    /// estricto solo para invitado/remoto/restringido. Sin interruptor
+    /// nuevo: se reutiliza la distincion que ya tiene el kernel.
+    ///
+    /// - Pleno (como hoy, fuera de raiz y secretos incluidos): clase
+    ///   operador (maestro/panel/dev-bypass loopback/stdio/interno) y
+    ///   credenciales con tier writer/admin — lo que el operador dio de
+    ///   alta con todo. Dar filesystem a un writer ya era «confiarle
+    ///   toda la cuenta» (tylluan.example.toml), y su arnes lee esos
+    ///   ficheros igual: un freno solo-guild ahi estorba, no protege.
+    /// - Restringido (puerta 6-33 entera): guest/reader y roles
+    ///   personalizados de tier reader/guest, bypass publico, ausencia
+    ///   de principal (fail-closed: una ruta que pierda la identidad en
+    ///   un spawn no se vuelve plena) y modo menor para quien pasa por
+    ///   la puerta de defensa.
+    ///
+    /// El guild NO sabe quien llama: es un subproceso longevo cuyo env
+    /// se fija al spawn y por llamada solo recibe los args de la tool
+    /// (el `agent_id` declarado no prueba nada). Por eso el veredicto
+    /// se decide AQUI, en el kernel, y viaja sellado en el `_meta` MCP
+    /// de la llamada (ver `sellar_veredicto_rutas`), sobrescribiendo
+    /// cualquier valor que trajera el llamante.
+    pub fn rutas_guild_restringidas(&self, acl: &AclConfig, modo_menor: bool) -> bool {
+        if modo_menor && self.defense_gate_applies() {
+            return true;
+        }
+        if self.is_operator() {
+            return false;
+        }
+        // Una guild que reenvia una llamada con su propio token no sabe (ni
+        // conserva) quien la pidio al principio: sellarla plena dejaria que un
+        // restringido ganara acceso pasando por ella. Fail-closed.
+        if self.auth_kind == Some(AclAuthKind::GuildToken) {
+            return true;
+        }
+        self.tier(acl) < RoleTier::Writer
+    }
+
     pub fn tier(&self, acl: &AclConfig) -> RoleTier {
         if self.is_operator() {
             return RoleTier::Admin;
@@ -452,6 +497,43 @@ pub async fn load_acl() -> AclConfig {
         Ok(cfg) => cfg.read().await.security.acl.clone(),
         Err(_) => AclConfig::default(),
     }
+}
+
+/// Clave `_meta` MCP con el veredicto de rutas del kernel para UNA
+/// llamada de guild: `"restringido"` (puerta 6-33) o `"pleno"` (como
+/// hoy). La lee `guilds/core/utils.py` desde el contexto de la peticion
+/// FastMCP (`request_ctx`), sin que cada tool tenga que pasarla.
+pub const RUTAS_META_KEY: &str = "tylluan/rutas";
+
+/// Sella el veredicto en los params de la llamada, sobrescribiendo
+/// cualquier `tylluan/rutas` que trajera el llamante: un agente
+/// restringido no se declara pleno poniendo el `_meta` el mismo.
+pub fn sellar_veredicto_rutas(
+    params: &mut rmcp::model::CallToolRequestParams,
+    restringido: bool,
+) {
+    let meta = params.meta.get_or_insert_with(rmcp::model::Meta::new);
+    meta.0.insert(
+        RUTAS_META_KEY.to_string(),
+        serde_json::Value::String(
+            if restringido { "restringido" } else { "pleno" }.to_string(),
+        ),
+    );
+}
+
+/// Sella el veredicto del principal de la tarea actual. Lo llaman los
+/// dos embudos de dispatch a guild (`GuildProcess::call_tool_with_proxy`
+/// y `RegistryActor::call_tool_as`, antes de que la llamada cruce al
+/// actor y pierda los task-locals): toda ruta que llega a un guild
+/// pasa por uno de los dos, asi que ninguna queda sin veredicto.
+pub async fn sellar_veredicto_rutas_actual(
+    params: &mut rmcp::model::CallToolRequestParams,
+) {
+    let principal = Principal::capture();
+    let acl = load_acl().await;
+    let restringido =
+        principal.rutas_guild_restringidas(&acl, crate::security::minor_mode::enabled());
+    sellar_veredicto_rutas(params, restringido);
 }
 
 /// ¿La identidad declarada pertenece a otra credencial (binding o
@@ -888,6 +970,107 @@ mod tests {
             context: Some(AclContext::StdioLocalTrusted),
         };
         assert!(!disfraz.is_human_operator());
+    }
+
+    /// U-GUILD-RUTAS (rehacer 6-33): la puerta de rutas solo frena a
+    /// invitado/remoto/restringido. El operador y sus agentes plenos
+    /// (writer/admin/stdio/dev) leen fuera de la raiz como hoy; guest,
+    /// reader, bypass publico y la ausencia de principal quedan
+    /// restringidos, y el modo menor restringe a todo agente.
+    /// Mutacion: invertir el tier (`>=` por `<`) o quitar la rama de
+    /// operador pone este test en rojo.
+    #[test]
+    fn u_guild_rutas_veredicto_solo_restringe_a_invitado_y_restringidos() {
+        let acl = acl();
+        // Plenos: Jose (maestro/panel), su agente local stdio/dev y la
+        // flota dada de alta con todo (writer/admin).
+        for p in [
+            principal("admin", AclAuthKind::MasterToken, None, "operator"),
+            principal("admin", AclAuthKind::PanelSession, None, "operator"),
+            principal("admin", AclAuthKind::DevBypass, None, "operator"),
+            principal("writer", AclAuthKind::AgentToken, Some("deep"), "token:d"),
+            principal("admin", AclAuthKind::AgentToken, Some("claude"), "token:c"),
+            Principal::internal(),
+            Principal {
+                role: Some("admin".into()), auth_kind: None, bound_agent_id: None,
+                principal_key: None, context: Some(AclContext::StdioLocalTrusted),
+            },
+        ] {
+            assert!(!p.rutas_guild_restringidas(&acl, false), "{p:?} debe ser pleno");
+        }
+        // Restringidos: invitado, reader, OAuth sin rol pleno, bypass
+        // publico y ausencia de principal (fail-closed en spawns).
+        for p in [
+            principal("guest", AclAuthKind::AgentToken, None, "token:g"),
+            principal("guest", AclAuthKind::OAuthJwt, None, "token:o"),
+            principal("reader", AclAuthKind::AgentToken, Some("lector"), "token:r"),
+            principal("guest", AclAuthKind::PublicBypass, None, "public"),
+            Principal {
+                role: None, auth_kind: None, bound_agent_id: None,
+                principal_key: None, context: None,
+            },
+        ] {
+            assert!(p.rutas_guild_restringidas(&acl, false), "{p:?} debe restringirse");
+        }
+        // Reentrada de una guild: aunque su rol sea writer/admin, no hereda
+        // la confianza plena (el llamante original pudo ser un restringido).
+        for rol in ["writer", "admin"] {
+            let guild = principal(rol, AclAuthKind::GuildToken, Some("coordinator"), "guild:c");
+            assert!(guild.rutas_guild_restringidas(&acl, false), "{guild:?} debe restringirse");
+        }
+        // Modo menor: el agente pleno tambien queda restringido; el
+        // operador humano no (el libera).
+        let writer = principal("writer", AclAuthKind::AgentToken, Some("deep"), "token:d");
+        assert!(writer.rutas_guild_restringidas(&acl, true));
+        let maestro = principal("admin", AclAuthKind::MasterToken, None, "operator");
+        assert!(!maestro.rutas_guild_restringidas(&acl, true));
+    }
+
+    /// El sello sobrescribe el `_meta` del llamante: un restringido no
+    /// se declara pleno, y un pleno no queda restringido por un valor
+    /// heredado. Mutacion: no insertar la clave pone este test en rojo.
+    #[test]
+    fn u_guild_rutas_sello_sobrescribe_el_meta_del_llamante() {
+        let mut params = rmcp::model::CallToolRequestParams::new("file_read");
+        let mut meta = rmcp::model::Meta::new();
+        meta.0.insert(
+            RUTAS_META_KEY.to_string(),
+            serde_json::Value::String("pleno".to_string()),
+        );
+        params.meta = Some(meta);
+        sellar_veredicto_rutas(&mut params, true);
+        assert_eq!(
+            params.meta.as_ref().unwrap().0.get(RUTAS_META_KEY),
+            Some(&serde_json::Value::String("restringido".to_string()))
+        );
+        sellar_veredicto_rutas(&mut params, false);
+        assert_eq!(
+            params.meta.as_ref().unwrap().0.get(RUTAS_META_KEY),
+            Some(&serde_json::Value::String("pleno".to_string()))
+        );
+        // Sin meta previo tambien sella (ninguna llamada sin veredicto).
+        let mut params = rmcp::model::CallToolRequestParams::new("file_read");
+        sellar_veredicto_rutas(&mut params, true);
+        assert!(params.meta.is_some());
+    }
+
+    /// Los dos embudos de dispatch a guild sellan el veredicto: si una
+    /// llamada llegara sin sello, el guild con credencial se restringe
+    /// (fail-closed), pero el pleno perderia su paso libre. Mutacion:
+    /// quitar la llamada de cualquiera de los dos embudos pone este
+    /// test en rojo.
+    #[test]
+    fn u_guild_rutas_ambos_embudos_sellan_el_veredicto() {
+        let guild_process = include_str!("../../../registry/guild_process.rs");
+        let actor = include_str!("../../../registry/actor.rs");
+        assert!(
+            guild_process.contains("sellar_veredicto_rutas_actual(&mut params)"),
+            "GuildProcess::call_tool_with_proxy debe sellar el veredicto"
+        );
+        assert!(
+            actor.contains("sellar_veredicto_rutas_actual(&mut params)"),
+            "RegistryActor::call_tool_as debe sellar el veredicto"
+        );
     }
 
     #[test]
