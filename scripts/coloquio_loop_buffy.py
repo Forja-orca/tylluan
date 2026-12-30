@@ -104,6 +104,9 @@ def wake_once(base_url: str, inbox_path: Path, limit: int, ack: bool,
     try:
         summary = http_json(base_url, f"/api/v1/coloquio/unread?reader={READER_ID}")
     except (urllib.error.URLError, TimeoutError, OSError) as e:
+        if getattr(e, "code", None) == 401:
+            log("WAKE HTTP 401: set TYLLUAN_TOKEN")
+            raise SystemExit(2)
         log(f"WAKE unread summary failed ({e}) — will retry next wake")
         return 0
     channels = summary.get("channels", [])

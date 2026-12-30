@@ -576,7 +576,7 @@ def read_channel(channel_id: str = "", query: str = "", intent: str = "",
     except urllib.error.HTTPError as e:
         if e.code == 401:
             return ("❌ Kernel auth failed (HTTP 401): no valid bearer token. "
-                    "The kernel injects TYLLUAN_TOKEN into guild envs; check that .tylluan-token exists and matches.")
+                    "The kernel injects TYLLUAN_TOKEN into guild envs; set TYLLUAN_TOKEN for the process that runs this guild.")
         if e.code == 404:
             # T1113 adjustment #3: channel names that don't exist are genuinely
             # typo'd beg -- refuse with the REAL channel list, never create one

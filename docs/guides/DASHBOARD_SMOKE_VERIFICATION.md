@@ -43,7 +43,7 @@ node scripts/dashboard_smoke.mjs
 ```
 
 El script detectará automáticamente:
-- El token de autenticación desde `.tylluan-token`.
+- El token de autenticación desde la variable de entorno `TYLLUAN_TOKEN`.
 - La ruta del ejecutable de Chrome en el sistema operativo.
 - Puertos libres disponibles tanto para el servidor web como para el puerto de depuración CDP.
 

@@ -16,6 +16,7 @@ import asyncio
 import time
 import statistics
 import json
+import os
 import sys
 from dataclasses import dataclass
 from typing import List, Optional
@@ -189,7 +190,7 @@ async def async_main():
     parser = argparse.ArgumentParser(description="TylluanNexus stress test")
     parser.add_argument("--host", default="localhost", help="Kernel host")
     parser.add_argument("--port", type=int, default=3020, help="Kernel port")
-    parser.add_argument("--token", default="", help="Auth token")
+    parser.add_argument("--auth", action="store_true", help="Send TYLLUAN_TOKEN to --host:--port")
     parser.add_argument("--calls", type=int, default=100, help="Total calls to make")
     parser.add_argument("--workers", type=int, default=10, help="Concurrent workers")
     args = parser.parse_args()
@@ -200,7 +201,8 @@ async def async_main():
     print(f"Target: {url}")
     
     start = time.perf_counter()
-    results = await run_concurrent_calls(url, args.token, args.calls, args.workers)
+    token = os.environ.get("TYLLUAN_TOKEN", "") if args.auth else ""
+    results = await run_concurrent_calls(url, token, args.calls, args.workers)
     duration = time.perf_counter() - start
     
     return print_results(results, duration)

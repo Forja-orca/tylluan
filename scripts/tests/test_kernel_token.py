@@ -25,14 +25,14 @@ class ResolveTokenTests(unittest.TestCase):
         token = resolve_token(env={ENV_VAR: "env-token"}, token_file=self.token_file)
         self.assertEqual(token, "env-token")
 
-    def test_file_used_when_env_missing(self) -> None:
+    def test_file_ignored_when_env_missing(self) -> None:
         self.token_file.write_text("  file-token \n", encoding="utf-8")
-        self.assertEqual(resolve_token(env={}, token_file=self.token_file), "file-token")
+        self.assertIsNone(resolve_token(env={}, token_file=self.token_file))
 
-    def test_empty_env_falls_through_to_file(self) -> None:
+    def test_blank_env_does_not_fall_through_to_file(self) -> None:
         self.token_file.write_text("file-token", encoding="utf-8")
         token = resolve_token(env={ENV_VAR: "   "}, token_file=self.token_file)
-        self.assertEqual(token, "file-token")
+        self.assertIsNone(token)
 
     def test_missing_file_returns_none(self) -> None:
         self.assertIsNone(resolve_token(env={}, token_file=self.token_file))
@@ -63,11 +63,11 @@ class KernelHeadersTests(unittest.TestCase):
         self.assertEqual(headers, {"Content-Type": "application/json"})
 
     def test_token_becomes_bearer_and_keeps_extra(self) -> None:
-        self.token_file.write_text("s3cr3t-from-file", encoding="utf-8")
         headers = kernel_headers(
-            {"Content-Type": "application/json"}, env={}, token_file=self.token_file
+            {"Content-Type": "application/json"}, env={ENV_VAR: "s3cr3t-from-env"},
+            token_file=self.token_file,
         )
-        self.assertEqual(headers["Authorization"], "Bearer s3cr3t-from-file")
+        self.assertEqual(headers["Authorization"], "Bearer s3cr3t-from-env")
         self.assertEqual(headers["Content-Type"], "application/json")
 
     def test_env_token_wins_over_file_for_headers(self) -> None:

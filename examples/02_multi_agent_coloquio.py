@@ -10,7 +10,7 @@ coloquio channels — shared message boards with persistent history.
   4. Both agents see the full conversation
 
 Prerequisites:
-  - Tylluan kernel running with auth on: token from $TYLLUAN_TOKEN or ~/.tylluan/.tylluan-token
+  - Tylluan kernel running with auth on: token from $TYLLUAN_TOKEN (env-only)
     (default port resolved from data/active_port.json, env TYLLUAN_PORT, or 47004)
 
 Usage:
@@ -45,14 +45,8 @@ def resolve_port(host: str, user_port: int = None) -> int:
 
 
 def resolve_token() -> str:
-    """Bearer token: $TYLLUAN_TOKEN, else ~/.tylluan/.tylluan-token (installer location)."""
-    token = os.environ.get("TYLLUAN_TOKEN", "").strip()
-    if token:
-        return token
-    token_file = Path.home() / ".tylluan" / ".tylluan-token"
-    if token_file.exists():
-        return token_file.read_text().strip()
-    return ""
+    """Bearer token from $TYLLUAN_TOKEN (env-only; never a file)."""
+    return os.environ.get("TYLLUAN_TOKEN", "").strip()
 
 def do(host: str, port: int, intent: str, agent_id: str = "unknown", guild: str = None) -> dict:
     payload = {"intent": intent, "agent_id": agent_id}

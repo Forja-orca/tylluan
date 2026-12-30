@@ -25,6 +25,7 @@ Prerequisites:
 
 import argparse
 import json
+import os
 import sys
 import threading
 import time
@@ -263,11 +264,10 @@ def main() -> None:
                         help="Model ID to pass to LLM endpoint")
     parser.add_argument("--channel", default="autonomous-demo",
                         help="Coloquio channel to use (created if absent)")
-    parser.add_argument("--token", default=None,
-                        help="Bearer token (leave empty when dev_mode = true)")
     parser.add_argument("--wait", type=int, default=25,
                         help="Seconds to wait for chain to complete (default: 25)")
     args = parser.parse_args()
+    token = os.environ.get("TYLLUAN_TOKEN", "").strip() or None
 
     args.kernel = resolve_kernel(args.kernel)
     mode = f"LLM via {args.llm_url}" if args.llm_url else "echo mode (no LLM required)"
@@ -280,7 +280,7 @@ def main() -> None:
     print()
 
     # Verify kernel
-    h = health(args.kernel, args.token)
+    h = health(args.kernel, token)
     if "_error" in h or "_http_error" in h:
         print(f"ERROR: kernel not reachable at {args.kernel}")
         print("  Start with:  tylluan.bat          (Windows)")
@@ -290,7 +290,7 @@ def main() -> None:
 
     # Register agent sessions (409 = already exists, that's fine)
     for agent_id in ("scout", "analyst"):
-        r = start_session(args.kernel, agent_id, args.token)
+        r = start_session(args.kernel, agent_id, token)
         if "_error" in r:
             print(f"  warning: could not register {agent_id}: {r}")
         else:
@@ -306,12 +306,12 @@ def main() -> None:
         AgentWatcher(
             args.kernel, "scout", args.channel,
             llm_url=args.llm_url, llm_model=args.model,
-            token=args.token, stop_event=stop, print_lock=lock,
+            token=token, stop_event=stop, print_lock=lock,
         ),
         AgentWatcher(
             args.kernel, "analyst", args.channel,
             llm_url=args.llm_url, llm_model=args.model,
-            token=args.token, stop_event=stop, print_lock=lock,
+            token=token, stop_event=stop, print_lock=lock,
         ),
     ]
 
@@ -323,7 +323,7 @@ def main() -> None:
     # Fire the chain
     trigger = "@scout I need a quick analysis of autonomous agent coordination patterns. Go."
     print(f"\n  trigger -> #{args.channel}: {trigger}\n")
-    post_message(args.kernel, args.channel, trigger, "user", args.token)
+    post_message(args.kernel, args.channel, trigger, "user", token)
 
     # Wait for chain
     deadline = time.time() + args.wait
@@ -339,7 +339,7 @@ def main() -> None:
     print(f"\n{'-' * 60}")
     print(f"  #{args.channel} -- final state")
     print(f"{'-' * 60}")
-    messages = read_thread(args.kernel, args.channel, args.token)
+    messages = read_thread(args.kernel, args.channel, token)
     for msg in messages[-6:]:
         author = msg.get("author_id", "?")
         content = msg.get("content", "")
@@ -351,7 +351,7 @@ def main() -> None:
 
     # Cleanup
     for agent_id in ("scout", "analyst"):
-        stop_session(args.kernel, agent_id, args.token)
+        stop_session(args.kernel, agent_id, token)
 
 
 if __name__ == "__main__":

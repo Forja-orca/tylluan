@@ -104,6 +104,8 @@ def _post_to_coloquio(channel: str, message: str, author_id: str = "scheduler") 
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status == 201
     except (urllib.error.URLError, urllib.error.HTTPError, OSError) as exc:
+        if getattr(exc, "code", None) == 401:
+            log.warning("[scheduler] HTTP 401: set TYLLUAN_TOKEN")
         return False
 
 

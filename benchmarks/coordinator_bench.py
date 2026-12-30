@@ -30,6 +30,7 @@ Usage:
 
 import argparse
 import json
+import os
 import statistics
 import time
 import urllib.error
@@ -95,11 +96,11 @@ def run_coordinator(kernel: str, token, sub_tasks: list) -> tuple:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--kernel", default="http://127.0.0.1:47004")
-    ap.add_argument("--token", default=None)
     ap.add_argument("--repeats", type=int, default=3,
                     help="repeats per query, per strategy (default 3)")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
+    token = os.environ.get("TYLLUAN_TOKEN", "").strip() or None
 
     print(f"Coordinator benchmark against {args.kernel} ({args.repeats} repeats/query)")
 
@@ -109,12 +110,12 @@ def main():
         errors_sin = errors_con = 0
 
         for _ in range(args.repeats):
-            ms, err = run_baseline(args.kernel, args.token, sub_tasks)
+            ms, err = run_baseline(args.kernel, token, sub_tasks)
             sin_samples.append(ms)
             errors_sin += err
 
         for _ in range(args.repeats):
-            ms, err = run_coordinator(args.kernel, args.token, sub_tasks)
+            ms, err = run_coordinator(args.kernel, token, sub_tasks)
             con_samples.append(ms)
             errors_con += err
 

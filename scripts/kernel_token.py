@@ -1,13 +1,13 @@
 """Shared bearer-token resolution for operator scripts.
 
-Resolution order (same as the kernel's own self-call token):
+Resolution order (DEVMODE: env-only, never a file):
 
 1. ``TYLLUAN_TOKEN`` environment variable.
-2. ``.tylluan-token`` at the repository root (gitignored, never tracked).
+2. None -> no ``Authorization`` header (a ``dev_mode = true`` kernel
+   ignores auth; ``dev_mode = false`` returns 401 until the variable is set).
 
-When no token exists the helpers return ``None`` / headers without
-``Authorization``, so a ``dev_mode = true`` kernel keeps working exactly as
-before. The token is never logged or persisted by this module.
+The legacy ``.tylluan-token`` file at the repository root is no longer
+read. The token is never logged or persisted by this module.
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ from typing import Optional
 
 ENV_VAR = "TYLLUAN_TOKEN"
 REPO_ROOT = Path(__file__).resolve().parent.parent
+# Legacy location; resolve_token no longer reads it (env-only). Kept so tests
+# and any external caller can still reference it.
 TOKEN_FILE = REPO_ROOT / ".tylluan-token"
 
 
@@ -27,18 +29,12 @@ def resolve_token(
 ) -> Optional[str]:
     """Return the kernel bearer token, or ``None`` when there is none.
 
-    ``env`` / ``token_file`` are injectable for unit tests; production callers
-    use the process environment and the repo-root token file.
+    Env-only: reads ``TYLLUAN_TOKEN`` from ``env`` (or the process
+    environment). ``token_file`` is accepted for backwards compatibility
+    with existing callers and tests, but the file is no longer read.
     """
     source_env = os.environ if env is None else env
     token = (source_env.get(ENV_VAR) or "").strip()
-    if token:
-        return token
-    path = TOKEN_FILE if token_file is None else token_file
-    try:
-        token = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
     return token or None
 
 
