@@ -125,6 +125,19 @@ pub(crate) async fn handle_skill_prefix(
             return Some(Ok(error_result("@skill:get:<name> requires a non-empty skill name.")));
         }
         let skill_id = format!("skill:project:{workspace_hash:x}:{name}");
+        // Paso 1 media TL 28-dic 18:11 (2): la lista oculta las
+        // archivadas (get_nodes_by_types filtra lifecycle) pero get
+        // las devolvia como activas. Coherencia: archivada no se
+        // devuelve; guardar de nuevo (clase operador) la revive.
+        match server.silva.archived_lifecycle_ids_among(std::slice::from_ref(&skill_id)).await {
+            Ok(archivadas) if archivadas.contains(&skill_id) => {
+                return Some(Ok(error_result(&format!(
+                    "Skill '{name}' is archived and not active. Save it again to revive it."
+                ))));
+            }
+            Ok(_) => {}
+            Err(e) => return Some(Ok(error_result(&format!("read failed: {e}")))),
+        }
         match server.silva.get_node(&skill_id).await {
             Ok(Some(node)) => return Some(Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                     "Skill '{name}':\n{}",

@@ -1834,6 +1834,9 @@ pub fn resolve_key(auth_token: Option<&str>, dir: &std::path::Path) -> [u8; 32] 
         Some(key)
     };
     if key_path.exists() {
+        // Media TL 18:11 (3): la clave que ya existia tambien se
+        // cierra al cargarla, sin rotarla.
+        crate::memory::authority::endurecer_clave_existente(&key_path);
         if let Some(key) = read_key(&key_path) {
             return key;
         }
@@ -2376,6 +2379,17 @@ mod tests {
             let mode = std::fs::metadata(dir.join(".tylluan-defense-key"))
                 .unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "clave 0600, no {mode:o}");
+        }
+        // Media TL 18:11 (3): una clave de defensa que ya existia
+        // abierta (0644) se endurece al cargarla, sin rotarla.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let kp = dir.join(".tylluan-defense-key");
+            std::fs::set_permissions(&kp, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(resolve_key(None, &dir), k1, "endurecer no rota la clave");
+            let mode = std::fs::metadata(&kp).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "clave de defensa existente cerrada, es {mode:o}");
         }
         // Con token: derivación histórica intacta.
         let kt: [u8; 32] = Sha256::digest(b"defense-shell:token-x").into();

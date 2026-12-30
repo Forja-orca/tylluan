@@ -276,6 +276,13 @@ fn local_signing_key_signer(dir: &Path) -> Option<ManifestSigner> {
     let path = dir.join(BACKUP_SIGNING_KEY_FILE);
     if let Ok(secret) = fs::read(&path) {
         if secret.len() == 32 {
+            // Media TL 18:11 (3): la que ya existia tambien se
+            // cierra; si no se puede, no se firma con una clave
+            // abierta (backup sin firma, con su aviso) y no se borra
+            // una clave del operador.
+            if restrict_existing_secret(&path).is_err() {
+                return None;
+            }
             return Some(signer_from_secret("backup-signing-key", &secret, &secret));
         }
         return None;
@@ -295,13 +302,19 @@ fn local_signing_key_signer(dir: &Path) -> Option<ManifestSigner> {
             if f.write_all(&secret).is_err() || f.sync_all().is_err() {
                 return None;
             }
-            restrict_permissions(&path);
+            if restrict_permissions(&path).is_err() {
+                // Media TL 18:11 (1): una clave que no se pudo cerrar
+                // no se deja abierta en disco ni se firma con ella;
+                // el backup sale sin firma y con su aviso.
+                let _ = fs::remove_file(&path);
+                return None;
+            }
             Some(signer_from_secret("backup-signing-key", &secret, &secret))
         }
         Err(_) => {
             // Otro proceso la creo entre la lectura y el create_new.
             let existing = fs::read(&path).ok()?;
-            if existing.len() == 32 {
+            if existing.len() == 32 && restrict_existing_secret(&path).is_ok() {
                 Some(signer_from_secret("backup-signing-key", &existing, &existing))
             } else {
                 None
@@ -365,37 +378,32 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Cuenta para `icacls /grant:r <cuenta>:F` en Windows.
+/// Concesion para `icacls /grant:r *<SID>:F` en Windows.
 ///
-/// Nota TL 3e76663f (2026-12-28): en un equipo sin dominio
-/// `USERDOMAIN` vale `WORKGROUP`, que es el grupo de trabajo, no una
-/// autoridad de cuentas: `WORKGROUP\<usuario>` no resuelve a ningun
-/// SID y `icacls` falla con el error 1332, dejando la copia con la
-/// ACL heredada. La autoridad de una cuenta local es el propio
-/// equipo, asi que con `WORKGROUP` se usa `COMPUTERNAME`. Con dominio
-/// de verdad manda el dominio. Sin autoridad resoluble, usuario
-/// pelado (icacls lo busca en local) antes que un `WORKGROUP\...`
-/// condenado al 1332. Sin usuario no hay cuenta: `None` y el llamador
-/// avisa en llano. Pura y fuera de `#[cfg(windows)]` para poder
-/// probarla en Linux; en produccion solo la llama la rama Windows.
+/// Medio TL 29-dic 23:47 (4): se concedia por `USERDOMAIN\USERNAME`
+/// y el filtrado de ACE extra se hacia por SID; si nombre y SID no
+/// coinciden (cuenta renombrada, dominio que resuelve a otra cuenta,
+/// WORKGROUP sin autoridad: el 1332 de la nota TL 3e76663f), la ACE
+/// recien concedida parecia "de otro" y se retiraba, dejando fuera
+/// al propio usuario. Conceder por el mismo SID que se filtra hace
+/// imposible ese desacuerdo y no depende de nombres ni de dominio.
+/// SID con forma invalida: `None` y el llamador no toca la ACL.
+/// Pura y fuera de `#[cfg(windows)]` para probarla en Linux.
 #[allow(dead_code)]
-fn cuenta_para_icacls(
-    dominio: Option<&str>,
-    equipo: Option<&str>,
-    usuario: Option<&str>,
-) -> Option<String> {
-    let usuario = usuario.map(str::trim).filter(|u| !u.is_empty())?;
-    let dominio = dominio.map(str::trim).filter(|d| !d.is_empty());
-    let autoridad = match dominio {
-        Some(d) if d.eq_ignore_ascii_case("WORKGROUP") => {
-            equipo.map(str::trim).filter(|e| !e.is_empty())
-        }
-        otro => otro,
-    };
-    Some(match autoridad {
-        Some(a) => format!("{a}\\{usuario}:F"),
-        None => format!("{usuario}:F"),
-    })
+fn concesion_para_icacls(sid: Option<&str>) -> Option<String> {
+    let sid = sid.map(str::trim).filter(|s| !s.is_empty())?;
+    let resto = sid.strip_prefix("S-")?;
+    if resto.is_empty()
+        || !resto
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-')
+        || resto.starts_with('-')
+        || resto.ends_with('-')
+        || resto.contains("--")
+    {
+        return None;
+    }
+    Some(format!("*{sid}:F"))
 }
 
 
@@ -412,10 +420,85 @@ fn sddl_principales_extra(sddl: &str, permitidos: &[&str]) -> Vec<String> {
     let Some(dacl) = sddl.split("D:").nth(1) else {
         return vec!["<sin-dacl>".to_string()];
     };
-    // Propietario `O:<sid>` antes de la DACL: es el usuario que creo el
-    // fichero en el camino normal, no un extra.
-    let propietario = sddl
-        .split("D:")
+    let propietario = propietario_sddl(sddl);
+    let mut extra: Vec<String> = Vec::new();
+    for ace in dacl.split('(').skip(1) {
+        let Some(ace) = ace.split(')').next() else { continue };
+        let campos: Vec<&str> = ace.split(';').collect();
+        // ACE: tipo;flags;derechos;guid;guid-heredado;principal
+        if campos.len() < 6 || campos[0] != "A" {
+            continue; // solo permitir abre; denegar no
+        }
+        let principal = campos[5].trim();
+        if principal.is_empty()
+            || principal == "SY"
+            || principal == "S-1-5-18"
+            || propietario
+                .as_deref()
+                .is_some_and(|o| principal_equivale(o, principal))
+            || permitidos
+                .iter()
+                .any(|p| !p.is_empty() && principal_equivale(p, principal))
+        {
+            continue;
+        }
+        if !extra.iter().any(|e| e == principal) {
+            extra.push(principal.to_string());
+        }
+    }
+    extra
+}
+
+/// Alias SDDL de grupos amplios -> SID, para retirar la ACE con
+/// `icacls /remove:g *<SID>` sin depender del idioma del sistema.
+#[allow(dead_code)]
+fn sid_de_alias_sddl(alias: &str) -> Option<&'static str> {
+    // Solo alias con SID fijo. Los relativos al dominio/equipo
+    // (LA, LG, DA, DU, EA, SA...) no tienen SID estatico: se tratan
+    // aparte (`principal_equivale` para LA/LG por RID y error claro
+    // si hay que retirar uno, nunca un `*LA` inventado para icacls).
+    match alias {
+        "WD" => Some("S-1-1-0"),       // Todos
+        "CO" => Some("S-1-3-0"),       // Creator Owner
+        "CG" => Some("S-1-3-1"),       // Creator Group
+        "OW" => Some("S-1-3-4"),       // Owner Rights
+        "NU" => Some("S-1-5-2"),       // Network
+        "IU" => Some("S-1-5-4"),       // Interactive
+        "SU" => Some("S-1-5-6"),       // Service
+        "AN" => Some("S-1-5-7"),       // Anonymous
+        "ED" => Some("S-1-5-9"),       // Enterprise Domain Controllers
+        "PS" => Some("S-1-5-10"),      // Principal Self
+        "AU" => Some("S-1-5-11"),      // Usuarios autentificados
+        "RC" => Some("S-1-5-12"),      // Restricted Code
+        "SY" => Some("S-1-5-18"),      // SYSTEM
+        "LS" => Some("S-1-5-19"),      // Local Service
+        "NS" => Some("S-1-5-20"),      // Network Service
+        "BA" => Some("S-1-5-32-544"),  // Administradores
+        "BU" => Some("S-1-5-32-545"),  // BUILTIN\Usuarios
+        "BG" | "GU" => Some("S-1-5-32-546"), // Invitados
+        "AO" => Some("S-1-5-32-548"),  // Account Operators
+        "SO" => Some("S-1-5-32-549"),  // Server Operators
+        "PO" => Some("S-1-5-32-550"),  // Printer Operators
+        "BO" => Some("S-1-5-32-551"),  // Backup Operators
+        "RE" => Some("S-1-5-32-552"),  // Replicator
+        "RU" => Some("S-1-5-32-554"),  // Pre-Windows 2000 Compatible
+        "RD" => Some("S-1-5-32-555"),  // Remote Desktop Users
+        "NO" => Some("S-1-5-32-556"),  // Network Configuration Operators
+        "MU" => Some("S-1-5-32-558"),  // Performance Monitor Users
+        "PU" => Some("S-1-5-32-547"),  // Power Users
+        "LW" => Some("S-1-16-4096"),   // Low Integrity
+        "ME" => Some("S-1-16-8192"),   // Medium Integrity
+        "HI" => Some("S-1-16-12288"),  // High Integrity
+        "SI" => Some("S-1-16-16384"),  // System Integrity
+        "AC" => Some("S-1-15-2-1"),    // Todas las aplicaciones
+        _ => None,
+    }
+}
+
+/// Propietario `O:<sid|alias>` de un SDDL, si se puede leer.
+#[allow(dead_code)]
+fn propietario_sddl(sddl: &str) -> Option<String> {
+    sddl.split("D:")
         .next()
         .and_then(|cabecera| cabecera.split("O:").nth(1))
         .map(|resto| {
@@ -431,44 +514,68 @@ fn sddl_principales_extra(sddl: &str, permitidos: &[&str]) -> Vec<String> {
                 resto.chars().take(2).collect()
             }
         })
-        .filter(|o| !o.is_empty());
-    let mut extra: Vec<String> = Vec::new();
-    for ace in dacl.split('(').skip(1) {
-        let Some(ace) = ace.split(')').next() else { continue };
-        let campos: Vec<&str> = ace.split(';').collect();
-        // ACE: tipo;flags;derechos;guid;guid-heredado;principal
-        if campos.len() < 6 || campos[0] != "A" {
-            continue; // solo permitir abre; denegar no
-        }
-        let principal = campos[5].trim();
-        if principal.is_empty()
-            || principal == "SY"
-            || principal == "S-1-5-18"
-            || propietario.as_deref() == Some(principal)
-            || permitidos.iter().any(|p| !p.is_empty() && *p == principal)
-        {
-            continue;
-        }
-        if !extra.iter().any(|e| e == principal) {
-            extra.push(principal.to_string());
-        }
-    }
-    extra
+        .filter(|o| !o.is_empty())
 }
 
-/// Alias SDDL de grupos amplios -> SID, para retirar la ACE con
-/// `icacls /remove:g *<SID>` sin depender del idioma del sistema.
+/// Dos principales SDDL son el mismo: igualdad, alias con SID fijo,
+/// o LA/LG (administrador/invitado local) contra un SID con su RID
+/// (-500/-501), que es como Get-Acl los puede devolver segun el caso.
 #[allow(dead_code)]
-fn sid_de_alias_sddl(alias: &str) -> Option<&'static str> {
-    match alias {
-        "WD" => Some("S-1-1-0"),       // Todos
-        "AU" => Some("S-1-5-11"),      // Usuarios autentificados
-        "BU" => Some("S-1-5-32-545"),  // BUILTIN\Usuarios
-        "GU" => Some("S-1-5-32-546"),  // Invitados
-        "BA" => Some("S-1-5-32-544"),  // Administradores
-        "AC" => Some("S-1-15-2-1"),    // Todas las aplicaciones
-        _ => None,
+fn principal_equivale(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
     }
+    let sid_a = sid_de_alias_sddl(a).unwrap_or(a);
+    let sid_b = sid_de_alias_sddl(b).unwrap_or(b);
+    if sid_a == sid_b {
+        return true;
+    }
+    let rid_local = |alias: &str, sid: &str| {
+        (alias == "LA" && sid.ends_with("-500")) || (alias == "LG" && sid.ends_with("-501"))
+    };
+    rid_local(a, b) || rid_local(b, a)
+}
+
+/// Media TL 29-dic 20:20 (4): una clave que YA existia solo se
+/// endurece si su dueno es el usuario actual. Si la creo un
+/// administrador o un servicio, reescribir su ACL para quien
+/// ejecuta + SYSTEM sin herencia puede dejar fuera al usuario
+/// normal que arranca el kernel cada dia: no se toca.
+#[allow(dead_code)]
+fn debe_endurecer_existente(propietario: Option<&str>, sid_actual: Option<&str>) -> bool {
+    match (propietario, sid_actual) {
+        (Some(o), Some(sid)) if !o.is_empty() && !sid.is_empty() => {
+            principal_equivale(o, sid)
+        }
+        _ => false,
+    }
+}
+
+/// Media TL 29-dic 20:20 (5) + baja de alias: principales a retirar
+/// de la DACL, o error claro. Sin SID del usuario actual no se
+/// retira nada: con dueno Administrators, la ACE propia pareceria
+/// "de otro" y `/remove:g` dejaria fuera al propio usuario
+/// devolviendo Ok. Un alias relativo (LA, DA...) sin SID fijo
+/// tampoco se inventa como `*LA` para icacls: error nombrado.
+#[allow(dead_code)]
+fn extras_a_retirar(sddl: &str, sid_actual: Option<&str>) -> Result<Vec<String>> {
+    let sid = sid_actual.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no pude resolver el SID del usuario actual; no retiro              ninguna ACE sin saber cual es la propia"
+        )
+    })?;
+    let extras = sddl_principales_extra(sddl, &[sid]);
+    for principal in &extras {
+        if principal == "<sin-dacl>" {
+            bail!("la DACL no se pudo leer (sin SDDL); no doy el cierre por bueno");
+        }
+        if !principal.starts_with("S-") && sid_de_alias_sddl(principal).is_none() {
+            bail!(
+                "la DACL tiene una ACE del alias SDDL {principal}, sin SID                  fijo que icacls pueda retirar; revisala con icacls y                  vuelve a intentarlo"
+            );
+        }
+    }
+    Ok(extras)
 }
 
 /// Windows PowerShell 5.1 hereda `PSModulePath` cuando se lanza desde
@@ -533,30 +640,40 @@ fn sid_usuario_actual() -> Option<String> {
 /// `identity.key` (paso 1 alta 2, revision TL 2a08c13: antes en
 /// Windows heredaban la ACL de la carpeta destino). El CLI no depende
 /// del kernel, asi que espeja su `harden_secret_windows`: corta la
-/// herencia y deja solo al usuario actual y SYSTEM. Si no puede,
-/// avisa en llano: nunca en silencio.
-fn restrict_permissions(path: &Path) {
+/// herencia y deja solo al usuario actual y SYSTEM.
+///
+/// Paso 1 media TL 28-dic 18:11 (1): si no se puede cerrar (icacls o
+/// Get-Acl fallan, queda una ACE de otros, chmod falla), devuelve
+/// error y la operacion falla; antes solo avisaba por stderr y la
+/// copia quedaba con la ACL heredada como si nada.
+fn restrict_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).with_context(|| {
+            format!("no pude cerrar los permisos de {} (0600)", path.display())
+        })?;
     }
     #[cfg(windows)]
     {
-        let usuario = match cuenta_para_icacls(
-            std::env::var("USERDOMAIN").ok().as_deref(),
-            std::env::var("COMPUTERNAME").ok().as_deref(),
-            std::env::var("USERNAME").ok().as_deref(),
-        ) {
-            Some(cuenta) => cuenta,
-            None => {
-                eprintln!(
-                    "  ⚠️ no pude cerrar los permisos de {}: no se resolver el usuario actual; queda con la ACL heredada de la carpeta",
-                    path.display()
-                );
-                return;
-            }
-        };
+        // Media TL 29-dic (5): sin SID propio no se toca la ACL.
+        // Medio TL 29-dic 23:47 (4): se concede por ese mismo SID
+        // (`*SID:F`), no por USERDOMAIN\USERNAME, para que conceder
+        // y filtrar ACE extra hablen de la misma identidad.
+        let sid_usuario = sid_usuario_actual().ok_or_else(|| {
+            anyhow::anyhow!(
+                "no pude resolver el SID del usuario actual para cerrar \
+                 {}; no toco su ACL sin saber cual es mi ACE",
+                path.display()
+            )
+        })?;
+        let usuario = concesion_para_icacls(Some(&sid_usuario)).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no pude cerrar los permisos de {}: el SID del usuario actual \
+                 no tiene forma valida; no dejo el fichero con la ACL heredada",
+                path.display()
+            )
+        })?;
         let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
             .join("System32");
         let salida = std::process::Command::new(system32.join("icacls.exe"))
@@ -564,61 +681,101 @@ fn restrict_permissions(path: &Path) {
             .args(["/inheritance:r", "/grant:r"])
             .arg(&usuario)
             .arg("SYSTEM:F")
-            .output();
-        match salida {
-            Ok(o) if o.status.success() => {
-                // Mejora media TL 28-dic (3): /grant:r no quita ACE
-                // explicitas de otros. Se leen del SDDL, se retiran
-                // con /remove:g y se verifica la DACL final; si algo
-                // queda abierto o no se puede leer, aviso en llano.
-                let sid_usuario = sid_usuario_actual().unwrap_or_default();
-                let extras = |sddl: &str| sddl_principales_extra(sddl, &[&sid_usuario]);
-                match sddl_de(path) {
-                    Some(sddl) => {
-                        for principal in extras(&sddl) {
-                            if principal == "<sin-dacl>" {
-                                continue;
-                            }
-                            let destino = match sid_de_alias_sddl(&principal) {
-                                Some(sid) => format!("*{sid}"),
-                                None => format!("*{principal}"),
-                            };
-                            let _ = std::process::Command::new(system32.join("icacls.exe"))
-                                .arg(path)
-                                .args(["/remove:g", &destino])
-                                .output();
-                        }
-                        match sddl_de(path) {
-                            Some(final_sddl) if extras(&final_sddl).is_empty() => {}
-                            Some(final_sddl) => eprintln!(
-                                "  ⚠️ los permisos de {} no quedaron cerrados del todo (DACL: {final_sddl}); revisalos con icacls",
-                                path.display()
-                            ),
-                            None => eprintln!(
-                                "  ⚠️ no pude verificar los permisos de {} (Get-Acl fallo); no doy el cierre por bueno",
-                                path.display()
-                            ),
-                        }
-                    }
-                    None => eprintln!(
-                        "  ⚠️ no pude verificar los permisos de {} (Get-Acl fallo); no doy el cierre por bueno",
-                        path.display()
-                    ),
-                }
-            }
-            Ok(o) => eprintln!(
-                "  ⚠️ no pude cerrar los permisos de {} (icacls devolvio {}); queda con la ACL heredada de la carpeta",
+            .output()
+            .with_context(|| {
+                format!(
+                    "no pude cerrar los permisos de {} (icacls no arranco); \
+                     no dejo el fichero con la ACL heredada de la carpeta",
+                    path.display()
+                )
+            })?;
+        if !salida.status.success() {
+            bail!(
+                "no pude cerrar los permisos de {} (icacls devolvio {}); \
+                 no dejo el fichero con la ACL heredada de la carpeta",
                 path.display(),
-                o.status
+                salida.status
+            );
+        }
+        // Mejora media TL 28-dic (3): /grant:r no quita ACE
+        // explicitas de otros. Se leen del SDDL, se retiran
+        // con /remove:g y se verifica la DACL final; si algo
+        // queda abierto o no se puede leer, error (media 18:11).
+        let sddl = sddl_de(path).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no pude verificar los permisos de {} (Get-Acl fallo); \
+                 no doy el cierre por bueno",
+                path.display()
+            )
+        })?;
+        for principal in extras_a_retirar(&sddl, Some(&sid_usuario))? {
+            let destino = match sid_de_alias_sddl(&principal) {
+                Some(sid) => format!("*{sid}"),
+                None => format!("*{principal}"),
+            };
+            let _ = std::process::Command::new(system32.join("icacls.exe"))
+                .arg(path)
+                .args(["/remove:g", &destino])
+                .output();
+        }
+        match sddl_de(path) {
+            Some(final_sddl) if extras_a_retirar(&final_sddl, Some(&sid_usuario))?.is_empty() => {}
+            Some(final_sddl) => bail!(
+                "los permisos de {} no quedaron cerrados del todo (DACL: {final_sddl}); \
+                 revisalos con icacls",
+                path.display()
             ),
-            Err(e) => eprintln!(
-                "  ⚠️ no pude cerrar los permisos de {} ({e}); queda con la ACL heredada de la carpeta",
+            None => bail!(
+                "no pude verificar los permisos de {} (Get-Acl fallo); \
+                 no doy el cierre por bueno",
                 path.display()
             ),
         }
     }
     #[cfg(not(any(unix, windows)))]
     let _ = path;
+    Ok(())
+}
+
+/// Media TL 29-dic 20:20 (4): cierra una clave que YA existia solo
+/// si su dueno es el usuario actual; si es de Administrators, de
+/// otro usuario o de un servicio, no se toca (reescribirla para
+/// quien ejecuta + SYSTEM puede dejar fuera al usuario normal) y
+/// se avisa. Si no se puede saber el dueno o el SID propio, error
+/// sin tocarla: ni cierre a ciegas ni silencio.
+fn restrict_existing_secret(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let sddl = sddl_de(path).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no pude leer el dueno de {} (Get-Acl fallo); no toco \\
+                 una clave existente sin saber de quien es",
+                path.display()
+            )
+        })?;
+        let sid = sid_usuario_actual().ok_or_else(|| {
+            anyhow::anyhow!(
+                "no pude resolver el SID del usuario actual; no toco \\
+                 la clave existente {}",
+                path.display()
+            )
+        })?;
+        let propietario = propietario_sddl(&sddl);
+        if !debe_endurecer_existente(propietario.as_deref(), Some(&sid)) {
+            eprintln!(
+                "  ⚠️  {} es de otro dueno ({}): no reescribo su ACL; \\
+                 si debe cerrarla su dueno, que lo haga el",
+                path.display(),
+                propietario.as_deref().unwrap_or("desconocido")
+            );
+            return Ok(());
+        }
+    }
+    // En Unix el chmod 0600 conserva el dueno: cerrarla no deja
+    // fuera a quien la creo, la ejecute quien la ejecute. La guarda
+    // de dueno es del ACL de Windows, que si reescribe a quien
+    // concede acceso.
+    restrict_permissions(path)
 }
 
 /// D6 fail-closed: clave del backup cifrado desde el entorno. Si se pidió
@@ -1085,7 +1242,12 @@ fn es_resto_de_backup(name: &str) -> bool {
     false
 }
 
-fn clean_reused_slot(dir: &Path, new_stored_names: &[String]) -> Result<()> {
+/// Medio TL 29-dic 23:47 (3): validar la ranura reutilizada SIN
+/// borrar nada. El vaciado (`vaciar_ranura`) corre solo cuando el
+/// backup nuevo ya esta preparado y cerrado en temporales: si la ACL
+/// (o la copia, o el cifrado) falla preparando, la copia buena
+/// anterior sigue intacta en la ranura.
+fn validar_ranura(dir: &Path, new_stored_names: &[String]) -> Result<Option<Manifest>> {
     let manifest_path = dir.join(MANIFEST_NAME);
     if manifest_path.exists() {
         let old: Manifest = serde_json::from_str(
@@ -1154,33 +1316,7 @@ fn clean_reused_slot(dir: &Path, new_stored_names: &[String]) -> Result<()> {
                 restos.join(", ")
             );
         }
-        for entry in &old.entries {
-            let stored = entry.stored_name();
-            let sobrescrito = new_stored_names
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(&stored));
-            // Si el nuevo sobrescribe el fichero, sus sidecars viejos
-            // se retiran igual: un -wal huerfano junto al slot nuevo
-            // es claro que no forma parte del backup.
-            let sufijos: &[&str] = if sobrescrito {
-                &["-wal", "-shm", "-journal"]
-            } else {
-                &["", "-wal", "-shm", "-journal"]
-            };
-            for suffix in sufijos {
-                let resto = dir.join(format!("{stored}{suffix}"));
-                if fs::symlink_metadata(&resto).is_ok() {
-                    fs::remove_file(&resto).with_context(|| {
-                        format!("retirando resto del backup anterior {}", resto.display())
-                    })?;
-                    println!(
-                        "  🧹 resto del backup anterior retirado del slot: {stored}{suffix} \
-                         (no forma parte del backup nuevo)"
-                    );
-                }
-            }
-        }
-        return Ok(());
+        return Ok(Some(old));
     }
     // Sin manifiesto: restos con pinta de backup que el nuevo no
     // sobrescribe = no sabemos de quien son; no se borran ni se dejan
@@ -1207,6 +1343,40 @@ fn clean_reused_slot(dir: &Path, new_stored_names: &[String]) -> Result<()> {
             restos.join(", ")
         );
     }
+    Ok(None)
+}
+
+/// Vaciado de la ranura ya validada: retira lo que el manifiesto
+/// anterior declara y el backup nuevo no sobrescribe (y los sidecars
+/// de lo sobrescrito). Solo se llama con el backup nuevo preparado.
+fn vaciar_ranura(dir: &Path, new_stored_names: &[String], old: Option<&Manifest>) -> Result<()> {
+    let Some(old) = old else { return Ok(()) };
+    for entry in &old.entries {
+        let stored = entry.stored_name();
+        let sobrescrito = new_stored_names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&stored));
+        // Si el nuevo sobrescribe el fichero, sus sidecars viejos
+        // se retiran igual: un -wal huerfano junto al slot nuevo
+        // es claro que no forma parte del backup.
+        let sufijos: &[&str] = if sobrescrito {
+            &["-wal", "-shm", "-journal"]
+        } else {
+            &["", "-wal", "-shm", "-journal"]
+        };
+        for suffix in sufijos {
+            let resto = dir.join(format!("{stored}{suffix}"));
+            if fs::symlink_metadata(&resto).is_ok() {
+                fs::remove_file(&resto).with_context(|| {
+                    format!("retirando resto del backup anterior {}", resto.display())
+                })?;
+                println!(
+                    "  🧹 resto del backup anterior retirado del slot: {stored}{suffix} \
+                     (no forma parte del backup nuevo)"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1232,6 +1402,29 @@ pub(crate) fn backup_files(
     sources: &[PathBuf],
     key: Option<&[u8; 32]>,
     require_all: bool,
+) -> Result<Manifest> {
+    backup_files_con_cierre(
+        dir,
+        sources,
+        key,
+        require_all,
+        &restrict_existing_secret,
+        &restrict_permissions,
+    )
+}
+
+/// Media TL 29-dic 20:20 (3): el cierre de la clave fuente se
+/// comprueba en el preflight, ANTES de vaciar la ranura reutilizada:
+/// antes corria dentro del bucle, tras `clean_reused_slot`, y un
+/// fallo destruia la copia buena anterior sin dejar la nueva.
+/// `cierre_fuente` es inyectable para probar ese orden en Linux.
+fn backup_files_con_cierre(
+    dir: &Path,
+    sources: &[PathBuf],
+    key: Option<&[u8; 32]>,
+    require_all: bool,
+    cierre_fuente: &dyn Fn(&Path) -> Result<()>,
+    cierre_copia: &dyn Fn(&Path) -> Result<()>,
 ) -> Result<Manifest> {
     // ---- Preflight: decide todo ANTES de escribir un solo byte. ----
     let mut seen_names: Vec<String> = Vec::new();
@@ -1301,6 +1494,15 @@ pub(crate) fn backup_files(
     for name in &missing {
         println!("  ⚠️  {name} not found (queda anotado en el manifiesto como faltante)");
     }
+    // Media TL 29-dic (3)+(4): la clave fuente que ya existia se
+    // cierra en su sitio (solo si es del usuario actual) y se
+    // comprueba aqui, antes de crear/vaciar la ranura: si falla,
+    // la copia buena anterior queda intacta.
+    for (_, src, secret, _, _) in &present {
+        if *secret {
+            cierre_fuente(src)?;
+        }
+    }
 
     fs::create_dir_all(dir)
         .with_context(|| format!("creating backup dir {}", dir.display()))?;
@@ -1311,10 +1513,56 @@ pub(crate) fn backup_files(
             if key.is_some() { format!("{name}.enc") } else { name.clone() }
         })
         .collect();
-    clean_reused_slot(dir, &new_stored_names)?;
+    // Medio TL 29-dic (3): primero validar sin borrar; el backup
+    // nuevo se prepara y se cierra entero en temporales y solo
+    // entonces se vacia la ranura y se renombra a su sitio. Un fallo
+    // de ACL/copia/cifrado preparando deja la copia buena anterior.
+    let manifiesto_viejo = validar_ranura(dir, &new_stored_names)?;
+    let mut temporales: Vec<PathBuf> = Vec::new();
+    let preparado = preparar_backup(dir, &present, key, missing, cierre_copia, &mut temporales);
+    let (manifest, preparados, manifest_tmp) = match preparado {
+        Ok(v) => v,
+        Err(e) => {
+            for tmp in &temporales {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(e);
+        }
+    };
+    vaciar_ranura(dir, &new_stored_names, manifiesto_viejo.as_ref())?;
+    for (stored_tmp, stored_name) in &preparados {
+        let dest = dir.join(stored_name);
+        if dest.exists() {
+            fs::remove_file(&dest)
+                .with_context(|| format!("replacing existing {}", dest.display()))?;
+        }
+        fs::rename(stored_tmp, &dest)
+            .with_context(|| format!("renaming {} into place", stored_tmp.display()))?;
+    }
+    let manifest_path = dir.join(MANIFEST_NAME);
+    if manifest_path.exists() {
+        fs::remove_file(&manifest_path)?;
+    }
+    fs::rename(&manifest_tmp, &manifest_path)?;
+    Ok(manifest)
+}
 
+/// Prepara el backup nuevo entero en temporales dentro de la ranura
+/// (copia/cifrado, cierre de permisos y manifiesto firmado y
+/// cerrado) sin tocar la copia anterior. Devuelve el manifiesto, los
+/// temporales listos para renombrar y el manifiesto temporal.
+#[allow(clippy::type_complexity)]
+fn preparar_backup(
+    dir: &Path,
+    present: &[(String, PathBuf, bool, bool, bool)],
+    key: Option<&[u8; 32]>,
+    missing: Vec<String>,
+    cierre_copia: &dyn Fn(&Path) -> Result<()>,
+    temporales: &mut Vec<PathBuf>,
+) -> Result<(Manifest, Vec<(PathBuf, String)>, PathBuf)> {
+    let mut preparados: Vec<(PathBuf, String)> = Vec::new();
     let mut entries: Vec<ManifestEntry> = Vec::new();
-    for (name, src, secret, _encrypted, verbatim) in &present {
+    for (name, src, secret, _encrypted, verbatim) in present {
         if !verbatim {
             match quick_check(src) {
                 Ok(status) if status == "ok" => {}
@@ -1329,6 +1577,7 @@ pub(crate) fn backup_files(
         // en claro se borra inmediatamente.
         let plain_tmp = dir.join(format!(".{name}.plain.tmp"));
         let _ = fs::remove_file(&plain_tmp);
+        temporales.push(plain_tmp.clone());
         let copy_result = (|| -> Result<()> {
             if *verbatim {
                 fs::copy(src, &plain_tmp).with_context(|| {
@@ -1346,7 +1595,10 @@ pub(crate) fn backup_files(
             let _ = fs::remove_file(&plain_tmp);
             return Err(e);
         }
-        restrict_permissions(&plain_tmp);
+        if let Err(e) = cierre_copia(&plain_tmp) {
+            let _ = fs::remove_file(&plain_tmp);
+            return Err(e);
+        }
         let plain_size = fs::metadata(&plain_tmp)?.len();
         let plain_sha256 = sha256_file(&plain_tmp)?;
 
@@ -1354,6 +1606,7 @@ pub(crate) fn backup_files(
             Some(k) => {
                 let enc_tmp = dir.join(format!(".{name}.enc.tmp"));
                 let _ = fs::remove_file(&enc_tmp);
+                temporales.push(enc_tmp.clone());
                 let enc_result = encrypt_file(&plain_tmp, &enc_tmp, name, k);
                 // El claro no sobrevive al cifrado, salga bien o mal.
                 let _ = fs::remove_file(&plain_tmp);
@@ -1362,19 +1615,15 @@ pub(crate) fn backup_files(
             }
             None => (plain_tmp, name.clone()),
         };
-        let dest = dir.join(&stored_name);
-        if dest.exists() {
-            fs::remove_file(&dest)
-                .with_context(|| format!("replacing existing {}", dest.display()))?;
-        }
-        fs::rename(&stored_tmp, &dest)
-            .with_context(|| format!("renaming {} into place", stored_tmp.display()))?;
-        restrict_permissions(&dest);
-
-        let size = fs::metadata(&dest)
-            .with_context(|| format!("stat {}", dest.display()))?
+        // Medio TL 29-dic (3): el cierre corre sobre el temporal,
+        // antes de vaciar la ranura; el rename posterior conserva
+        // modo/ACL, asi que el destino nace ya cerrado.
+        temporales.push(stored_tmp.clone());
+        cierre_copia(&stored_tmp)?;
+        let size = fs::metadata(&stored_tmp)
+            .with_context(|| format!("stat {}", stored_tmp.display()))?
             .len();
-        let sha256 = sha256_file(&dest)?;
+        let sha256 = sha256_file(&stored_tmp)?;
         let kind = if *secret {
             "sensible"
         } else if *verbatim {
@@ -1384,6 +1633,7 @@ pub(crate) fn backup_files(
         };
         let lock = if key.is_some() { ", cifrado" } else { "" };
         println!("  ✅ {name} ({kind}, {size} bytes{lock}, sha256 {}…)", &sha256[..12]);
+        preparados.push((stored_tmp, stored_name));
         entries.push(ManifestEntry {
             name: name.clone(),
             source: src.display().to_string(),
@@ -1410,7 +1660,7 @@ pub(crate) fn backup_files(
     // B20: firmar el manifiesto con una clave del operador que no viaja
     // en el backup. Sin ancla disponible sale sin firma y con aviso: el
     // restore pedira entonces el interruptor explicito del operador.
-    match backup_signer(&present, key) {
+    match backup_signer(present, key) {
         Some(signer) => {
             manifest.signer = Some(signer.kind.to_string());
             manifest.signer_fingerprint = Some(signer.fingerprint.clone());
@@ -1428,6 +1678,7 @@ pub(crate) fn backup_files(
     // Manifiesto atómico: tmp + sync + rename. Un manifiesto a medias no
     // debe parecer un backup válido.
     let manifest_tmp = dir.join(format!(".{MANIFEST_NAME}.tmp"));
+    temporales.push(manifest_tmp.clone());
     // Un symlink pre-plantado no debe redirigir la escritura del manifiesto.
     let _ = fs::remove_file(&manifest_tmp);
     {
@@ -1440,13 +1691,11 @@ pub(crate) fn backup_files(
         )?;
         f.sync_all()?;
     }
-    restrict_permissions(&manifest_tmp);
-    let manifest_path = dir.join(MANIFEST_NAME);
-    if manifest_path.exists() {
-        fs::remove_file(&manifest_path)?;
+    if let Err(e) = cierre_copia(&manifest_tmp) {
+        let _ = fs::remove_file(&manifest_tmp);
+        return Err(e);
     }
-    fs::rename(&manifest_tmp, &manifest_path)?;
-    Ok(manifest)
+    Ok((manifest, preparados, manifest_tmp))
 }
 
 pub(crate) fn run_backup(
@@ -1514,6 +1763,23 @@ pub(crate) fn run_backup(
     Ok(())
 }
 
+/// Alto TL 29-dic 23:47 (2) + bajo: carpeta temporal que no sobrevive
+/// a su guarda, salga la operacion bien, mal o por un `bail!` previo a
+/// ejecutar (drill legacy/incompleto, error del drill). Antes la guarda
+/// solo existia dentro de `execute_restore` y esos caminos dejaban el
+/// claro descifrado en `%TEMP%/tylluan-restore-staging-*` y el scratch
+/// del drill sin limpiar.
+#[derive(Debug)]
+pub(crate) struct CarpetaTemporalGuard(Option<PathBuf>);
+
+impl Drop for CarpetaTemporalGuard {
+    fn drop(&mut self) {
+        if let Some(carpeta) = &self.0 {
+            let _ = fs::remove_dir_all(carpeta);
+        }
+    }
+}
+
 /// A restore plan: each backup file mapped to its target path (the recorded
 /// source location, or `--target-dir` when given), validated before anything
 /// is replaced.
@@ -1529,8 +1795,12 @@ pub(crate) struct RestorePlan {
     pub missing: Vec<String>,
     /// D6: true si alguna entrada no traía SHA-256 (manifiesto v1 antiguo).
     pub legacy_without_hash: bool,
-    /// Carpeta temporal con el claro descifrado; `execute_restore` la borra.
-    pub staging_dir: Option<PathBuf>,
+    /// Carpeta temporal con el claro descifrado. La guarda vive en el
+    /// plan: si el llamador abandona sin ejecutar (drill que declara
+    /// legacy/incompleto), al caer el plan se borra el claro igual.
+    // Nunca se lee: su trabajo es el Drop.
+    #[allow(dead_code)]
+    staging: Option<CarpetaTemporalGuard>,
     /// B20: preview en llano (cada fichero y su destino exacto) que el
     /// operador ve antes de que se escriba nada.
     pub preview: Vec<String>,
@@ -1863,7 +2133,7 @@ pub(crate) fn plan_restore_with_options(
     let mut verified: Vec<(String, Option<String>)> = Vec::new();
     let mut has_secrets = false;
     let mut legacy_without_hash = false;
-    let mut staging_dir: Option<PathBuf> = None;
+    let mut staging: Option<CarpetaTemporalGuard> = None;
 
     let plan_result = (|| -> Result<()> {
         for entry in &manifest.entries {
@@ -1912,17 +2182,20 @@ pub(crate) fn plan_restore_with_options(
             // Claro listo para restaurar: el propio fichero, o el descifrado
             // en staging (nunca se descifra encima del destino).
             let plain = if entry.encrypted {
-                let staging = match &staging_dir {
-                    Some(s) => s.clone(),
+                let staging_path = match &staging {
+                    Some(g) => g.0.clone().expect("guarda con carpeta"),
                     None => {
                         let s = create_restore_staging()?;
-                        staging_dir = Some(s.clone());
+                        staging = Some(CarpetaTemporalGuard(Some(s.clone())));
                         s
                     }
                 };
-                let out = staging.join(&entry.name);
+                let out = staging_path.join(&entry.name);
                 decrypt_file(&stored, &out, &entry.name, key.as_ref().unwrap())?;
-                restrict_permissions(&out);
+                if let Err(e) = restrict_permissions(&out) {
+                    let _ = fs::remove_file(&out);
+                    return Err(e);
+                }
                 out
             } else {
                 stored.clone()
@@ -1978,12 +2251,8 @@ pub(crate) fn plan_restore_with_options(
         }
         Ok(())
     })();
-    if let Err(e) = plan_result {
-        if let Some(s) = &staging_dir {
-            let _ = fs::remove_dir_all(s);
-        }
-        return Err(e);
-    }
+    // La guarda `staging` cae al salir por error y borra el claro.
+    plan_result?;
 
     // Paso 1.2: un backup sin la clave de autoridad restaura la base
     // pero la busqueda descarta lo firmado con la clave antigua (0/3):
@@ -2026,7 +2295,7 @@ pub(crate) fn plan_restore_with_options(
         verified,
         missing: manifest.missing.clone(),
         legacy_without_hash,
-        staging_dir,
+        staging,
         preview,
         manifest_sha256,
         signature_status,
@@ -2074,6 +2343,14 @@ pub(crate) fn run_verify_backup_in(
             &scratch
         }
     };
+    // Bajo TL 29-dic: el scratch propio se limpia tambien si el drill
+    // sale por error (legacy, incompleto, execute_restore...), no solo
+    // al final del camino feliz. Con destino dado o --keep se conserva.
+    let _scratch_guard = if target_dir.is_none() && !keep {
+        Some(CarpetaTemporalGuard(Some(target.to_path_buf())))
+    } else {
+        None
+    };
     println!("🧪 Drill de restauración: {} → {}", dir.display(), target.display());
     // El drill tambien verifica la firma contra el ancla local: dar por
     // bueno un manifiesto manipulado seria el falso verde de B20.
@@ -2115,9 +2392,7 @@ pub(crate) fn run_verify_backup_in(
             failures.push(name.clone());
         }
     }
-    if target_dir.is_none() && !keep {
-        let _ = fs::remove_dir_all(target);
-    } else {
+    if target_dir.is_some() || keep {
         println!("📁 Restauración del drill conservada en {}", target.display());
     }
     if failures.is_empty() {
@@ -2215,11 +2490,107 @@ pub(crate) async fn kernel_running(port: u16) -> Result<Option<String>> {
     Ok(kernel_process_running())
 }
 
+/// Media TL 28-dic 18:11 (3): cierra las claves conocidas que ya
+/// existen en una carpeta destino de restore. Solo ficheros
+/// regulares (un symlink plantado no redirige el cierre a otro
+/// fichero) y solo nombres de secreto conocidos; el contenido no se
+/// toca. Si una no se puede cerrar, error: el restore no se da por
+/// bueno dejando una clave abierta en el destino.
+fn endurecer_claves_existentes_en(dir: &Path) -> Result<()> {
+    let Ok(entradas) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entrada in entradas.flatten() {
+        let name = entrada.file_name().to_string_lossy().into_owned();
+        let es_clave = is_secret_file(&name)
+            || name.eq_ignore_ascii_case(BACKUP_SIGNING_KEY_FILE)
+            || name.eq_ignore_ascii_case(".tylluan-token");
+        if !es_clave {
+            continue;
+        }
+        let path = entrada.path();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => restrict_existing_secret(&path)?,
+            _ => continue,
+        }
+    }
+    Ok(())
+}
+
+/// Media TL 29-dic 20:20 (2): deshace lo ya sustituido desde la
+/// copia previa (`pre_dir`). Un destino que no existia antes se
+/// retira; uno que existia vuelve a su contenido (y su `-wal`).
+/// Devuelve los fallos de la vuelta atras, si los hay.
+fn revertir_sustituidos(plan: &RestorePlan, sustituidos: &[usize]) -> Vec<String> {
+    let mut fallos: Vec<String> = Vec::new();
+    for &i in sustituidos.iter().rev() {
+        let (_, target) = &plan.steps[i];
+        let name = target.file_name().unwrap_or_default();
+        let snapshot = plan.pre_dir.join(name);
+        let resultado = (|| -> Result<()> {
+            if snapshot.exists() {
+                fs::copy(&snapshot, target).with_context(|| {
+                    format!("devolviendo {} desde la copia previa", target.display())
+                })?;
+                if is_secret_file(&name.to_string_lossy()) {
+                    restrict_permissions(target)?;
+                }
+                let mut wal = target.as_os_str().to_owned();
+                wal.push("-wal");
+                let wal = PathBuf::from(wal);
+                let wal_snapshot = plan.pre_dir.join(wal.file_name().unwrap_or_default());
+                if wal_snapshot.exists() {
+                    fs::copy(&wal_snapshot, &wal)?;
+                }
+            } else if target.exists() {
+                fs::remove_file(target)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = resultado {
+            fallos.push(format!("{}: {e}", target.display()));
+        }
+    }
+    fallos
+}
+
 /// Execute a validated plan: snapshot every existing target (database +
 /// `-wal`, so an unclean-shutdown WAL is not lost from the snapshot) into
 /// `pre_dir`, then replace targets via tmp+rename, dropping stale
 /// `-wal`/`-shm` sidecars so the old WAL cannot corrupt the restored file.
+///
+/// Media TL 29-dic 20:20 (1)+(2): el staging se limpia con guarda
+/// `Drop` en todos los caminos; todos los temporales se preparan y
+/// cierran ANTES de sustituir ningun destino (un fallo preparando no
+/// deja la base nueva con la clave vieja); si la sustitucion falla a
+/// medias se revierte lo sustituido desde la copia previa; y todo
+/// error dice donde esta esa copia previa.
 pub(crate) fn execute_restore(plan: &RestorePlan) -> Result<PathBuf> {
+    execute_restore_con_gancho(plan, &|_| Ok(()))
+}
+
+/// `gancho_antes_de_renombrar` solo lo usa la prueba del alto TL
+/// 29-dic (1): simula que el rename de la entrada `i` falla despues
+/// de borrar sidecars y destino, el hueco que dejaba la entrada sin
+/// revertir. En produccion es un no-op.
+fn execute_restore_con_gancho(
+    plan: &RestorePlan,
+    gancho_antes_de_renombrar: &dyn Fn(usize) -> Result<()>,
+) -> Result<PathBuf> {
+    // El staging lo limpia la guarda que vive en el plan al caer este.
+    execute_restore_inner(plan, gancho_antes_de_renombrar).map_err(|e| {
+        anyhow::anyhow!(
+            "{e}. Copia previa a la restauracion en {} (si no existe, \
+             ningun destino existia antes o no se llego a copiar)",
+            plan.pre_dir.display()
+        )
+    })
+}
+
+fn execute_restore_inner(
+    plan: &RestorePlan,
+    gancho_antes_de_renombrar: &dyn Fn(usize) -> Result<()>,
+) -> Result<PathBuf> {
     let existing: Vec<&(PathBuf, PathBuf)> =
         plan.steps.iter().filter(|(_, target)| target.exists()).collect();
     if !existing.is_empty() {
@@ -2233,8 +2604,11 @@ pub(crate) fn execute_restore(plan: &RestorePlan) -> Result<PathBuf> {
                 format!("snapshotting current {}", target.display())
             })?;
             // B20 ciclo2: el snapshot de un secreto tambien queda 0600.
-            if is_secret_file(&name.to_string_lossy()) {
-                restrict_permissions(&snapshot);
+            if is_secret_file(&name.to_string_lossy())
+                && let Err(e) = restrict_permissions(&snapshot)
+            {
+                let _ = fs::remove_file(&snapshot);
+                return Err(e);
             }
             let mut wal = target.as_os_str().to_owned();
             wal.push("-wal");
@@ -2248,55 +2622,122 @@ pub(crate) fn execute_restore(plan: &RestorePlan) -> Result<PathBuf> {
         }
     }
 
-    for (src, target) in &plan.steps {
-        let parent = target
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating target dir {}", parent.display()))?;
-
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = target.as_os_str().to_owned();
-            sidecar.push(suffix);
-            let sidecar = PathBuf::from(sidecar);
-            if sidecar.exists() {
-                fs::remove_file(&sidecar).with_context(|| {
-                    format!("removing stale sidecar {}", sidecar.display())
-                })?;
+    // Fase 1: preparar TODOS los temporales (copia + cierre de
+    // secretos) sin tocar ningun destino. Un fallo aqui no deja
+    // una restauracion a medias.
+    let mut temporales: Vec<PathBuf> = Vec::new();
+    let preparar = |temporales: &mut Vec<PathBuf>| -> Result<()> {
+        for (src, target) in &plan.steps {
+            let parent = target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating target dir {}", parent.display()))?;
+            let name = target.file_name().unwrap_or_default();
+            let tmp = parent.join(format!(".restore-{}", name.to_string_lossy()));
+            // symlink_metadata, no exists(): un symlink colgante
+            // pre-plantado no "existe" pero fs::copy lo seguiria.
+            if fs::symlink_metadata(&tmp).is_ok() {
+                fs::remove_file(&tmp)
+                    .with_context(|| format!("removing stale {}", tmp.display()))?;
+            }
+            temporales.push(tmp.clone());
+            fs::copy(src, &tmp)
+                .with_context(|| format!("copying {} into place", src.display()))?;
+            // B20 ciclo2: secreto restaurado cerrado ANTES del
+            // rename; nunca existe el destino legible por otros.
+            if is_secret_file(&name.to_string_lossy()) {
+                restrict_permissions(&tmp)?;
             }
         }
-        if target.exists() {
-            fs::remove_file(target)
-                .with_context(|| format!("removing current {}", target.display()))?;
+        Ok(())
+    };
+    if let Err(e) = preparar(&mut temporales) {
+        for tmp in &temporales {
+            let _ = fs::remove_file(tmp);
         }
-        let name = target.file_name().unwrap_or_default();
-        let tmp = parent.join(format!(".restore-{}", name.to_string_lossy()));
-        // symlink_metadata, no exists(): un symlink colgante pre-plantado
-        // no "existe" pero fs::copy lo seguiria y escribiria fuera.
-        if fs::symlink_metadata(&tmp).is_ok() {
-            fs::remove_file(&tmp)
-                .with_context(|| format!("removing stale {}", tmp.display()))?;
-        }
-        fs::copy(src, &tmp)
-            .with_context(|| format!("copying {} into place", src.display()))?;
-        // B20 ciclo2: un secreto restaurado queda 0600 (antes heredaba
-        // el umask, 0644 tipico, aunque el backup lo guardara 0600). Se
-        // restringe el temporal ANTES del rename: nunca existe el
-        // destino final legible por otros.
-        if is_secret_file(&name.to_string_lossy()) {
-            restrict_permissions(&tmp);
-        }
-        fs::rename(&tmp, target)
-            .with_context(|| format!("renaming {} into place", target.display()))?;
-        if is_secret_file(&name.to_string_lossy()) {
-            restrict_permissions(target);
-        }
-        println!("  ✅ {} restored → {}", target.file_name().unwrap_or_default().to_string_lossy(), target.display());
+        return Err(e.context(
+            "restauracion no aplicada: fallo preparando los temporales, \
+             ningun destino fue sustituido",
+        ));
     }
-    // D6: el claro descifrado en staging no sobrevive a la restauración.
-    if let Some(staging) = &plan.staging_dir {
-        let _ = fs::remove_dir_all(staging);
+
+    // Fase 2: sustituir. Si algo falla a medias, se revierte lo ya
+    // sustituido desde la copia previa y se retiran los temporales.
+    let mut sustituidos: Vec<usize> = Vec::new();
+    let sustituir = |sustituidos: &mut Vec<usize>| -> Result<()> {
+        for (i, ((_, target), tmp)) in plan.steps.iter().zip(&temporales).enumerate() {
+            // Alto TL 29-dic 23:47 (1): apuntar ANTES del primer
+            // borrado. Si borrar un sidecar, el destino o el rename
+            // falla, la entrada entra igual en la vuelta atras; antes
+            // se apuntaba tras el rename y el mensaje decia
+            // "revertida" con ese destino ya borrado o a medias.
+            sustituidos.push(i);
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = target.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let sidecar = PathBuf::from(sidecar);
+                if sidecar.exists() {
+                    fs::remove_file(&sidecar).with_context(|| {
+                        format!("removing stale sidecar {}", sidecar.display())
+                    })?;
+                }
+            }
+            if target.exists() {
+                fs::remove_file(target)
+                    .with_context(|| format!("removing current {}", target.display()))?;
+            }
+            gancho_antes_de_renombrar(i)?;
+            fs::rename(tmp, target)
+                .with_context(|| format!("renaming {} into place", target.display()))?;
+            let name = target.file_name().unwrap_or_default();
+            if is_secret_file(&name.to_string_lossy()) {
+                // El temporal ya venia cerrado y el rename conserva
+                // modo/ACL; si este segundo cierre falla se revierte
+                // igual que cualquier otro fallo de la fase.
+                restrict_permissions(target)?;
+            }
+            println!("  ✅ {} restored → {}", name.to_string_lossy(), target.display());
+        }
+        Ok(())
+    };
+    if let Err(e) = sustituir(&mut sustituidos) {
+        for tmp in &temporales {
+            let _ = fs::remove_file(tmp);
+        }
+        let fallos = revertir_sustituidos(plan, &sustituidos);
+        if fallos.is_empty() {
+            return Err(e.context(
+                "restauracion fallida a medias y revertida: los destinos \
+                 vuelven a su estado anterior",
+            ));
+        }
+        return Err(e.context(format!(
+            "restauracion fallida a medias y la vuelta atras tambien \
+             fallo en: {}",
+            fallos.join("; ")
+        )));
+    }
+
+    // Media TL 18:11 (3): las claves que YA estaban en la carpeta
+    // destino y el backup no trae tambien quedan cerradas; las
+    // restauradas ya lo estan. Si esto falla la restauracion ya
+    // esta aplicada: se dice asi (y el error lleva la copia previa).
+    let mut carpetas: Vec<PathBuf> = Vec::new();
+    for (_, target) in &plan.steps {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let parent = parent.to_path_buf();
+            if !carpetas.contains(&parent) {
+                carpetas.push(parent);
+            }
+        }
+    }
+    for carpeta in &carpetas {
+        endurecer_claves_existentes_en(carpeta).context(
+            "restauracion aplicada, pero no pude cerrar alguna clave \
+             ya existente en la carpeta destino",
+        )?;
     }
     Ok(plan.pre_dir.clone())
 }
@@ -2777,7 +3218,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let copia = dir.path().join("silva.authority.key");
         fs::write(&copia, "ab".repeat(32)).unwrap();
-        restrict_permissions(&copia);
+        restrict_permissions(&copia).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2797,57 +3238,70 @@ mod tests {
         }
     }
 
-    /// Nota TL 3e76663f (2026-12-28): en un Windows sin dominio
-    /// `USERDOMAIN` vale `WORKGROUP`, que no es una autoridad de
-    /// cuentas: `icacls /grant:r WORKGROUP\<usuario>:F` falla con el
-    /// error 1332 (sin correspondencia nombre-SID) y la copia queda
-    /// con la ACL heredada. La autoridad de una cuenta local es el
-    /// propio equipo (`COMPUTERNAME`). El kernel lo arregla el TL en
-    /// su helper; aqui solo el espejo del CLI (backup).
+    /// Paso 1 media TL 28-dic 18:11 (1): si icacls o Get-Acl fallan,
+    /// la operacion falla; no basta avisar dejando la copia con la
+    /// ACL heredada. En Unix el fallo equivalente (chmod) tambien
+    /// se propaga: cerrar una ruta inexistente es error, no silencio.
+    /// Y cada llamador (copia, manifiesto, staging, snapshot,
+    /// restore) propaga con `?` en vez de seguir como si nada.
     #[test]
-    fn icacls_workgroup_usa_el_nombre_del_equipo() {
-        assert_eq!(
-            cuenta_para_icacls(Some("WORKGROUP"), Some("PC-CASA"), Some("operador")),
-            Some("PC-CASA\\operador:F".to_string()),
-            "sin dominio la autoridad es el equipo, no WORKGROUP"
+    fn paso1_media_restrict_permissions_falla_en_vez_de_avisar() {
+        let dir = tempfile::tempdir().unwrap();
+        let inexistente = dir.path().join("no-existe.key");
+        assert!(
+            restrict_permissions(&inexistente).is_err(),
+            "no poder cerrar los permisos debe ser error de la operacion"
         );
+        let copia = dir.path().join("copia.key");
+        fs::write(&copia, "ab".repeat(32)).unwrap();
+        restrict_permissions(&copia).expect("cerrar una copia real funciona");
+        // Cableado: ningun llamador ignora el resultado.
+        let src = include_str!("backup.rs");
+        for needle in [
+            concat!("if let Err(e) = cierre_copia(&plain_", "tmp)"),
+            concat!("cierre_copia(&stored_", "tmp)?"),
+            concat!("if let Err(e) = cierre_copia(&manifest_", "tmp)"),
+            concat!("if let Err(e) = restrict_permissions(&o", "ut)"),
+            concat!("&& let Err(e) = restrict_permissions(&snap", "shot)"),
+            concat!("restrict_permissions(&t", "mp)?"),
+            concat!("restrict_permissions(target)", "?"),
+        ] {
+            assert!(src.contains(needle), "llamador sin propagar el fallo: falta {needle}");
+        }
+    }
+
+    /// Medio TL 29-dic 23:47 (4): la concesion de icacls va por
+    /// `*SID`, el mismo SID con el que se filtran las ACE extra. Si
+    /// se concediera por nombre (USERDOMAIN\USERNAME, con WORKGROUP
+    /// sin autoridad en equipos sin dominio) y el nombre resolviera
+    /// a otra cuenta, el filtro retiraria la ACE recien dada.
+    #[test]
+    fn paso1_backup_medio4_icacls_concede_por_sid() {
         assert_eq!(
-            cuenta_para_icacls(Some("workgroup"), Some("PC-CASA"), Some("operador")),
-            Some("PC-CASA\\operador:F".to_string()),
-            "WORKGROUP se reconoce sin distinguir mayusculas"
+            concesion_para_icacls(Some("S-1-5-21-1-2-3-1001")),
+            Some("*S-1-5-21-1-2-3-1001:F".to_string())
         );
+        for malo in [None, Some(""), Some("  "), Some("operador"), Some("S-"), Some("S-1-5-x"), Some("*S-1-5-18")] {
+            assert_eq!(concesion_para_icacls(malo), None, "SID invalido: {malo:?}");
+        }
+        // Conceder y filtrar con el mismo SID: la ACE propia no es
+        // extra aunque el dueno sea Administrators.
+        let sddl = "O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;S-1-5-21-1-2-3-1001)";
         assert_eq!(
-            cuenta_para_icacls(Some("EMPRESA"), Some("PC-CASA"), Some("operador")),
-            Some("EMPRESA\\operador:F".to_string()),
-            "con dominio manda el dominio, no el equipo"
+            extras_a_retirar(sddl, Some("S-1-5-21-1-2-3-1001")).unwrap(),
+            Vec::<String>::new()
         );
-        assert_eq!(
-            cuenta_para_icacls(Some("WORKGROUP"), None, Some("operador")),
-            Some("operador:F".to_string()),
-            "sin COMPUTERNAME, usuario pelado antes que WORKGROUP (1332 seguro)"
-        );
-        assert_eq!(
-            cuenta_para_icacls(None, Some("PC-CASA"), Some("operador")),
-            Some("operador:F".to_string())
-        );
-        assert_eq!(
-            cuenta_para_icacls(Some("WORKGROUP"), Some("PC-CASA"), None),
-            None
-        );
-        assert_eq!(
-            cuenta_para_icacls(Some("WORKGROUP"), Some("PC-CASA"), Some("  ")),
-            None
-        );
-        // Cableado: la rama Windows lee COMPUTERNAME y pasa por el
-        // helper (en Linux no se ejecuta; tripwire como el de alta2).
+        // Cableado: la rama Windows concede con el helper por SID y
+        // ya no construye la cuenta desde el entorno (tripwire: en
+        // Linux esa rama no se ejecuta).
         let src = include_str!("backup.rs");
         assert!(
-            src.contains(concat!("var(\"COMPUTER", "NAME\")")),
-            "la rama Windows debe leer COMPUTERNAME del entorno"
+            src.matches(concat!("concesion_para_", "icacls(")).count() >= 2,
+            "restrict_permissions debe conceder por SID con el helper"
         );
         assert!(
-            src.matches(concat!("cuenta_para_", "icacls(")).count() >= 2,
-            "restrict_permissions debe construir la cuenta con el helper"
+            !src.contains(concat!("var(\"USER", "DOMAIN\")")),
+            "la cuenta ya no sale de USERDOMAIN"
         );
     }
 
@@ -2976,6 +3430,91 @@ mod tests {
                     & 0o777;
                 assert_eq!(mode, 0o600, "{key} restaurada cerrada, modo {mode:o}");
             }
+        }
+    }
+
+    /// Paso 1 media TL 28-dic 18:11 (3): claves que YA existian en
+    /// las rutas del operador no se endurecian: la fuente secreta de
+    /// un backup (p. ej. autoridad junto a un db_path fuera del
+    /// DATA_DIR) y las claves presentes en el destino de un restore
+    /// (--target-dir) que el backup no trae. Ambas quedan cerradas
+    /// como identity, sin cambiar su contenido.
+    #[test]
+    fn paso1_media_claves_existentes_en_fuente_y_destino_se_endurecen() {
+        let dir = tempfile::tempdir().unwrap();
+        let silva = dir.path().join("silva.db");
+        make_db(&silva, "memoria");
+        let authority = dir.path().join("silva.authority.key");
+        fs::write(&authority, "ab".repeat(32)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&authority, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let out = dir.path().join("out");
+        backup_files(&out, &[silva.clone(), authority.clone()], None, false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&authority).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "fuente secreta existente cerrada, es {mode:o}");
+        }
+        assert_eq!(fs::read_to_string(&authority).unwrap(), "ab".repeat(32));
+
+        // Destino --target-dir con claves previas que el backup no
+        // trae (solo silva.db): quedan cerradas tras el restore.
+        let out2 = dir.path().join("out2");
+        backup_files(&out2, std::slice::from_ref(&silva), None, false).unwrap();
+        let destino = dir.path().join("destino");
+        fs::create_dir_all(&destino).unwrap();
+        for (name, contenido) in [
+            ("identity.key", "identidad-previa"),
+            (".tylluan-db-key", "semilla-previa"),
+            ("oauth_jwt_secret", "oauth-previo"),
+        ] {
+            fs::write(destino.join(name), contenido).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(destino.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        let plan = plan_en(&out2, Some(&destino), dir.path()).unwrap();
+        execute_restore(&plan).unwrap();
+        for (name, contenido) in [
+            ("identity.key", "identidad-previa"),
+            (".tylluan-db-key", "semilla-previa"),
+            ("oauth_jwt_secret", "oauth-previo"),
+        ] {
+            assert_eq!(
+                fs::read_to_string(destino.join(name)).unwrap(),
+                contenido,
+                "{name} previa intacta"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(destino.join(name)).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{name} existente en destino cerrada, es {mode:o}");
+            }
+        }
+
+        // Clave local de firma que ya existia abierta: se cierra al
+        // usarla, sin rotarla ni borrarla.
+        let firma = destino.join(BACKUP_SIGNING_KEY_FILE);
+        fs::write(&firma, [7u8; 32]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&firma, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(local_signing_key_signer(&destino).is_some(), "firma con la clave existente");
+        assert_eq!(fs::read(&firma).unwrap(), vec![7u8; 32], "clave de firma intacta");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&firma).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "clave de firma existente cerrada, es {mode:o}");
         }
     }
 
@@ -3778,6 +4317,420 @@ mod tests {
         assert_eq!(sid_de_alias_sddl("S-1-5-21-1-2-3-1002"), None);
     }
 
+
+    /// Media TL 29-dic 20:20 (1)+(2): un fallo preparando el segundo
+    /// fichero no sustituye el primero (nada de base nueva con clave
+    /// vieja), el staging con claro descifrado desaparece tambien en
+    /// el camino de error (guarda Drop) y el error dice donde esta
+    /// la copia previa. En exito el staging tambien desaparece.
+    #[test]
+    fn paso1_devuelto_fallo_preparando_no_sustituye_ni_deja_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let destino = dir.path().join("destino");
+        fs::create_dir_all(&destino).unwrap();
+        fs::write(destino.join("silva.db"), b"base-vieja").unwrap();
+        fs::write(destino.join("identity.key"), b"clave-vieja").unwrap();
+        let staging = dir.path().join("tylluan-restore-staging-test");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("identity.key"), b"SECRETO-DESCIFRADO").unwrap();
+        let src_nueva = dir.path().join("silva-nueva.db");
+        fs::write(&src_nueva, b"base-nueva").unwrap();
+        let plan = RestorePlan {
+            steps: vec![
+                (src_nueva.clone(), destino.join("silva.db")),
+                (
+                    dir.path().join("no-existe.key"),
+                    destino.join("identity.key"),
+                ),
+            ],
+            pre_dir: destino.join("pre_restore_test"),
+            has_secrets: true,
+            verified: Vec::new(),
+            missing: Vec::new(),
+            legacy_without_hash: false,
+            staging: Some(CarpetaTemporalGuard(Some(staging.clone()))),
+            preview: Vec::new(),
+            manifest_sha256: String::new(),
+            signature_status: String::new(),
+            warnings: Vec::new(),
+        };
+        let err = execute_restore(&plan).unwrap_err();
+        assert_eq!(
+            fs::read(destino.join("silva.db")).unwrap(),
+            b"base-vieja",
+            "el primer destino no se sustituye si el segundo no prepara"
+        );
+        assert_eq!(
+            fs::read(destino.join("identity.key")).unwrap(),
+            b"clave-vieja"
+        );
+        drop(plan);
+        assert!(!staging.exists(), "staging con claro limpio al caer el plan");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("pre_restore_test"),
+            "el error dice donde esta la copia previa: {msg}"
+        );
+        assert!(msg.contains("ningun destino fue sustituido"), "{msg}");
+
+        // Exito: staging limpio tambien.
+        let staging2 = dir.path().join("tylluan-restore-staging-ok");
+        fs::create_dir_all(&staging2).unwrap();
+        fs::write(staging2.join("identity.key"), b"SECRETO-DESCIFRADO").unwrap();
+        let plan_ok = RestorePlan {
+            steps: vec![(src_nueva, destino.join("silva.db"))],
+            pre_dir: destino.join("pre_restore_ok"),
+            has_secrets: false,
+            verified: Vec::new(),
+            missing: Vec::new(),
+            legacy_without_hash: false,
+            staging: Some(CarpetaTemporalGuard(Some(staging2.clone()))),
+            preview: Vec::new(),
+            manifest_sha256: String::new(),
+            signature_status: String::new(),
+            warnings: Vec::new(),
+        };
+        execute_restore(&plan_ok).unwrap();
+        assert_eq!(fs::read(destino.join("silva.db")).unwrap(), b"base-nueva");
+        drop(plan_ok);
+        assert!(!staging2.exists(), "staging limpio al caer el plan");
+    }
+
+    /// Media TL 29-dic 20:20 (2): la vuelta atras devuelve el
+    /// contenido anterior desde la copia previa y retira lo que no
+    /// existia antes de la restauracion.
+    #[test]
+    fn paso1_devuelto_revertir_devuelve_lo_anterior_y_retira_lo_nuevo() {
+        let dir = tempfile::tempdir().unwrap();
+        let destino = dir.path().join("destino");
+        let pre = destino.join("pre_restore_test");
+        fs::create_dir_all(&pre).unwrap();
+        fs::write(pre.join("silva.db"), b"base-vieja").unwrap();
+        fs::write(destino.join("silva.db"), b"base-nueva").unwrap();
+        fs::write(destino.join("identity.key"), b"clave-nueva").unwrap();
+        let plan = RestorePlan {
+            steps: vec![
+                (dir.path().join("a"), destino.join("silva.db")),
+                (dir.path().join("b"), destino.join("identity.key")),
+            ],
+            pre_dir: pre,
+            has_secrets: true,
+            verified: Vec::new(),
+            missing: Vec::new(),
+            legacy_without_hash: false,
+            staging: None,
+            preview: Vec::new(),
+            manifest_sha256: String::new(),
+            signature_status: String::new(),
+            warnings: Vec::new(),
+        };
+        let fallos = revertir_sustituidos(&plan, &[0, 1]);
+        assert!(fallos.is_empty(), "vuelta atras sin fallos: {fallos:?}");
+        assert_eq!(fs::read(destino.join("silva.db")).unwrap(), b"base-vieja");
+        assert!(
+            !destino.join("identity.key").exists(),
+            "lo que no existia antes no queda tras revertir"
+        );
+    }
+
+
+
+    /// Alto TL 29-dic 23:47 (1): si el rename de una entrada falla
+    /// despues de borrar sidecars y destino, esa entrada tambien se
+    /// revierte. Antes `sustituidos.push(i)` iba tras el rename y el
+    /// destino quedaba borrado con el mensaje diciendo "revertida".
+    #[test]
+    fn paso1_backup_alto1_fallo_en_rename_revierte_esa_entrada() {
+        let dir = tempfile::tempdir().unwrap();
+        let destino = dir.path().join("destino");
+        fs::create_dir_all(&destino).unwrap();
+        fs::write(destino.join("silva.db"), b"base-vieja").unwrap();
+        fs::write(destino.join("identity.key"), b"clave-vieja").unwrap();
+        fs::write(destino.join("identity.key-wal"), b"wal-viejo").unwrap();
+        let src_base = dir.path().join("silva-nueva.db");
+        fs::write(&src_base, b"base-nueva").unwrap();
+        let src_clave = dir.path().join("identity-nueva.key");
+        fs::write(&src_clave, b"clave-nueva").unwrap();
+        let plan = RestorePlan {
+            steps: vec![
+                (src_base, destino.join("silva.db")),
+                (src_clave, destino.join("identity.key")),
+            ],
+            pre_dir: destino.join("pre_restore_alto1"),
+            has_secrets: true,
+            verified: Vec::new(),
+            missing: Vec::new(),
+            legacy_without_hash: false,
+            staging: None,
+            preview: Vec::new(),
+            manifest_sha256: String::new(),
+            signature_status: String::new(),
+            warnings: Vec::new(),
+        };
+        let gancho = |i: usize| -> Result<()> {
+            if i == 1 {
+                bail!("rename imposible (simulado tras borrar destino)");
+            }
+            Ok(())
+        };
+        let err = execute_restore_con_gancho(&plan, &gancho).unwrap_err();
+        assert!(format!("{err:#}").contains("revertida"), "{err:#}");
+        assert_eq!(
+            fs::read(destino.join("silva.db")).unwrap(),
+            b"base-vieja",
+            "la primera entrada vuelve a su estado anterior"
+        );
+        assert_eq!(
+            fs::read(destino.join("identity.key")).unwrap(),
+            b"clave-vieja",
+            "la entrada cuyo rename fallo tambien se revierte, no queda borrada"
+        );
+    }
+
+    /// Alto TL 29-dic 23:47 (2) + bajo: un plan abandonado sin
+    /// ejecutar (drill legacy/incompleto) borra su staging con claro
+    /// al caer, y la guarda del scratch del drill borra su carpeta
+    /// tambien en el camino de error. Antes la guarda solo existia
+    /// dentro de `execute_restore`.
+    #[test]
+    fn paso1_backup_alto2_plan_sin_ejecutar_limpia_staging_y_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("tylluan-restore-staging-drill");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("identity.key"), b"SECRETO-DESCIFRADO").unwrap();
+        let plan = RestorePlan {
+            steps: Vec::new(),
+            pre_dir: dir.path().join("pre_restore_drill"),
+            has_secrets: true,
+            verified: Vec::new(),
+            missing: vec!["audit.db".to_string()],
+            legacy_without_hash: true,
+            staging: Some(CarpetaTemporalGuard(Some(staging.clone()))),
+            preview: Vec::new(),
+            manifest_sha256: String::new(),
+            signature_status: String::new(),
+            warnings: Vec::new(),
+        };
+        // El drill declara legacy/incompleto y sale sin ejecutar:
+        drop(plan);
+        assert!(
+            !staging.exists(),
+            "el claro descifrado no sobrevive a un plan sin ejecutar"
+        );
+        let scratch = dir.path().join("tylluan-drill-scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join("silva.db"), b"restaurado").unwrap();
+        {
+            let _guard = CarpetaTemporalGuard(Some(scratch.clone()));
+            // Salida por error del drill: la guarda cae igual.
+        }
+        assert!(!scratch.exists(), "scratch del drill limpio en el error");
+        // Cableado: la guarda vive en el plan y el drill guarda su
+        // scratch (sin esto, los bail previos a ejecutar vuelven a
+        // dejar claro en %TEMP%).
+        let src = include_str!("backup.rs");
+        assert!(
+            src.contains(concat!("staging: Option<CarpetaTemporal", "Guard>")),
+            "la guarda de staging debe vivir en RestorePlan"
+        );
+        assert!(
+            src.contains(concat!("let _scratch_", "guard")),
+            "el drill debe guardar su scratch con la guarda"
+        );
+    }
+
+    /// Media TL 29-dic 20:20 (3): si el cierre de la clave fuente
+    /// falla, la ranura reutilizada con la copia buena anterior no
+    /// se vacia. Antes la comprobacion corria tras
+    /// `clean_reused_slot` y destruia la copia buena.
+    #[test]
+    fn paso1_devuelto_fallo_clave_fuente_no_vacia_la_ranura() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        let manifiesto_bueno = fs::read(slot.join(MANIFEST_NAME)).unwrap();
+        let copia_buena = fs::read(slot.join("silva.db")).unwrap();
+
+        let clave = dir.path().join("identity.key");
+        fs::write(&clave, b"SECRETO-SINTETICO").unwrap();
+        let cierre_roto = |_: &Path| -> Result<()> {
+            bail!("cierre de la clave fuente imposible (simulado)")
+        };
+        let err = backup_files_con_cierre(
+            &slot,
+            &[src.clone(), clave],
+            None,
+            false,
+            &cierre_roto,
+            &restrict_permissions,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("simulado"), "{err:#}");
+        assert_eq!(
+            fs::read(slot.join(MANIFEST_NAME)).unwrap(),
+            manifiesto_bueno,
+            "manifiesto de la copia buena intacto"
+        );
+        assert_eq!(
+            fs::read(slot.join("silva.db")).unwrap(),
+            copia_buena,
+            "copia buena intacta tras el fallo de la clave fuente"
+        );
+    }
+
+
+    /// Medio TL 29-dic 23:47 (3): si el cierre de permisos del
+    /// backup nuevo falla preparando los temporales, la ranura no se
+    /// ha vaciado y la copia buena anterior (manifiesto, base y la
+    /// clave que el backup nuevo ya no trae) sigue intacta. Antes se
+    /// vaciaba primero y un fallo de ACL la destruia.
+    #[test]
+    fn paso1_backup_medio3_fallo_acl_no_vacia_la_ranura() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let clave = dir.path().join("identity.key");
+        fs::write(&clave, b"SECRETO-SINTETICO").unwrap();
+        let slot = dir.path().join("slot");
+        backup_files(&slot, &[src.clone(), clave], None, false).unwrap();
+        let manifiesto_bueno = fs::read(slot.join(MANIFEST_NAME)).unwrap();
+        let copia_buena = fs::read(slot.join("silva.db")).unwrap();
+        assert!(slot.join("identity.key").exists());
+
+        make_db(&src, "nueva");
+        let cierre_roto = |_: &Path| -> Result<()> {
+            bail!("cierre de permisos imposible (simulado)")
+        };
+        let err = backup_files_con_cierre(
+            &slot,
+            std::slice::from_ref(&src),
+            None,
+            false,
+            &restrict_existing_secret,
+            &cierre_roto,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("simulado"), "{err:#}");
+        assert_eq!(
+            fs::read(slot.join(MANIFEST_NAME)).unwrap(),
+            manifiesto_bueno,
+            "manifiesto de la copia buena intacto"
+        );
+        assert_eq!(
+            fs::read(slot.join("silva.db")).unwrap(),
+            copia_buena,
+            "copia buena intacta tras el fallo de ACL"
+        );
+        assert!(
+            slot.join("identity.key").exists(),
+            "lo que el backup nuevo no trae tampoco se vacio"
+        );
+        for e in fs::read_dir(&slot).unwrap().flatten() {
+            assert!(
+                !e.file_name().to_string_lossy().contains(".tmp"),
+                "sin temporales residuales: {:?}",
+                e.file_name()
+            );
+        }
+    }
+
+    /// Medias TL 29-dic 20:20 (4)+(5) y baja de alias: sin SID
+    /// propio no se retira ninguna ACE (con dueno Administrators la
+    /// propia pareceria de otro); una clave existente solo se
+    /// endurece si es del usuario actual (LA = SID -500 incluido);
+    /// los alias con SID fijo se traducen y un alias relativo sin
+    /// SID fijo da error nombrado, no un `*DA` inventado.
+    #[test]
+    fn paso1_devuelto_dueno_sid_y_alias_sddl() {
+        // Dueno Administrators, ACE del usuario normal y de SYSTEM.
+        let sddl = "O:BAG:S-1-5-21-1-2-3-513D:PAI(A;;FA;;;SY)(A;;FA;;;S-1-5-21-1-2-3-1001)";
+        assert!(
+            extras_a_retirar(sddl, None).is_err(),
+            "sin SID propio no se retira nada"
+        );
+        assert!(extras_a_retirar(sddl, Some("")).is_err());
+        assert_eq!(
+            extras_a_retirar(sddl, Some("S-1-5-21-1-2-3-1001")).unwrap(),
+            Vec::<String>::new(),
+            "con SID propio, su ACE no es extra aunque el dueno sea BA"
+        );
+        // (4) solo se endurece lo del usuario actual.
+        assert!(debe_endurecer_existente(
+            Some("S-1-5-21-1-2-3-1001"),
+            Some("S-1-5-21-1-2-3-1001")
+        ));
+        assert!(!debe_endurecer_existente(
+            Some("BA"),
+            Some("S-1-5-21-1-2-3-1001")
+        ));
+        assert!(!debe_endurecer_existente(None, Some("S-1-5-21-1-2-3-1001")));
+        assert!(!debe_endurecer_existente(Some("S-1-5-21-1-2-3-1001"), None));
+        // Baja: LA/LG equivalen a su RID; alias fijos traducidos.
+        assert!(debe_endurecer_existente(
+            Some("LA"),
+            Some("S-1-5-21-1-2-3-500")
+        ));
+        assert!(!debe_endurecer_existente(
+            Some("LA"),
+            Some("S-1-5-21-1-2-3-1001")
+        ));
+        assert_eq!(propietario_sddl(sddl).as_deref(), Some("BA"));
+        for (alias, sid) in [
+            ("AN", "S-1-5-7"),
+            ("IU", "S-1-5-4"),
+            ("LS", "S-1-5-19"),
+            ("NS", "S-1-5-20"),
+            ("BG", "S-1-5-32-546"),
+            ("AO", "S-1-5-32-548"),
+            ("BO", "S-1-5-32-551"),
+            ("PU", "S-1-5-32-547"),
+            ("RD", "S-1-5-32-555"),
+            ("CO", "S-1-3-0"),
+            ("OW", "S-1-3-4"),
+        ] {
+            assert_eq!(sid_de_alias_sddl(alias), Some(sid), "alias {alias}");
+        }
+        // Alias relativo sin SID fijo: error que lo nombra.
+        let con_da = "O:S-1-5-21-1-2-3-1001D:PAI(A;;FA;;;SY)(A;;FR;;;DA)";
+        let err = extras_a_retirar(con_da, Some("S-1-5-21-1-2-3-1001")).unwrap_err();
+        assert!(format!("{err:#}").contains("DA"), "{err:#}");
+    }
+
+    /// Baja TL 29-dic: prueba en Windows que mira la ACL real de
+    /// una clave YA existente en la carpeta destino (las de modo
+    /// son cfg(unix)): ACE de Usuarios plantada, cierre de
+    /// existentes, SDDL final sin extras y contenido intacto.
+    #[test]
+    fn paso1_devuelto_windows_clave_existente_acl_real() {
+        #[cfg(not(windows))]
+        return;
+        #[cfg(windows)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let clave = dir.path().join("identity.key");
+            fs::write(&clave, "ab".repeat(32)).unwrap();
+            let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
+                .join("System32");
+            let salida = std::process::Command::new(system32.join("icacls.exe"))
+                .arg(&clave)
+                .args(["/grant", "*S-1-5-32-545:(R)"])
+                .output()
+                .unwrap();
+            assert!(salida.status.success(), "plantar ACE: {}", salida.status);
+            endurecer_claves_existentes_en(dir.path()).unwrap();
+            let sddl = sddl_de(&clave).expect("Get-Acl debe devolver el SDDL");
+            let usuario_sid = sid_usuario_actual().expect("SID propio");
+            assert_eq!(
+                extras_a_retirar(&sddl, Some(&usuario_sid)).unwrap(),
+                Vec::<String>::new(),
+                "clave existente cerrada, sin ACE de otros: {sddl}"
+            );
+            assert_eq!(fs::read_to_string(&clave).unwrap(), "ab".repeat(32));
+        }
+    }
+
     /// Paso 1, mejora media TL 28-dic (4): en Windows la prueba lee el
     /// SDDL real, no cadenas del fuente. Se planta una ACE explicita de
     /// BUILTIN\Usuarios, se cierra con restrict_permissions y el SDDL
@@ -3800,7 +4753,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(salida.status.success(), "plantar ACE de Usuarios: {}", salida.status);
-        restrict_permissions(&copia);
+        restrict_permissions(&copia).unwrap();
         let sddl = sddl_de(&copia).expect("Get-Acl debe devolver el SDDL");
         let usuario_sid = sid_usuario_actual().unwrap_or_default();
         assert_eq!(

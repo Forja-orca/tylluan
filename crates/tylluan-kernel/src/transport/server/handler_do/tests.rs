@@ -1027,6 +1027,50 @@ async fn paso1_media_borrar_skill_protegida_se_rechaza() {
     assert!(texto(&get).contains("no me borres"), "get: {}", texto(&get));
 }
 
+/// Paso 1 media TL 28-dic 18:11 (2): una skill archivada la ocultaba
+/// la lista pero `get` la devolvia como activa, y guardar el mismo
+/// contenido decia "saved" y seguia archivada (invisible). Ciclo de
+/// vida coherente: archivada no se lista ni se devuelve; guardar es
+/// clase operador y ese guardar explicito la revive, tambien con el
+/// mismo contenido (como el revive tras borrar de la alta 1). Nada
+/// se borra: el nodo sigue ahi todo el ciclo.
+#[tokio::test(flavor = "multi_thread")]
+async fn paso1_media_skill_archivada_get_list_save_coherentes() {
+    let server = test_server().await;
+    let texto = |r: &rmcp::model::CallToolResult| {
+        r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>()
+    };
+    let save = skill_trusted(&server, "@skill:save:archivada: contenido dormido").await.unwrap().unwrap();
+    assert_eq!(save.is_error, Some(false), "guardar: {}", texto(&save));
+    let nodes = server.silva.get_nodes_by_types(&["project_skill"], 100).await.unwrap();
+    let node = nodes.iter().find(|n| n.id.ends_with(":archivada")).expect("nodo skill");
+    {
+        let conn = server.silva.conn.lock().await;
+        conn.execute(
+            "UPDATE nodes SET lifecycle_state = 'archived' WHERE id = ?1",
+            rusqlite::params![node.id],
+        ).unwrap();
+    }
+
+    let list = skill_trusted(&server, "@skill:list").await.unwrap().unwrap();
+    assert!(!texto(&list).contains("archivada"), "archivada fuera de la lista: {}", texto(&list));
+    let get = skill_trusted(&server, "@skill:get:archivada").await.unwrap().unwrap();
+    assert_eq!(get.is_error, Some(true), "get de archivada no la devuelve como activa: {}", texto(&get));
+    assert!(!texto(&get).contains("contenido dormido"), "get no entrega el contenido archivado: {}", texto(&get));
+    assert!(texto(&get).contains("archived"), "get dice que esta archivada: {}", texto(&get));
+
+    // Guardar el MISMO contenido: revive, no dice "saved" en falso.
+    let save2 = skill_trusted(&server, "@skill:save:archivada: contenido dormido").await.unwrap().unwrap();
+    assert_eq!(save2.is_error, Some(false), "guardar tras archivar: {}", texto(&save2));
+    let list2 = skill_trusted(&server, "@skill:list").await.unwrap().unwrap();
+    assert!(texto(&list2).contains("archivada"), "revivida vuelve a la lista: {}", texto(&list2));
+    let get2 = skill_trusted(&server, "@skill:get:archivada").await.unwrap().unwrap();
+    assert_eq!(get2.is_error, Some(false), "get tras revivir: {}", texto(&get2));
+    assert!(texto(&get2).contains("contenido dormido"), "get tras revivir: {}", texto(&get2));
+    // Nada se borro solo en todo el ciclo.
+    assert!(server.silva.get_node(&node.id).await.unwrap().is_some(), "el nodo nunca se borro");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_skill_get_nonexistent_returns_clear_message() {
     let server = test_server().await;

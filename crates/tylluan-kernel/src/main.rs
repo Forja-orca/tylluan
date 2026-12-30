@@ -753,12 +753,33 @@ async fn main() -> anyhow::Result<()> {
 
     // ─── Initialize Cryptographic Node Identity (M12-A) ───────────
     let identity_path = data_dir.join("identity.key");
-    // AH-01: el fichero lo crea tylluan-link; si es nuevo, se cierra su ACL en Windows.
-    let identity_nueva = !identity_path.exists();
+    // AH-01 + media TL 28-dic 18:11 (3): el fichero lo crea
+    // tylluan-link; se cierra su ACL en Windows y su modo en Unix
+    // tanto si es nuevo como si ya existia (una identity vieja en un
+    // DATA_DIR heredado no quedaba cerrada nunca). Sin rotarla.
     info!("🔑 Loading cryptographic node identity: {}", identity_path.display());
+    // Media TL 29-dic 20:20 (4): si identity.key ya existia y es
+    // de otro dueno (administrador/servicio), no se reescribe su
+    // ACL para quien ejecuta; solo se endurece la propia o la nueva.
+    let identity_existia = identity_path.exists();
     let node_identity = match tylluan_link::identity::NodeIdentity::load_or_create(&identity_path) {
         Ok(id) => {
-            if identity_nueva {
+            if identity_existia {
+                tylluan_kernel::memory::authority::endurecer_clave_existente(&identity_path);
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(e) = std::fs::set_permissions(
+                        &identity_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    ) {
+                        tracing::warn!(
+                            "no pude cerrar los permisos de {} ({e}); queda como estaba",
+                            identity_path.display()
+                        );
+                    }
+                }
                 tylluan_kernel::config::harden_new_secret(&identity_path);
             }
             info!("🔑 Node public key (Ed25519): {}", id.public_key_hex());
@@ -2835,6 +2856,30 @@ mod anti_orphan_tests {
             move |pid| alive.contains(&pid),
             move |pid| ports.iter().find(|(p, _)| *p == pid).and_then(|(_, port)| *port),
         )
+    }
+
+    /// Paso 1 media TL 28-dic 18:11 (3) + devuelto 29-dic (4):
+    /// identity.key que ya existia se endurece al arrancar solo si
+    /// es del usuario actual (guarda de dueno en
+    /// `endurecer_clave_existente`); la recien creada, como siempre.
+    #[test]
+    fn paso1_media_identity_existente_se_endurece_al_arrancar() {
+        let src = include_str!("main.rs");
+        assert!(
+            src.contains(concat!("identity_", "existia")),
+            "se distingue la identity existente de la nueva"
+        );
+        assert!(
+            src.contains(concat!(
+                "endurecer_clave_existente(&identity_",
+                "path)"
+            )),
+            "la existente pasa por la guarda de dueno"
+        );
+        assert!(
+            src.contains(concat!("harden_new_", "secret(&identity_path)")),
+            "la nueva se endurece al crearla"
+        );
     }
 
     #[test]

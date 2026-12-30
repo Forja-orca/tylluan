@@ -185,6 +185,110 @@ pub struct AuthorityKey {
     pub key_id: String,
 }
 
+/// Paso 1 media TL 28-dic 18:11 (3): endurece una clave que YA
+/// existia igual que una recien creada (0600 en Unix; en Windows la
+/// misma ACL que identity via `harden_new_secret`, que pese al
+/// nombre solo corta la herencia). Antes solo nacia cerrada: una
+/// clave vieja junto a un db_path fuera del DATA_DIR quedaba con los
+/// permisos heredados para siempre. No rota ni reescribe el
+/// contenido; si no puede, avisa en el log y la clave sigue valiendo
+/// (el arranque no se cae por esto, como identity).
+pub fn endurecer_clave_existente(path: &std::path::Path) {
+    // Media TL 29-dic 20:20 (4): solo si el dueno es el usuario
+    // actual. Si la clave la creo un administrador o un servicio,
+    // reescribir su ACL para quien ejecuta + SYSTEM sin herencia
+    // puede dejar fuera al usuario normal que arranca el kernel
+    // cada dia: no se toca y se avisa. Sin dueno/SID legible,
+    // tampoco se toca a ciegas.
+    #[cfg(windows)]
+    {
+        let propietario = crate::config::sddl_of(path)
+            .as_deref()
+            .and_then(propietario_sddl);
+        let sid = sid_usuario_actual_windows();
+        if !debe_endurecer_existente(propietario.as_deref(), sid.as_deref()) {
+            tracing::warn!(
+                "no reescribo la ACL de {}: su dueno ({}) no es el usuario \
+                 actual o no se pudo saber; queda como estaba",
+                path.display(),
+                propietario.as_deref().unwrap_or("desconocido")
+            );
+            return;
+        }
+    }
+    #[cfg(unix)]
+    {
+        // chmod 0600 conserva el dueno: no deja fuera a quien la
+        // creo. La guarda de dueno es del ACL de Windows.
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) =
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        {
+            tracing::warn!(
+                "no pude cerrar los permisos de {} ({e}); queda como estaba",
+                path.display()
+            );
+        }
+    }
+    crate::config::harden_new_secret(path);
+}
+
+/// Propietario `O:<sid|alias>` de un SDDL (espejo del CLI; el
+/// kernel y el CLI no comparten crate para esto).
+#[allow(dead_code)]
+fn propietario_sddl(sddl: &str) -> Option<String> {
+    sddl.split("D:")
+        .next()
+        .and_then(|cabecera| cabecera.split("O:").nth(1))
+        .map(|resto| {
+            if let Some(tras_s) = resto.strip_prefix("S-") {
+                let sid: String = tras_s
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '-')
+                    .collect();
+                format!("S-{}", sid.trim_end_matches('-'))
+            } else {
+                resto.chars().take(2).collect()
+            }
+        })
+        .filter(|o| !o.is_empty())
+}
+
+/// Media TL 29-dic 20:20 (4): endurecer lo existente solo si el
+/// dueno es el usuario actual (LA/LG equivalen a su RID -500/-501).
+#[allow(dead_code)]
+fn debe_endurecer_existente(propietario: Option<&str>, sid_actual: Option<&str>) -> bool {
+    match (propietario, sid_actual) {
+        (Some(o), Some(sid)) if !o.is_empty() && !sid.is_empty() => {
+            o == sid
+                || (o == "LA" && sid.ends_with("-500"))
+                || (o == "LG" && sid.ends_with("-501"))
+                || (o == "BA" && sid == "S-1-5-32-544")
+                || (o == "SY" && sid == "S-1-5-18")
+        }
+        _ => false,
+    }
+}
+
+/// SID del usuario actual con `whoami` de System32 (mismo patron
+/// que `config::current_user_sid`, privado y en lote 106).
+#[cfg(windows)]
+fn sid_usuario_actual_windows() -> Option<String> {
+    let system32 = std::env::var_os("SystemRoot")
+        .map(|r| std::path::PathBuf::from(r).join("System32"))?;
+    let salida = std::process::Command::new(system32.join("whoami.exe"))
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .ok()?;
+    if !salida.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&salida.stdout)
+        .rsplit('"')
+        .find(|parte| parte.starts_with("S-1-"))
+        .map(str::to_string)
+}
+
 impl AuthorityKey {
     fn from_bytes(key: [u8; 32]) -> Self {
         let digest = Sha256::digest(key);
@@ -204,6 +308,9 @@ impl AuthorityKey {
         let key_path = db_path.with_extension("authority.key");
         match std::fs::read_to_string(&key_path) {
             Ok(hex) => {
+                // Media TL 18:11 (3): la que ya existia tambien se
+                // cierra al cargarla (db_path fuera del DATA_DIR).
+                endurecer_clave_existente(&key_path);
                 let hex = hex.trim();
                 let bytes: Option<Vec<u8>> = (hex.len() == 64)
                     .then(|| {
@@ -244,8 +351,7 @@ impl AuthorityKey {
                         // Paso 1 alta 2 (revision TL 2a08c13): como
                         // identity.key, la clave recien creada se
                         // endurece (Windows: ACL sin herencia; en Unix
-                        // ya nacio 0600 y es no-op). Una que ya existia
-                        // no se toca.
+                        // ya nacio 0600 y es no-op).
                         crate::config::harden_new_secret(&key_path);
                         return fresh;
                     }
@@ -1084,5 +1190,75 @@ mod tests {
             1,
             "al crearla debe endurecerse como identity.key (Windows ACL)"
         );
+    }
+
+    /// Paso 1 media TL 28-dic 18:11 (3): una clave de autoridad que
+    /// YA existia (p. ej. junto a un db_path fuera del DATA_DIR, donde
+    /// el cierre de la carpeta no la cubre) no se endurecia nunca:
+    /// solo nacia cerrada. Al cargarla se cierra igual que identity,
+    /// sin rotarla ni cambiar su contenido.
+    #[test]
+    fn paso1_media_clave_de_autoridad_existente_se_endurece_al_cargar() {
+        let dir = tempfile::tempdir().unwrap();
+        let fuera = dir.path().join("fuera-del-data-dir");
+        std::fs::create_dir_all(&fuera).unwrap();
+        let db_path = fuera.join("memoria.db");
+        let key_path = fuera.join("memoria.authority.key");
+        std::fs::write(&key_path, "ab".repeat(32)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let key = AuthorityKey::load_or_create(&db_path);
+        assert_eq!(
+            std::fs::read_to_string(&key_path).unwrap(),
+            "ab".repeat(32),
+            "endurecer no rota ni reescribe la clave"
+        );
+        let releida = AuthorityKey::load_or_create(&db_path);
+        assert_eq!(releida.key_id, key.key_id, "misma clave tras endurecer");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "clave existente cerrada al cargar, es {mode:o}");
+        }
+    }
+
+    /// Media TL 29-dic 20:20 (4): una clave existente de otro
+    /// dueno (Administrators, otro usuario, servicio) no se
+    /// reescribe para quien ejecuta: el usuario normal podria no
+    /// arrancar. Solo se endurece la del usuario actual.
+    #[test]
+    fn paso1_devuelto_clave_existente_solo_si_es_del_usuario_actual() {
+        assert!(debe_endurecer_existente(
+            Some("S-1-5-21-1-2-3-1001"),
+            Some("S-1-5-21-1-2-3-1001")
+        ));
+        assert!(!debe_endurecer_existente(
+            Some("BA"),
+            Some("S-1-5-21-1-2-3-1001")
+        ));
+        assert!(!debe_endurecer_existente(
+            Some("S-1-5-21-1-2-3-1002"),
+            Some("S-1-5-21-1-2-3-1001")
+        ));
+        assert!(!debe_endurecer_existente(None, Some("S-1-5-21-1-2-3-1001")));
+        assert!(!debe_endurecer_existente(Some("S-1-5-21-1-2-3-1001"), None));
+        assert!(debe_endurecer_existente(
+            Some("LA"),
+            Some("S-1-5-21-1-2-3-500")
+        ));
+        assert_eq!(
+            propietario_sddl("O:BAG:S-1-5-21-1-2-3-513D:PAI(A;;FA;;;SY)").as_deref(),
+            Some("BA")
+        );
+        // Cableado: endurecer pasa por la guarda de dueno antes de
+        // harden_new_secret (en Linux el camino Windows no corre).
+        let src = include_str!("authority.rs");
+        let guarda = src.find(concat!("debe_endurecer_", "existente(propietario")).unwrap();
+        let cierre = src.find(concat!("harden_new_", "secret(path)")).unwrap();
+        assert!(guarda < cierre, "la guarda de dueno va antes del cierre");
     }
 }

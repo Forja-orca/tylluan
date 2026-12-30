@@ -381,6 +381,9 @@ fn load_or_create_jwt_secret(dir: &std::path::Path) -> std::io::Result<Vec<u8>> 
     if let Ok(text) = std::fs::read_to_string(&path)
         && let Some(secret) = hex_decode_32(&text)
     {
+        // Media TL 18:11 (3): el secreto que ya existia tambien se
+        // cierra al cargarlo, sin rotarlo.
+        crate::memory::authority::endurecer_clave_existente(&path);
         return Ok(secret);
     }
     std::fs::create_dir_all(dir)?;
@@ -1793,6 +1796,30 @@ mod persisted_secret_tests {
         let a = OAuthState::new("http://localhost:3030".into());
         let b = OAuthState::new("http://localhost:3030".into());
         assert!(!b.validate_bearer(&a.sign_jwt("jti-eph", 60)));
+    }
+
+    /// Paso 1 media TL 28-dic 18:11 (3): un oauth_jwt_secret que ya
+    /// existia abierto se endurece al cargarlo, sin rotarlo.
+    #[test]
+    fn paso1_media_oauth_secret_existente_se_endurece_al_cargar() {
+        let dir = tmp("existente-abierto");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(JWT_SECRET_FILE);
+        std::fs::write(&path, "ab".repeat(32)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let secret = load_or_create_jwt_secret(&dir).unwrap();
+        assert_eq!(secret, vec![0xabu8; 32], "endurecer no rota el secreto");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "oauth existente cerrado al cargar, es {mode:o}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
