@@ -263,9 +263,9 @@ def main() -> None:
     parser.add_argument("--channel", default="demo-bwc")
     parser.add_argument("--budget", type=int, default=5,
                         help="Total cycle budget (try --budget 3 to force extension)")
-    parser.add_argument("--token", default=None)
     parser.add_argument("--wait", type=int, default=30)
     args = parser.parse_args()
+    token = os.environ.get("TYLLUAN_TOKEN", "").strip() or None
 
     args.kernel = resolve_kernel(args.kernel)
 
@@ -277,7 +277,7 @@ def main() -> None:
     print()
 
     # Verify kernel
-    h = _req(f"{args.kernel}/health", token=args.token)
+    h = _req(f"{args.kernel}/health", token=token)
     if "_error" in h or "_http_error" in h:
         print(f"ERROR: kernel not reachable at {args.kernel}")
         print("  Start with: tylluan.bat  or  docker compose up -d")
@@ -291,13 +291,13 @@ def main() -> None:
     agents = [
         ContractAgent(args.kernel, "researcher", args.channel,
                       budget, "data research", "engineer",
-                      stop, lock, args.token),
+                      stop, lock, token),
         ContractAgent(args.kernel, "engineer", args.channel,
                       budget, "implementation", "reviewer",
-                      stop, lock, args.token),
+                      stop, lock, token),
         ContractAgent(args.kernel, "reviewer", args.channel,
                       budget, "code review", None,
-                      stop, lock, args.token),
+                      stop, lock, token),
     ]
 
     print(f"\n  Starting {len(agents)} agents on shared budget of {args.budget} cycles...")
@@ -312,7 +312,7 @@ def main() -> None:
         "@researcher begin: analyze the autonomous coordination pattern."
     )
     print(f"\n  -> #{args.channel}: {task[:80]}...\n")
-    post_message(args.kernel, args.channel, task, "user", args.token)
+    post_message(args.kernel, args.channel, task, "user", token)
 
     # Wait
     deadline = time.time() + args.wait
@@ -330,7 +330,7 @@ def main() -> None:
     print(f"  #{args.channel} -- final state")
     print(f"  budget remaining: {budget.remaining}/{args.budget}")
     print(f"{'-' * 60}")
-    for msg in read_thread(args.kernel, args.channel, args.token)[-8:]:
+    for msg in read_thread(args.kernel, args.channel, token)[-8:]:
         author = msg.get("author_id", "?")
         content = msg.get("content", "")
         turn = msg.get("turn", "?")

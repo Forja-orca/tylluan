@@ -35,7 +35,6 @@ function parseArgs() {
   const args = process.argv.slice(2);
   const options = {
     kernel: 'http://127.0.0.1:47004',
-    token: null,
     skipBuild: false,
     outDir: null,
     screenshotsDir: null,
@@ -54,8 +53,6 @@ function parseArgs() {
       options.help = true;
     } else if (arg === '--kernel' && args[i + 1]) {
       options.kernel = args[++i];
-    } else if (arg === '--token' && args[i + 1]) {
-      options.token = args[++i];
     } else if (arg === '--skip-build') {
       options.skipBuild = true;
     } else if (arg === '--tab' && args[i + 1]) {
@@ -87,7 +84,6 @@ Uso: node scripts/dashboard_smoke.mjs [opciones]
 
 Opciones:
   --kernel <url>               URL base del kernel Tylluan (defecto: http://127.0.0.1:47004)
-  --token <token>              Bearer token de autenticación (defecto: lee .tylluan-token)
   --tab <nombre>               Filtra para auditar únicamente la pestaña indicada (ej: Team)
   --negative-test              Ejecuta la suite completa de pruebas negativas (fallo 500, Caso A y Caso B)
   --test-leak-detection        Ejecuta específicamente los tests de discriminación de fugas JS (Caso A y B)
@@ -145,22 +141,9 @@ function getFreePort() {
   });
 }
 
-function resolveToken(explicitToken) {
-  if (explicitToken) return explicitToken;
-  const tokenPaths = [
-    path.join(REPO_ROOT, '.tylluan-token'),
-    path.resolve(REPO_ROOT, '..', '.tylluan-token'),
-    path.resolve(REPO_ROOT, '..', 'tylluan', '.tylluan-token')
-  ];
-  for (const p of tokenPaths) {
-    if (fs.existsSync(p)) {
-      try {
-        const val = fs.readFileSync(p, 'utf-8').trim();
-        if (val) return val;
-      } catch {}
-    }
-  }
-  return '';
+// Solo por entorno: ni argv (visible en la lista de procesos) ni fichero.
+function resolveToken() {
+  return (process.env.TYLLUAN_TOKEN || '').trim();
 }
 
 // -----------------------------------------------------------------------------
@@ -1025,7 +1008,7 @@ async function main() {
     }
   }
 
-  const token = resolveToken(options.token);
+  const token = resolveToken();
   const chromePath = findChrome(options.chrome);
 
   if (!chromePath) {
@@ -1038,7 +1021,7 @@ async function main() {
   console.log('  🔍 TYLLUAN DASHBOARD SMOKE AUDIT — HERRAMIENTA DE VERIFICACIÓN');
   console.log('='.repeat(75));
   console.log(`Kernel Destino:     ${options.kernel}`);
-  console.log(`Token Autenticación: ${token ? '(cargado desde .tylluan-token)' : '(ninguno)'}`);
+  console.log(`Token Autenticación: ${token ? '(cargado desde TYLLUAN_TOKEN)' : '(ninguno)'}`);
   console.log(`Binario de Chrome:   ${chromePath}`);
 
   // 1. Definir directorios temporales FUERA del repositorio

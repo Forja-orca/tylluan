@@ -7,7 +7,7 @@ Demonstrates Tylluan's core memory loop using the sovereign REST API:
   3. Reason over it with tylluan_think (/api/v1/do)
 
 Prerequisites:
-  - Tylluan kernel running with auth on: token from $TYLLUAN_TOKEN or ~/.tylluan/.tylluan-token
+  - Tylluan kernel running with auth on: token from $TYLLUAN_TOKEN (env-only)
     (default port resolved from data/active_port.json, env TYLLUAN_PORT, or 47004)
 
 Usage:
@@ -42,14 +42,8 @@ def resolve_port(host: str, user_port: int = None) -> int:
 
 
 def resolve_token() -> str:
-    """Bearer token: $TYLLUAN_TOKEN, else ~/.tylluan/.tylluan-token (installer location)."""
-    token = os.environ.get("TYLLUAN_TOKEN", "").strip()
-    if token:
-        return token
-    token_file = Path.home() / ".tylluan" / ".tylluan-token"
-    if token_file.exists():
-        return token_file.read_text().strip()
-    return ""
+    """Bearer token from $TYLLUAN_TOKEN (env-only; never a file)."""
+    return os.environ.get("TYLLUAN_TOKEN", "").strip()
 
 def api_post(url: str, payload: dict):
     data = json.dumps(payload).encode()

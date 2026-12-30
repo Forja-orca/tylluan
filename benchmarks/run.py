@@ -182,16 +182,16 @@ def bench_memory_recall(kernel: str, token, n: int) -> dict:
 def main():
     parser = argparse.ArgumentParser(description="Tylluan benchmark suite")
     parser.add_argument("--kernel", default="http://127.0.0.1:47004")
-    parser.add_argument("--token", default=None)
     parser.add_argument("--http-n", type=int, default=100, help="HTTP baseline requests")
     parser.add_argument("--post-n", type=int, default=50, help="Coloquio post samples")
     parser.add_argument("--mem-n", type=int, default=10, help="Memory write samples (slow)")
     parser.add_argument("--skip-memory", action="store_true", help="Skip embedding benchmarks")
     parser.add_argument("--out", default=None, help="Output JSON path (auto-named if omitted)")
     args = parser.parse_args()
+    token = os.environ.get("TYLLUAN_TOKEN", "").strip() or None
 
     # Verify kernel
-    status, health, _ = _req(f"{args.kernel}/health", token=args.token)
+    status, health, _ = _req(f"{args.kernel}/health", token=token)
     if status != 200:
         print(f"ERROR: kernel not reachable at {args.kernel}")
         sys.exit(1)
@@ -213,16 +213,16 @@ def main():
     }
 
     results["benchmarks"]["http_baseline_ms"] = bench_http_baseline(
-        args.kernel, args.token, args.http_n)
+        args.kernel, token, args.http_n)
 
     results["benchmarks"]["coloquio_post_ms"] = bench_coloquio_post(
-        args.kernel, args.token, args.post_n)
+        args.kernel, token, args.post_n)
 
     if not args.skip_memory:
         results["benchmarks"]["memory_write_ms"] = bench_memory_write(
-            args.kernel, args.token, args.mem_n)
+            args.kernel, token, args.mem_n)
         results["benchmarks"]["memory_recall_ms"] = bench_memory_recall(
-            args.kernel, args.token, args.mem_n)
+            args.kernel, token, args.mem_n)
         if results["benchmarks"]["memory_write_ms"].get("skipped"):
             results["benchmarks"]["memory_recall_ms"]["note"] = "no write succeeded: this measured a search over whatever the DB already held"
     else:

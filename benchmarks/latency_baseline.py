@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CPU-only latency baseline for tylluan_recall / tylluan_do against the live kernel.
 3 runs x (12 recall + 12 do) = 72 HTTP calls. Saves raw per-call latencies."""
-import json, time, urllib.request, statistics, datetime, pathlib
+import json, os, time, urllib.request, statistics, datetime, pathlib
 
 BASE = "http://127.0.0.1:47004/api/v1/do"
 OUT = pathlib.Path("benchmarks/results/latency_baseline_%s.json" % datetime.date.today().strftime("%Y%m%d"))
@@ -39,9 +39,13 @@ DO = [
 
 def post(payload):
     t = time.perf_counter()
+    headers = {"Content-Type": "application/json"}
+    _tok = os.environ.get("TYLLUAN_TOKEN", "").strip()
+    if _tok:
+        headers["Authorization"] = "Bearer " + _tok
     try:
         req = urllib.request.Request(BASE, data=json.dumps(payload).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers=headers, method="POST")
         urllib.request.urlopen(req, timeout=120).read()
         status = "ok"
     except Exception as e:

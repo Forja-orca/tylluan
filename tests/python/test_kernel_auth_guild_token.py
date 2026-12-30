@@ -21,7 +21,7 @@ MASTER = "master-token-for-tests"
 
 @pytest.fixture()
 def token_file(monkeypatch, tmp_path):
-    """Point the file fallback at a temp file instead of the repo root."""
+    """Point the legacy file path at a temp file instead of the repo root."""
     path = tmp_path / ".tylluan-token"
     monkeypatch.setattr(kernel_auth, "_TOKEN_FILE", path)
     monkeypatch.delenv("TYLLUAN_GUILD_TOKEN", raising=False)
@@ -44,10 +44,10 @@ def test_master_env_used_for_manual_runs(token_file, monkeypatch):
     assert kernel_auth.resolve_kernel_token() == MASTER
 
 
-def test_token_file_is_the_legacy_fallback(token_file):
+def test_token_file_is_no_longer_consulted(token_file):
     token_file.write_text("file-token", encoding="utf-8")
 
-    assert kernel_auth.resolve_kernel_token() == "file-token"
+    assert kernel_auth.resolve_kernel_token() is None
 
 
 def test_no_credential_means_no_auth_header(token_file, monkeypatch):
@@ -71,4 +71,4 @@ def test_blank_values_are_ignored(token_file, monkeypatch):
     monkeypatch.setenv("TYLLUAN_GUILD_TOKEN", "   ")
     monkeypatch.setenv("TYLLUAN_TOKEN", "")
 
-    assert kernel_auth.resolve_kernel_token() == "file-token"
+    assert kernel_auth.resolve_kernel_token() is None

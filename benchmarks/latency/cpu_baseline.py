@@ -31,7 +31,6 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-TOKEN_FILE = REPO_ROOT / ".tylluan-token"
 RESULTS_DIR = REPO_ROOT / "benchmarks" / "latency"
 REPORT_FILE = RESULTS_DIR / "BASELINE_REPORT.md"
 
@@ -527,7 +526,8 @@ def main():
     parser.add_argument("--port", type=int, default=47004, help="Tylluan Kernel HTTP/MCP port (default: 47004)")
     args = parser.parse_args()
 
-    token = TOKEN_FILE.read_text(encoding="utf-8").strip() if TOKEN_FILE.exists() else ""
+    # DEVMODE-GUIONES: the key comes from the environment (TYLLUAN_TOKEN), never from a file.
+    token = os.environ.get("TYLLUAN_TOKEN", "").strip()
     run_benchmark_suite(args.port, token)
 
 
