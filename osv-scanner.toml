@@ -6,11 +6,6 @@
 # Motivos completos en los deny.toml citados.
 
 [[IgnoredVulns]]
-id = "RUSTSEC-2026-0620"
-reason = "curve25519-dalek backend AVX-512 no activado; ver deny.toml raiz"
-ignoreUntil = 2026-12-30
-
-[[IgnoredVulns]]
 id = "RUSTSEC-2025-0057"
 reason = "sin mantenimiento, triado en deny.toml raiz"
 ignoreUntil = 2027-01-31

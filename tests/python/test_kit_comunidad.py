@@ -6,6 +6,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 KIT = ROOT / "kit" / "comunidad"
+# Relativa y con "/": el bash de Windows (WSL o Git) se come las "\" de una ruta.
+QEMU_SH = "kit/comunidad/qemu/run-qemu.sh"
 
 
 def test_kit_check_plantillas_ok():
@@ -19,9 +21,9 @@ def test_kit_check_plantillas_ok():
 
 def test_qemu_dry_run_no_ejecuta_y_red_solo_loopback():
     out = subprocess.run(
-        ["bash", str(KIT / "qemu" / "run-qemu.sh"),
+        ["bash", QEMU_SH,
          "--dry-run", "--arch", "aarch64", "--image", "tylluan-arm64.img"],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, cwd=ROOT,
     )
     assert "qemu-system-aarch64" in out.stdout
     assert "127.0.0.1:47004" in out.stdout
@@ -30,8 +32,8 @@ def test_qemu_dry_run_no_ejecuta_y_red_solo_loopback():
 
 def test_qemu_sin_imagen_no_descarga_nada():
     out = subprocess.run(
-        ["bash", str(KIT / "qemu" / "run-qemu.sh"), "--dry-run"],
-        capture_output=True, text=True,
+        ["bash", QEMU_SH, "--dry-run"],
+        capture_output=True, text=True, cwd=ROOT,
     )
     assert out.returncode == 2
     assert "no descarga nada" in out.stderr
