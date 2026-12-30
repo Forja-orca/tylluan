@@ -517,20 +517,35 @@ impl super::SilvaDB {
     ///
     /// Returns IvfBuildResult with skipped=true if conditions are not met.
     pub async fn consolidate_ivf_index(&self) -> anyhow::Result<IvfBuildResult> {
-        self.consolidate_ivf_index_with(|vectors, nlist| {
+        let active_dim = self.active_embedding_dim();
+        self.consolidate_ivf_index_with(active_dim, |vectors, nlist| {
             crate::memory::ivf_index::kmeans_plus_plus(vectors, nlist, 10)
         })
         .await
     }
 
+    /// IVF-DIMS: dimension de salida del modelo de embeddings ACTIVO (el motor denso instalado,
+    /// la misma fuente que usa el reindexador). `None` si no hay motor instalado (p.ej. tests):
+    /// quien construye cae entonces a la dimension del primer vector y lo avisa, de modo que
+    /// mezclar dimensiones nunca vuelve a panicar incluso sin fuente.
+    pub(crate) fn active_embedding_dim(&self) -> Option<usize> {
+        self.dense_engine_ref().map(|eng| eng.dimension() as usize)
+    }
+
     /// Igual que [`Self::consolidate_ivf_index`] con el calculo de centroides inyectable (los tests lo
-    /// ralentizan para comprobar que la conexion NO esta retenida mientras se calcula).
+    /// ralentizan para comprobar que la conexion NO esta retenida mientras se calcula) y con la
+    /// dimension activa inyectable (los tests fijan una para comprobar que el indice se construye
+    /// con la dim del modelo activo y no con la del primer vector).
     ///
     /// Tres fases: (1) bajo el candado de la conexion, decidir si hace falta reconstruir y leer los
     /// vectores; (2) SIN candado, el k-means (en produccion el 15-dic 12:57Z tardo 156 s con 19.000
     /// vectores y, retenida la conexion unica de silva, el servidor no contesto 160 s); (3) bajo el
     /// candado, guardar centroides y contador. El almacen mmap se escribe sin candado.
-    pub(crate) async fn consolidate_ivf_index_with<F>(&self, compute: F) -> anyhow::Result<IvfBuildResult>
+    pub(crate) async fn consolidate_ivf_index_with<F>(
+        &self,
+        active_dim: Option<usize>,
+        compute: F,
+    ) -> anyhow::Result<IvfBuildResult>
     where
         F: FnOnce(&[Vec<f32>], u32) -> (Vec<Vec<f32>>, Vec<u32>) + Send,
     {
@@ -538,7 +553,7 @@ impl super::SilvaDB {
 
         enum Loaded {
             Skip(IvfBuildResult),
-            Vectors(Vec<String>, Vec<Vec<f32>>),
+            Vectors(Vec<String>, Vec<Vec<f32>>, usize),
         }
 
         let _build = self.index_build_lock.lock().await;
@@ -559,28 +574,62 @@ impl super::SilvaDB {
             let fjv1_exists = self.mmap_path.as_ref().map(|p| p.exists()).unwrap_or(false);
 
             if centroid_count > 0 && fjv1_exists {
-                // Misma poblacion que la carga de abajo: contar tambien las anclas daria
-                // el indice por viejo en cada arranque cuando superan el 10 %.
-                let current_embeddings: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM node_embeddings ne JOIN nodes n ON n.id = ne.node_id \
-                     WHERE n.type NOT IN ('routing_anchor', 'routing_anchor_archived')",
+                // IVF-DIMS: dimension con la que se construyo el indice la ultima vez. Si el
+                // operador cambio de modelo de embeddings (la dim activa difiere), el indice
+                // esta viejo: los vectores que el reindexador pase al modelo nuevo deben
+                // volver a entrar. Un almacen previo sin esta clave se reconstruye una vez.
+                let built_dim: Option<i64> = conn.query_row(
+                    "SELECT CAST(value AS INTEGER) FROM silva_kv WHERE key = 'ivf_built_dim_v1'",
                     [],
                     |r| r.get(0),
-                ).unwrap_or(0);
+                ).ok();
+
+                // Misma poblacion que la carga de abajo: contar tambien las anclas daria
+                // el indice por viejo en cada arranque cuando superan el 10 %.
+                // IVF-DIMS: si conocemos la dimension activa, contamos SOLO los vectores de
+                // esa dimension (misma poblacion que ivf_last_build_count_v2, que se guarda ya
+                // filtrado). IVF-DIMS3 (MEDIO 2): sin motor (active_dim None) se cuenta la
+                // dimension YA CONSTRUIDA (built_dim): contar el total contra el recuento de
+                // una sola dimension dava rebuild continuo en cada ciclo. Sin built_dim
+                // (almacen previo a IVF-DIMS) se cuenta el total, como antes.
+                let count_dim: Option<i64> = active_dim.map(|d| d as i64).or(built_dim);
+                let current_embeddings: i64 = match count_dim {
+                    Some(dim) => conn.query_row(
+                        "SELECT COUNT(*) FROM node_embeddings ne JOIN nodes n ON n.id = ne.node_id \
+                         WHERE n.type NOT IN ('routing_anchor', 'routing_anchor_archived') \
+                         AND (LENGTH(ne.embedding) / 4) = ?1",
+                        params![dim],
+                        |r| r.get(0),
+                    ).unwrap_or(0),
+                    None => conn.query_row(
+                        "SELECT COUNT(*) FROM node_embeddings ne JOIN nodes n ON n.id = ne.node_id \
+                         WHERE n.type NOT IN ('routing_anchor', 'routing_anchor_archived')",
+                        [],
+                        |r| r.get(0),
+                    ).unwrap_or(0),
+                };
                 let last_build_count: i64 = conn.query_row(
                     "SELECT CAST(value AS INTEGER) FROM silva_kv WHERE key = 'ivf_last_build_count_v2'",
                     [],
                     |r| r.get(0),
                 ).unwrap_or(0);
 
+                let dim_changed = match (active_dim, built_dim) {
+                    (Some(now), Some(before)) => now as i64 != before,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+
                 // _v2: un almacen anterior (contado con anclas) no tiene la clave y
                 // por tanto se reconstruye una vez al actualizar.
+                // ADR-012 guard: a significant shrink means embeddings were
+                // purged (prune_dead_nodes, lifecycle-archiving, delete_node)
+                // while the .fjv1 still references ghost vectors.
+                let purged = current_embeddings < last_build_count - (last_build_count / 3);
                 let is_stale = last_build_count == 0
                     || current_embeddings > last_build_count + (last_build_count / 10)
-                    // ADR-012 guard: a significant shrink means embeddings were
-                    // purged (prune_dead_nodes, lifecycle-archiving, delete_node)
-                    // while the .fjv1 still references ghost vectors.
-                    || current_embeddings < last_build_count - (last_build_count / 3);
+                    || purged
+                    || dim_changed;
 
                 if !is_stale {
                     return Ok(Loaded::Skip(IvfBuildResult {
@@ -590,9 +639,32 @@ impl super::SilvaDB {
                     }));
                 }
 
-                info!("🔬 IVF stale: {} embeddings vs {} at last build — forcing rebuild",
-                      current_embeddings, last_build_count);
+                info!("🔬 IVF stale: {} embeddings vs {} at last build, dim_changed={} — forcing rebuild",
+                      current_embeddings, last_build_count, dim_changed);
                 let _ = conn.execute("DELETE FROM cluster_centroids", []);
+                // IVF-DIMS3 (ALTO 2, regresion del ALTO 3 de la 2a pasada): el almacen viejo
+                // SIGUE SIRVIENDO durante el k-means (en produccion tardo 156 s con 19.000
+                // vectores; soltarlo al empezar dejaba las consultas en lineal sobre 5000 de
+                // 19000). Se suelta en el recreate (mas abajo), salvo casos en que el indice
+                // viejo esta activamente malo y conviene soltarlo ya.
+                // IVF-AJUSTE (TL 30-dic): built_dim ausente NO es dim cambiada. En el primer
+                // arranque tras actualizar no existe la clave ivf_built_dim_v1 y el almacen
+                // cargado puede ser valido con la dim activa: soltarlo al empezar dejaba las
+                // consultas en lineal durante todo el k-means. El rebuild se fuerza igual
+                // (dim_changed sigue en is_stale); el almacen viejo solo se suelta ya si hay
+                // purga o si la dim REAL del store cargado difiere de la activa (vectores de
+                // la dim vieja que la busqueda IVF no puede comparar bien).
+                let store_dim_bad = {
+                    let guard = self.mmap_store.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match (active_dim, guard.as_ref()) {
+                        (Some(a), Some(store)) => store.dim() as usize != a,
+                        _ => false,
+                    }
+                };
+                if purged || store_dim_bad {
+                    *self.mmap_store.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                    *self.ivf_searcher.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                }
                 if let Some(ref p) = self.mmap_path {
                     let _ = std::fs::remove_file(p);
                 }
@@ -609,12 +681,21 @@ impl super::SilvaDB {
             // re-embebidos). node_embeddings no guarda el tipo: se une con
             // nodes. El contador ivf_last_build_count queda con los vectores
             // que entran al almacen (los filtrados).
-            let mut stmt = conn.prepare(
+            // IVF-DIMS2 (MEDIO): el filtro de dimension va EN EL SQL (LENGTH del blob), no
+            // despues del LIMIT: con mas de 100000 filas el LIMIT cortaba antes de filtrar y
+            // los vectores del modelo nuevo podian quedar fuera de la ventana. Sin dimension
+            // activa no se puede filtrar en SQL; alla se filtra en Rust (dim mayoritaria).
+            let dim_clause = match active_dim {
+                Some(d) => format!(" AND LENGTH(ne.embedding) = {}", (d as i64) * 4),
+                None => String::new(),
+            };
+            let load_sql = format!(
                 "SELECT ne.node_id, ne.embedding FROM node_embeddings ne \
                  JOIN nodes n ON n.id = ne.node_id \
-                 WHERE n.type NOT IN ('routing_anchor', 'routing_anchor_archived') \
-                 LIMIT 100000"
-            )?;
+                 WHERE n.type NOT IN ('routing_anchor', 'routing_anchor_archived'){} LIMIT 100000",
+                dim_clause
+            );
+            let mut stmt = conn.prepare(&load_sql)?;
             let rows = stmt.query_map([], |row| {
                 let id: String = row.get(0)?;
                 let blob: Vec<u8> = row.get(1)?;
@@ -633,18 +714,74 @@ impl super::SilvaDB {
                 vectors.push(v);
             }
 
-            if vectors.len() < IVF_MIN_VECTORS {
+            // IVF-DIMS: construir SOLO con vectores de la dimension del modelo activo. El
+            // k-means toma dim = vectors[0].len() e indexa vectors[v][d] para d en 0..dim; con
+            // dos tamanos (cambiar de modelo) un vector mas corto desborda (E5: 5/5 abort).
+            // Filtramos por la dimension activa (motor -> None si no hay motor instalado); sin
+            // fuente caemos a la dimension del primero y avisamos, asi mezclar dimensiones nunca
+            // vuelve a panicar. Los excluidos vuelven a entrar cuando el reindexador los pasa al
+            // modelo activo (la dim activa cambio -> dim_changed -> rebuild).
+            // IVF-DIMS2 (MEDIO): sin motor no se confia en el primer vector (podria ser del
+            // modelo viejo): se usa la dim MAYORITARIA; empate -> la del primero (lo de antes).
+            let filter_dim = match active_dim {
+                Some(d) => d,
+                None => {
+                    let first = vectors.first().map(|v| v.len()).unwrap_or(0);
+                    let mut counts: HashMap<usize, usize> = HashMap::new();
+                    for v in vectors.iter() {
+                        *counts.entry(v.len()).or_insert(0) += 1;
+                    }
+                    let mut best = first;
+                    let mut best_count = counts.get(&first).copied().unwrap_or(0);
+                    for (&d, &c) in counts.iter() {
+                        if c > best_count {
+                            best_count = c;
+                            best = d;
+                        }
+                    }
+                    best
+                }
+            };
+            if active_dim.is_none() && !vectors.is_empty() {
+                warn!("🔬 IVF: sin dimension de modelo activo; usando la mayoritaria ({})", filter_dim);
+            }
+            let mut kept_ids: Vec<String> = Vec::new();
+            let mut kept_vecs: Vec<Vec<f32>> = Vec::new();
+            let mut excluded = 0usize;
+            for (id, v) in node_ids.into_iter().zip(vectors) {
+                if v.len() == filter_dim {
+                    kept_ids.push(id);
+                    kept_vecs.push(v);
+                } else {
+                    excluded += 1;
+                }
+            }
+            if excluded > 0 {
+                info!("🔬 IVF: {} vectores fuera (dim != {}); {} entran al indice",
+                      excluded, filter_dim, kept_vecs.len());
+            }
+
+            if kept_vecs.len() < IVF_MIN_VECTORS {
+                // IVF-DIMS2 (ALTO 2): menos de 50 vectores activos -> se salta el rebuild,
+                // pero el indice viejo debe irse: sin esto queda cargado el almacen anterior
+                // (fantasmas con la dimension vieja). Se vacia en memoria y se borra el
+                // fichero; la busqueda cae a lineal hasta que haya materiales para rebuild.
+                *self.mmap_store.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                *self.ivf_searcher.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                if let Some(ref p) = self.mmap_path {
+                    let _ = std::fs::remove_file(p);
+                }
                 return Ok(Loaded::Skip(IvfBuildResult {
                     n_centroids: 0,
                     elapsed_ms: start.elapsed().as_millis() as u64,
                     skipped: true,
                 }));
             }
-            Ok(Loaded::Vectors(node_ids, vectors))
+            Ok(Loaded::Vectors(kept_ids, kept_vecs, filter_dim))
         })?;
-        let (node_ids, vectors) = match loaded {
+        let (node_ids, vectors, filter_dim) = match loaded {
             Loaded::Skip(result) => return Ok(result),
-            Loaded::Vectors(ids, vecs) => (ids, vecs),
+            Loaded::Vectors(ids, vecs, dim) => (ids, vecs, dim),
         };
 
         // FASE 2 (SIN candado): K-Means++. nlist = sqrt(n_vectors), acotado por el defecto y por n_vectors.
@@ -656,7 +793,10 @@ impl super::SilvaDB {
         let (centroids, assignments) = tokio::task::block_in_place(|| compute(&vectors, nlist));
         let n_centroids = centroids.len();
 
-        // FASE 3 (con candado, corta): persistir centroides y contador.
+        // FASE 3 (con candado, corta): persistir centroides. El contador y la dimension
+        // (silva_kv) se escriben SOLO despues del create del almacen (IVF-DIMS3 MEDIO 1):
+        // si el create fallaba quedaba kv nuevo + .fjv1 parcial o ausente, y al arrancar
+        // ese estado a medias puede paniquear.
         tokio::task::block_in_place(|| -> anyhow::Result<()> {
             let conn = self.conn.blocking_lock();
             let mut insert_stmt = conn.prepare(
@@ -672,10 +812,6 @@ impl super::SilvaDB {
                     "bge-m3"
                 ])?;
             }
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO silva_kv (key, value) VALUES ('ivf_last_build_count_v2', ?1)",
-                params![vectors.len().to_string()],
-            );
             Ok(())
         })?;
 
@@ -684,7 +820,13 @@ impl super::SilvaDB {
               n_centroids, vectors.len(), elapsed_ms);
 
         // 5. Create .fjv1 mmap file and populate in-memory store + IVF searcher (sin candado de la conexion)
+        let mut create_ok = true;
         if let Some(ref mmap_path) = self.mmap_path {
+            // IVF-DIMS2 (ALTO 3) + IVF-DIMS3 (ALTO 2): el almacen viejo ha servido durante
+            // el k-means; se suelta aqui, antes de recrear el fichero. File::create trunca;
+            // con el mapping viejo abierto Windows puede fallar y el warn de abajo lo traga.
+            *self.mmap_store.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            *self.ivf_searcher.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             let dim = vectors[0].len();
             match crate::memory::mmap_store::MmapEmbeddingStore::create(
                 mmap_path,
@@ -705,8 +847,36 @@ impl super::SilvaDB {
                     *self.ivf_searcher.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(searcher);
                     info!("🔬 IVF mmap store written to {}", mmap_path.display());
                 }
-                Err(e) => warn!("🔬 Failed to create IVF mmap store: {}", e),
+                Err(e) => {
+                    warn!("🔬 Failed to create IVF mmap store: {}", e);
+                    // IVF-DIMS3 (MEDIO 1): borrar el .fjv1 parcial para que al arrancar no
+                    // se cargue un estado a medias (el kv no se escribio; el almacen viejo
+                    // quedo soltado arriba).
+                    let _ = std::fs::remove_file(mmap_path);
+                    create_ok = false;
+                }
             }
+        }
+        // IVF-DIMS3 (MEDIO 1): el kv (recuento y dimension construida) se escribe SOLO cuando
+        // el build termina bien: con el create Ok, o sin mmap_path (build en memoria, que no
+        // tiene create que pueda fallar). Si el create falla no se escribe: queda el kv viejo
+        // y el .fjv1 parcial borrado -> estado coherente al arrancar.
+        // IVF-DIMS: registrar la dimension con la que se construyo fuerza la reconstruccion
+        // cuando el modelo activo cambie (los omitidos vuelven a entrar).
+        if create_ok {
+            let kv_count = vectors.len().to_string();
+            let kv_dim = filter_dim.to_string();
+            tokio::task::block_in_place(|| {
+                let conn = self.conn.blocking_lock();
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO silva_kv (key, value) VALUES ('ivf_last_build_count_v2', ?1)",
+                    params![kv_count],
+                );
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO silva_kv (key, value) VALUES ('ivf_built_dim_v1', ?1)",
+                    params![kv_dim],
+                );
+            });
         }
 
         Ok(IvfBuildResult {
@@ -972,7 +1142,7 @@ mod tests {
         });
 
         let result = db
-            .consolidate_ivf_index_with(|vectors, nlist| {
+            .consolidate_ivf_index_with(None, |vectors, nlist| {
                 std::thread::sleep(Duration::from_millis(1500));
                 crate::memory::ivf_index::kmeans_plus_plus(vectors, nlist, 10)
             })
@@ -1013,6 +1183,452 @@ mod tests {
         let query = vec![1.0f32; 64];
         let results = db.search_vector_ivf(&query, 5).await;
         assert!(results.is_ok(), "IVF search debe funcionar tras autobuild: {:?}", results.err());
+    }
+
+    // IVF-DIMS (E5, rojo->verde): dims mezcladas. 60 vectores 1024d (primero) + 20 de 384d.
+    // El k-means toma dim = vectors[0].len() = 1024 e indexa vectors[v][d] para d en 0..1024;
+    // un vector 384d desborda en d=384 (panic=abort en produccion; E5 5/5). Sin el arreglo este
+    // test PANICA. Con el arreglo el indice se construye solo con la dim del modelo activo
+    // (sin motor en tests -> active_embedding_dim None -> cae a la dim del primero, 1024):
+    // entran los 60 de 1024d, los 20 de 384d quedan fuera (log) y no hay panic.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ivf_mixed_dimensions_does_not_panic() {
+        let db = SilvaDB::in_memory().await.unwrap();
+        for i in 0..60usize {
+            let node_id = format!("mixed_1024_{i}");
+            db.upsert_node(&node_id, "note", &format!("mixed long {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 1024];
+            emb[i % 1024] = 1.0 + (i as f32 * 0.001);
+            let emb_bytes: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+            tokio::task::block_in_place(|| {
+                let conn = db.conn.blocking_lock();
+                conn.execute(
+                    "INSERT OR REPLACE INTO node_embeddings (node_id, embedding, model_id) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![node_id, emb_bytes, "mxbai-1024"],
+                ).unwrap();
+            });
+        }
+        for i in 0..20usize {
+            let node_id = format!("mixed_384_{i}");
+            db.upsert_node(&node_id, "note", &format!("mixed short {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 384];
+            emb[i % 384] = 1.0 + (i as f32 * 0.001);
+            let emb_bytes: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+            tokio::task::block_in_place(|| {
+                let conn = db.conn.blocking_lock();
+                conn.execute(
+                    "INSERT OR REPLACE INTO node_embeddings (node_id, embedding, model_id) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![node_id, emb_bytes, "e5-384"],
+                ).unwrap();
+            });
+        }
+
+        let result = db.consolidate_ivf_index().await.unwrap();
+        assert!(!result.skipped, "con 60 vectores de 1024d debe construir");
+        assert!(result.n_centroids > 0, "debe quedar al menos un centroide");
+    }
+
+    // IVF-DIMS (verde): el indice se construye con la dimension del modelo ACTIVO, no con la
+    // del primer vector. Aqui el primero es 384d pero la dim activa inyectada es 1024: deben
+    // entrar solo los 60 de 1024d (ivf_last_build_count_v2=60) y registrarse ivf_built_dim_v1=1024.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ivf_uses_active_dimension_not_the_first() {
+        let db = SilvaDB::in_memory().await.unwrap();
+        for i in 0..20usize {
+            let node_id = format!("act_first_384_{i}");
+            db.upsert_node(&node_id, "note", &format!("first {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 384];
+            emb[i % 384] = 1.0;
+            let emb_bytes: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+            tokio::task::block_in_place(|| {
+                let conn = db.conn.blocking_lock();
+                conn.execute(
+                    "INSERT OR REPLACE INTO node_embeddings (node_id, embedding, model_id) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![node_id, emb_bytes, "e5-384"],
+                ).unwrap();
+            });
+        }
+        for i in 0..60usize {
+            let node_id = format!("act_1024_{i}");
+            db.upsert_node(&node_id, "note", &format!("act {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 1024];
+            emb[i % 1024] = 1.0 + (i as f32 * 0.001);
+            let emb_bytes: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+            tokio::task::block_in_place(|| {
+                let conn = db.conn.blocking_lock();
+                conn.execute(
+                    "INSERT OR REPLACE INTO node_embeddings (node_id, embedding, model_id) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![node_id, emb_bytes, "mxbai-1024"],
+                ).unwrap();
+            });
+        }
+
+        let result = db
+            .consolidate_ivf_index_with(Some(1024), |vectors, nlist| {
+                crate::memory::ivf_index::kmeans_plus_plus(vectors, nlist, 10)
+            })
+            .await
+            .unwrap();
+
+        assert!(!result.skipped, "con 60 vectores de 1024d debe construir");
+        assert!(result.n_centroids > 0);
+        let (built_count, built_dim): (i64, i64) = tokio::task::block_in_place(|| {
+            let conn = db.conn.blocking_lock();
+            let c: i64 = conn.query_row(
+                "SELECT CAST(value AS INTEGER) FROM silva_kv WHERE key = 'ivf_last_build_count_v2'",
+                [], |r| r.get(0)).unwrap_or(-1);
+            let d: i64 = conn.query_row(
+                "SELECT CAST(value AS INTEGER) FROM silva_kv WHERE key = 'ivf_built_dim_v1'",
+                [], |r| r.get(0)).unwrap_or(-1);
+            (c, d)
+        });
+        assert_eq!(built_count, 60, "entran solo los 60 de 1024d (los 20 de 384d fuera)");
+        assert_eq!(built_dim, 1024, "ivf_built_dim_v1 = la dim activa 1024, no la del primero 384");
+    }
+
+    // IVF-DIMS2 (ALTO 1): almacen con dimension vieja + consulta del modelo nuevo -> antes
+    // Ok(vacio) (cosine_query da None a todos y no habia respaldo). Ahora cae a la busqueda
+    // lineal, que compara la dim del blob y encuentra los nodos ya re-embedidos.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ivf_old_dim_store_falls_back_to_linear() {
+        let dir = std::env::temp_dir().join(format!("silva_ivf2_alto1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = SilvaDB::open(dir.join("silva.db").to_str().unwrap()).unwrap();
+        db.init_schema().await.unwrap();
+
+        for i in 0..60usize {
+            let id = format!("old_dim_{i}");
+            db.upsert_node(&id, "note", &format!("contenido {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 64];
+            emb[i % 64] = 1.0 + i as f32 * 0.01;
+            db.save_embedding(&id, &emb, "test", None).await.unwrap();
+        }
+        let first = db.consolidate_ivf_index().await.unwrap();
+        assert!(!first.skipped, "con 60 embeddings debe construir");
+        assert!(db.mmap_store.read().unwrap().is_some(), "almacen cargado tras construir");
+
+        // El reindexador pasa 10 nodos al modelo nuevo (128d); el almacen sigue en 64d.
+        // old_dim_0 queda EXACTAMENTE igual a la consulta (coseno 1.0, ranked #1 sea
+        // cual sea el desempate); los demas no solapan con la consulta (coseno 0).
+        for i in 0..10usize {
+            let mut emb = vec![0.0f32; 128];
+            emb[i % 128] = 1.0 + i as f32 * 0.01;
+            db.save_embedding(&format!("old_dim_{i}"), &emb, "test-new", None).await.unwrap();
+        }
+
+        let query = { let mut q = vec![0.0f32; 128]; q[0] = 1.0; q };
+        let results = db.search_vector_ivf(&query, 5).await.unwrap();
+        assert!(
+            !results.is_empty(),
+            "consulta 128d contra almacen 64d debe caer a lineal y devolver los re-embedidos"
+        );
+        assert!(
+            results.iter().any(|(n, _)| n.id == "old_dim_0"),
+            "el nodo re-embedido debe salir por la busqueda lineal"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // IVF-DIMS2 (ALTO 2): al saltar el rebuild por menos de 50 vectores activos el indice
+    // viejo debe vaciarse (memoria y fichero); antes quedaba cargado con fantasmas.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ivf_skip_rebuild_empties_old_index() {
+        let dir = std::env::temp_dir().join(format!("silva_ivf2_alto2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = SilvaDB::open(dir.join("silva.db").to_str().unwrap()).unwrap();
+        db.init_schema().await.unwrap();
+
+        for i in 0..60usize {
+            let id = format!("shrink_{i}");
+            db.upsert_node(&id, "note", &format!("contenido {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 32];
+            emb[i % 32] = 1.0 + i as f32 * 0.01;
+            db.save_embedding(&id, &emb, "test", None).await.unwrap();
+        }
+        let first = db.consolidate_ivf_index().await.unwrap();
+        assert!(!first.skipped, "con 60 embeddings debe construir");
+        assert!(db.mmap_store.read().unwrap().is_some(), "almacen cargado tras construir");
+
+        // Purga 25 embeddings -> 35 activos: < 50 (skip) y 35 < 60 - 20 (shrink ADR-012) -> stale.
+        tokio::task::block_in_place(|| {
+            let conn = db.conn.blocking_lock();
+            for i in 0..25usize {
+                conn.execute(
+                    "DELETE FROM node_embeddings WHERE node_id = ?1",
+                    rusqlite::params![format!("shrink_{i}")],
+                ).unwrap();
+            }
+        });
+
+        let second = db.consolidate_ivf_index().await.unwrap();
+        assert!(second.skipped, "con 35 vectores activos (< 50) se salta el rebuild");
+        assert!(db.mmap_store.read().unwrap().is_none(), "el almacen viejo debe vaciarse en memoria");
+        assert!(db.ivf_searcher.read().unwrap().is_none(), "el searcher viejo debe vaciarse");
+        assert!(!dir.join("silva.fjv1").exists(), "el fichero viejo debe borrarse");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // IVF-DIMS3 (ALTO 2/3): con PURGA de vectores el almacen viejo si se suelta ya (el .fjv1
+    // queda con fantasmas): durante el calculo debe estar soltado. Con crecimiento puro
+    // (test siguiente) el almacen viejo sigue sirviendo hasta el recreate. Se comprueba
+    // desde el closure de calculo. MUTACION (M7b): no soltar nunca en la rama stale lo pone
+    // en rojo.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ivf_rebuild_releases_old_store_before_recreate() {
+        let dir = std::env::temp_dir().join(format!("silva_ivf3_alto3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = std::sync::Arc::new(SilvaDB::open(dir.join("silva.db").to_str().unwrap()).unwrap());
+        db.init_schema().await.unwrap();
+
+        for i in 0..200usize {
+            let id = format!("swap_{i}");
+            db.upsert_node(&id, "note", &format!("contenido {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 32];
+            emb[i % 32] = 1.0 + i as f32 * 0.01;
+            db.save_embedding(&id, &emb, "test", None).await.unwrap();
+        }
+        let first = db.consolidate_ivf_index().await.unwrap();
+        assert!(!first.skipped, "con 200 embeddings debe construir");
+        assert!(db.mmap_store.read().unwrap().is_some(), "almacen cargado tras construir");
+
+        // Purga 80 embeddings -> 120 activos: 120 < 200 - 66 (merma ADR-012) -> stale con
+        // purga -> suelta temprana. 120 >= 50 -> rebuild completo (no skip).
+        tokio::task::block_in_place(|| {
+            let conn = db.conn.blocking_lock();
+            for i in 0..80usize {
+                conn.execute(
+                    "DELETE FROM node_embeddings WHERE node_id = ?1",
+                    rusqlite::params![format!("swap_{i}")],
+                ).unwrap();
+            }
+        });
+
+        let db_obs = db.clone();
+        let second = db
+            .consolidate_ivf_index_with(None, move |vectors, nlist| {
+                let alive = db_obs.mmap_store.read().unwrap().is_some();
+                assert!(
+                    !alive,
+                    "con purga el almacen viejo debe estar soltado durante el calculo (ALTO 2/3)"
+                );
+                crate::memory::ivf_index::kmeans_plus_plus(vectors, nlist, 10)
+            })
+            .await
+            .unwrap();
+        assert!(!second.skipped, "con 120 vectores activos debe reconstruir");
+        let n_vectors = db.mmap_store.read().unwrap().as_ref().map(|s| s.n_vectors()).unwrap_or(0);
+        assert_eq!(n_vectors, 120, "el almacen nuevo debe tener los 120 vectores");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // IVF-DIMS3 (ALTO 2, regresion de la 2a pasada): crecimiento puro (misma dimension, sin
+    // purga) -> el almacen viejo SIGUE SIRVIENDO durante el k-means (en produccion 156 s;
+    // soltarlo al empezar dejaba las consultas en lineal sobre 5000 de 19000). Se suelta en
+    // el recreate, no aqui. MUTACION (M7): soltar al empezar todo rebuild lo deja en rojo.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ivf_rebuild_sigue_sirviendo_el_almacen_viejo_durante_el_calculo() {
+        let dir = std::env::temp_dir().join(format!("silva_ivf3_alto2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = std::sync::Arc::new(SilvaDB::open(dir.join("silva.db").to_str().unwrap()).unwrap());
+        db.init_schema().await.unwrap();
+
+        for i in 0..60usize {
+            let id = format!("grow_{i}");
+            db.upsert_node(&id, "note", &format!("contenido {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 32];
+            emb[i % 32] = 1.0 + i as f32 * 0.01;
+            db.save_embedding(&id, &emb, "test", None).await.unwrap();
+        }
+        let first = db.consolidate_ivf_index().await.unwrap();
+        assert!(!first.skipped, "con 60 embeddings debe construir");
+        assert!(db.mmap_store.read().unwrap().is_some(), "almacen cargado tras construir");
+
+        // +10 NODOS NUEVOS (grow_60..grow_69) -> 70 > 60 + 6 (10%) -> stale por crecimiento,
+        // MISMA dimension y SIN purga: el almacen viejo debe seguir cargado durante el calculo.
+        for i in 0..10usize {
+            let id = format!("grow_{}", 60 + i);
+            db.upsert_node(&id, "note", &format!("contenido extra {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 32];
+            emb[i % 32] = 1.0 + i as f32 * 0.01;
+            db.save_embedding(&id, &emb, "test", None).await.unwrap();
+        }
+
+        let db_obs = db.clone();
+        let second = db
+            .consolidate_ivf_index_with(None, move |vectors, nlist| {
+                let alive = db_obs.mmap_store.read().unwrap().is_some();
+                assert!(
+                    alive,
+                    "durante el rebuild el almacen viejo sigue sirviendo (ALTO 2); \
+                     solo se suelta antes del recreate"
+                );
+                crate::memory::ivf_index::kmeans_plus_plus(vectors, nlist, 10)
+            })
+            .await
+            .unwrap();
+        assert!(!second.skipped, "con 70 vectores debe reconstruir");
+        let n_vectors = db.mmap_store.read().unwrap().as_ref().map(|s| s.n_vectors()).unwrap_or(0);
+        assert_eq!(n_vectors, 70, "el almacen nuevo debe tener los 70 vectores");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // IVF-AJUSTE (TL 30-dic): primer arranque tras actualizar — no existe la clave
+    // ivf_built_dim_v1 y el almacen cargado es valido con la dim activa. Antes el match
+    // (Some(_), None) => true marcaba dim_changed y el almacen se soltaba al empezar el
+    // rebuild: consultas en lineal durante todo el k-means (produccion 156 s). Ahora el
+    // rebuild se fuerza igual pero el almacen valido sigue sirviendo.
+    // MUTACION (M-AJUSTE): volver a soltar con dim_changed || purged lo pone en rojo.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ivf_primer_arranque_conserva_el_almacen_valido() {
+        let dir = std::env::temp_dir().join(format!("silva_ivf_ajuste_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = std::sync::Arc::new(SilvaDB::open(dir.join("silva.db").to_str().unwrap()).unwrap());
+        db.init_schema().await.unwrap();
+
+        for i in 0..60usize {
+            let id = format!("ajuste_{i}");
+            db.upsert_node(&id, "note", &format!("contenido {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 32];
+            emb[i % 32] = 1.0 + i as f32 * 0.01;
+            db.save_embedding(&id, &emb, "test", None).await.unwrap();
+        }
+        let first = db.consolidate_ivf_index().await.unwrap();
+        assert!(!first.skipped, "con 60 embeddings debe construir");
+        assert!(db.mmap_store.read().unwrap().is_some(), "almacen cargado tras construir");
+
+        // Primer arranque tras actualizar: la clave ivf_built_dim_v1 no existe (el almacen
+        // la construyo con la version anterior) pero sigue siendo valido en 32d.
+        tokio::task::block_in_place(|| {
+            let conn = db.conn.blocking_lock();
+            conn.execute(
+                "DELETE FROM silva_kv WHERE key = 'ivf_built_dim_v1'",
+                [],
+            ).unwrap();
+        });
+
+        // Rebuild forzado (built_dim ausente -> dim_changed) con dim activa 32: el almacen
+        // viejo debe seguir sirviendo durante el calculo (IVF-AJUSTE).
+        let db_obs = db.clone();
+        let second = db
+            .consolidate_ivf_index_with(Some(32), move |vectors, nlist| {
+                let alive = db_obs.mmap_store.read().unwrap().is_some();
+                assert!(
+                    alive,
+                    "con built_dim ausente el almacen valido NO debe soltarse al empezar (IVF-AJUSTE)"
+                );
+                crate::memory::ivf_index::kmeans_plus_plus(vectors, nlist, 10)
+            })
+            .await
+            .unwrap();
+        assert!(!second.skipped, "built_dim ausente debe forzar el rebuild");
+        let n_vectors = db.mmap_store.read().unwrap().as_ref().map(|s| s.n_vectors()).unwrap_or(0);
+        assert_eq!(n_vectors, 60, "el almacen nuevo debe tener los 60 vectores");
+        let built_dim: i64 = tokio::task::block_in_place(|| {
+            let conn = db.conn.blocking_lock();
+            conn.query_row(
+                "SELECT CAST(value AS INTEGER) FROM silva_kv WHERE key = 'ivf_built_dim_v1'",
+                [], |r| r.get(0),
+            ).unwrap_or(-1)
+        });
+        assert_eq!(built_dim, 32, "tras el rebuild la dim construida se registra de nuevo");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // IVF-DIMS3 (MEDIO 1): si el create del almacen falla, el kv (recuento y dimension
+    // construida) NO se escribe: kv solo tras Ok. Aqui el camino del almacen apunta a un
+    // subdirectorio inexistente -> File::create falla (NotFound en Windows y Linux).
+    // MUTACION (M8): escribir el kv antes del create (FASE 3, lo de antes) lo pone en rojo.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ivf_kv_solo_tras_create_ok() {
+        let dir = std::env::temp_dir().join(format!("silva_ivf3_medio1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = SilvaDB::open(dir.join("silva.db").to_str().unwrap()).unwrap();
+        db.init_schema().await.unwrap();
+
+        for i in 0..60usize {
+            let id = format!("kv_{i}");
+            db.upsert_node(&id, "note", &format!("contenido {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 32];
+            emb[i % 32] = 1.0 + i as f32 * 0.01;
+            db.save_embedding(&id, &emb, "test", None).await.unwrap();
+        }
+        let first = db.consolidate_ivf_index().await.unwrap();
+        assert!(!first.skipped, "con 60 embeddings debe construir");
+
+        tokio::task::block_in_place(|| {
+            let conn = db.conn.blocking_lock();
+            let v: i64 = conn.query_row(
+                "SELECT CAST(value AS INTEGER) FROM silva_kv WHERE key = 'ivf_last_build_count_v2'",
+                [],
+                |r| r.get(0),
+            ).unwrap_or(0);
+            assert_eq!(v, 60, "tras construir, el kv registra el recuento real (60)");
+        });
+
+        // +10 -> 70 > 66 -> stale. El almacen nuevo apunta a un subdirectorio que no
+        // existe: el create falla y el kv NO debe pasar de 60.
+        for i in 0..10usize {
+            let id = format!("kv_{}", 60 + i);
+            db.upsert_node(&id, "note", &format!("contenido extra {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 32];
+            emb[i % 32] = 1.0 + i as f32 * 0.01;
+            db.save_embedding(&id, &emb, "test", None).await.unwrap();
+        }
+        db.mmap_path = Some(dir.join("no_existe").join("silva.fjv1"));
+
+        let second = db.consolidate_ivf_index().await.unwrap();
+        assert!(!second.skipped, "con 70 vectores debe intentar el rebuild");
+        tokio::task::block_in_place(|| {
+            let conn = db.conn.blocking_lock();
+            let v: i64 = conn.query_row(
+                "SELECT CAST(value AS INTEGER) FROM silva_kv WHERE key = 'ivf_last_build_count_v2'",
+                [],
+                |r| r.get(0),
+            ).unwrap_or(0);
+            assert_eq!(v, 60, "si el create falla el kv no se escribe (MEDIO 1)");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // IVF-DIMS2 (MEDIO): sin motor el indice se construye con la dim MAYORITARIA, no con la
+    // del primer vector. Aqui el primero es 384d (20) pero la mayoria es 1024d (60).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ivf_without_engine_uses_majority_dim() {
+        let db = SilvaDB::in_memory().await.unwrap();
+        for i in 0..20usize {
+            let node_id = format!("maj_first_{i}");
+            db.upsert_node(&node_id, "note", &format!("first {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 384];
+            emb[i % 384] = 1.0;
+            let bytes: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+            tokio::task::block_in_place(|| {
+                db.conn.blocking_lock().execute(
+                    "INSERT OR REPLACE INTO node_embeddings (node_id, embedding, model_id) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![node_id, bytes, "e5-384"],
+                ).unwrap();
+            });
+        }
+        for i in 0..60usize {
+            let node_id = format!("maj_1024_{i}");
+            db.upsert_node(&node_id, "note", &format!("maj {i}"), "{}").await.unwrap();
+            let mut emb = vec![0.0f32; 1024];
+            emb[i % 1024] = 1.0 + i as f32 * 0.001;
+            let bytes: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+            tokio::task::block_in_place(|| {
+                db.conn.blocking_lock().execute(
+                    "INSERT OR REPLACE INTO node_embeddings (node_id, embedding, model_id) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![node_id, bytes, "mxbai-1024"],
+                ).unwrap();
+            });
+        }
+        let result = db.consolidate_ivf_index().await.unwrap();
+        assert!(!result.skipped, "con 60 vectores de 1024d debe construir");
+        let built_dim: i64 = tokio::task::block_in_place(|| {
+            db.conn.blocking_lock().query_row(
+                "SELECT CAST(value AS INTEGER) FROM silva_kv WHERE key = 'ivf_built_dim_v1'",
+                [], |r| r.get(0)).unwrap_or(-1)
+        });
+        assert_eq!(built_dim, 1024, "sin motor debe usarse la dim mayoritaria (1024), no la del primero (384)");
     }
 
     // ── CONTRACT-01 invariants ─────────────────────────────────────

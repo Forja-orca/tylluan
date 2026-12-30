@@ -197,6 +197,7 @@ impl super::SilvaDB {
         }
 
         let expected = self.expected_embedding_snapshot();
+        let expected_bytes = query_embedding.len() * 4;
         let result = tokio::task::block_in_place(|| {
             let conn = self.conn_timed();
             // BUSQUEDA-FIX (TL 29-dic): las anclas se excluyen ANTES de la
@@ -204,10 +205,14 @@ impl super::SilvaDB {
             // une con nodes; en produccion 2000 routing_anchor_archived
             // re-embebidos ocupaban los 5000 vectores mas recientes (+71
             // routing_anchor activas) y consumian puestos del recall.
+            // IVF-DIMS3 (MEDIO 3): el filtro de dimension va EN EL SQL (LENGTH), antes
+            // del LIMIT 5000: con la ventana antes del filtro, los vectores del modelo
+            // nuevo podian quedar fuera de los 5000 mas recientes.
             let mut stmt = conn.prepare(
                 "SELECT ne.node_id, ne.embedding, ne.model_name, ne.model_hash FROM node_embeddings ne \
                  JOIN nodes n ON n.id = ne.node_id \
                  WHERE n.type NOT IN ('routing_anchor', 'routing_anchor_archived') \
+                 AND LENGTH(ne.embedding) = ?1 \
                  ORDER BY ne.rowid DESC LIMIT 5000"
             )?;
 
@@ -216,11 +221,10 @@ impl super::SilvaDB {
                 return Ok(vec![]);
             }
             let q_norm = q_norm_sq.sqrt();
-            let expected_bytes = query_embedding.len() * 4;
 
             let mut scored: Vec<(String, f32)> = Vec::new();
 
-            let mut rows = stmt.query([])?;
+            let mut rows = stmt.query(rusqlite::params![expected_bytes as i64])?;
             while let Some(row) = rows.next()? {
                 let blob: &[u8] = match row.get_ref(1) {
                     Ok(rusqlite::types::ValueRef::Blob(b)) => b,
@@ -317,7 +321,13 @@ impl super::SilvaDB {
             let ivf_searcher = self.ivf_searcher.read().unwrap_or_else(|poisoned| poisoned.into_inner());
             let mmap_store = self.mmap_store.read().unwrap_or_else(|poisoned| poisoned.into_inner());
             match (&*ivf_searcher, &*mmap_store) {
-                (Some(searcher), Some(store)) => {
+                // IVF-DIMS2 (ALTO 1): si la consulta trae otra dimension que el almacen
+                // (modelo cambiado y aun sin rebuild), cosine_query devuelve None para todos
+                // los candidatos, scored queda vacio y la funcion respondia Ok(vacio) sin
+                // respaldo. Con dimension de consulta distinta, ni intentarlo: None -> cae
+                // a la busqueda lineal (~194), que compara la dimension del blob y encuentra
+                // los nodos ya re-embedidos al modelo nuevo.
+                (Some(searcher), Some(store)) if store.dim() as usize == query_embedding.len() => {
                     let nprobe = 20.min(store.centroids().len());
                     let nearest = searcher.find_nearest_centroids(query_embedding, nprobe);
 
@@ -351,6 +361,15 @@ impl super::SilvaDB {
                         })
                         .collect();
                     Some(scored)
+                }
+                (Some(_), Some(store)) => {
+                    // IVF-DIMS2 (ALTO 1): almacen con dimension vieja -> respaldo lineal.
+                    tracing::info!(
+                        "IVF: consulta {}d != almacen {}d (modelo cambiado); respaldo lineal",
+                        query_embedding.len(),
+                        store.dim() as usize
+                    );
+                    None
                 }
                 _ => None,
             }
@@ -1572,7 +1591,11 @@ mod embedding_fingerprint_tests {
 
         let (by_model, by_dim, excluded) = db.fingerprint_observation();
         assert_eq!(by_model, 1, "exactly one foreign-model candidate");
-        assert_eq!(by_dim, 1, "exactly one foreign-dimension row");
+        // IVF-DIMS3 (MEDIO 3): el filtro de dimension va en el SQL (LENGTH ne.embedding),
+        // antes de la puerta: la fila foranea (other_dim, 8d) ya no llega como candidata y
+        // by_dim deja de verla. Su drop de los resultados sigue guardado por el assert
+        // "!got.contains(other_dim)" de arriba.
+        assert_eq!(by_dim, 0, "el filtro LENGTH del SQL quita la fila foranea antes de la puerta (MEDIO 3)");
         assert_eq!(excluded, 0, "flag OFF must never exclude");
     }
 
@@ -1593,7 +1616,9 @@ mod embedding_fingerprint_tests {
 
         let (by_model, by_dim, excluded) = db.fingerprint_observation();
         assert_eq!(by_model, 1);
-        assert_eq!(by_dim, 1);
+        // IVF-DIMS3 (MEDIO 3): by_dim ya no ve la fila foranea (el SQL la filtra antes de
+        // la puerta); other_model sigue contando en by_model y en excluded.
+        assert_eq!(by_dim, 0);
         assert_eq!(excluded, 1, "the dropped candidate must be counted");
     }
 
@@ -1675,7 +1700,9 @@ mod embedding_fingerprint_index_tests {
         let points: Vec<EmbPoint> =
             index_vectors().iter().map(|v| EmbPoint(v.clone())).collect();
         let map = instant_distance::Builder::default().build(points.clone(), node_ids.clone());
-        *db.hnsw.write().await = Some(HnswIndex { map, node_ids, points });
+        // IVF-DIMS3 (ALTO 1): el indice guarda la dimension con la que se construyo.
+        let dim = points.first().map(|p| p.0.len()).unwrap_or(0);
+        *db.hnsw.write().await = Some(HnswIndex { map, node_ids, points, dim });
     }
 
     /// Installs a real IVF store + searcher over a temp file. Returns the path
@@ -1696,6 +1723,25 @@ mod embedding_fingerprint_index_tests {
         *db.ivf_searcher.write().unwrap_or_else(|p| p.into_inner()) =
             Some(IVFSearcher::new(centroids, &assignments, 1));
         path
+    }
+
+    // IVF-DIMS3 (ALTO 1): una consulta de otra dimension no debe usar el HNSW: la guarda
+    // de dims en search_hnsw lo deja vacia y la busqueda cae a IVF/lineal. Aqui el indice
+    // es 4d y la consulta 8d: con el arreglo solo other_dim (8d en node_embeddings) puede
+    // salir, via lineal (filtro LENGTH); sin la guarda sale la basura del HNSW truncado
+    // (los 4 indices). MUTACION (M6): quitar la guarda de search_hnsw lo pone en rojo.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hnsw_no_usa_indice_con_dim_distinta_a_la_consulta() {
+        let db = seeded().await;
+        install_hnsw(&db).await;
+        let q8 = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let res = db.search_vector(&q8, 10).await.unwrap();
+        assert_eq!(
+            ids(&res),
+            vec!["other_dim".to_string()],
+            "solo el vector de 8d puede matchear una consulta de 8d (lineal); sin la \
+             guarda sale la basura del HNSW 4d truncado"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
