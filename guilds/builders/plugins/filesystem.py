@@ -12,7 +12,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 from guilds.core import utils
-from guilds.core._security import DENY_READ_DIRS, SKIP_DIRS, SKIP_FILES, SKIP_EXTENSIONS, motivo_escritura_denegada, veredicto_rutas_restringido
+from guilds.core._security import DENY_READ_DIRS, SKIP_DIRS, SKIP_FILES, SKIP_EXTENSIONS, motivo_escritura_denegada, veredicto_rutas_restringido, motivo_credencial_ajena
 from guilds.builders.plugins.utils import ruta_lectura_permitida, validate_path
 from guilds.core._root import raiz_o_deniega
 
@@ -217,6 +217,18 @@ async def file_read(
     return f"📄 {file_path.name} ({len(lines)} lines, {size:,} bytes)\n{content}"
 
 
+# La unica frase que basta para escribir (la misma que acepta el kernel). El
+# destino va en una posicion fija; lo demas necesita `path` y `content`.
+_ORDEN_ESCRIBIR = re.compile(
+    r"""^\s*(?:write|save|create|escribe|escribir|guarda|guardar|crea|crear)\s+"""
+    r"""(?:(?:the|a|el|un)\s+)?(?:file|fichero|archivo)\s+"""
+    r"""(?:"([^"]+)"|'([^']+)'|(\S+))\s+"""
+    r"""(?:with\s+(?:the\s+)?(?:text|content)|con\s+(?:el\s+)?(?:texto|contenido))"""
+    r"""\s*:[ \t]?(?:\r?\n)?(.+)$""",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
 @mcp.tool()
 async def file_write(
     path: str = "",
@@ -238,56 +250,56 @@ async def file_write(
         path: Absolute or relative path to the file.
         content: The text content to write.
         create_dirs: Whether to create parent directories (default: True).
-        intent: Natural language intent for fallback path/content extraction.
-        query: Alternative query string for content extraction.
+        intent: Used only when path and content are empty, in the fixed form
+            `write file <path> with text: <content>`.
+        query: Same as intent.
 
     Returns:
         Confirmation with bytes written.
     """
-    # Extract path if not explicitly provided
-    if not path:
-        import re as _re
-        m = _re.search(r'(?:file|archivo|fichero)\s+["\']?([^\s"\']+\.\w+)', intent or query or "", _re.IGNORECASE)
-        if not m:
-            m = _re.search(r'(?:in|to|at)\s+(\S+)', intent or query or "")
-        path = m.group(1) if m else ""
-    
-    # Extract content if not explicitly provided
-    if not content:
-        import re as _re
-        m = _re.search(
-            r'(?:with text|content|texto|containing|:)\s*[:\-]?\s*(.+)$',
-            intent or query or "", _re.IGNORECASE | _re.DOTALL
-        )
-        content = m.group(1).strip().strip('"\'') if m else ""
+    if not path and not content:
+        orden = _ORDEN_ESCRIBIR.match(intent or query or "")
+        if orden:
+            path = orden.group(1) or orden.group(2) or orden.group(3)
+            content = orden.group(4)
 
     if not path or not content:
-        return "❌ Missing path or content. Example: 'write file hello.txt with text: hello world'"
+        return ("❌ Missing path or content. Pass `path` and `content`, or say "
+                "'write file hello.txt with text: hello world'.")
     
+    if utils.is_windows_device_path(str(path)):
+        return f"🚫 BLOCKED: '{path}' names a device, not a file."
     file_path = Path(path).resolve()
     raiz = _raiz()
     if raiz is None:
         return _denegado()
-    if not validate_path(raiz, str(file_path)):
-        return f"🚫 BLOCKED: Path '{file_path}' is outside the allowed root '{raiz}'."
-
     # H-04: la misma denylist de sensibles que `file_read`, mas estricta (ver
     # `_motivo_escritura_denegada`). Va ANTES de la guarda de sobrescritura:
     # ningun intent con "overwrite"/"save" puede autorizar un sensible.
-    motivo = _motivo_escritura_denegada(file_path, raiz)
+    if validate_path(raiz, str(file_path)):
+        motivo = _motivo_escritura_denegada(file_path, raiz)
+    elif veredicto_rutas_restringido() or str(file_path).startswith("\\\\"):
+        return f"🚫 BLOCKED: Path '{file_path}' is outside the allowed root '{raiz}'."
+    else:
+        # Fuera de la raiz el llamante pleno escribe como su arnes; token,
+        # claves y demas sensibles se deniegan igual.
+        motivo = motivo_escritura_denegada(
+            file_path, raiz, pleno=True,
+            solo_sensibles=True) or motivo_credencial_ajena(file_path)
     if motivo:
         return f"🚫 BLOCKED: no se escribe: {motivo}."
 
     # Safety guard: prevent accidental overwrites of existing non-empty files
     if file_path.exists() and file_path.stat().st_size > 0:
         safe_words = ["overwrite", "replace", "update", "write to", "save", "sobrescribir", "reemplazar", "actualizar"]
-        if not any(w in intent.lower() or w in query.lower() for w in safe_words):
+        # El permiso de sobrescribir sale de la orden, nunca del contenido.
+        orden = f"{intent}\n{query}".replace(content, " ").lower()
+        if not any(w in orden for w in safe_words):
             return f"⚠️ File {path} already exists ({file_path.stat().st_size} bytes). Include 'overwrite' in your request to confirm, or set create_dirs=True to proceed."
 
-    if create_dirs:
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-
     try:
+        if create_dirs:
+            file_path.parent.mkdir(parents=True, exist_ok=True)
         file_path.write_text(content, encoding="utf-8")
         return f"✅ Written {len(content):,} bytes to {file_path}"
     except Exception as e:

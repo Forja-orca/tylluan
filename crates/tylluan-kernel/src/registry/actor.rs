@@ -559,6 +559,7 @@ impl RegistryActor {
                     let result = if let Some(guild) = reg.guilds.get_mut(&name) {
                         guild.crash_count = 0;
                         guild.last_crash_at = None;
+                        guild.deaths.clear();
                         let _ = reg.save();
                         info!("🔄 [T13] Backoff reset for guild '{}'", name);
                         Ok(())

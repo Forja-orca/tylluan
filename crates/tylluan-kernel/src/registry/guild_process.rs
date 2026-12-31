@@ -484,6 +484,10 @@ impl GuildLauncher {
     }
 }
 
+/// Muertes de proceso toleradas dentro de la ventana antes de dejar de relanzar.
+const MAX_DEATHS: usize = 3;
+const DEATH_WINDOW_SECS: u64 = 600;
+
 /// Represents a guild (local or external) with an MCP proxy connection.
 pub struct GuildProcess {
     /// Human-readable name (e.g., "bash", "playwright")
@@ -522,6 +526,8 @@ pub struct GuildProcess {
     pub total_calls: u64,
     /// Timestamps of recent restarts for health monitoring
     pub restarts: Vec<Instant>,
+    /// Momentos en que se encontro el proceso muerto (freno de relanzados).
+    pub deaths: Vec<Instant>,
     /// Concurrency limit per guild (max 3 simultaneous calls)
     concurrent_calls: Arc<tokio::sync::Semaphore>,
     /// Gremio ID this guild belongs to (e.g., "builders", "scholars", "wardens")
@@ -1202,6 +1208,7 @@ impl GuildProcess {
             last_latency_ms: None,
             total_calls: 0,
             restarts: Vec::new(),
+            deaths: Vec::new(),
             concurrent_calls: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
             guild_id: None,
             agent_roles: Vec::new(),
@@ -1234,6 +1241,7 @@ impl GuildProcess {
             last_latency_ms: None,
             total_calls: 0,
             restarts: Vec::new(),
+            deaths: Vec::new(),
             concurrent_calls: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
             guild_id: Some(guild_id.to_string()),
             agent_roles,
@@ -1294,8 +1302,34 @@ impl GuildProcess {
         Some(backoff - elapsed)
     }
 
+    /// Si el proceso murio, lo anota y libera todo lo suyo (credencial,
+    /// herramientas, hijos). Devuelve `true` la vez que lo encuentra.
+    pub async fn collect_dead(&mut self) -> bool {
+        if !self.proxy.as_ref().is_some_and(|p| p.is_closed()) {
+            return false;
+        }
+        warn!("Guild '{}' process is gone; releasing it", self.name);
+        self.deaths.retain(|d| d.elapsed().as_secs() < DEATH_WINDOW_SECS);
+        self.deaths.push(Instant::now());
+        if let Err(e) = self.kill().await {
+            warn!("Guild '{}' cleanup after death failed: {}", self.name, e);
+        }
+        // `kill()` limpia el diagnostico: se vuelve a poner el de la caida.
+        self.down_reason = Some(DownReason::Crash);
+        self.set_last_error("process died");
+        true
+    }
+
+    /// Muere una y otra vez: se deja de relanzar hasta que pase la ventana.
+    pub fn dies_in_a_loop(&self) -> bool {
+        let recientes = self.deaths.iter().filter(|d| d.elapsed().as_secs() < DEATH_WINDOW_SECS);
+        recientes.count() > MAX_DEATHS
+    }
+
+    /// Con proxy y con la conexion viva: un proceso muerto no cuenta, y asi
+    /// la siguiente llamada (o el vigilante de `always_on`) lo relanza.
     pub fn is_running(&self) -> bool {
-        self.proxy.is_some()
+        self.proxy.as_ref().is_some_and(|p| !p.is_closed())
     }
 
     /// U-HUB-PRUEBA (ronda2): guild externo sintetico «corriendo» para
@@ -3001,6 +3035,16 @@ impl GuildRegistry {
     /// Includes exponential backoff: if a guild crashed N times consecutively,
     /// it must wait 2^N seconds (max 300s) before retrying.
     pub async fn ensure_guild_running(&mut self, guild_name: &str) -> Result<()> {
+        if let Some(guild) = self.guilds.get_mut(guild_name)
+            && guild.collect_dead().await
+        {
+            self.rebuild_tool_index();
+        }
+        if self.guilds.get(guild_name).is_some_and(|g| !g.is_running() && g.dies_in_a_loop()) {
+            bail!(
+                "Guild '{guild_name}' keeps dying right after start. Check data/logs/guilds/{guild_name}.err; it will be retried later."
+            );
+        }
         if let Some(guild) = self.guilds.get(guild_name) {
             if guild.is_running() {
                 return Ok(());
@@ -3071,6 +3115,9 @@ impl GuildRegistry {
             .collect();
 
         let mut killed_any = false;
+        for guild in self.guilds.values_mut().filter(|g| !g.always_on) {
+            killed_any |= guild.collect_dead().await;
+        }
         for name in &idle_names {
             match self.kill_guild_if_idle(name).await {
                 GuardedKill::Killed => {
@@ -6409,4 +6456,27 @@ pub struct GuildCallStats {
     pub avg_latency_ms: f64,
     pub last_call_unix: u64,
     pub success_rate: f64,
+}
+
+#[cfg(test)]
+mod guild_caida_tests {
+    use super::*;
+
+    async fn con_proxy_caido(guild: &mut GuildProcess) {
+        guild.proxy = Some(Arc::new(crate::registry::proxy::guild_muerta_tests::proxy_caido().await));
+    }
+
+    /// Muerta: no cuenta como en marcha, se libera una sola vez y, si muere
+    /// sin parar, deja de relanzarse.
+    #[tokio::test]
+    async fn una_guild_muerta_se_libera_y_el_bucle_se_frena() {
+        let mut guild = GuildProcess::for_test_running("caida", Vec::new());
+        for muerte in 1..=MAX_DEATHS + 1 {
+            con_proxy_caido(&mut guild).await;
+            assert!(!guild.is_running());
+            assert!(guild.collect_dead().await);
+            assert!(!guild.collect_dead().await, "una muerte se anota una vez");
+            assert_eq!(guild.dies_in_a_loop(), muerte > MAX_DEATHS, "muerte {muerte}");
+        }
+    }
 }

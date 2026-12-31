@@ -283,6 +283,38 @@ _WRITE_ALLOW_HIDDEN = frozenset({".gitignore", ".dockerignore", ".editorconfig"}
 _WRITE_DENY_CODE_DIRS = ("guilds", "crates")
 
 
+# Fuera de la raiz el llamante pleno escribe; estos son credenciales de otras
+# herramientas que la lista de lectura del repo no nombra.
+_CRED_NOMBRES_ESCRITURA = frozenset({
+    ".claude.json", "auth.json", "_netrc", ".netrc", ".pgpass", "pgpass.conf",
+    ".yarnrc.yml", "credentials.toml", "credentials.tfrc.json", "secrets.json",
+    "secrets.yaml", "secrets.yml", "token.json", "stored_tokens", ".vault-token",
+    "application_default_credentials.json", "adc.json", "service-account.json",
+    "rclone.conf", ".boto", ".s3cfg", ".my.cnf", "nuget.config",
+    "settings-security.xml",
+})
+_CRED_EXTS_ESCRITURA = (".kdbx", ".ppk")
+_CRED_RUTAS_ESCRITURA = (
+    "/gh/hosts.yml", "/github cli/hosts.yml", "/.m2/settings.xml",
+    "/.huggingface/token", "/huggingface/token", "/github-copilot/apps.json",
+)
+
+
+def motivo_credencial_ajena(ruta) -> str | None:
+    p = _Path(ruta)
+    name = p.name.split(":")[0].rstrip(" .").lower()
+    entera = "/".join(part.rstrip(" .").lower() for part in p.parts)
+    # Las copias (auth.json.bak, «auth - copy.json») cuentan como el original.
+    for variante in (*_variantes_sensibles(name), name):
+        if (variante in _CRED_NOMBRES_ESCRITURA
+                or variante.endswith(_CRED_EXTS_ESCRITURA)
+                or variante.startswith("client_secret")):
+            return f"'{p.name}' es un fichero de credenciales"
+    if entera.endswith(_CRED_RUTAS_ESCRITURA):
+        return f"'{p.name}' es un fichero de credenciales"
+    return None
+
+
 def motivo_escritura_denegada(ruta, raiz=None, permitir_exts=(),
                               permitir_codigo=False, pleno=False,
                               solo_sensibles=False) -> str | None:
@@ -303,6 +335,15 @@ def motivo_escritura_denegada(ruta, raiz=None, permitir_exts=(),
     # escribe; la base no se lo permitia. `pleno` ya no relaja aqui los
     # directorios: la escritura mantiene la lista entera para todos.
     motivo = motivo_lectura_denegada(ruta, raiz, permitir_exts)
+    # Windows: `carpeta::$INDEX_ALLOCATION` crea la carpeta protegida sin
+    # casar con su nombre.
+    if not motivo and _os.name == "nt" and any(":" in parte for parte in _Path(ruta).parts[1:]):
+        motivo = "la ruta lleva un flujo alternativo (`:`)"
+    # Win32 quita puntos y espacios finales: `.ssh./config` crea `.ssh`.
+    if not motivo and _os.name == "nt" and any(
+            parte not in (".", "..") and parte != parte.rstrip(" .")
+            for parte in _Path(ruta).parts[1:]):
+        motivo = "un componente de la ruta acaba en punto o espacio"
     if solo_sensibles:
         return motivo
     if motivo:

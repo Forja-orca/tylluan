@@ -220,7 +220,12 @@ pub(super) async fn resolve_and_prepare_tool_call(
         )));
     }
 
-    let path_hint = extract_path_from_intent(intent);
+    let order = (tool_name == "file_write").then(|| write_order(intent)).flatten();
+    let path_hint = match &order {
+        Some((destino, _)) => destino.clone(),
+        None if tool_name == "file_write" => ".".to_string(),
+        None => extract_path_from_intent(intent),
+    };
     let url_hint = extract_url_from_intent(intent).unwrap_or_default();
     let mut tool_args = serde_json::json!({
         "command": intent, "intent": intent, "task": intent,
@@ -231,6 +236,15 @@ pub(super) async fn resolve_and_prepare_tool_call(
     });
     if let Some(aid) = agent_id {
         tool_args["agent_id"] = serde_json::Value::String(aid.clone());
+    }
+    // La peticion nunca se guarda como contenido de un fichero.
+    if tool_name == "file_write"
+        && let Some(obj) = tool_args.as_object_mut()
+    {
+        match &order {
+            Some((_, contenido)) => obj.insert("content".into(), contenido.clone().into()),
+            None => obj.remove("content"),
+        };
     }
     if path_hint != "." {
         let safe_path = if std::path::Path::new(&path_hint).is_dir() {
@@ -506,8 +520,19 @@ pub(super) async fn resolve_and_prepare_tool_call(
 /// de uso (U64, `guilds/builders/plugins/git.py`) `git_log` gana.
 pub(crate) fn pick_tool_by_keywords(tools: &[rmcp::model::Tool], intent: &str) -> String {
     use crate::router::matcher::{tokenize, keyword_score};
+    // Las palabras de peticiones anteriores no deciden la tool: con ellas una
+    // lectura corta podia acabar en una escritura.
+    let intent = crate::transport::server::intent_enhancer::strip_ctx_prefix(intent);
     let tokens = tokenize(intent);
+    let pedida = pick_file_tool(tools, intent);
+    if let Some(nombre) = pedida {
+        return nombre.to_string();
+    }
+    // Sin una peticion clara de escribir, `file_write` no compite: su
+    // descripcion larga ganaba con las palabras de la propia ruta.
+    let sin_escritura = !asks_to_write(intent);
     tools.iter()
+        .filter(|t| !(sin_escritura && t.name == "file_write"))
         .max_by(|a, b| {
             let sa = keyword_score(&tokens, a.description.as_deref().unwrap_or_default(), a.name.as_ref());
             let sb = keyword_score(&tokens, b.description.as_deref().unwrap_or_default(), b.name.as_ref());
@@ -515,6 +540,80 @@ pub(crate) fn pick_tool_by_keywords(tools: &[rmcp::model::Tool], intent: &str) -
         })
         .map(|t| t.name.to_string())
         .unwrap_or_default()
+}
+
+const READ_VERBS: [&str; 8] = ["read", "cat", "show", "view", "open", "leer", "lee", "muestra"];
+/// Palabras enteras: por prefijo, «address» o «created» pedian escribir.
+const WRITE_VERBS: [&str; 24] = [
+    "write", "save", "create", "overwrite", "append", "replace", "update", "add", "put",
+    "insert", "store", "escribe", "escribir", "guarda", "guardar", "crea", "crear",
+    "sobrescribe", "sobrescribir", "reemplaza", "reemplazar", "actualiza", "actualizar",
+    "file_write",
+];
+
+/// Palabras de la peticion antes del primer `:` (lo de despues suele ser el
+/// contenido), sin rutas ni nombres de fichero.
+fn request_words(intent: &str) -> impl Iterator<Item = String> + '_ {
+    let cabeza = intent.split(": ").next().unwrap_or(intent);
+    cabeza
+        .split_whitespace()
+        .filter(|w| !w.contains(['/', '\\']) && !looks_like_file(w))
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_').to_lowercase())
+}
+
+fn looks_like_file(word: &str) -> bool {
+    std::path::Path::new(word.trim_matches(['"', '\'', ':', ',', '.', '?']))
+        .extension()
+        .is_some()
+}
+
+/// Solo una orden directa escribe: el verbo abre la peticion. Una pregunta o
+/// una lectura que mencione «write» o «save» no vale.
+fn asks_to_write(intent: &str) -> bool {
+    request_words(intent)
+        .find(|w| !["please", "por", "favor"].contains(&w.as_str()))
+        .is_some_and(|w| WRITE_VERBS.contains(&w.as_str()))
+}
+
+/// Casos en los que la puntuacion por palabras no debe decidir: la peticion
+/// empieza por el nombre de una tool, o pide leer o guardar un fichero.
+fn pick_file_tool<'a>(tools: &'a [rmcp::model::Tool], intent: &str) -> Option<&'a str> {
+    let find = |nombre: &str| tools.iter().find(|t| t.name == nombre).map(|t| t.name.as_ref());
+    let primera = request_words(intent).next()?;
+    if primera.contains('_')
+        && let Some(t) = find(&primera)
+    {
+        return Some(t);
+    }
+    let nombra_fichero = intent.split_whitespace().any(looks_like_file);
+    // «write file» con la ruta en `args` tambien es escribir.
+    if ["write", "save", "escribir", "escribe", "guarda", "guardar"].contains(&primera.as_str())
+        && (nombra_fichero
+            || request_words(intent).any(|w| ["file", "fichero", "archivo"].contains(&w.as_str())))
+    {
+        return find("file_write");
+    }
+    if !nombra_fichero {
+        return None;
+    }
+    if READ_VERBS.contains(&primera.as_str()) {
+        return find("file_read");
+    }
+    None
+}
+
+/// La unica frase que basta para escribir un fichero. El destino va en una
+/// posicion fija y nunca se busca en otra parte; cualquier otra redaccion
+/// necesita `path` y `content` explicitos.
+const WRITE_ORDER: &str = r#"(?is)^\s*(?:write|save|create|escribe|escribir|guarda|guardar|crea|crear)\s+(?:(?:the|a|el|un)\s+)?(?:file|fichero|archivo)\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s+(?:with\s+(?:the\s+)?(?:text|content)|con\s+(?:el\s+)?(?:texto|contenido))\s*:[ \t]?(?:\r?\n)?(.+)$"#;
+
+/// `(destino, contenido)` de una orden de escritura en la forma fija.
+fn write_order(intent: &str) -> Option<(String, String)> {
+    static ORDER: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    let re = ORDER.get_or_init(|| regex::Regex::new(WRITE_ORDER).ok()).as_ref()?;
+    let c = re.captures(intent)?;
+    let destino = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3))?.as_str();
+    Some((destino.to_string(), c.get(4)?.as_str().to_string()))
 }
 
 /// D199 (ADR-033 R1, medido en D198): campos del borrador que salen de la pista
@@ -979,5 +1078,124 @@ mod u64_git_log_tests {
         assert_ne!(elegida, "git_status");
         assert_ne!(elegida, "git_diff");
         assert_ne!(elegida, "git_status_quick");
+    }
+}
+
+#[cfg(test)]
+mod lectura_no_escribe_tests {
+    //! Una peticion de lectura no puede acabar en `file_write`. La puntuacion
+    //! por palabras contaba las de la propia ruta y la descripcion larga de
+    //! `file_write` ganaba.
+    use super::{pick_tool_by_keywords, write_order};
+    use rmcp::model::Tool;
+
+    #[test]
+    fn preguntar_por_una_escritura_no_escribe() {
+        for intent in ["what did we write to the file C:/x/notes.txt",
+                       "read what I write to disk: C:/x/notes.txt",
+                       "read the file content and save nothing C:/x/notes.txt",
+                       "cat write_cache.py and save",
+                       "show me the file we write to: C:/x/a.log",
+                       "explain how to write files using C:/x/a.py",
+                       "does this file write to disk? C:/x/a.py"] {
+            assert_ne!(pick_tool_by_keywords(&tools(), intent), "file_write", "{intent}");
+        }
+    }
+
+    #[test]
+    fn el_contexto_de_peticiones_anteriores_no_elige_la_tool() {
+        let lee = "[ctx: write save notes content file] read C:/x/notas.txt";
+        assert_eq!(pick_tool_by_keywords(&tools(), lee), "file_read");
+        let escribe = "[ctx: CANARIO lines bytes fuera] write file";
+        assert_eq!(pick_tool_by_keywords(&tools(), escribe), "file_write");
+    }
+
+    #[test]
+    fn pedir_escribir_sin_ruta_en_la_frase_elige_file_write() {
+        for intent in ["write file", "save the file", "escribe el fichero"] {
+            assert_eq!(pick_tool_by_keywords(&tools(), intent), "file_write", "{intent}");
+        }
+    }
+
+    #[test]
+    fn solo_la_forma_fija_da_destino_y_contenido() {
+        let v = "C:/Users/x/notes.md";
+        assert_eq!(
+            write_order("write file notas.txt with text: hola mundo"),
+            Some(("notas.txt".into(), "hola mundo".into()))
+        );
+        assert_eq!(
+            write_order(&format!("write file .gitignore with text: see {v}")),
+            Some((".gitignore".into(), format!("see {v}")))
+        );
+        assert_eq!(
+            write_order("guarda el fichero \"mis notas.txt\" con el texto:\na\nb"),
+            Some(("mis notas.txt".into(), "a\nb".into()))
+        );
+        for intent in [
+            format!("write .gitignore with text see {v} and overwrite"),
+            format!("write file Makefile with text see {v} and overwrite"),
+            format!("save README:remember to fix {v}"),
+            format!("save a note saying {v} is outdated"),
+            format!("save these notes in todo.txt: remember to fix {v}"),
+            format!("write file a.log with text see {v} and overwrite"),
+            format!("write file {v}"),
+        ] {
+            assert_eq!(write_order(&intent), None, "{intent}");
+        }
+    }
+
+    /// Las tools reales del guild, en el orden en que se registran.
+    fn tools() -> Vec<Tool> {
+        let ruta = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../guilds/builders/plugins/filesystem.py");
+        let src = std::fs::read_to_string(&ruta).expect("filesystem.py");
+        let mut out = Vec::new();
+        for bloque in src.split("@mcp.tool(").skip(1) {
+            let def = bloque.split("async def ").nth(1).expect("def");
+            let nombre = def.split('(').next().unwrap_or_default().trim().to_string();
+            let doc = def.split("\"\"\"").nth(1).unwrap_or_default().to_string();
+            out.push(Tool::new(nombre, doc, serde_json::Map::new()));
+        }
+        assert!(out.iter().any(|t| t.name == "file_read"));
+        assert!(out.iter().any(|t| t.name == "file_write"));
+        out
+    }
+
+    const RUTA: &str = "C:/Users/x/AppData/Local/Temp/claude/tylluan/tylluan.toml.d/fuera.txt";
+
+    #[test]
+    fn pedir_leer_elige_file_read() {
+        for verbo in ["file_read", "read file", "read", "cat", "show the contents of",
+                      "leer el contenido del fichero", "view lines 1 to 5 of"] {
+            let intent = format!("{verbo} {RUTA}");
+            assert_eq!(pick_tool_by_keywords(&tools(), &intent), "file_read", "{intent}");
+        }
+    }
+
+    #[test]
+    fn sin_verbo_de_escritura_nunca_se_elige_file_write() {
+        for intent in [RUTA.to_string(), format!("open {RUTA}"), "file_read".to_string(),
+                       format!("que hay en {RUTA}")] {
+            assert_ne!(pick_tool_by_keywords(&tools(), &intent), "file_write", "{intent}");
+        }
+    }
+
+    /// El nombre del fichero no cuenta como verbo.
+    #[test]
+    fn un_nombre_de_fichero_no_pide_escribir() {
+        for intent in ["read updates.txt", "cat save.txt", "show address.txt",
+                       "view created.log", "read C:/x/write.md"] {
+            assert_eq!(pick_tool_by_keywords(&tools(), intent), "file_read", "{intent}");
+        }
+    }
+
+    #[test]
+    fn pedir_escribir_sigue_eligiendo_file_write() {
+        for intent in ["write file notas.txt with text: hola",
+                       "save this content to the file notas.txt",
+                       "escribir en el fichero notas.txt: read me", "file_write notas.txt"] {
+            assert_eq!(pick_tool_by_keywords(&tools(), intent), "file_write", "{intent}");
+        }
     }
 }
