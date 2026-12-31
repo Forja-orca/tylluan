@@ -163,6 +163,11 @@ pub(crate) fn cmd_matches_guild_exact(cmd: &str, guild_name: &str) -> bool {
 }
 
 impl McpProxy {
+    /// La conexion con el proceso de la guild esta cerrada.
+    pub fn is_closed(&self) -> bool {
+        self.service.is_closed() || self.service.is_transport_closed()
+    }
+
     /// Spawn a generic MCP process and establish MCP connection.
     ///
     /// This:
@@ -1338,6 +1343,15 @@ pub enum ProxyKind {
 }
 
 impl ProxyKind {
+    /// El proceso de la guild ya no responde (murio o cerro su tuberia). Los
+    /// proxies HTTP/SSE no tienen proceso propio que vigilar.
+    pub fn is_closed(&self) -> bool {
+        match self {
+            ProxyKind::Stdio(p) => p.is_closed(),
+            ProxyKind::Http(_) | ProxyKind::Sse(_) => false,
+        }
+    }
+
     pub async fn list_tools(&self) -> Result<Vec<Tool>> {
         match self {
             ProxyKind::Stdio(p) => p.list_tools().await,
@@ -1539,5 +1553,50 @@ mod tests {
                 "nieto con el padre vivo no puede ser huerfano (guarda D-120): {cmd}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod guild_muerta_tests {
+    use super::{McpProxy, ProxyKind};
+    use rmcp::ServiceExt;
+
+    struct Falso;
+    impl rmcp::ServerHandler for Falso {}
+
+    async fn conectado() -> (ProxyKind, tokio::task::JoinHandle<()>) {
+        let (aqui, alli) = tokio::io::duplex(4096);
+        let servidor = tokio::spawn(async move {
+            let s = Falso.serve(alli).await.expect("servidor falso");
+            let _ = s.waiting().await;
+        });
+        let service = ().serve(aqui).await.expect("cliente");
+        let proxy = McpProxy { guild_name: "falso".into(), service, tool_call_timeout: 5 };
+        (ProxyKind::Stdio(proxy), servidor)
+    }
+
+    async fn esperar_cierre(proxy: &ProxyKind) -> bool {
+        for _ in 0..100 {
+            if proxy.is_closed() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// Un proxy cuyo otro extremo ya desaparecio.
+    pub(crate) async fn proxy_caido() -> ProxyKind {
+        let (proxy, servidor) = conectado().await;
+        servidor.abort();
+        assert!(esperar_cierre(&proxy).await, "el proxy sigue dandose por vivo");
+        proxy
+    }
+
+    #[tokio::test]
+    async fn un_extremo_caido_marca_el_proxy_como_cerrado() {
+        let (proxy, _servidor) = conectado().await;
+        assert!(!proxy.is_closed(), "recien conectado no esta cerrado");
+        assert!(proxy_caido().await.is_closed());
     }
 }

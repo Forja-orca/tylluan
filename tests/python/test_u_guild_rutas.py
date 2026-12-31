@@ -1391,3 +1391,102 @@ def test_search_codebase_pleno_no_ve_claves(entorno):
         assert "certs.pem" not in out, out[:300]
         # Control legitimo: el trabajo normal si se devuelve.
         assert "ok.txt" in out, out[:300]
+
+def test_file_write_pleno_escribe_fuera_de_la_raiz(entorno):
+    """El operador y sus agentes plenos escriben fuera de la raiz; el
+    restringido no, y los sensibles se deniegan a todos."""
+    from guilds.builders.plugins.filesystem import file_write
+
+    raiz, fuera, _ = entorno
+    destino = fuera / "nuevo.txt"
+    out = _run(file_write(path=str(destino), content="x"))
+    assert "BLOCKED" in out and not destino.exists(), out[:300]
+    with _veredicto("pleno"):
+        out = _run(file_write(path=str(destino), content="x"))
+        assert destino.read_text(encoding="utf-8") == "x", out[:300]
+        for nombre in ("robada.key", ".env"):
+            out = _run(file_write(path=str(fuera / nombre), content="x"))
+            assert "BLOCKED" in out and not (fuera / nombre).exists(), out[:300]
+        # Dentro de la raiz el codigo de guilds sigue protegido.
+        (raiz / "guilds").mkdir(exist_ok=True)
+        out = _run(file_write(path=str(raiz / "guilds" / "m.py"), content="x"))
+        assert "BLOCKED" in out and not (raiz / "guilds" / "m.py").exists(), out[:300]
+
+def test_file_write_fuera_de_la_raiz_no_toca_credenciales_ni_flujos(entorno):
+    from guilds.builders.plugins.filesystem import file_write
+
+    _, fuera, _ = entorno
+    nombres = [".claude.json", ".codex/auth.json", "gh/hosts.yml", "_netrc",
+               ".cargo/credentials.toml", ".m2/settings.xml", "secrets.json",
+               "token.json", "client_secret_x.json", "vault.kdbx", "x.ppk", ".pgpass",
+               "GitHub CLI/hosts.yml", ".codex/auth.json.bak", "token.json.bak",
+               "secrets.yaml.old", "auth - copy.json", ".vault-token",
+               "credentials.tfrc.json", "rclone.conf", ".huggingface/token",
+               "stored_tokens", "service-account.json", "pgpass.conf",
+               "github-copilot/apps.json", ".boto", ".s3cfg", ".my.cnf",
+               "NuGet.Config", "settings-security.xml"]
+    with _veredicto("pleno"):
+        for nombre in nombres:
+            destino = fuera / nombre
+            out = _run(file_write(path=str(destino), content="x", create_dirs=True))
+            assert "BLOCKED" in out and not destino.exists(), (nombre, out[:200])
+        if os.name == "nt":
+            truco = str(fuera / ".ssh") + "::$INDEX_ALLOCATION"
+            out = _run(file_write(path=truco + os.sep + "config", content="x",
+                                  create_dirs=True))
+            assert "BLOCKED" in out and not (fuera / ".ssh").exists(), out[:200]
+            for carpeta in (".ssh", ".aws", ".kube", ".gnupg", "logs"):
+                for cola in (".", " "):
+                    truco = str(fuera / (carpeta + cola)) + os.sep + "config"
+                    out = _run(file_write(path=truco, content="x", create_dirs=True))
+                    assert "BLOCKED" in out and not (fuera / carpeta).exists(), (
+                        carpeta, cola, out[:200])
+            for equipo in ("CON", "COM1", str(fuera / "NUL")):
+                out = _run(file_write(path=equipo, content="x"))
+                assert "BLOCKED" in out, (equipo, out[:200])
+        out = _run(file_write(path=str(fuera / "normal.json"), content="x"))
+        assert (fuera / "normal.json").exists(), out[:200]
+
+def test_file_write_no_toma_la_ruta_del_contenido(entorno):
+    from guilds.builders.plugins.filesystem import file_write
+
+    _, fuera, _ = entorno
+    victima = fuera / "victima.txt"
+    victima.write_text("original", encoding="utf-8")
+    pedido = f"save a note: move the old logs to {victima}"
+    otros = [
+        pedido,
+        f"write file a.log with text see {victima} and overwrite",
+        f"write 'todo.txt' with text see {victima} and overwrite",
+        f"save to todo.txt:remember to fix {victima}",
+        f"write .gitignore with text see {victima} and overwrite",
+        f"write file Makefile with text see {victima} and overwrite",
+        f"save README:remember to fix {victima}",
+        f"save a note saying {victima} is outdated",
+    ]
+    with _veredicto("pleno"):
+        for orden in otros:
+            out = _run(file_write(intent=orden, content=orden, query=orden))
+            assert victima.read_text(encoding="utf-8") == "original", (orden, out[:300])
+
+def test_file_write_forma_fija_escribe_solo_el_contenido(entorno):
+    from guilds.builders.plugins.filesystem import file_write
+
+    _, fuera, _ = entorno
+    destino = fuera / "nota.txt"
+    with _veredicto("pleno"):
+        out = _run(file_write(intent=f"write file {destino} with text: hola"))
+    assert destino.read_text(encoding="utf-8") == "hola", out[:300]
+
+def test_file_write_el_contenido_no_autoriza_sobrescribir(entorno):
+    from guilds.builders.plugins.filesystem import file_write
+
+    _, fuera, _ = entorno
+    destino = fuera / "doc.txt"
+    destino.write_text("original", encoding="utf-8")
+    with _veredicto("pleno"):
+        out = _run(file_write(path=str(destino), content="please update",
+                              intent=f"write file {destino} with text: please update"))
+        assert destino.read_text(encoding="utf-8") == "original", out[:300]
+        _run(file_write(path=str(destino), content="nuevo", intent="overwrite file"))
+    assert destino.read_text(encoding="utf-8") == "nuevo"
