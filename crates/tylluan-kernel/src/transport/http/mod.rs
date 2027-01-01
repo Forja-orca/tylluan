@@ -848,7 +848,8 @@ async fn start_guest_link(
     use crate::transport::guest_link;
     let key = guest_link::load_or_create_key(&crate::config::data_dir())?;
     let endpoint = guest_link::bind(key, &link.relay, vec![guest_link::ALPN.to_vec()]).await?;
-    let id = endpoint.id().to_string();
+    let ports: Vec<String> = endpoint.bound_sockets().iter().map(|s| s.port().to_string()).collect();
+    let id = format!("{} (udp {})", endpoint.id(), ports.join(", "));
     tokio::spawn(guest_link::serve(endpoint, app, config, shutdown));
     Ok(id)
 }
