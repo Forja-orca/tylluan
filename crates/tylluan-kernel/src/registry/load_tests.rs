@@ -261,23 +261,42 @@ async fn one_deadline_covers_queue_and_execution() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::start(Duration::ZERO).await;
     let registry = registry_with(dir.path(), &fake.url, &["g"]);
-    {
-        let mut reg = registry.write().await;
-        reg.timeouts.tool_call_secs = 1;
-        reg.timeouts.handshake_secs = 1;
-    }
+    let set_ceiling = |secs: u64| {
+        let registry = registry.clone();
+        async move {
+            let mut reg = registry.write().await;
+            reg.timeouts.tool_call_secs = secs;
+            reg.timeouts.handshake_secs = 1;
+        }
+    };
+    // The three slot holders get a longer budget (5 s) than the two queued
+    // calls (3 s), so a queued call always expires before a slot frees up.
+    set_ceiling(2).await;
     let (actor, handle) = actor_for(&registry);
     tokio::spawn(actor.with_deadline_floor(Duration::ZERO).run());
     handle.ensure_running("g").await.unwrap();
 
-    // Three slots: the fourth and fifth calls never leave the queue.
+    let call = || {
+        let h = handle.clone();
+        tokio::spawn(async move { h.call_tool("g", params()).await })
+    };
     let t0 = Instant::now();
-    let tasks: Vec<_> = (0..5)
-        .map(|_| {
-            let h = handle.clone();
-            tokio::spawn(async move { h.call_tool("g", params()).await })
-        })
-        .collect();
+    let mut tasks: Vec<_> = (0..3).map(|_| call()).collect();
+    while fake.calls.load(Ordering::SeqCst) < 3 {
+        assert!(t0.elapsed() < Duration::from_secs(2), "the three slots never filled");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    set_ceiling(1).await;
+    // The queued calls must end while still queued, before any slot frees up.
+    for t in (0..2).map(|_| call()).collect::<Vec<_>>() {
+        let res = tokio::time::timeout(Duration::from_secs(15), t)
+            .await
+            .expect("queued call outlived its deadline")
+            .unwrap()
+            .unwrap();
+        assert!(format!("{res:?}").contains("GUILD_DEADLINE"), "{res:?}");
+    }
+    assert!(t0.elapsed() < Duration::from_millis(4500), "waited for a slot: {:?}", t0.elapsed());
     for t in tasks {
         let res = tokio::time::timeout(Duration::from_secs(15), t)
             .await
