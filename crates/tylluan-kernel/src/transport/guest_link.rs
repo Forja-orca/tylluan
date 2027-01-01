@@ -66,15 +66,39 @@ pub async fn bind(key: SecretKey, relay: &str, alpns: Vec<Vec<u8>>) -> anyhow::R
     Ok(builder.secret_key(key).alpns(alpns).bind().await?)
 }
 
-fn listed(config: &GuestLinkConfig, peer: &str) -> bool {
-    config.enabled && config.allow.iter().any(|k| k.trim() == peer)
+/// Where the allow list lives. The file is read on every check, so removing a
+/// key takes effect without a restart; an unreadable or invalid one allows
+/// nobody.
+#[derive(Clone)]
+pub struct Allow {
+    pub config: Arc<RwLock<TylluanConfig>>,
+    pub file: Option<std::path::PathBuf>,
+}
+
+#[derive(serde::Deserialize)]
+struct Section {
+    #[serde(default)]
+    guest_link: GuestLinkConfig,
+}
+
+impl Allow {
+    async fn listed(&self, peer: &str) -> bool {
+        let section = match &self.file {
+            Some(path) => match tokio::fs::read_to_string(path).await {
+                Ok(text) => toml::from_str::<Section>(&text).ok().map(|s| s.guest_link),
+                Err(_) => None,
+            },
+            None => Some(self.config.read().await.guest_link.clone()),
+        };
+        section.is_some_and(|c| c.enabled && c.allow.iter().any(|k| k.trim() == peer))
+    }
 }
 
 /// Accepts peers until `shutdown`.
 pub async fn serve(
     endpoint: Endpoint,
     app: axum::Router,
-    config: Arc<RwLock<TylluanConfig>>,
+    allow: Allow,
     shutdown: CancellationToken,
 ) {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -90,13 +114,13 @@ pub async fn serve(
             incoming.refuse();
             continue;
         };
-        let (app, config, shutdown) = (app.clone(), config.clone(), shutdown.clone());
+        let (app, allow, shutdown) = (app.clone(), allow.clone(), shutdown.clone());
         tokio::spawn(async move {
             let _slot = slot;
             match tokio::time::timeout(HEADER_LIMIT, incoming).await {
                 Ok(Ok(connection)) => tokio::select! {
                     () = shutdown.cancelled() => {}
-                    () = peer(connection, app, config) => {}
+                    () = peer(connection, app, allow) => {}
                 },
                 _ => tracing::debug!("guest link: handshake failed"),
             }
@@ -105,9 +129,9 @@ pub async fn serve(
     endpoint.close().await;
 }
 
-async fn peer(connection: Connection, app: axum::Router, config: Arc<RwLock<TylluanConfig>>) {
+async fn peer(connection: Connection, app: axum::Router, allow: Allow) {
     let id = connection.remote_id().to_string();
-    if !listed(&config.read().await.guest_link, &id) {
+    if !allow.listed(&id).await {
         tracing::warn!("guest link: refused key {id}");
         connection.close(1u32.into(), b"not allowed");
         return;
@@ -117,7 +141,7 @@ async fn peer(connection: Connection, app: axum::Router, config: Arc<RwLock<Tyll
     loop {
         tokio::select! {
             _ = recheck.tick() => {
-                if !listed(&config.read().await.guest_link, &id) {
+                if !allow.listed(&id).await {
                     connection.close(1u32.into(), b"revoked");
                     return;
                 }
@@ -125,13 +149,13 @@ async fn peer(connection: Connection, app: axum::Router, config: Arc<RwLock<Tyll
             accepted = connection.accept_bi() => {
                 let Ok((send, recv)) = accepted else { return };
                 let Ok(slot) = streams.clone().try_acquire_owned() else { continue };
-                let (app, config, id) = (app.clone(), config.clone(), id.clone());
+                let (app, allow, id) = (app.clone(), allow.clone(), id.clone());
                 tokio::spawn(async move {
                     let _slot = slot;
                     let service = hyper::service::service_fn(move |request| {
-                        let (app, config, id) = (app.clone(), config.clone(), id.clone());
+                        let (app, allow, id) = (app.clone(), allow.clone(), id.clone());
                         async move {
-                            Ok::<_, Infallible>(gate(request, app, config, &id).await)
+                            Ok::<_, Infallible>(gate(request, app, allow, &id).await)
                         }
                     });
                     let io = TokioIo::new(tokio::io::join(recv, send));
@@ -157,14 +181,14 @@ fn refuse(status: StatusCode) -> Response<Body> {
 async fn gate(
     request: Request<hyper::body::Incoming>,
     app: axum::Router,
-    config: Arc<RwLock<TylluanConfig>>,
+    allow: Allow,
     peer: &str,
 ) -> Response<Body> {
+    if !allow.listed(peer).await {
+        return refuse(StatusCode::FORBIDDEN);
+    }
     {
-        let config = config.read().await;
-        if !listed(&config.guest_link, peer) {
-            return refuse(StatusCode::FORBIDDEN);
-        }
+        let config = allow.config.read().await;
         let bearer = request
             .headers()
             .get(header::AUTHORIZATION)

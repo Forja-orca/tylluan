@@ -850,7 +850,11 @@ async fn start_guest_link(
     let endpoint = guest_link::bind(key, &link.relay, vec![guest_link::ALPN.to_vec()]).await?;
     let ports: Vec<String> = endpoint.bound_sockets().iter().map(|s| s.port().to_string()).collect();
     let id = format!("{} (udp {})", endpoint.id(), ports.join(", "));
-    tokio::spawn(guest_link::serve(endpoint, app, config, shutdown));
+    let allow = guest_link::Allow {
+        config,
+        file: crate::config::TylluanConfig::find_config_file(),
+    };
+    tokio::spawn(guest_link::serve(endpoint, app, allow, shutdown));
     Ok(id)
 }
 

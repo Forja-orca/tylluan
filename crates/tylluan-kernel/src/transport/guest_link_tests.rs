@@ -8,7 +8,8 @@ const MINE: &str = "/api/v1/coloquio/channels/invitado-ana/messages";
 
 struct Rig {
     host: EndpointAddr,
-    config: Arc<RwLock<TylluanConfig>>,
+    file: std::path::PathBuf,
+    _dir: tempfile::TempDir,
     hits: Arc<AtomicUsize>,
     stop: CancellationToken,
 }
@@ -23,6 +24,11 @@ async fn endpoint() -> Endpoint {
     bind(SecretKey::generate(), "disabled", vec![ALPN.to_vec()])
         .await
         .unwrap()
+}
+
+fn write_list(file: &Path, keys: &str) {
+    let text = format!("[guest_link]\nenabled = true\nallow = [{keys}]\n");
+    std::fs::write(file, text).unwrap();
 }
 
 /// A host whose router echoes what it was given and counts the calls.
@@ -43,8 +49,10 @@ async fn rig(allow: &[&Endpoint]) -> Rig {
         }
     });
     let mut config = TylluanConfig::default();
-    config.guest_link.enabled = true;
-    config.guest_link.allow = allow.iter().map(|e| e.id().to_string()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tylluan.toml");
+    let keys: Vec<String> = allow.iter().map(|e| format!("\"{}\"", e.id())).collect();
+    write_list(&file, &keys.join(", "));
     let acl = &mut config.security.acl;
     acl.tokens.insert(GUEST.into(), "invitado:invitado-ana".into());
     acl.tokens.insert(AGENT.into(), "admin".into());
@@ -60,10 +68,15 @@ async fn rig(allow: &[&Endpoint]) -> Rig {
         host = host.with_ip_addr(SocketAddr::new(ip, addr.port()));
     }
     let stop = CancellationToken::new();
-    tokio::spawn(serve(server, app, config.clone(), stop.clone()));
+    let list = Allow {
+        config,
+        file: Some(file.clone()),
+    };
+    tokio::spawn(serve(server, app, list, stop.clone()));
     Rig {
         host,
-        config,
+        file,
+        _dir: dir,
         hits,
         stop,
     }
@@ -142,10 +155,22 @@ async fn removing_the_key_cuts_the_live_connection() {
     let rig = rig(&[&visitor]).await;
     let connection = dial(&visitor, &rig).await;
     ask(&connection, MINE, Some(GUEST)).await.unwrap();
-    rig.config.write().await.guest_link.allow.clear();
+    write_list(&rig.file, "");
     let closed = tokio::time::timeout(Duration::from_secs(8), connection.closed()).await;
     assert!(closed.is_ok(), "the live connection is closed");
     assert!(ask(&connection, MINE, Some(GUEST)).await.is_err());
+    assert_eq!(rig.hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_broken_list_allows_nobody() {
+    let visitor = endpoint().await;
+    let rig = rig(&[&visitor]).await;
+    let connection = dial(&visitor, &rig).await;
+    ask(&connection, MINE, Some(GUEST)).await.unwrap();
+    std::fs::write(&rig.file, "[guest_link\nallow = ").unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(8), connection.closed()).await;
+    assert!(closed.is_ok(), "an invalid file closes the connection");
     assert_eq!(rig.hits.load(Ordering::SeqCst), 1);
 }
 
@@ -155,4 +180,10 @@ fn the_node_key_is_kept_between_starts() {
     let first = load_or_create_key(dir.path()).unwrap();
     let second = load_or_create_key(dir.path()).unwrap();
     assert_eq!(first.public(), second.public());
+}
+
+#[test]
+fn the_link_is_born_off() {
+    let born = GuestLinkConfig::default();
+    assert!(!born.enabled && born.allow.is_empty());
 }
