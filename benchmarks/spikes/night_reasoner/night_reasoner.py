@@ -5,7 +5,7 @@ recall_feedback patterns and generate actionable insights for the fleet.
 
 Pattern: small model + real data → actionable nightly report.
 """
-import json, sqlite3, time, sys
+import sqlite3, time
 from pathlib import Path
 import numpy as np
 import onnxruntime as ort

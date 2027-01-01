@@ -15,7 +15,7 @@ from collections import Counter
 
 # G6: Import canonical guild catalog (single source of truth)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from tools.guild_catalog import GUILDS, ROUTABLE_IDS
+from tools.guild_catalog import GUILDS
 
 OUTPUT_JSON = Path("benchmarks/dataset_i7_routing_curated.json")
 AUDIT_DB = Path("data/guild_audit.db")

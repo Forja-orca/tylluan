@@ -18,10 +18,8 @@ Usage:
 import sys
 import json
 import time
-import math
 import re
 import argparse
-import http.client
 import threading
 import urllib.request
 import urllib.error

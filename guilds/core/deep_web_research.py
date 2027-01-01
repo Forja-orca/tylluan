@@ -31,7 +31,7 @@ _MAX_RESULTS = 20
 
 
 @mcp.tool()
-async def web_search(
+async def deep_web_search(
     query: str,
     max_results: int = 8,
     region: str = "wt-wt",

@@ -2,7 +2,7 @@ use axum::{
     Json,
     extract::{State, Path, Query},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use std::sync::Arc;
 use serde::Deserialize;
@@ -10,6 +10,117 @@ use crate::transport::http::auth::{operator_gate_allows, AclAuthKind};
 use crate::transport::http::HttpState;
 use tracing::warn;
 use crate::memory::mailbox::BlackboardMessage;
+
+// ─── Canal de invitado (5.4, 5.5, 5.6) ────────────────────────────────────
+// Los canales `invitado-*` viven en una base aparte que solo abre este
+// modulo: ni la memoria, ni los procesos de fondo, ni los resumenes la ven.
+// Publicar en ellos no encola trabajos, no deja trazas, no avisa a nadie y
+// no sale por SSE. Se leen a peticion y marcados como no fiables.
+
+/// Tope de un mensaje de invitado.
+const GUEST_MAX_BYTES: usize = 16 * 1024;
+const UNTRUSTED_PREFIX: &str = "[NO FIABLE - invitado] ";
+
+type Store = Arc<crate::memory::coloquio::ColoquioDb>;
+
+/// Id canonico si el canal es de invitado.
+pub(crate) fn guest_channel_id(id: &str) -> Option<String> {
+    let canonical = crate::memory::coloquio::normalize_channel_id(id);
+    canonical
+        .starts_with(crate::transport::http::auth::GUEST_CHANNEL_PREFIX)
+        .then_some(canonical)
+}
+
+pub(crate) fn guest_store() -> anyhow::Result<Store> {
+    static OPEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Store>>> =
+        std::sync::LazyLock::new(Default::default);
+    let path = crate::config::data_file("coloquio_invitados.db");
+    let mut open = OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(store) = open.get(&path) {
+        return Ok(store.clone());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let store = Arc::new(crate::memory::coloquio::ColoquioDb::new(&path.to_string_lossy())?);
+    open.insert(path, store.clone());
+    Ok(store)
+}
+
+/// El almacen que toca para un canal, con su id.
+// El `Err` es la respuesta HTTP ya montada, igual que en los handlers.
+#[allow(clippy::result_large_err)]
+fn store_for(state: &HttpState, id: &str) -> Result<(Store, String, bool), Response> {
+    match guest_channel_id(id) {
+        Some(channel) => match guest_store() {
+            Ok(store) => Ok((store, channel, true)),
+            Err(e) => Err(server_error(e)),
+        },
+        None => Ok((state.coloquio.clone(), id.to_string(), false)),
+    }
+}
+
+fn server_error(e: anyhow::Error) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
+}
+
+pub(crate) async fn create_guest_channel(channel: &str) -> anyhow::Result<()> {
+    let store = guest_store()?;
+    if !store.channel_exists(channel).await {
+        store.create_channel(channel, channel).await?;
+    }
+    Ok(())
+}
+
+/// Lo que lee alguien que no es el invitado lleva la marca en el propio texto.
+fn mark_untrusted(messages: &mut [crate::memory::coloquio::ColoquioMessage]) {
+    let guest_reader = crate::transport::http::auth::current_acl_role()
+        .is_some_and(|r| crate::transport::http::auth::guest_channel_of(&r).is_some());
+    if guest_reader {
+        return;
+    }
+    for m in messages.iter_mut().filter(|m| m.role == "guest") {
+        m.content = format!("{UNTRUSTED_PREFIX}{}", m.content);
+    }
+}
+
+async fn post_guest_channel(channel: &str, author: &str, role: &str, content: &str, metadata: &str) -> Response {
+    let from_guest = crate::transport::http::auth::current_acl_role()
+        .is_some_and(|r| crate::transport::http::auth::guest_channel_of(&r).is_some());
+    let (role, metadata, content) = if from_guest {
+        // 5.6: el filtro de inyeccion se aplica siempre al invitado, haya o no
+        // caracteres ocultos; sus metadatos se descartan.
+        if content.len() > GUEST_MAX_BYTES {
+            return (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({
+                "error": "guest_message_too_large", "limit_bytes": GUEST_MAX_BYTES
+            }))).into_response();
+        }
+        if crate::security::poison_patterns::matches_injection_pattern(content) {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+                "error": "injection_pattern_rejected",
+                "reason": "content matches a known prompt-injection pattern and was not stored"
+            }))).into_response();
+        }
+        (
+            "guest",
+            r#"{"guest":true,"untrusted":true}"#,
+            crate::security::poison_patterns::sanitize_display_text(content),
+        )
+    } else {
+        (role, metadata, content.to_string())
+    };
+    let posted = match guest_store() {
+        Ok(store) => store.post_message(channel, author, role, &content, metadata).await,
+        Err(e) => Err(e),
+    };
+    match posted {
+        Ok(msg) => (StatusCode::CREATED, Json(serde_json::json!({
+            "msg_id": msg.msg_id, "turn": msg.turn, "channel_id": channel,
+            "untrusted": true, "mentions_notified": [],
+        }))).into_response(),
+        Err(e) => server_error(e),
+    }
+}
 
 #[derive(Deserialize)]
 pub struct ColoquioCreateChannelRequest {
@@ -284,7 +395,13 @@ pub struct ColoquioMarkReadRequest {
 
 pub async fn coloquio_list_channels(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
     match state.coloquio.list_channels().await {
-        Ok(channels) => Json(serde_json::json!({ "channels": channels })).into_response(),
+        Ok(mut channels) => {
+            match guest_store() {
+                Ok(store) => channels.extend(store.list_channels().await.unwrap_or_default()),
+                Err(e) => warn!("coloquio: almacen de invitados no disponible: {e}"),
+            }
+            Json(serde_json::json!({ "channels": channels })).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
 }
@@ -293,7 +410,11 @@ pub async fn coloquio_create_channel(
     State(state): State<Arc<HttpState>>,
     Json(req): Json<ColoquioCreateChannelRequest>,
 ) -> impl IntoResponse {
-    match state.coloquio.create_channel(&req.channel_id, &req.name).await {
+    let (store, channel_id, _) = match store_for(&state, &req.channel_id) {
+        Ok(found) => found,
+        Err(refusal) => return refusal,
+    };
+    match store.create_channel(&channel_id, &req.name).await {
         Ok(ch) => (StatusCode::CREATED, Json(serde_json::json!({ "channel": ch }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
@@ -306,28 +427,37 @@ pub async fn coloquio_get_thread(
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(no_limit());
     let offset = q.offset.unwrap_or(0);
+    let (store, id, guest) = match store_for(&state, &id) {
+        Ok(found) => found,
+        Err(refusal) => return refusal,
+    };
     let res = if let Some(since) = q.since_turn {
         let lim = if limit < no_limit() { limit as usize } else { 1000 };
-        state.coloquio.get_messages_since(&id, since, lim).await
+        store.get_messages_since(&id, since, lim).await
     } else if let Some(before) = q.before_turn {
-        state.coloquio.get_messages_before(&id, before, limit).await
+        store.get_messages_before(&id, before, limit).await
     } else if q.offset.is_some() {
-        state.coloquio.get_thread(&id, limit, offset).await
+        store.get_thread(&id, limit, offset).await
     } else if limit < no_limit() {
-        state.coloquio.get_thread_tail(&id, limit).await
+        store.get_thread_tail(&id, limit).await
     } else {
-        state.coloquio.get_thread(&id, limit, 0).await
+        store.get_thread(&id, limit, 0).await
     };
 
     match res {
-        Ok(messages) => Json(serde_json::json!({
+        Ok(mut messages) => {
+            if guest { mark_untrusted(&mut messages) }
+            Json(serde_json::json!({
+            "untrusted": guest,
             "channel_id": id,
             "messages": messages,
             "count": messages.len(),
             "offset": offset,
             "since_turn": q.since_turn,
             "before_turn": q.before_turn,
-        })).into_response(),
+        }))
+            .into_response()
+        },
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
 }
@@ -337,8 +467,15 @@ pub async fn coloquio_search(
     Path(id): Path<String>,
     Query(q): Query<ColoquioSearchQuery>,
 ) -> impl IntoResponse {
-    match state.coloquio.search_messages(&id, &q.q, q.limit).await {
-        Ok(messages) => Json(serde_json::json!({ "channel_id": id, "keyword": q.q, "messages": messages, "count": messages.len() })).into_response(),
+    let (store, id, guest) = match store_for(&state, &id) {
+        Ok(found) => found,
+        Err(refusal) => return refusal,
+    };
+    match store.search_messages(&id, &q.q, q.limit).await {
+        Ok(mut messages) => {
+            if guest { mark_untrusted(&mut messages) }
+            Json(serde_json::json!({ "channel_id": id, "keyword": q.q, "untrusted": guest, "count": messages.len(), "messages": messages })).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
 }
@@ -347,11 +484,32 @@ pub async fn coloquio_get_turn(
     State(state): State<Arc<HttpState>>,
     Path((id, turn)): Path<(String, i64)>,
 ) -> impl IntoResponse {
-    match state.coloquio.get_turn(&id, turn).await {
-        Ok(Some(msg)) => Json(serde_json::json!({ "message": msg })).into_response(),
+    let (store, id, guest) = match store_for(&state, &id) {
+        Ok(found) => found,
+        Err(refusal) => return refusal,
+    };
+    match store.get_turn(&id, turn).await {
+        Ok(Some(mut msg)) => {
+            if guest { mark_untrusted(std::slice::from_mut(&mut msg)) }
+            Json(serde_json::json!({ "message": msg, "untrusted": guest })).into_response()
+        }
         Ok(None) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": format!("turn {} not found in channel '{}'", turn, id) }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
+}
+
+/// Metadata que se guarda: la del cliente, más la marca de no confiable si
+/// el contenido casa con un patrón de inyección (el cliente no puede quitarla).
+fn server_metadata(client: &str, content: &str) -> String {
+    if !crate::security::poison_patterns::matches_injection_pattern(content) {
+        return client.to_string();
+    }
+    let mut meta = serde_json::from_str::<serde_json::Value>(client)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    crate::security::trust::mark_if_layer1_flagged(&mut meta, content, "coloquio");
+    meta.to_string()
 }
 
 pub async fn coloquio_post_message(
@@ -383,7 +541,9 @@ pub async fn coloquio_post_message(
     // DB layer with a 400 whose message contains no client input (the old
     // path surfaced them as a 500 echoing the raw id). Existing channels of
     // any id keep working (backward compat preserved).
-    if !state.coloquio.channel_exists(&id).await
+    let guest = guest_channel_id(&id);
+    if guest.is_none()
+        && !state.coloquio.channel_exists(&id).await
         && !crate::memory::coloquio::is_valid_channel_slug(&id)
     {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
@@ -425,7 +585,14 @@ pub async fn coloquio_post_message(
             }))).into_response();
         }
     };
-    match state.coloquio.post_message(&id, &author, &role, &req.content, &req.metadata).await {
+    if let Some(channel) = guest {
+        return post_guest_channel(&channel, &author, &role, &req.content, &req.metadata).await;
+    }
+    // ASI06 Capa 1: la marca la pone el servidor antes de persistir. El
+    // flywheel solo la hereda del mensaje, así que sin esto un texto visible
+    // que casa con los patrones se indexaba limpio.
+    let metadata = server_metadata(&req.metadata, &req.content);
+    match state.coloquio.post_message(&id, &author, &role, &req.content, &metadata).await {
         Ok(msg) => {
             let job_payload = serde_json::json!({
                 "channel_id": id,
@@ -535,13 +702,18 @@ pub async fn coloquio_new_messages(
     Query(q): Query<ColoquioNewQuery>,
 ) -> impl IntoResponse {
     let reader = forced_identity(&q.reader);
-    match state.coloquio.get_new_messages(&id, &reader, q.limit).await {
-        Ok(msgs) => {
+    let (store, id, guest) = match store_for(&state, &id) {
+        Ok(found) => found,
+        Err(refusal) => return refusal,
+    };
+    match store.get_new_messages(&id, &reader, q.limit).await {
+        Ok(mut msgs) => {
             if q.mark_read
                 && let Some(last) = msgs.last() {
-                    let _ = state.coloquio.mark_read(&id, &reader, last.turn).await;
+                    let _ = store.mark_read(&id, &reader, last.turn).await;
                 }
-            (StatusCode::OK, Json(serde_json::json!({ "channel_id": id, "reader": reader, "messages": msgs }))).into_response()
+            if guest { mark_untrusted(&mut msgs) }
+            (StatusCode::OK, Json(serde_json::json!({ "channel_id": id, "reader": reader, "untrusted": guest, "messages": msgs }))).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
@@ -554,7 +726,11 @@ pub async fn coloquio_mark_read(
     Json(req): Json<ColoquioMarkReadRequest>,
 ) -> impl IntoResponse {
     let reader_id = forced_identity(&req.reader_id);
-    match state.coloquio.mark_read(&id, &reader_id, req.turn).await {
+    let (store, id, _) = match store_for(&state, &id) {
+        Ok(found) => found,
+        Err(refusal) => return refusal,
+    };
+    match store.mark_read(&id, &reader_id, req.turn).await {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "channel_id": id, "reader_id": reader_id, "last_read_turn": req.turn }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
@@ -567,7 +743,12 @@ pub async fn coloquio_delete_channel(
     Path(id): Path<String>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let archive = q.get("archive").map(|v| v == "true").unwrap_or(false);
+    let (store, id, guest) = match store_for(&state, &id) {
+        Ok(found) => found,
+        Err(refusal) => return refusal,
+    };
+    // 5.5: un canal de invitado no se archiva en la memoria.
+    let archive = !guest && q.get("archive").map(|v| v == "true").unwrap_or(false);
     let mut archived_node_id: Option<String> = None;
 
     if archive {
@@ -586,7 +767,7 @@ pub async fn coloquio_delete_channel(
         }
     }
 
-    match state.coloquio.delete_channel(&id).await {
+    match store.delete_channel(&id).await {
         Ok(deleted_msgs) => (StatusCode::OK, Json(serde_json::json!({
             "deleted": true,
             "channel_id": id,
@@ -611,6 +792,9 @@ pub async fn coloquio_post_typing(
     Path(id): Path<String>,
     Json(req): Json<ColoquioTypingRequest>,
 ) -> impl IntoResponse {
+    if guest_channel_id(&id).is_some() {
+        return StatusCode::OK;
+    }
     let _ = state.broadcast_tx.send(serde_json::json!({
         "type": "coloquio:typing",
         "channel_id": id,

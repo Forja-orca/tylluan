@@ -35,7 +35,7 @@ MEMORY = [
     (20, 70, 200, "tool", True, ("tylluan_remember", "store"), ("tylluan_remember", "guardar")),
     (270, 70, 220, "guard", True, ("Injection filter", "known patterns rejected"), ("Filtro de inyección", "rechaza patrones conocidos")),
     (540, 70, 210, "memory", True, ("SilvaDB", "text, graph, vectors"), ("SilvaDB", "texto, grafo, vectores")),
-    (780, 70, 200, "memory", False, ("Nothing deletes itself", "archive; only you delete"), ("Nada se borra solo", "se archiva; borras tú")),
+    (780, 70, 200, "memory", True, ("Nothing deletes itself", "archive; only you delete"), ("Nada se borra solo", "se archiva; borras tú")),
     (20, 230, 200, "tool", True, ("tylluan_recall", "ask"), ("tylluan_recall", "preguntar")),
     (270, 230, 220, "memory", True, ("Ranked any-word search", "BM25, no model needed"), ("Cualquier palabra, ordenado", "BM25, sin modelos")),
     (540, 230, 210, "memory", True, ("Vectors and graph", "optional, with a model"), ("Vectores y grafo", "opcional, con modelo")),
@@ -45,7 +45,7 @@ MEMORY = [
 MAP_ARROWS = [(220, 109, 268, 109, True), (220, 219, 268, 130, True), (490, 109, 538, 109, True), (750, 109, 778, 109, True),
               (645, 150, 645, 178, False), (490, 109, 538, 329, False), (750, 109, 778, 329, True), (750, 119, 778, 439, True),
               (220, 439, 268, 439, False), (490, 439, 538, 439, False), (750, 439, 778, 439, False)]
-MEMORY_ARROWS = [(220, 109, 268, 109, True), (490, 109, 538, 109, True), (750, 109, 778, 109, False), (220, 269, 268, 269, True),
+MEMORY_ARROWS = [(220, 109, 268, 109, True), (490, 109, 538, 109, True), (750, 109, 778, 109, True), (220, 269, 268, 269, True),
                  (490, 269, 538, 269, True), (750, 269, 778, 269, True), (645, 150, 645, 228, True)]
 TEXT = {
     "en": {"map": "Tylluan: what exists on main (colour) and the goal (faded)", "mem": "Memory: what exists on main (colour) and the goal (faded)",

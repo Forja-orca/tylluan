@@ -121,14 +121,11 @@ describe('useColoquioMentions', () => {
 })
 
 describe('useSSEBridgeEvents', () => {
-  it('routes dream-cycle and federation events to notifications and cleans up', () => {
+  it('routes federation events to notifications and cleans up', () => {
     const notify = vi.fn()
     const { unmount } = renderHook(() => useSSEBridgeEvents({ notify }))
 
     act(() => {
-      window.dispatchEvent(new CustomEvent('nexus_event_dream_cycle_complete', {
-        detail: { duplicates_merged: 2, clusters_consolidated: 3, nodes_decayed: 4 },
-      }))
       window.dispatchEvent(new CustomEvent('nexus_event_federation_sync', {
         detail: { peer: 'node-b', count: 7 },
       }))
@@ -136,12 +133,6 @@ describe('useSSEBridgeEvents', () => {
 
     expect(notify).toHaveBeenNthCalledWith(
       1,
-      'Cognitive consolidation cycle (NREM) completed. Merged duplicates: 2, consolidated clusters: 3, decayed nodes: 4.',
-      'info',
-      'NREM Consolidation',
-    )
-    expect(notify).toHaveBeenNthCalledWith(
-      2,
       'Federation sync completed with node-b. Synchronized 7 knowledge nodes.',
       'info',
       'P2P Federation',

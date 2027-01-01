@@ -15,7 +15,6 @@ import argparse
 import asyncio
 import time
 import statistics
-import json
 import os
 import sys
 from dataclasses import dataclass

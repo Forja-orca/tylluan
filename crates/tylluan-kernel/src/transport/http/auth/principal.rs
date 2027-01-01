@@ -204,6 +204,16 @@ impl Principal {
         self.tier(acl) < RoleTier::Writer
     }
 
+    /// 4.4/4.6: ¿se le aplican los frenos? Invitado, guest, reader, roles
+    /// sin escritura, guilds y ausencia de principal. El operador y los
+    /// agentes que el dio de alta con todo, no.
+    pub fn is_restricted(&self, acl: &AclConfig) -> bool {
+        if self.is_operator() {
+            return false;
+        }
+        self.auth_kind == Some(AclAuthKind::GuildToken) || self.tier(acl) < RoleTier::Writer
+    }
+
     pub fn tier(&self, acl: &AclConfig) -> RoleTier {
         if self.is_operator() {
             return RoleTier::Admin;

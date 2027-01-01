@@ -1,7 +1,7 @@
 //! T-DSH-114: interruptor del centinela por MCP (`tylluan_do`).
 //!
 //! Deterministic intents, no guild routing and no new MCP tool (CONTRACT-01
-//! keeps exactly 6 sovereign tools):
+//! keeps exactly 5 sovereign tools):
 //! - `sentinel status` / `sentinel estado` / `estado centinela` / `estado del centinela`
 //! - `sentinel mode <off|observe|enforce>` / `modo centinela <...>` / `sentinel <...>`
 //!

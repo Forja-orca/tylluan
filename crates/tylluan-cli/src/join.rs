@@ -17,8 +17,9 @@ pub enum AgentsAction {
     /// Approve the request showing this code
     Approve {
         code: String,
-        /// `reader`, or `writer` to also let it save memories
-        #[arg(long, default_value = "reader")]
+        /// `pleno` (memory and every guild), `writer`, `reader`, or `invitado`
+        /// (only its own guest channel)
+        #[arg(long, default_value = "pleno")]
         role: String,
         /// Identity of the agent (default: the name it asked for)
         #[arg(long)]
@@ -232,7 +233,7 @@ async fn enrol(origin: &str, client_name: &str, card_name: &str, poll: Duration)
     println!("Enrolment requested as '{card_name}'. Code: {code}");
     println!("Ask the operator to run, in their own terminal, within {} minutes:", expires / 60);
     println!("    tylluan-cli agents approve {code}{target}");
-    println!("(add --role writer to let this agent save memories)");
+    println!("(it gets memory and every guild; use --role reader or --role invitado to limit it)");
     println!("Waiting...");
 
     let claim = json!({ "request_id": request["request_id"], "claim_secret": request["claim_secret"] });

@@ -514,10 +514,8 @@ fi
 # instancia. Crear una .venv por instancia sería disco y tiempo tirados, y el
 # `.venv` que usa el kernel sería otro (el del default) sin decirlo.
 say "Python guilds (45 tools):"
+# Solo la carpeta instalada: el directorio actual nunca aporta listas (R11).
 GUILD_REQ="${BIN_DIR}/guilds"
-if [ ! -f "${GUILD_REQ}/requirements.txt" ]; then
-  GUILD_REQ="guilds"
-fi
 VENV_DIR="${TYLLUAN_HOME}/.venv"
 VENV_PY="${VENV_DIR}/bin/python"
 REQ_HASHES="${GUILD_REQ}/requirements-hashes.txt"
@@ -606,6 +604,14 @@ if [ "$SKIP_GUILD_DEPS" -eq 1 ]; then
   # quedaran abajo a posta; el gate U54 no debe fallar la instalacion por ello.
   U54_GUILD_DEPS_SKIPPED=1
 elif [ -x "${VENV_PY}" ] && "${VENV_PY}" -c 'from mcp.server.fastmcp import FastMCP; import psutil' >/dev/null 2>&1; then
+  # CAMINO 6.5: una instalacion vieja se pone al dia con las versiones fijadas
+  # de este release. Si falla (sin red) se queda lo que habia.
+  # Solo la lista del release instalado, nunca una carpeta del directorio actual.
+  PINNED_HASHES="${BIN_DIR}/guilds/requirements-hashes.txt"
+  if [ -f "${PINNED_HASHES}" ]; then
+    "${VENV_PY}" -I -m pip install --require-hashes --only-binary=:all: --disable-pip-version-check --quiet --timeout 10 --retries 1 -r "${PINNED_HASHES}" \
+      || warn "  AVISO: no se pudieron actualizar las dependencias; siguen las que habia."
+  fi
   say "  guild deps OK in ${VENV_DIR}"
 else
   GUILD_PY=""

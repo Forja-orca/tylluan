@@ -100,7 +100,7 @@ impl super::SilvaDB {
     /// Find nodes that have edges from both agents (shared knowledge).
     /// Returns nodes that both `agent_a` and `agent_b` have edges pointing to, ordered by weight descending.
     pub async fn find_shared_knowledge(&self, agent_a: &str, agent_b: &str, limit: usize) -> Result<Vec<GraphNode>> {
-        tokio::task::block_in_place(|| {
+        let mut found = tokio::task::block_in_place(|| -> Result<Vec<GraphNode>> {
             let conn = self.conn.blocking_lock();
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT n.id, n.type, n.content, n.metadata, n.weight, n.protected, n.conflicted, n.topic_key, n.created_at, n.updated_at, n.shareable, n.valid_from, n.valid_until, n.provenance
@@ -137,13 +137,15 @@ impl super::SilvaDB {
                 results.push(row?);
             }
             Ok(results)
-        })
+        })?;
+        self.retain_visible_to_request(&mut found, |n| n.id.as_str()).await;
+        Ok(found)
     }
 
     /// BFS traversal from a start node, collecting context up to max_depth hops.
     /// Uses a single lock acquisition for the entire traversal to ensure snapshot isolation.
     pub async fn get_context(&self, start_node_id: &str, max_depth: usize) -> Result<Vec<GraphNode>> {
-        tokio::task::block_in_place(|| {
+        let mut found = tokio::task::block_in_place(|| -> Result<Vec<GraphNode>> {
             let conn = self.conn.blocking_lock();
             let mut visited = std::collections::HashSet::new();
             let mut current_level = vec![start_node_id.to_string()];
@@ -214,7 +216,9 @@ impl super::SilvaDB {
             }
 
             Ok(results)
-        })
+        })?;
+        self.retain_visible_to_request(&mut found, |n| n.id.as_str()).await;
+        Ok(found)
     }
 
     /// Find the shortest undirected edge path between two nodes, capped by max_depth hops.

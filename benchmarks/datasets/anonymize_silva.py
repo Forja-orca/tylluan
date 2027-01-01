@@ -13,7 +13,6 @@ Guarantees:
   dense embeddings (node_embeddings), and sparse vectors (node_sparse_embeddings) preserved.
 """
 
-import os
 import re
 import shutil
 import sqlite3

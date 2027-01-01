@@ -7,7 +7,6 @@ Provides tools to get system metrics (CPU, memory, disk) without external depend
 from guilds.core import utils
 import asyncio
 import os
-import sys
 import psutil
 from mcp.server.fastmcp import FastMCP
 

@@ -38,13 +38,14 @@ pub mod metrics_exporter;
 pub mod federation;
 pub mod agent_cards;
 pub mod herdr;
-pub mod runtime_workflows;
 pub mod repo_map;
+pub mod sandbox_vm;
 pub mod process_isolation;
 pub mod eval;
-pub mod mlp;
 pub mod models;
 pub mod version_check;
+pub mod vault;
+
 
 #[cfg(test)]
 pub(crate) mod test_support;

@@ -285,7 +285,6 @@ fn point_slot_mut<'a>(
 ) -> Option<&'a mut crate::config::InferencePointConfig> {
     let points = &mut cfg.inference.points;
     match name {
-        "decision" => Some(&mut points.decision),
         "grammar_judge" => Some(&mut points.grammar_judge),
         "sentinel" => Some(&mut points.sentinel),
         "chat" => Some(&mut points.chat),
@@ -473,19 +472,6 @@ mod tests {
         };
         let errors = apply_point_update(&current, "chat", &payload).unwrap_err();
         assert!(errors.iter().any(|e| e.contains("cloud_enabled=false")), "{errors:?}");
-    }
-
-    #[test]
-    fn point_update_accepts_loopback_systemone_without_opt_in() {
-        let current = crate::config::InferencePointConfig::default();
-        let payload = PointUpdatePayload {
-            provider: Some("systemone_http".into()),
-            endpoint: Some("http://127.0.0.1:8787/v1".into()),
-            ..Default::default()
-        };
-        let updated = apply_point_update(&current, "decision", &payload).unwrap();
-        assert_eq!(updated.provider(), "systemone_http");
-        assert!(!updated.is_cloud());
     }
 
     #[test]

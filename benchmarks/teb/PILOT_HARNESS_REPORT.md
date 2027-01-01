@@ -1,4 +1,9 @@
-# REPORT: TEB-Pilot-50 Real Agent Multi-Run Benchmark
+# REPORT: TEB-Pilot-50 Multi-Run Benchmark (v1, SUPERSEDED)
+
+> **Superseded by [PILOT_HARNESS_REPORT_v2.md](PILOT_HARNESS_REPORT_v2.md). Do not cite these numbers.**
+> The v1 harness leaked ground truth, and its `auto` provider could answer with a
+> heuristic simulation while labelling the run as a real agent. The leak is closed;
+> a validation of the product with a real LLM is still pending.
 
 **Date:** 2026-09-26 17:52:22 UTC  
 **Runs Evaluated:** 3 (Seeds: 42..44)  

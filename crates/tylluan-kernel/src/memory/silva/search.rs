@@ -5,6 +5,11 @@ use std::collections::HashMap;
 
 use super::{ExpectedEmbedding, GraphNode};
 
+/// Peso de vectores y grafo frente al texto en la búsqueda directa. Medido en
+/// los bancos de recuerdo: con 1.0 bajan los aciertos; quitándolos se pierden
+/// preguntas que el texto solo no halla.
+const DIRECT_DENSE_WEIGHT: f32 = 0.5;
+
 /// T1277-D: per-candidate mirror of the `get_stale_embeddings` freshness
 /// predicate. A stored row is compatible with THIS process's engine iff its
 /// `model_name` matches and its `model_hash` is either unknown (NULL or the
@@ -28,7 +33,7 @@ pub(crate) fn embedding_row_matches_engine(
 }
 
 /// ADR-011 §Fase 3: per-recall retrieval-quality features, recorded alongside
-/// `rank_position` in `recall_feedback` so the LightReranker trains on real
+/// `rank_position` in `recall_feedback` so the feedback log keeps real
 /// signals instead of the constant proxies (0.0 / 0.5) that carried zero
 /// variance. `None` = genuinely not computable (e.g. graph skip, or the
 /// recall_cache path that never passes through `search_hybrid`) — never a
@@ -49,6 +54,12 @@ impl super::SilvaDB {
     /// Pure Rust vector cosine similarity search on the graph.
     /// Fast path: HNSW → IVF → linear fallback.
     pub async fn search_vector(&self, query_embedding: &[f32], limit: usize) -> Result<Vec<(GraphNode, f32)>> {
+        let mut results = self.search_vector_all(query_embedding, limit).await?;
+        self.retain_visible(&mut results, |(n, _)| n.id.as_str()).await;
+        Ok(results)
+    }
+
+    async fn search_vector_all(&self, query_embedding: &[f32], limit: usize) -> Result<Vec<(GraphNode, f32)>> {
         // Fast path: HNSW if index is built (approximate, best for large datasets)
         let hnsw_result = self.search_vector_hnsw(query_embedding, limit).await;
         if let Ok(ref results) = hnsw_result
@@ -440,6 +451,21 @@ impl super::SilvaDB {
         type_filter: Option<&str>,
         skip_graph: bool,
     ) -> Result<(Vec<(GraphNode, f32)>, SearchMeta)> {
+        self.search_hybrid_weighted(query, query_embedding, limit, type_filter, skip_graph, 1.0).await
+    }
+
+    /// La fusión de `search_hybrid_detailed` con el peso de vectores y grafo
+    /// frente al texto (1.0 = todos igual).
+    #[allow(clippy::too_many_arguments)]
+    async fn search_hybrid_weighted(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        limit: usize,
+        type_filter: Option<&str>,
+        skip_graph: bool,
+        dense_weight: f32,
+    ) -> Result<(Vec<(GraphNode, f32)>, SearchMeta)> {
         const K: f32 = 60.0;
         let mut rrf_scores: HashMap<String, (GraphNode, f32)> = HashMap::new();
         // Always-on in the detailed variant (its whole point is the telemetry);
@@ -456,7 +482,7 @@ impl super::SilvaDB {
             // history). search_hybrid just consumes the passed embedding.
             vector_results = self.search_vector_ivf(emb, limit).await.unwrap_or_default();
             for (rank, (node, _score)) in vector_results.iter().enumerate() {
-                let rrf = 1.0 / (K + rank as f32 + 1.0);
+                let rrf = dense_weight / (K + rank as f32 + 1.0);
                 rrf_scores.entry(node.id.clone())
                     .and_modify(|e| e.1 += rrf)
                     .or_insert((node.clone(), rrf));
@@ -468,7 +494,7 @@ impl super::SilvaDB {
             let seed_ids: Vec<String> = vector_results.iter().map(|(node, _)| node.id.clone()).collect();
             if let Ok(graph_results) = self.local_query_graph(&seed_ids, limit).await {
                 for (rank, (node, _score)) in graph_results.into_iter().enumerate() {
-                    let rrf = 1.0 / (K + rank as f32 + 1.0);
+                    let rrf = dense_weight / (K + rank as f32 + 1.0);
                     // ADR-011 §Fase 3: record the graph's own contribution so
                     // recall_feedback can store score_graph per row. Additive
                     // telemetry — the fusion below is untouched.
@@ -559,6 +585,9 @@ impl super::SilvaDB {
             t != "routing_anchor" && t != "routing_anchor_archived"
         });
 
+        // 4.3: lo privado de otro agente, fuera antes de cortar por limite.
+        self.retain_visible(&mut final_results, |(n, _)| n.id.as_str()).await;
+
         // Apply post-RRF type filter if provided
         if let Some(filter) = type_filter {
             final_results.retain(|(node, _)| node.node_type.to_lowercase() == filter.to_lowercase());
@@ -583,19 +612,30 @@ impl super::SilvaDB {
         query_embedding: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<(GraphNode, f32)>> {
+        self.search_hybrid_active_for(query, query_embedding, limit, |_| true).await
+    }
+
+    /// Como [`Self::search_hybrid_active`], con el filtro de ámbito del
+    /// llamante: archivados y ajenos salen ANTES del corte por `limit`.
+    pub async fn search_hybrid_active_for(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        limit: usize,
+        visible: impl Fn(Option<&str>) -> bool + Send,
+    ) -> Result<Vec<(GraphNode, f32)>> {
         let source_limit = limit.saturating_mul(3).max(limit);
         let mut results = self
-            .search_hybrid(query, query_embedding, source_limit, None, false)
+            .search_hybrid_weighted(query, query_embedding, source_limit, None, false, DIRECT_DENSE_WEIGHT)
             .await
+            .map(|(results, _meta)| results)
             .unwrap_or_default();
-        let candidate_ids: Vec<String> = results.iter().map(|(n, _)| n.id.clone()).collect();
-        let archived_ids = self
-            .archived_lifecycle_ids_among(&candidate_ids)
-            .await
-            .unwrap_or_default();
-        if !archived_ids.is_empty() {
-            results.retain(|(n, _)| !archived_ids.contains(&n.id));
-        }
+        let ids: Vec<String> = results.iter().map(|(n, _)| n.id.clone()).collect();
+        let archived = self.archived_lifecycle_ids_among(&ids).await.unwrap_or_default();
+        let scopes = self.node_owner_scopes(&ids).await;
+        results.retain(|(n, _)| {
+            !archived.contains(&n.id) && visible(scopes.get(&n.id).and_then(|s| s.as_deref()))
+        });
         results.truncate(limit);
         Ok(results)
     }
@@ -855,6 +895,7 @@ impl super::SilvaDB {
                 results.retain(|(node, _)| !quarantined_ids.contains(&node.id));
             }
         }
+        self.retain_visible(results, |(n, _)| n.id.as_str()).await;
         if !include_archived {
             let archived_ids = self.archived_lifecycle_ids_among(
                 &results.iter().map(|(n, _)| n.id.clone()).collect::<Vec<_>>()
@@ -1011,7 +1052,10 @@ pub const LIKE_FALLBACK_WINDOW_ROWS: usize = 8000;
         types: Option<&[&str]>,
     ) -> Result<Vec<GraphNode>> {
         let t0 = std::time::Instant::now();
-        let r = self.search_impl(query, max_results, types, Self::LIKE_FALLBACK_WINDOW_ROWS).await;
+        let mut r = self.search_impl(query, max_results, types, Self::LIKE_FALLBACK_WINDOW_ROWS).await;
+        if let Ok(found) = r.as_mut() {
+            self.retain_visible(found, |n| n.id.as_str()).await;
+        }
         let ms = t0.elapsed().as_millis();
         if ms >= Self::SEARCH_SLOW_WARN_MS {
             let inicio: String = query.chars().take(80).collect();
@@ -1171,7 +1215,7 @@ pub const LIKE_FALLBACK_WINDOW_ROWS: usize = 8000;
     }
 
     pub async fn search_content(&self, query: &str, limit: usize) -> Result<Vec<String>> {
-        tokio::task::block_in_place(|| {
+        let mut ids = tokio::task::block_in_place(|| -> Result<Vec<String>> {
             let conn = self.conn.blocking_lock();
             let pattern = format!("%{query}%");
             let mut stmt = conn.prepare(
@@ -1183,7 +1227,112 @@ pub const LIKE_FALLBACK_WINDOW_ROWS: usize = 8000;
             let mut results = Vec::new();
             for row in rows { results.push(row?); }
             Ok(results)
+        })?;
+        self.retain_visible(&mut ids, |id| id.as_str()).await;
+        Ok(ids)
+    }
+
+    // ─── Memoria privada entre agentes (4.3) ─────────────────────────
+    // La memoria es compartida; lo que el operador marca como privado solo
+    // lo leen su dueño y el operador humano. La marca vive en su propia
+    // tabla para que reescribir el nodo no la borre.
+
+    pub(crate) fn ensure_privacy_table(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS node_privacy (
+                 node_id TEXT PRIMARY KEY,
+                 owner   TEXT NOT NULL DEFAULT ''
+             )",
+        )
+    }
+
+    /// Marca o desmarca un nodo como privado. Sin `owner`, el dueño es el
+    /// `agent_id` que escribio el nodo. `false` si el nodo no existe.
+    pub async fn set_node_private(&self, node_id: &str, private: bool, owner: Option<&str>) -> Result<Option<String>> {
+        tokio::task::block_in_place(|| {
+            let conn = self.conn.blocking_lock();
+            Self::ensure_privacy_table(&conn)?;
+            let written_by: Option<String> = match conn.query_row(
+                "SELECT CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.agent_id') END
+                 FROM nodes WHERE id = ?1",
+                params![node_id],
+                |r| r.get::<_, Option<String>>(0),
+            ) {
+                Ok(found) => found,
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            let owner = owner.map(str::to_string).or(written_by).unwrap_or_default();
+            if private {
+                conn.execute(
+                    "INSERT INTO node_privacy (node_id, owner) VALUES (?1, ?2)
+                     ON CONFLICT(node_id) DO UPDATE SET owner = excluded.owner",
+                    params![node_id, owner],
+                )?;
+            } else {
+                conn.execute("DELETE FROM node_privacy WHERE node_id = ?1", params![node_id])?;
+            }
+            Ok(Some(owner))
         })
+    }
+
+    /// Ids privados que la peticion actual no puede leer. Sin principal no se
+    /// lee nada privado (asi los procesos de fondo no lo mezclan); un error de
+    /// consulta oculta todo (fail-closed).
+    pub(crate) async fn hidden_private_ids(&self, ids: &[String]) -> std::collections::HashSet<String> {
+        let principal = crate::transport::http::auth::Principal::capture();
+        if ids.is_empty() || (principal.is_present() && principal.is_human_operator()) {
+            return std::collections::HashSet::new();
+        }
+        let viewer = principal.is_present().then(|| principal.origin_id());
+        let found: Result<std::collections::HashSet<String>> = tokio::task::block_in_place(|| {
+            let conn = self.conn.blocking_lock();
+            Self::ensure_privacy_table(&conn)?;
+            let mut hidden = std::collections::HashSet::new();
+            for chunk in ids.chunks(400) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                // Solo cuenta la marca del operador: `metadata.private` ya lo
+                // usan los nodos de identidad, que deben seguir visibles.
+                let sql = format!(
+                    "SELECT node_id, owner FROM node_privacy WHERE node_id IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id, owner) = row?;
+                    let mine = viewer
+                        .as_deref()
+                        .is_some_and(|v| crate::transport::http::auth::principal::same_agent_id(v, &owner));
+                    if !mine {
+                        hidden.insert(id);
+                    }
+                }
+            }
+            Ok(hidden)
+        });
+        found.unwrap_or_else(|e| {
+            tracing::warn!("privacidad: no se pudo comprobar ({e}); no se devuelve nada");
+            ids.iter().cloned().collect()
+        })
+    }
+
+    /// Para las busquedas: quita lo privado ajeno.
+    pub(crate) async fn retain_visible<T>(&self, items: &mut Vec<T>, id_of: impl Fn(&T) -> &str) {
+        let ids: Vec<String> = items.iter().map(|i| id_of(i).to_string()).collect();
+        let hidden = self.hidden_private_ids(&ids).await;
+        if !hidden.is_empty() {
+            items.retain(|i| !hidden.contains(id_of(i)));
+        }
+    }
+
+    /// Para los lectores que tambien usa el mantenimiento interno: solo se
+    /// filtra cuando hay una peticion identificada.
+    pub(crate) async fn retain_visible_to_request<T>(&self, items: &mut Vec<T>, id_of: impl Fn(&T) -> &str) {
+        if crate::transport::http::auth::Principal::capture().is_present() {
+            self.retain_visible(items, id_of).await;
+        }
     }
 
     /// Return lifecycle-archived IDs among a candidate set.
@@ -2362,5 +2511,49 @@ mod d5_tokenizer_tests {
         }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod active_tests {
+    use crate::memory::silva::SilvaDB;
+
+    const Q: [f32; 3] = [1.0, 0.0, 0.0];
+
+    async fn db() -> SilvaDB {
+        let db = SilvaDB::in_memory().await.unwrap();
+        db.upsert_node("texto", "memory", "la lechuza vigila", "{}").await.unwrap();
+        db.upsert_node("vector", "concept", "otra cosa distinta", "{}").await.unwrap();
+        db.save_embedding("vector", &Q, "t", None).await.unwrap();
+        db
+    }
+
+    async fn ids(db: &SilvaDB, limit: usize, visible: fn(Option<&str>) -> bool) -> Vec<String> {
+        let found = db.search_hybrid_active_for("lechuza", Some(&Q), limit, visible).await;
+        found.unwrap().into_iter().map(|(n, _)| n.id).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn el_texto_pesa_mas_que_los_vectores() {
+        let db = db().await;
+        assert_eq!(ids(&db, 5, |_| true).await, ["texto", "vector"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lo_archivado_no_ocupa_hueco() {
+        let db = db().await;
+        db.conn.lock().await
+            .execute("UPDATE nodes SET lifecycle_state='archived' WHERE id='texto'", [])
+            .unwrap();
+        assert_eq!(ids(&db, 1, |_| true).await, ["vector"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lo_ajeno_no_ocupa_hueco() {
+        let db = db().await;
+        db.conn.lock().await
+            .execute("UPDATE nodes SET owner_scope='ajeno' WHERE id='texto'", [])
+            .unwrap();
+        assert_eq!(ids(&db, 1, |scope| scope != Some("ajeno")).await, ["vector"]);
     }
 }

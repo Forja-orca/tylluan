@@ -23,6 +23,7 @@ pub mod config_safe;
 pub mod setup;
 pub mod api_approvals;
 pub mod api_enroll;
+pub mod api_privacy;
 pub mod api_coloquio;
 pub mod api_federation;
 pub mod api_ingest;
@@ -41,23 +42,21 @@ pub mod api_journal;
 pub mod api_agent_cards;
 pub mod api_agents;
 pub mod api_runtime_posts;
-pub mod api_runtime_workflows;
 pub mod api_herdr;
 pub mod api_contracts;
 pub mod api_a2a_agents;
 pub mod api_mesh;
 pub mod api_discover;
 pub mod api_repo_map;
+pub mod api_vault;
 pub mod api_runtime;
 pub mod api_dispatches;
 pub mod api_workspace;
-pub mod api_decide;
 pub mod api_repo_import;
 pub mod mcp;
 pub mod routes;
 
 pub use api_guilds::*;
-pub use api_decide::*;
 pub use api_outputs::*;
 pub use api_admin::*;
 pub use api_coloquio::*;
@@ -76,6 +75,7 @@ pub use api_contracts::*;
 pub use api_a2a_agents::*;
 pub use api_mesh::*;
 pub use api_repo_map::*;
+pub use api_vault::*;
 pub use api_dispatches::*;
 pub use mcp::*;
 pub use routes::*;
@@ -929,7 +929,8 @@ async fn silva_add_edge_handler(State(state): State<Arc<HttpState>>, Json(p): Js
             let edge_embed_id = format!("edge::{}::{}::{}", p.source, p.target, p.edge_type);
             let embed_text = format!("{}: {} -> {}", p.edge_type, p.source, p.target);
             if let Some(engine) = state.matcher.engine()
-                && let Ok(vec) = engine.embed(&embed_text) {
+                && let worker = engine.clone()
+                && let Ok(Ok(vec)) = tokio::task::spawn_blocking(move || worker.embed(&embed_text)).await {
                     let model_id = engine.engine_id();
                     let _ = state.silva.save_embedding(&edge_embed_id, &vec, &model_id, None).await;
                 }
@@ -1123,7 +1124,9 @@ async fn silva_create_node_handler(State(state): State<Arc<HttpState>>, Json(p):
             // silva_add_edge_handler above so every node created here gets a real
             // BGE-M3 embedding like nodes created via tylluan_remember/handler_do.
             if let Some(engine) = state.matcher.engine()
-                && let Ok(vec) = engine.embed(&p.content) {
+                && let worker = engine.clone()
+                && let content = p.content.clone()
+                && let Ok(Ok(vec)) = tokio::task::spawn_blocking(move || worker.embed(&content)).await {
                     let model_id = engine.engine_id();
                     let _ = state.silva.save_embedding(&node_id, &vec, &model_id, None).await;
                 }
@@ -1507,14 +1510,20 @@ async fn embed_handler(
     Json(req): Json<EmbedRequest>,
 ) -> Response {
     let srv_arc = require_server!(state);
-    let srv = srv_arc.read().await;
-    match srv.matcher.engine() {
+    // The server lock is not held while inference runs.
+    let engine = srv_arc.read().await.matcher.engine();
+    match engine {
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({"error": "embedding engine not ready"})),
         ).into_response(),
         Some(engine) => {
-            match engine.embed(&req.text) {
+            // Returned, not stored, and the client is waiting: bounded.
+            let worker = engine.clone();
+            let embedded = tokio::task::spawn_blocking(move || worker.embed_bounded(&req.text))
+                .await
+                .unwrap_or_else(|e| Err(e.into()));
+            match embedded {
                 Ok(embedding) => {
                     let resp = EmbedResponse {
                         dimension: embedding.len(),

@@ -7,7 +7,6 @@ same discipline (real traces from SilvaDB, real inference, honest results).
 The ONNX block was: Gemma-4 manual KV-cache loop produced gibberish after
 token 1. llama_backend produces coherent text through every token.
 """
-import sys
 import os
 import json
 import time

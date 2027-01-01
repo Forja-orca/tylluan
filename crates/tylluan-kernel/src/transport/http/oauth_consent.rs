@@ -697,7 +697,6 @@ footer{{max-width:620px;margin:16px auto 0;color:#4a463f;font-size:13px}}
 <li>tylluan_recall</li>
 <li>tylluan_think</li>
 <li>tylluan_graph</li>
-<li>tylluan_decide</li>
 </ul>
 <form method="post" action="/oauth/authorize">
 <input type="hidden" name="consent_id" value="{consent_id}">

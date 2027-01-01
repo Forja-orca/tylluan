@@ -4,7 +4,6 @@ clipboard_read returns what is currently copied; clipboard_write replaces it wit
 text. Copiar al portapapeles o leer lo copiado, sin tocar ficheros.
 """
 
-import logging
 import sys
 
 from mcp.server.fastmcp import FastMCP

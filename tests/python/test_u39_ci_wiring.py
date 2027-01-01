@@ -12,8 +12,6 @@ WIRED = (
     "coloquio_invisible_text",
     "coloquio_pagination_e2e",
     "concurrent_agents",
-    "decide_admin_read_api",
-    "decide_parity_e2e",
     "dump_catalog_test",
     "exec_like_tool_names",
     "exec_like_tool_names_all_guilds",

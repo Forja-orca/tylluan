@@ -8,9 +8,7 @@ Transcribir audio (mp3/wav) a texto con Whisper via ComfyUI; requiere ComfyUI en
 
 import asyncio
 import json
-import logging
 import os
-from pathlib import Path
 
 import httpx
 from mcp.server.fastmcp import FastMCP

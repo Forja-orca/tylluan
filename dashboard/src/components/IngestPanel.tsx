@@ -48,6 +48,7 @@ export function IngestPanel({ bridge, notify, onIngestComplete }: Props) {
   const [urlText, setUrlText] = useState('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [resultError, setResultError] = useState(false);
   const toggleBtnRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -141,6 +142,7 @@ export function IngestPanel({ bridge, notify, onIngestComplete }: Props) {
   const handleSubmit = useCallback(async () => {
     if (!bridge || !canSubmit) return;
     setLoading(true);
+    setResultError(false);
     try {
       if (mode === 'text') {
         const chunks = bulkChunks ?? [text.trim()];
@@ -181,7 +183,9 @@ export function IngestPanel({ bridge, notify, onIngestComplete }: Props) {
           } else {
             parsedResult = JSON.parse(responseText);
           }
-        } catch {}
+        } catch {
+          setResultError(true);
+        }
 
         const chunks = parsedResult?.chunks ?? 0;
         const nodesCreated = parsedResult?.nodes_created ?? 0;
@@ -419,6 +423,12 @@ export function IngestPanel({ bridge, notify, onIngestComplete }: Props) {
                   </div>
                 )}
               </div>
+            </div>
+          )}
+
+          {resultError && (
+            <div role="alert" className="rounded-md border border-amber-400/50 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+              La ingesta terminó, pero no se pudo leer el detalle del resultado.
             </div>
           )}
 

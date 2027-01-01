@@ -282,8 +282,8 @@ const E = {
     key: 'nexus.expose_guild_tools',
     value: false,
     plain: b(
-      'Herramientas internas no expuestas: el agente ve las 6 herramientas soberanas, no todo el catalogo.',
-      'Internal tools not exposed: the agent sees the 6 sovereign tools, not the whole catalogue.',
+      'Herramientas internas no expuestas: el agente ve las 5 herramientas soberanas, no todo el catalogo.',
+      'Internal tools not exposed: the agent sees the 5 sovereign tools, not the whole catalogue.',
     ),
   },
   p2pOff: {

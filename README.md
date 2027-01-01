@@ -28,7 +28,7 @@
 
 Tylluan is a local server that your AI tools connect to over [MCP](https://modelcontextprotocol.io) or plain REST. It gives them three things they do not have on their own:
 
-- **Memory that outlives the session.** Stored in a SQLite file on your disk. Keyword search works without any model; vector similarity and a knowledge graph need an embedding profile. Search quality is being fixed, see [Where it stands](#where-it-stands-and-where-it-is-going).
+- **Memory that outlives the session.** Stored in a SQLite file on your disk. Keyword search works without any model, in any language; vector similarity and a knowledge graph need an embedding profile, and those models are English-language models (the `clinic` profile uses `bge-small-en-v1.5`; the default `mxbai-embed-large` is an English model). Search quality is being fixed, see [Where it stands](#where-it-stands-and-where-it-is-going).
 - **Tools that actually run.** Shell, git, files, Docker, web search, databases and more, through [46 "guilds"](guilds/README.md) (separate tool programs). `tylluan_do` has a plan (dry-run) mode, and calls made through the MCP tools are audited.
 - **One shared place for several agents.** Clients you connect with the operator token share the same memory and can talk in shared channels.
 
@@ -47,7 +47,7 @@ Tylluan is being narrowed to what it can do well: **basic tools, a protected mem
 
 **Known problems today**
 
-- **Search just changed, not yet measured end to end.** The keyword search used to require every word of the query to match (8 of 40 on our private bank of questions about real notes). It now matches any word and ranks with BM25, ignoring Spanish/English stopwords; that answered 25 of 40 in a test outside the kernel. The same bank inside the kernel, checked by CI, is still pending, so the goal below stays open.
+- **Search changed; the change alone did not raise the score.** The keyword search used to require every word of the query to match (8 of 40 on our private bank of questions about real notes). It now matches any word and ranks with BM25, ignoring Spanish/English stopwords; outside the kernel that answered 25 of 40. Inside the kernel, measured on 2026-12-28, the same bank scored 25 of 40 with the old behavior and 25 of 40 with the new one, vectors off: the change alone did not improve it. The bank is not yet run by CI and the score will be measured with vectors on, so the goal below stays open.
 - **Maintenance now archives instead of deleting (on `main`, not in a release yet).** Older `main` builds removed 2,174 memory nodes from a copy of a real database in one start. With the fix, a copy of 21,742 nodes lost none in 81 minutes and two maintenance cycles. Back up the `data/` folder before you upgrade.
 - **A newly approved agent can do little.** [`tylluan-cli join`](docs/guides/JOIN.md) connects it without copying tokens, but by default it enters as `reader`: it cannot save memories or use most guilds until you give it a wider role.
 - One guild (`repo_import`) did not answer in our last check; the other 45 did.
@@ -189,9 +189,9 @@ curl "http://127.0.0.1:47004/api/v1/memory/search?q=notes" \
 
 From an MCP client you do not call these endpoints. You just ask your agent to remember or recall something, or to run a task ("show me the last 10 commits in this repo"), and it uses the tools below.
 
-## The six tools
+## The five tools
 
-With the default configuration of the current `main` branch, every connected client sees exactly these six tools, however many guilds run underneath. Every published release since v0.17.2 exposes exactly these six; v0.17.1 had five, without `tylluan_decide`.
+With the default configuration of the current `main` branch, every connected client sees exactly these five tools, however many guilds run underneath.
 
 | Tool | What it does |
 |------|--------------|
@@ -200,10 +200,9 @@ With the default configuration of the current `main` branch, every connected cli
 | `tylluan_recall` | Searches long-term memory (keyword; vector and graph with an embedding profile) |
 | `tylluan_think` | Reasons over the knowledge graph |
 | `tylluan_graph` | Direct graph operations: triples, paths, PageRank |
-| `tylluan_decide` | Answers a bounded question or abstains. **It is scheduled for removal.** |
 
 <p align="center">
-  <img src="docs/assets/memory-flow.svg" alt="Memory. Exists today: tylluan_remember passes an injection filter and is stored in SilvaDB; tylluan_recall runs a ranked any-word keyword search (BM25, no model needed), optionally vectors and graph, and a coherence gate filters the results. Not built yet: a rule that nothing is deleted on its own." width="100%">
+  <img src="docs/assets/memory-flow.svg" alt="Memory. Exists today: tylluan_remember passes an injection filter and is stored in SilvaDB; tylluan_recall runs a ranked any-word keyword search (BM25, no model needed), optionally vectors and graph, a coherence gate filters the results, and nothing is deleted on its own: maintenance archives instead of deleting." width="100%">
 </p>
 
 ## Profiles
@@ -262,7 +261,7 @@ How to report a vulnerability: [SECURITY.md](SECURITY.md). Threat model: [docs/c
 
 ## Status
 
-2732 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
+2611 tests across Rust kernel (lib), `tylluan-link` and `tylluan-fsrs` pass; CI runs them on every push together with clippy, `cargo-deny`, Python lint and the security audit suite.
 
 - **Latest release:** v0.17.4 (2026-11-23). Work since then lives on `main`; see [CHANGELOG.md](CHANGELOG.md).
 - **What is planned and what is not:** [ROADMAP.md](ROADMAP.md). Current state of every claim: [STATUS.md](STATUS.md).

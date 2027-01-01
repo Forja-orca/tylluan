@@ -43,15 +43,6 @@ mod tests {
         assert_eq!(root, PathBuf::from("D:/tmp/instancia-a/outputs"));
     }
 
-    #[test]
-    fn scheduler_confusion_sigue_al_data_dir() {
-        let p = con_data_dir("D:/tmp/instancia-b", || {
-            unsafe { std::env::remove_var("TYLLUAN_CONFUSION_DB") };
-            crate::router::scheduler::confusion::confusion_db_path()
-        });
-        assert_eq!(p, PathBuf::from("D:/tmp/instancia-b/scheduler_confusion.db"));
-    }
-
     /// El primitivo compartido también (es lo que usan journal/contracts/peers…).
     #[test]
     fn data_file_sigue_al_data_dir() {
@@ -68,11 +59,6 @@ mod tests {
     fn sin_data_dir_el_default_historico_no_cambia() {
         let root = sin_data_dir(crate::registry::outputs::outputs_root);
         assert_eq!(root, PathBuf::from("./data/outputs"));
-        let p = sin_data_dir(|| {
-            unsafe { std::env::remove_var("TYLLUAN_CONFUSION_DB") };
-            crate::router::scheduler::confusion::confusion_db_path()
-        });
-        assert_eq!(p, PathBuf::from("./data/scheduler_confusion.db"));
     }
 
     /// AISLAMIENTO (TL 27-dic): con carpeta de datos propia, logs, token

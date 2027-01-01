@@ -357,38 +357,6 @@ export interface DashboardSummary {
   };
 }
 
-export interface AutoResearchSummary {
-  status: string;
-  current_mutation: {
-    id: string;
-    target: string;
-    original_val: number;
-    mutated_val: number;
-  } | null;
-  progress: {
-    current_step: number;
-    total_steps: number;
-    last_improvement_at: number;
-  };
-  metrics: {
-    baseline: { recall_1: number; recall_5: number; latency_ms: number };
-    current: { recall_1: number; recall_5: number; latency_ms: number };
-  };
-  lineage: Array<{
-    step: number;
-    target: string;
-    val: number;
-    recall_1: number;
-    status: string;
-  }>;
-  current_params?: {
-    candidate_pool_mult: number;
-    rerank_window: number;
-    semantic_weight: number;
-    dedup_cosine: number;
-  };
-}
-
 export class NexusBridge {
   private baseUrl: string;
   // Oleada 2 bloque 1: sin token maestro en el navegador. La sesion
@@ -771,10 +739,6 @@ export class NexusBridge {
   async getMemoryRetention() { return memory.getMemoryRetention(this); }
   async getHormones() { return memory.getHormones(this); }
   async getDashboardSummary() { return memory.getDashboardSummary(this); }
-  async getAutoResearchSummary() { return memory.getAutoResearchSummary(this); }
-  async startAutoResearch() { return memory.startAutoResearch(this); }
-  async stopAutoResearch() { return memory.stopAutoResearch(this); }
-  async evaluateAutoResearch() { return memory.evaluateAutoResearch(this); }
   async getNodeTraces(nodeId: string) { return memory.getNodeTraces(this, nodeId); }
   async getAgentMemories(agentId: string) { return memory.getAgentMemories(this, agentId); }
   async getAgentMemorySummary(agentId: string) { return memory.getAgentMemorySummary(this, agentId); }

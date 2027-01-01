@@ -104,20 +104,90 @@ pub struct EnrollOutcome {
     pub created: bool,
 }
 
-/// Fila de puesto del flujo (E2.1: puesto reutilizable global con perfil;
-/// `card_id` es el agente conectado que lo ocupa, alias historico de
-/// `connected_agent_id` en rutas nuevas).
+/// Fila de puesto (`card_id` es el agente conectado que lo ocupa, alias
+/// historico de `connected_agent_id` en rutas nuevas).
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct RuntimePost {
     pub post_id: String,
     pub kind: String,
     pub label: String,
     pub card_id: Option<String>,
-    pub profile_id: Option<String>,
-    pub enabled: bool,
-    pub limit_always: bool,
-    pub sort_order: i64,
     pub version: i64,
+}
+
+/// Puestos de serie de una instalacion nueva, sin asignar.
+const BASE_POSTS: [(&str, &str); 7] = [
+    ("coordinador", "Puesto de Coordinador (TL)"),
+    ("ejecutor", "Puesto de Ejecutor"),
+    ("revisor", "Puesto de Revisor"),
+    ("auditor", "Puesto de Auditor"),
+    ("investigador", "Puesto de Investigador"),
+    ("archivista", "Puesto de Archivista"),
+    ("vigia", "Puesto de Vigia"),
+];
+
+fn column_exists(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for c in cols {
+        if c? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Esquema de puestos: idempotente y aditivo (no borra filas ni columnas
+/// de bases antiguas). Siembra los puestos de serie solo si no hay ninguno.
+fn migrate_posts(conn: &mut Connection, now_unix: u64) -> Result<()> {
+    let now = now_unix as i64;
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS runtime_post_assignments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, post_id TEXT NOT NULL, card_id TEXT NOT NULL,
+            assigned_by TEXT NOT NULL, assigned_at_unix INTEGER NOT NULL, unassigned_at_unix INTEGER);
+        CREATE INDEX IF NOT EXISTS idx_rt_assign_post ON runtime_post_assignments(post_id, assigned_at_unix);
+        CREATE TABLE IF NOT EXISTS runtime_audit_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts_unix INTEGER NOT NULL,
+            actor_kind TEXT NOT NULL, actor_id TEXT NOT NULL, action TEXT NOT NULL,
+            object_type TEXT NOT NULL, object_id TEXT NOT NULL,
+            before_hash TEXT, after_hash TEXT, detail_json TEXT NOT NULL DEFAULT '{}');
+        CREATE INDEX IF NOT EXISTS idx_rt_audit_object ON runtime_audit_events(object_type, object_id, ts_unix);",
+    )?;
+    for (col, ddl) in [
+        ("sort_order", "ALTER TABLE runtime_posts ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"),
+        ("version", "ALTER TABLE runtime_posts ADD COLUMN version INTEGER NOT NULL DEFAULT 1"),
+        ("updated_at_unix", "ALTER TABLE runtime_posts ADD COLUMN updated_at_unix INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !column_exists(&tx, "runtime_posts", col)? {
+            tx.execute_batch(ddl)?;
+        }
+    }
+    // Un agente puede ocupar varios puestos: fuera el UNIQUE, indice normal.
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_runtime_posts_card;
+         CREATE INDEX IF NOT EXISTS idx_runtime_posts_card ON runtime_posts(card_id);",
+    )?;
+    let existing: i64 = tx.query_row("SELECT COUNT(*) FROM runtime_posts", [], |r| r.get(0))?;
+    if existing == 0 {
+        for (i, (post_id, label)) in BASE_POSTS.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO runtime_posts (post_id,kind,label,card_id,sort_order,updated_at_unix)
+                 VALUES (?1,?1,?2,NULL,?3,?4)",
+                rusqlite::params![post_id, label, (i as i64 + 1) * 10, now],
+            )?;
+        }
+    }
+    // Historial de asignaciones vigentes que aun no lo tengan.
+    tx.execute(
+        "INSERT INTO runtime_post_assignments (post_id,card_id,assigned_by,assigned_at_unix)
+         SELECT post_id,card_id,'migration',?1 FROM runtime_posts
+         WHERE card_id IS NOT NULL AND post_id NOT IN
+           (SELECT post_id FROM runtime_post_assignments WHERE unassigned_at_unix IS NULL)",
+        rusqlite::params![now],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Parametros de alta de una card (clippy::too_many_arguments).
@@ -133,16 +203,10 @@ pub struct EnrollParams<'a> {
 
 pub struct AgentCardStore {
     conn: std::sync::Mutex<Connection>,
-    /// J1: bloqueo mismo agente trabajo/revision salvo interruptor operador.
-    strict_separation_same_agent: bool,
 }
 
 impl AgentCardStore {
     pub fn new(db_path: &str) -> Result<Self> {
-        Self::new_with_options(db_path, true, true)
-    }
-
-    pub fn new_with_options(db_path: &str, seed_builtins: bool, strict: bool) -> Result<Self> {
         let mut conn = crate::config::open_db(std::path::Path::new(db_path))
             .with_context(|| format!("Failed to open agent cards DB: {db_path}"))?;
         // Migracion idempotente (patron AgentProfileStore).
@@ -186,26 +250,10 @@ impl AgentCardStore {
             "ALTER TABLE agent_cards ADD COLUMN owner_agent_id TEXT NOT NULL DEFAULT '';",
         )
         .ok();
-        // E2.1/E2.2: copia previa con fecha antes de migrar una base con
-        // datos; si la copia falla NO se migra (error, no silencio).
-        // Rutas con Path, nunca concatenando cadenas (Windows).
-        if let Some(label) = crate::runtime_workflows::store::backup_label(&conn) {
-            let db = std::path::Path::new(db_path);
-            if db.file_name().is_some() {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").ok();
-                let name = db.file_name().unwrap().to_string_lossy();
-                let backup = db.with_file_name(format!("{name}.{label}-{now}.bak"));
-                std::fs::copy(db, &backup).with_context(|| format!(
-                    "copia previa {label} fallida, no se migra: {}", backup.display()))?;
-                tracing::info!("copia previa {label} de agent_cards.db en {}", backup.display());
-            }
-        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        crate::runtime_workflows::store::migrate_and_seed(&mut conn, now, seed_builtins)?;
-        Ok(Self { conn: std::sync::Mutex::new(conn), strict_separation_same_agent: strict })
+        migrate_posts(&mut conn, now)?;
+        Ok(Self { conn: std::sync::Mutex::new(conn) })
     }
 
     /// Mutex corto por llamada (rusqlite::Connection no es Sync). Los handlers
@@ -449,81 +497,31 @@ impl AgentCardStore {
         Ok(())
     }
 
-    /// E2.1: la siembra/migracion corre al abrir el store; esto queda como
-    /// red idempotente para el handler (0 cambios si ya migro).
-    pub fn seed_posts_if_empty(&self, now_unix: u64) -> Result<usize> {
-        let mut conn = self.lock()?;
-        let report = crate::runtime_workflows::store::migrate_and_seed(&mut conn, now_unix, true)?;
-        Ok(report.posts_seeded)
-    }
-
     /// GET /api/v1/runtime/posts
     pub fn list_posts(&self) -> Result<Vec<RuntimePost>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT post_id, kind, label, card_id, profile_id, enabled, limit_always, sort_order, version
+            "SELECT post_id, kind, label, card_id, version
              FROM runtime_posts ORDER BY sort_order, post_id",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(RuntimePost {
                 post_id: row.get(0)?, kind: row.get(1)?, label: row.get(2)?,
-                card_id: row.get(3)?, profile_id: row.get(4)?,
-                enabled: row.get::<_, i64>(5)? != 0, limit_always: row.get::<_, i64>(6)? != 0,
-                sort_order: row.get(7)?, version: row.get(8)?,
+                card_id: row.get(3)?, version: row.get(4)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// Conteos E2.1 para verificacion: (perfiles, puestos, workflows activos).
-    pub fn runtime_counts(&self) -> Result<(i64, i64, i64)> {
-        let conn = self.lock()?;
-        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0));
-        Ok((count("SELECT COUNT(*) FROM runtime_profiles")?,
-            count("SELECT COUNT(*) FROM runtime_posts")?,
-            count("SELECT COUNT(*) FROM runtime_workflows WHERE active_version IS NOT NULL")?))
-    }
-
-    /// PUT /api/v1/runtime/posts/{post_id} {card_id|null} (E2.1):
-    /// asignar NO mueve al agente de otros puestos (puede ocupar varios).
-    /// J1: mismo agente en Ejecutor y Revisor de un workflow activo se
-    /// bloquea por defecto; relajado por el operador, devuelve aviso.
-    pub fn assign_post(&self, post_id: &str, card_id: Option<&str>) -> Result<Vec<String>> {
-        self.assign_post_at(post_id, card_id, std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs())
-    }
-
-    pub fn assign_post_at(&self, post_id: &str, card_id: Option<&str>, now_unix: u64) -> Result<Vec<String>> {
+    /// PUT /api/v1/runtime/posts/{post_id} {card_id|null}: asignar NO
+    /// mueve al agente de otros puestos (puede ocupar varios).
+    pub fn assign_post(&self, post_id: &str, card_id: Option<&str>) -> Result<()> {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let mut conn = self.lock()?;
-        let profile_of = |conn: &Connection, pid: &str| -> Option<String> {
-            conn.query_row("SELECT profile_id FROM runtime_posts WHERE post_id=?1", [pid],
-                |r| r.get::<_, Option<String>>(0)).ok().flatten()
-        };
-        let mut warnings = Vec::new();
         if let Some(cid) = card_id {
             let known = conn.query_row("SELECT 1 FROM agent_cards WHERE card_id = ?1", [cid], |_| Ok(())).is_ok();
             if !known { anyhow::bail!("unknown card_id: {cid}"); }
-            if let Some(mine) = profile_of(&conn, post_id)
-                && (mine == "ejecutor" || mine == "revisor")
-            {
-                let other = if mine == "ejecutor" { "revisor" } else { "ejecutor" };
-                // ¿Ocupa ya el puesto contrario dentro de un workflow activo comun?
-                let clash: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM runtime_posts p
-                     JOIN runtime_workflow_nodes n ON n.post_id = p.post_id
-                     JOIN runtime_workflows w ON w.workflow_id = n.workflow_id
-                     WHERE p.card_id = ?1 AND p.profile_id = ?2 AND p.post_id <> ?3
-                       AND w.active_version IS NOT NULL AND w.archived = 0
-                       AND EXISTS (SELECT 1 FROM runtime_workflow_nodes n2
-                                   WHERE n2.workflow_id = w.workflow_id AND n2.post_id = ?3)",
-                    rusqlite::params![cid, other, post_id], |r| r.get(0))?;
-                if clash > 0 {
-                    if self.strict_separation_same_agent {
-                        anyhow::bail!("same_agent_executor_reviewer: el mismo agente no puede trabajar y revisar en el mismo workflow (interruptor del operador para relajarlo)");
-                    }
-                    warnings.push("same_agent_executor_reviewer: la revision no sera independiente".into());
-                }
-            }
         }
         let tx = conn.transaction()?;
         tx.execute(
@@ -544,9 +542,9 @@ impl AgentCardStore {
             "INSERT INTO runtime_audit_events (ts_unix,actor_kind,actor_id,action,object_type,object_id,detail_json)
              VALUES (?1,'operator','operator','post.assign','post',?2,?3)",
             rusqlite::params![now_unix as i64, post_id,
-                serde_json::json!({"connected_agent_id": card_id, "warnings": warnings.clone()}).to_string()])?;
+                serde_json::json!({"connected_agent_id": card_id}).to_string()])?;
         tx.commit()?;
-        Ok(warnings)
+        Ok(())
     }
 
     /// agent_ids attached a una card (para las consultas de nodos en SilvaDB).
@@ -560,16 +558,6 @@ impl AgentCardStore {
         )?;
         let rows = stmt.query_map([card_id], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-    }
-
-    /// E2.2: acceso al CRUD del Runtime con el mutex del store; los
-    /// handlers solo-humano llaman aqui, nunca con la conexion suelta.
-    pub fn with_runtime_conn<T>(
-        &self,
-        f: impl FnOnce(&mut Connection) -> crate::runtime_workflows::crud::CrudResult<T>,
-    ) -> crate::runtime_workflows::crud::CrudResult<T> {
-        let mut conn = self.lock()?;
-        f(&mut conn)
     }
 
     /// Existe el puesto (404 limpio en el PUT).
@@ -659,16 +647,14 @@ mod tests {
         assert_eq!(st.rename("card-inexistente", "x", "test-owner", true, 300), Err(RenameError::NotFound));
     }
 
-    // E2.1: instalacion limpia = 7 perfiles, 7 puestos sin asignar,
-    // 4 workflows activos; un agente ocupa varios puestos sin moverse.
+    // Instalacion limpia = 7 puestos sin asignar; un agente ocupa varios
+    // puestos sin moverse.
     #[test]
     fn e21_limpia_siete_puestos_y_agente_en_varios() {
         let st = store_tmp("posts");
-        st.seed_posts_if_empty(100).unwrap();
-        st.seed_posts_if_empty(100).unwrap(); // idempotente
-        assert_eq!(st.runtime_counts().unwrap(), (7, 7, 4));
         let posts = st.list_posts().unwrap();
-        assert!(posts.iter().all(|p| p.card_id.is_none() && p.profile_id.is_some()));
+        assert_eq!(posts.len(), 7);
+        assert!(posts.iter().all(|p| p.card_id.is_none()));
         let card = st.enroll(ep("opencode", "Deep", "", "", "test-owner", true, 100)).unwrap().card_id;
         st.assign_post("coordinador", Some(&card)).unwrap();
         st.assign_post("ejecutor", Some(&card)).unwrap(); // no mueve: suma
@@ -679,28 +665,6 @@ mod tests {
         assert!(st.assign_post("coordinador", Some("card-inexistente")).is_err());
         st.assign_post("coordinador", None).unwrap();
         assert!(st.list_posts().unwrap().iter().find(|p| p.post_id == "coordinador").unwrap().card_id.is_none());
-    }
-
-    // J1: mismo agente Ejecutor+Revisor bloqueado por defecto; con el
-    // interruptor del operador relajado, asigna y avisa.
-    #[test]
-    fn e21_j1_bloquea_por_defecto_y_relajado_avisa() {
-        let st = store_tmp("j1-strict");
-        let card = st.enroll(ep("opencode", "Deep", "", "", "test-owner", true, 100)).unwrap().card_id;
-        st.assign_post("ejecutor", Some(&card)).unwrap();
-        let err = st.assign_post("revisor", Some(&card)).unwrap_err().to_string();
-        assert!(err.contains("same_agent_executor_reviewer"), "{err}");
-        assert!(st.list_posts().unwrap().iter().find(|p| p.post_id == "revisor").unwrap().card_id.is_none());
-
-        let dir = std::env::temp_dir().join(format!("u-cards-test-j1-relaxed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let st = AgentCardStore::new_with_options(
-            dir.join("agent_cards.db").to_str().unwrap(), true, false).unwrap();
-        let card = st.enroll(ep("opencode", "Deep", "", "", "test-owner", true, 100)).unwrap().card_id;
-        st.assign_post("ejecutor", Some(&card)).unwrap();
-        let warnings = st.assign_post("revisor", Some(&card)).unwrap();
-        assert!(warnings.iter().any(|w| w.contains("same_agent_executor_reviewer")));
     }
 
     // Migracion sobre copia: base vieja con las 5 filas y 2 asignadas.
@@ -729,23 +693,18 @@ mod tests {
                  INSERT INTO runtime_posts VALUES ('revisor','revisor','Puesto de revision',NULL);").unwrap();
         }
         let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
-        // 7 perfiles, 8 puestos (operario y worker comparten Ejecutor), 4 workflows.
-        assert_eq!(st.runtime_counts().unwrap(), (7, 8, 4));
+        // Las 5 filas antiguas se conservan tal cual, sin puestos nuevos.
         let posts = st.list_posts().unwrap();
+        assert_eq!(posts.len(), 5);
         let get = |id: &str| posts.iter().find(|p| p.post_id == id).unwrap();
         assert_eq!(get("tl").card_id.as_deref(), Some("card-1"));
-        assert_eq!(get("tl").profile_id.as_deref(), Some("coordinador"));
         assert_eq!(get("worker").card_id.as_deref(), Some("card-2"));
-        assert_eq!(get("worker").profile_id.as_deref(), Some("ejecutor"));
-        assert_eq!(get("barredor").profile_id.as_deref(), Some("vigia"));
-        assert!(get("auditor").card_id.is_none());
-        // Copia previa creada junto a la base.
-        assert!(std::fs::read_dir(&dir).unwrap().flatten()
-            .any(|e| e.file_name().to_string_lossy().contains(".pre-e21-")));
+        // El indice UNIQUE antiguo desaparece: una card puede ocupar dos puestos.
+        st.assign_post("revisor", Some("card-1")).unwrap();
         // Reabrir: 0 cambios.
         drop(st);
         let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
-        assert_eq!(st.runtime_counts().unwrap(), (7, 8, 4));
+        assert_eq!(st.list_posts().unwrap().len(), 5);
         assert_eq!(st.list_posts().unwrap().iter().find(|p| p.post_id == "tl").unwrap().card_id.as_deref(), Some("card-1"));
     }
 
@@ -770,87 +729,12 @@ mod tests {
         let card = st.enroll(ep("harness-operador", "agente-operador", "", "", "test-owner", true, 100))
             .unwrap().card_id;
         st.assign_post("coordinador", Some(&card)).unwrap();
-        assert_eq!(st.seed_posts_if_empty(200).unwrap(), 0, "idempotente: 0 nuevos");
+        migrate_posts(&mut st.lock().unwrap(), 200).unwrap();
         let posts = st.list_posts().unwrap();
+        assert_eq!(posts.len(), 7, "idempotente: 0 nuevos");
         assert_eq!(posts.iter().find(|p| p.post_id == "coordinador").unwrap().card_id.as_deref(),
             Some(card.as_str()), "el re-seed no pisa la asignacion del operador");
         assert!(posts.iter().filter(|p| p.post_id != "coordinador").all(|p| p.card_id.is_none()));
-    }
-
-    // E2.2 migracion v2 sobre copia: base v1 con workflows, sin
-    // cloned_from. Al abrir: copia pre-e22 junto a la base, columna
-    // creada, datos intactos; reabrir no crea otra copia.
-    // MUTACION: quitar la copia previa o el ALTER pone esto en rojo.
-    #[test]
-    fn e22_migracion_v2_sobre_copia_idempotente() {
-        let dir = std::env::temp_dir().join(format!("u-cards-test-migra-v2-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("agent_cards.db");
-        let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
-        assert_eq!(st.runtime_counts().unwrap(), (7, 7, 4));
-        drop(st);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "ALTER TABLE runtime_workflows DROP COLUMN cloned_from;
-                 UPDATE runtime_schema_meta SET value='1' WHERE key='schema_version';").unwrap();
-        }
-        let backups = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".pre-e22-")).count();
-        assert_eq!(backups(&dir), 0);
-        let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
-        assert_eq!(st.runtime_counts().unwrap(), (7, 7, 4), "datos intactos tras migrar");
-        assert_eq!(backups(&dir), 1, "copia previa pre-e22 creada");
-        let cloned: Option<String> = Connection::open(&path).unwrap().query_row(
-            "SELECT cloned_from FROM runtime_workflows WHERE workflow_id='desarrollo'",
-            [], |r| r.get(0)).unwrap();
-        assert!(cloned.is_none());
-        drop(st);
-        let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
-        assert_eq!(st.runtime_counts().unwrap(), (7, 7, 4));
-        assert_eq!(backups(&dir), 1, "reabrir es idempotente: sin copia nueva");
-    }
-
-    // Ronda6-11 migracion v3 sobre copia: base v2 sin archive_mode y un
-    // workflow ya archivado. Al abrir: copia pre-ronda6-11, columna
-    // creada y lo archivado queda en `drain` (defecto de Jose: no parar
-    // nada por sorpresa al migrar); reabrir no crea otra copia.
-    // MUTACION: quitar la copia, el ALTER o el relleno drain pone rojo.
-    #[test]
-    fn r611_migracion_v3_archive_mode_sobre_copia_idempotente() {
-        let dir = std::env::temp_dir().join(format!("u-cards-test-migra-v3-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("agent_cards.db");
-        let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
-        assert_eq!(st.runtime_counts().unwrap(), (7, 7, 4));
-        drop(st);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "UPDATE runtime_workflows SET archived=1 WHERE workflow_id='desarrollo';
-                 ALTER TABLE runtime_workflows DROP COLUMN archive_mode;
-                 UPDATE runtime_schema_meta SET value='2' WHERE key='schema_version';").unwrap();
-        }
-        let backups = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".pre-ronda6-11-")).count();
-        assert_eq!(backups(&dir), 0);
-        let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
-        assert_eq!(st.runtime_counts().unwrap(), (7, 7, 4), "datos intactos tras migrar");
-        assert_eq!(backups(&dir), 1, "copia previa pre-ronda6-11 creada");
-        let mode: Option<String> = Connection::open(&path).unwrap().query_row(
-            "SELECT archive_mode FROM runtime_workflows WHERE workflow_id='desarrollo'",
-            [], |r| r.get(0)).unwrap();
-        assert_eq!(mode.as_deref(), Some("drain"), "archivado previo = drain");
-        let mode: Option<String> = Connection::open(&path).unwrap().query_row(
-            "SELECT archive_mode FROM runtime_workflows WHERE workflow_id='investigacion'",
-            [], |r| r.get(0)).unwrap();
-        assert!(mode.is_none(), "no archivado = sin modo");
-        drop(st);
-        let st = AgentCardStore::new(path.to_str().unwrap()).unwrap();
-        assert_eq!(st.runtime_counts().unwrap(), (7, 7, 4));
-        assert_eq!(backups(&dir), 1, "reabrir es idempotente: sin copia nueva");
     }
 
     #[test]

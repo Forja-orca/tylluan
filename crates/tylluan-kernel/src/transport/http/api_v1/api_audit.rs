@@ -55,8 +55,7 @@ pub async fn audit_verify() -> impl axum::response::IntoResponse {
 // What a row is: one completed `tylluan_do` dispatch (see
 // MEASUREMENT_DEBT_REGISTER.md MD-7 and SLO_MATRIX.md §2.1).
 //
-// `TYLLUAN_AUDIT_DB` relocates the store: primarily a test seam (same
-// pattern as `TYLLUAN_CONFUSION_DB` in the WS3 collector), also lets an
+// `TYLLUAN_AUDIT_DB` relocates the store: primarily a test seam, also lets an
 // operator place the audit DB elsewhere. Resolved in ONE place:
 // `handler_do::audit_db_path`.
 

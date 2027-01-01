@@ -4,7 +4,6 @@ screenshot_capture takes a screenshot and saves it as filename (PNG by default).
 Hacer una captura de pantalla y guardarla en disco.
 """
 
-import logging
 import os
 import sys
 from pathlib import Path

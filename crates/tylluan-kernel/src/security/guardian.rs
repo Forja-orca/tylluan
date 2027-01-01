@@ -456,7 +456,7 @@ fn evaluate_rust(snapshot: &GuardianSnapshot) -> GuardianReport {
         if cfg.expose_guild_tools {
             findings.push(finding(
                 "G-12", "media", "config".into(),
-                "expose_guild_tools=true: tools de guild expuestas fuera de las 6 soberanas".into(),
+                "expose_guild_tools=true: tools de guild expuestas fuera de las 5 soberanas".into(),
                 "Estan expuestas herramientas de guild fuera de las seis puertas soberanas (opt-in del operador).".into(),
             ));
         }
@@ -850,7 +850,6 @@ pub fn kernel_snapshot_at(
             ("*", "/api/v1/memory/search") => "lectura con alcance del principal; sin efecto externo",
             ("*", "/api/v1/silva/analyze") => "analisis de lectura sobre el grafo propio",
             ("POST", "/api/v1/silva/edge/search") => "busqueda de lectura",
-            ("POST", "/api/v1/runtime/workflows/validate") => "dry-run sin efectos: valida sin guardar (E2.2)",
             ("*", "/sse") => "canal de eventos del principal autenticado",
             _ => return None,
         })

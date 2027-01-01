@@ -7,7 +7,7 @@ export type {
   NodeTrace, Interoception, AgentMemory, AgentMemorySummary,
   ProjectSkill, BackgroundJob, AgentProfile, ProbeResult,
   DiagnosticReport, SetupHint, MetricsSnapshot, MetricsHistory,
-  DashboardSummary, AutoResearchSummary,
+  DashboardSummary,
   CoherenceGateStats, RecallFeedbackStats, FrictionStats, DeviceStatus,
   QuarantineNode, QuarantineResponse, ReleaseQuarantineResponse,
 } from '@tylluan/ui-core';

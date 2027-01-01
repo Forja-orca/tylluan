@@ -18,7 +18,6 @@ use super::*;
 pub fn api_v1_routes() -> Router<Arc<HttpState>> {
     Router::new()
         .route("/api/v1/do", post(do_intent_handler))
-        .route("/api/v1/decide", post(decide_handler))
         .route("/api/v1/guilds", get(guilds_list_handler))
         .route("/api/v1/guilds/health", get(guilds_health_handler))
         .route("/api/v1/guilds/register", post(guild_register_handler))
@@ -47,11 +46,17 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/silva/consolidate", post(silva_consolidate_handler))
         .route("/api/v1/silva/graphrag-trigger", post(graphrag_trigger_handler))
         .route("/api/v1/silva/contradictions", get(list_contradictions_handler))
-        .route("/api/v1/dream/status", get(dream_status_handler))
         .route("/api/v1/silva/nodes/{node_id}", delete(silva_delete_node_handler))
         .route("/api/v1/sessions", get(list_sessions_handler))
         .route("/api/v1/sessions/resume", get(sessions_resume_handler).post(sessions_resume_action_handler))
         .route("/api/v1/repo-map", get(repo_map_handler))
+        // 2bis: la boveda del operador.
+        .route("/api/v1/vault/folders", get(vault_folders_handler).post(vault_add_folder_handler))
+        .route("/api/v1/vault/folders/{id}", delete(vault_remove_folder_handler))
+        .route("/api/v1/vault/folders/{id}/rescan", post(vault_rescan_handler))
+        .route("/api/v1/vault/files", get(vault_files_handler))
+        .route("/api/v1/vault/search", get(vault_search_handler))
+        .route("/api/v1/vault/read", get(vault_read_handler))
         .route("/api/v1/sessions/{session_id}", get(session_detail_handler).delete(revoke_session_handler))
         .route("/api/v1/system/sessions", get(list_sessions_handler))
         .route("/api/v1/mailbox", get(mailbox_list_handler))
@@ -140,9 +145,6 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/bash", post(bash_execute_handler)) // DEPRECATED - usar tylluan_do
 
         .route("/api/v1/security/events", get(security_events_handler))
-        // WS3 (observation-only): Scheduler-vs-cascade tallies for the
-        // eventual cutover decision. Read-only; dispatch never reads this.
-        .route("/api/v1/scheduler/confusion", get(scheduler_confusion_handler))
         .route("/api/v1/inference/providers/{name}/test", post(test_inference_provider_handler))
         // D-157: crear/editar y borrar proveedores externos. Los campos no
         // secretos van a tylluan.toml por la via validada (ETag + copia +
@@ -268,6 +270,7 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/federation/sharing/disable", post(federation_sharing_disable))
         .route("/api/v1/federation/sharing/enable", post(federation_sharing_enable))
         .route("/api/v1/federation/sharing/status", get(federation_sharing_status))
+        .route("/api/v1/silva/node/{id}/private", post(api_privacy::silva_set_private_handler))
         .route("/api/v1/silva/node/{id}/shareable", post(silva_set_shareable_handler))
         // Routing anchors (M3 anchor routing)
         .route("/api/v1/routing/anchors", get(routing_anchors_list).post(routing_anchors_seed))
@@ -291,10 +294,6 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/coloquio/documents/{id}/versions", get(coloquio_list_doc_versions))
         .route("/api/v1/coloquio/documents/{id}/versions/{version}", get(coloquio_get_doc_version))
         .route("/api/v1/dashboard/summary", get(dashboard_summary_handler))
-        .route("/api/v1/autoresearch/summary", get(autoresearch_summary_handler))
-        .route("/api/v1/autoresearch/start", post(autoresearch_start_handler))
-        .route("/api/v1/autoresearch/stop", post(autoresearch_stop_handler))
-        .route("/api/v1/autoresearch/evaluate", post(autoresearch_evaluate_handler))
         .route("/api/v1/skill", get(skill_handler))
         .route("/api/v1/admin/shutdown", post(admin_shutdown_handler))
         .route("/api/v1/admin/emergency-kill", post(admin_emergency_kill_handler))
@@ -375,7 +374,6 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         // T1253 (sync T1255): operator-class diagnostic READS — frozen JSON
         // shapes for the dashboard panels. Both gated by
         // `operator_class_required` (master token by header only).
-        .route("/api/v1/decide/shadow", get(decide_shadow_handler))
         .route("/api/v1/silva/conflicted", get(silva_conflicted_handler))
 
         // D-12: ASI06 quarantine visibility + release (operator class).
@@ -423,28 +421,11 @@ pub fn api_v1_routes() -> Router<Arc<HttpState>> {
         .route("/api/v1/agent-cards", get(api_agent_cards::list_handler))
         .route("/api/v1/agent-cards/{card_id}", get(api_agent_cards::get_handler).patch(api_agent_cards::patch_card_handler))
         .route("/api/v1/agent-cards/{card_id}/nodes", get(api_agent_cards::card_nodes_handler))
-        .route("/api/v1/runtime/posts", get(api_runtime_posts::posts_handler).post(api_runtime_workflows::create_post_handler))
+        .route("/api/v1/runtime/posts", get(api_runtime_posts::posts_handler))
         // HERDR-F1: presencia de Herdr, solo operador humano (handler) y
         // clase Operador (auth::ROUTE_CLASSES); solo lectura agent.list.
         .route("/api/v1/runtime/herdr/presence", get(super::api_herdr::herdr_presence_handler))
-        .route("/api/v1/runtime/posts/{post_id}", put(api_runtime_posts::assign_post_handler).delete(api_runtime_workflows::delete_post_handler))
-        // E2.2 CRUD solo-humano Runtime (D s14): perfiles/workflows,
-        // validate en seco, export/import, interruptores. Sin tool MCP.
-        .route("/api/v1/runtime/config", get(api_runtime_workflows::runtime_config_handler))
-        .route("/api/v1/runtime/me", get(api_runtime_workflows::runtime_me_handler))
-        .route("/api/v1/runtime/profiles", get(api_runtime_workflows::list_profiles_handler).post(api_runtime_workflows::create_profile_handler))
-        .route("/api/v1/runtime/profiles/{profile_id}", get(api_runtime_workflows::get_profile_handler).put(api_runtime_workflows::update_profile_handler).delete(api_runtime_workflows::delete_profile_handler))
-        .route("/api/v1/runtime/profiles/{profile_id}/clone", post(api_runtime_workflows::clone_profile_handler))
-        .route("/api/v1/runtime/profiles/{profile_id}/versions", get(api_runtime_workflows::profile_versions_handler))
-        .route("/api/v1/runtime/workflows", get(api_runtime_workflows::list_workflows_handler).post(api_runtime_workflows::create_workflow_handler))
-        .route("/api/v1/runtime/workflows/validate", post(api_runtime_workflows::validate_workflow_handler))
-        .route("/api/v1/runtime/workflows/import", post(api_runtime_workflows::import_workflow_handler))
-        .route("/api/v1/runtime/workflows/{workflow_id}", get(api_runtime_workflows::get_workflow_handler).put(api_runtime_workflows::update_workflow_handler).delete(api_runtime_workflows::delete_workflow_handler))
-        .route("/api/v1/runtime/workflows/{workflow_id}/activate", post(api_runtime_workflows::activate_workflow_handler))
-        .route("/api/v1/runtime/workflows/{workflow_id}/deactivate", post(api_runtime_workflows::deactivate_workflow_handler))
-        .route("/api/v1/runtime/workflows/{workflow_id}/archive", post(api_runtime_workflows::archive_workflow_handler))
-        .route("/api/v1/runtime/workflows/{workflow_id}/clone", post(api_runtime_workflows::clone_workflow_handler))
-        .route("/api/v1/runtime/workflows/{workflow_id}/export", get(api_runtime_workflows::export_workflow_handler))
+        .route("/api/v1/runtime/posts/{post_id}", put(api_runtime_posts::assign_post_handler))
         // U-SILVA-SUMMARY-RUTA (ronin-2, TL T7381): registra el GET
         // /api/v1/silva/graph/summary. El handler silva_graph_summary_handler
         // (U-RT-NODOS pieza 2) existia en api_silva.rs sin ruta -> 404

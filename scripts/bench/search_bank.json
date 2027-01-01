@@ -1,0 +1,263 @@
+{
+ "_": "Synthetic data for the search bank (CAMINO 2.3). Nothing here is real or personal.",
+ "documents": [
+  {
+   "id": "d01",
+   "content": "The greenhouse irrigation pump is primed every Monday before sunrise."
+  },
+  {
+   "id": "d02",
+   "content": "The greenhouse vents open automatically above twenty eight degrees."
+  },
+  {
+   "id": "d03",
+   "content": "Seed trays for tomatoes are stored on the second shelf of the cold room."
+  },
+  {
+   "id": "d04",
+   "content": "The delivery van needs its tyre pressure checked at the start of each month."
+  },
+  {
+   "id": "d05",
+   "content": "Invoices from the compost supplier are filed under the green binder."
+  },
+  {
+   "id": "d06",
+   "content": "The backup generator runs on diesel and is tested on the first Friday."
+  },
+  {
+   "id": "d07",
+   "content": "Honey from the north hives is extracted with the manual centrifuge."
+  },
+  {
+   "id": "d08",
+   "content": "The south hives were treated against varroa mites in late autumn."
+  },
+  {
+   "id": "d09",
+   "content": "The workshop alarm code is changed after a volunteer leaves the team."
+  },
+  {
+   "id": "d10",
+   "content": "Rainwater tanks overflow into the pond behind the tool shed."
+  },
+  {
+   "id": "d11",
+   "content": "The tool shed key hangs on a hook inside the office door."
+  },
+  {
+   "id": "d12",
+   "content": "Lettuce is harvested early in the morning to keep the leaves crisp."
+  },
+  {
+   "id": "d13",
+   "content": "The website orders close on Wednesday night for the Saturday market."
+  },
+  {
+   "id": "d14",
+   "content": "The market stall uses a card reader that must be charged overnight."
+  },
+  {
+   "id": "d15",
+   "content": "Pruning shears are disinfected with alcohol between fruit trees."
+  },
+  {
+   "id": "d16",
+   "content": "The apple orchard is netted in June to protect the fruit from birds."
+  },
+  {
+   "id": "d17",
+   "content": "La caldera del obrador se purga cada quince dias antes de encenderla."
+  },
+  {
+   "id": "d18",
+   "content": "Los tarros de mermelada se esterilizan en el horno a ciento diez grados."
+  },
+  {
+   "id": "d19",
+   "content": "El pedido de botellas de cristal llega siempre los martes por la tarde."
+  },
+  {
+   "id": "d20",
+   "content": "La balanza de la tienda se calibra con la pesa de dos kilos."
+  },
+  {
+   "id": "d21",
+   "content": "El queso de cabra madura en la bodega durante seis semanas."
+  },
+  {
+   "id": "d22",
+   "content": "Las cabras pastan en la ladera oeste cuando no ha llovido."
+  },
+  {
+   "id": "d23",
+   "content": "El extintor de la cocina caduca en marzo y lo revisa la empresa del pueblo."
+  },
+  {
+   "id": "d24",
+   "content": "La furgoneta de reparto aparca detras del almacen de envases."
+  },
+  {
+   "id": "d25",
+   "content": "温室的水泵每周一早上启动。"
+  },
+  {
+   "id": "d26",
+   "content": "蜂蜜存放在地下室的木桶里。"
+  },
+  {
+   "id": "x01",
+   "content": "The irrigation hoses are coiled and hung up when the first frost arrives."
+  },
+  {
+   "id": "x02",
+   "content": "The office door was painted and the new hook still needs a label."
+  },
+  {
+   "id": "x03",
+   "content": "The volunteer team meets in the workshop on the last Sunday of the month."
+  },
+  {
+   "id": "x04",
+   "content": "The pond behind the orchard has water lilies and two frogs."
+  },
+  {
+   "id": "x05",
+   "content": "The market in the next village is held on Sunday mornings."
+  },
+  {
+   "id": "x06",
+   "content": "The generator manual is kept with the other appliance manuals."
+  },
+  {
+   "id": "x07",
+   "content": "Compost bins are turned after heavy rain."
+  },
+  {
+   "id": "x08",
+   "content": "The cold room thermometer was replaced last spring."
+  },
+  {
+   "id": "x09",
+   "content": "La tienda cierra los martes por inventario."
+  },
+  {
+   "id": "x10",
+   "content": "La bodega tiene una puerta nueva de madera de castano."
+  },
+  {
+   "id": "x11",
+   "content": "El horno grande tarda media hora en calentarse."
+  },
+  {
+   "id": "x12",
+   "content": "La cocina del obrador se limpia al final de cada jornada."
+  }
+ ],
+ "queries": [
+  {
+   "q": "When do we prime the irrigation pump?",
+   "expected": "d01"
+  },
+  {
+   "q": "At what temperature do the vents open?",
+   "expected": "d02"
+  },
+  {
+   "q": "Where are the tomato seed trays stored?",
+   "expected": "d03"
+  },
+  {
+   "q": "How often is the van tyre pressure checked?",
+   "expected": "d04"
+  },
+  {
+   "q": "Which binder holds the compost supplier invoices?",
+   "expected": "d05"
+  },
+  {
+   "q": "What fuel does the backup generator use?",
+   "expected": "d06"
+  },
+  {
+   "q": "How is the honey from the north hives extracted?",
+   "expected": "d07"
+  },
+  {
+   "q": "When were the hives treated for varroa mites?",
+   "expected": "d08"
+  },
+  {
+   "q": "What happens to the alarm code when a volunteer leaves?",
+   "expected": "d09"
+  },
+  {
+   "q": "Where does the rainwater tank overflow go?",
+   "expected": "d10"
+  },
+  {
+   "q": "Where is the key of the tool shed?",
+   "expected": "d11"
+  },
+  {
+   "q": "Why is lettuce harvested early in the morning?",
+   "expected": "d12"
+  },
+  {
+   "q": "When do website orders close for the market?",
+   "expected": "d13"
+  },
+  {
+   "q": "What must be charged overnight for the stall?",
+   "expected": "d14"
+  },
+  {
+   "q": "How are the pruning shears disinfected?",
+   "expected": "d15"
+  },
+  {
+   "q": "How do we protect apples from birds?",
+   "expected": "d16"
+  },
+  {
+   "q": "¿Cada cuánto se purga la caldera del obrador?",
+   "expected": "d17"
+  },
+  {
+   "q": "¿Cómo se esterilizan los tarros de mermelada?",
+   "expected": "d18"
+  },
+  {
+   "q": "¿Qué día llega el pedido de botellas?",
+   "expected": "d19"
+  },
+  {
+   "q": "¿Con qué se calibra la balanza de la tienda?",
+   "expected": "d20"
+  },
+  {
+   "q": "¿Cuánto tiempo madura el queso de cabra?",
+   "expected": "d21"
+  },
+  {
+   "q": "¿Dónde pastan las cabras si no llueve?",
+   "expected": "d22"
+  },
+  {
+   "q": "¿Cuándo caduca el extintor de la cocina?",
+   "expected": "d23"
+  },
+  {
+   "q": "¿Dónde aparca la furgoneta de reparto?",
+   "expected": "d24"
+  },
+  {
+   "q": "水泵什么时候启动？",
+   "expected": "d25"
+  },
+  {
+   "q": "蜂蜜存放在哪里？",
+   "expected": "d26"
+  }
+ ]
+}

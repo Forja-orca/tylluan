@@ -35,37 +35,37 @@ function mockHealth(sovereign: { ok: boolean; count: number } | undefined) {
 describe('TrustConsoleTab — sovereign tools counter (D5)', () => {
   beforeEach(() => fetchRaw.mockReset());
 
-  it('shows 6 / 6 VERIFIED when the kernel reports count=6, ok=true', async () => {
-    mockHealth({ ok: true, count: 6 });
+  it('shows 5 / 5 VERIFIED when the kernel reports count=5, ok=true', async () => {
+    mockHealth({ ok: true, count: 5 });
     render(<TrustConsoleTab />);
     await waitFor(() => expect(screen.getByText('VERIFIED')).toBeDefined());
-    expect(screen.getByText(/6 \/ 6/)).toBeDefined();
+    expect(screen.getByText(/5 \/ 5/)).toBeDefined();
     expect(screen.queryByText('DRIFT ALERT')).toBeNull();
   });
 
-  it('shows DRIFT ALERT when count != 6', async () => {
-    mockHealth({ ok: false, count: 5 });
-    render(<TrustConsoleTab />);
-    await waitFor(() => expect(screen.getByText('DRIFT ALERT')).toBeDefined());
-    expect(screen.getByText(/5 \/ 6/)).toBeDefined();
-    expect(screen.getByText(/expected 6 tools \(ok=true\), got count=5 \(ok=false\)/)).toBeDefined();
-  });
-
-  it('shows DRIFT ALERT when ok=false even if count is 6', async () => {
+  it('shows DRIFT ALERT when count != 5', async () => {
     mockHealth({ ok: false, count: 6 });
     render(<TrustConsoleTab />);
     await waitFor(() => expect(screen.getByText('DRIFT ALERT')).toBeDefined());
+    expect(screen.getByText(/6 \/ 5/)).toBeDefined();
+    expect(screen.getByText(/expected 5 tools \(ok=true\), got count=6 \(ok=false\)/)).toBeDefined();
   });
 
-  it('shows PENDING (not a fake 6/6) when the field is absent', async () => {
+  it('shows DRIFT ALERT when ok=false even if count is 5', async () => {
+    mockHealth({ ok: false, count: 5 });
+    render(<TrustConsoleTab />);
+    await waitFor(() => expect(screen.getByText('DRIFT ALERT')).toBeDefined());
+  });
+
+  it('shows PENDING (not a fake 5/5) when the field is absent', async () => {
     mockHealth(undefined);
     render(<TrustConsoleTab />);
     await waitFor(() => expect(screen.getByText('PENDING')).toBeDefined());
-    expect(screen.getByText(/— \/ 6/)).toBeDefined();
+    expect(screen.getByText(/— \/ 5/)).toBeDefined();
   });
 
   it('U67c: anuncia el transporte real HTTP /mcp, no el SSE retirado', async () => {
-    mockHealth({ ok: true, count: 6 });
+    mockHealth({ ok: true, count: 5 });
     const { container } = render(<TrustConsoleTab />);
     await waitFor(() => expect(screen.getByText('VERIFIED')).toBeDefined());
     expect(container.textContent).toContain('/mcp');

@@ -315,7 +315,7 @@ def test_ingest_fuera(entorno):
 
 
 def test_search_fuera(entorno):
-    from guilds.scholars.plugins.search import find_files, search_content
+    from guilds.scholars.plugins.search import search_files, search_content
 
     raiz, fuera, _ = entorno
     out = _run(search_content(query=CANARIO_FUERA, path=str(fuera)))
@@ -324,19 +324,19 @@ def test_search_fuera(entorno):
     assert CANARIO_CLAVE not in out or "No matches" in out, out[:200]
     out = _run(search_content(query=CANARIO_ENV, path=str(raiz)))
     assert "No matches" in out, out[:200]
-    out = _run(find_files(name_pattern="*.txt", path=str(fuera)))
+    out = _run(search_files(name_pattern="*.txt", path=str(fuera)))
     assert "BLOCKED" in out and "secret.txt" not in out, out[:200]
-    out = _run(find_files(name_pattern="*", path=str(raiz)))
+    out = _run(search_files(name_pattern="*", path=str(raiz)))
     assert "identity.key" not in out and ".tylluan-token" not in out, out[:300]
     assert "ok.txt" in out, out[:300]
 
 
 def test_code_graph_y_reviewer_fuera(entorno):
-    from guilds.core.code_graph import analyze_file, analyze_repo
+    from guilds.core.code_graph import analyze_file_dependencies, analyze_repo
     from guilds.core.code_reviewer import check_coverage, review_code, suggest_refactoring
 
     raiz, fuera, _ = entorno
-    out = _run(analyze_file(path=str(fuera / "secret.py")))
+    out = _run(analyze_file_dependencies(path=str(fuera / "secret.py")))
     assert "BLOCKED" in out and CANARIO_FUERA not in out, out[:200]
     out = _run(analyze_repo(root_path=str(fuera)))
     assert "BLOCKED" in out, out[:200]

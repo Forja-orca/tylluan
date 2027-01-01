@@ -1,17 +1,12 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { ShieldAlert, RefreshCw, Gauge, Ban, TrendingDown, Cpu, Activity, CheckCircle2, Lock } from 'lucide-react';
+import { ShieldAlert, RefreshCw, Gauge, Ban, TrendingDown, Lock } from 'lucide-react';
 import { NexusBridge } from '../lib/nexus-bridge';
 import { cn } from '../lib/utils';
 import { usePolling } from '../hooks/usePolling';
-import type { CoherenceGateStats, RecallFeedbackStats } from '../lib/api-client';
+import type { CoherenceGateStats } from '../lib/api-client';
 
 export interface CoherenceGatePanelProps {
   bridge: NexusBridge | null;
-}
-
-function calculateProgressPct(resolved: number, threshold: number): number {
-  if (!threshold || threshold <= 0) return 0;
-  return Math.min(100, Math.max(0, (resolved / threshold) * 100));
 }
 
 function formatStatValue(val: number | undefined): string {
@@ -48,7 +43,6 @@ function TacticalStatCard({
 
 export default function CoherenceGatePanel({ bridge }: CoherenceGatePanelProps) {
   const [gate, setGate] = useState<CoherenceGateStats | null>(null);
-  const [signal, setSignal] = useState<RecallFeedbackStats | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -57,12 +51,7 @@ export default function CoherenceGatePanel({ bridge }: CoherenceGatePanelProps) 
     setLoading(true);
     setError(null);
     try {
-      const [gateStats, signalStats] = await Promise.all([
-        bridge.getCoherenceGateStats(),
-        bridge.getRecallFeedbackStats(),
-      ]);
-      setGate(gateStats);
-      setSignal(signalStats);
+      setGate(await bridge.getCoherenceGateStats());
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg || 'Failed to reach Tylluan Kernel');
@@ -77,10 +66,6 @@ export default function CoherenceGatePanel({ bridge }: CoherenceGatePanelProps) 
 
   // Polling via centralized coordinator (replaces 1 scattered setInterval)
   usePolling('coherence-stats', fetchStats, { interval: 'slow', enabled: !!bridge });
-
-  const resolvedCount = signal?.resolved ?? 0;
-  const threshold = signal?.threshold ?? 5000;
-  const progressPct = calculateProgressPct(resolvedCount, threshold);
 
   return (
     <div className="space-y-6 font-sans">
@@ -97,7 +82,7 @@ export default function CoherenceGatePanel({ bridge }: CoherenceGatePanelProps) 
           </div>
           <h2 className="text-xl font-semibold tracking-tight text-slate-100 mt-2 flex items-center gap-2">
             <ShieldAlert className="w-5 h-5 text-amber-400" aria-hidden="true" />
-            Coherence Gate &amp; Signal Loop Telemetry
+            Coherence Gate Telemetry
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
             Sovereign recall-path memory poisoning defense and implicit Jaccard utility feedback loop.
@@ -187,57 +172,6 @@ export default function CoherenceGatePanel({ bridge }: CoherenceGatePanelProps) 
         </div>
       </div>
 
-      {/* Signal Loop Training Progress */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h3 className="text-[11px] font-medium text-slate-400 flex items-center gap-2">
-            <Activity className="w-3.5 h-3.5 text-amber-400" />
-            Signal Loop — LightReranker FFN Progress (ADR-011 §3)
-          </h3>
-          <span className="text-[11px] text-slate-500">Threshold: 5,000 Resolved Rows</span>
-        </div>
-
-        <div className="p-5 bg-slate-900/60 rounded space-y-4">
-          <div className="flex justify-between items-baseline">
-            <div className="space-y-1">
-              <div className="text-xs text-slate-400">
-                <span className="text-slate-100 font-bold text-sm">{formatStatValue(signal?.resolved)}</span> / {formatStatValue(threshold)} resolved rows
-              </div>
-              <div className="text-[11px] text-slate-500">
-                Pending resolution: <span className="text-slate-300 font-semibold">{formatStatValue(signal?.pending)}</span>
-              </div>
-            </div>
-            <div className="text-right">
-              <div className="text-xl font-bold text-amber-400">{progressPct.toFixed(2)}%</div>
-              <div className="text-[11px] text-slate-500 font-medium">
-                {resolvedCount >= threshold ? 'Ready to Train' : 'Accumulating Signal'}
-              </div>
-            </div>
-          </div>
-
-          {/* Progress Bar */}
-          <div className="w-full h-2.5 bg-slate-800 rounded overflow-hidden">
-            <div
-              className="h-full bg-primary transition-all duration-500"
-              style={{ width: `${Math.max(2, progressPct)}%` }}
-            />
-          </div>
-
-          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 pt-2 border-t border-slate-800/60 text-[11px] text-slate-400">
-            <div className="flex items-center gap-1.5">
-              <Cpu className="w-3.5 h-3.5 text-slate-400" />
-              <span>Learned LightReranker (FFN 4→16→1):</span>
-              <span className="text-amber-400 font-semibold">
-                {resolvedCount >= threshold ? 'Cutover Ready' : 'Standby (Hybrid RRF Active)'}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 text-slate-500">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Jaccard Resolution Phase active in NightConsolidation</span>
-            </div>
-          </div>
-        </div>
-      </div>
     </div>
   );
 }

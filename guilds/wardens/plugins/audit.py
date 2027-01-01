@@ -6,11 +6,9 @@ and maintaining an audit trail. All local - no external dependencies.
 """
 
 import os
-import json
 import sqlite3
 from datetime import datetime
-from pathlib import Path
-from typing import Optional, List, Dict
+from typing import Optional
 from mcp.server.fastmcp import FastMCP
 from guilds.builders.plugins import utils
 

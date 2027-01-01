@@ -13,12 +13,10 @@ import asyncio
 import json
 import logging
 import os
-import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 from guilds.core import utils
@@ -258,7 +256,6 @@ async def get_execution_status(
         exec_data = data.get("data", data)
 
         status = exec_data.get("status", "unknown")
-        finished = exec_data.get("finished", False)
         mode = exec_data.get("mode", "")
         started = (exec_data.get("startedAt") or "")[:19]
         stopped = (exec_data.get("stoppedAt") or "")[:19]
@@ -290,7 +287,7 @@ async def n8n_status(intent: str = "") -> str:
     try:
         # Check healthz first (no auth needed)
         try:
-            health_ok = await asyncio.to_thread(_healthz)
+            await asyncio.to_thread(_healthz)
         except Exception as e:
             return f"❌ n8n unreachable: {e}"
 

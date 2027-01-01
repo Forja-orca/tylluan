@@ -1975,8 +1975,10 @@ pub async fn organ_report(
     kind: &str,
 ) -> ObserveOutcome {
     let ev = PassiveEvent {
-        idempotency_key: format!("organo:{source:?}:{}:{}:{}:{}",
-            actor, session_id, sha256_hex(object.as_bytes()), now_secs()),
+        // Resumida: en claro pasaba de los 128 que admite `observe`, que
+        // rechazaba la señal y el canario tocado no contenía a nadie.
+        idempotency_key: sha256_hex(format!("organo:{source:?}:{}:{}:{}:{}",
+            actor, session_id, sha256_hex(object.as_bytes()), now_secs()).as_bytes()),
         source,
         actor: actor.to_string(),
         session_id: session_id.to_string(),

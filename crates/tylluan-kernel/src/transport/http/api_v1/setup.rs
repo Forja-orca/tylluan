@@ -69,9 +69,6 @@ impl Medidas {
         if p.chat.cloud_enabled {
             encendidos.push("chat");
         }
-        if p.decision.cloud_enabled {
-            encendidos.push("decision");
-        }
         if p.grammar_judge.cloud_enabled {
             encendidos.push("grammar_judge");
         }

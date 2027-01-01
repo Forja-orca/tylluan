@@ -211,7 +211,6 @@ pub async fn discover_providers_handler(State(state): State<Arc<HttpState>>) -> 
         // Punto 3 del TL: el puerto sale de los puntos de inferencia SOLO si son loopback, y el
         // default pegado al del lanzador (9000, `api_inference.rs:139`), no 8080 inventado.
         let endpoints: Vec<&str> = [
-            config.inference.points.decision.endpoint.as_deref(),
             config.inference.points.grammar_judge.endpoint.as_deref(),
             config.inference.points.sentinel.endpoint.as_deref(),
             config.inference.points.chat.endpoint.as_deref(),

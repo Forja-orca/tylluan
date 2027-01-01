@@ -8,30 +8,11 @@
 //!
 //! Run: cargo test -p tylluan-kernel --test d5018_u44_audit_chain_readers
 
-const EX_PAIRED: &str = include_str!("../examples/decision_fabric_paired.rs");
-const EX_SPIKE: &str = include_str!("../examples/decision_fabric_spike.rs");
 const I7: &str = include_str!("../../../scripts/build_i7_dataset.py");
 const DRILL: &str = include_str!("../../../scripts/drill_recuperacion_t168.py");
 const CONFIG_RS: &str = include_str!("../src/config.rs");
 const API_JOURNAL_RS: &str = include_str!("../src/transport/http/api_v1/api_journal.rs");
 const CI_YML: &str = include_str!("../../../.github/workflows/ci.yml");
-
-#[test]
-fn d5018_ejemplos_leen_la_cadena_de_guild_audit_db() {
-    for (name, src) in [
-        ("decision_fabric_paired.rs", EX_PAIRED),
-        ("decision_fabric_spike.rs", EX_SPIKE),
-    ] {
-        assert!(
-            !src.contains("data/audit.db"),
-            "{name}: sigue leyendo data/audit.db; la cadena vive en data/guild_audit.db (U44)"
-        );
-        assert!(
-            src.contains("data/guild_audit.db"),
-            "{name}: falta data/guild_audit.db (U44)"
-        );
-    }
-}
 
 #[test]
 fn d5018_script_i7_lee_guild_audit_db() {

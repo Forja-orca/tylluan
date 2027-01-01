@@ -16,7 +16,6 @@ adjustments in T1113):
 - Full tool output fits the _GLOBAL_OUTPUT_BUDGET (12000 chars).
 """
 import io
-import re
 import sys
 import types
 import pathlib

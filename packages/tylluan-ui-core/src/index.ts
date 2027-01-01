@@ -8,7 +8,7 @@ export type {
   NodeTrace, Interoception, AgentMemory, AgentMemorySummary,
   ProjectSkill, BackgroundJob, AgentProfile, ProbeResult,
   DiagnosticReport, SetupHint, MetricsSnapshot, MetricsHistory,
-  DashboardSummary, AutoResearchSummary,
+  DashboardSummary, 
   QuarantineNode, QuarantineResponse, ReleaseQuarantineResponse,
 } from './lib/api-client';
 export { NexusBridge } from './lib/api-client';

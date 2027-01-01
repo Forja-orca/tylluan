@@ -2,7 +2,8 @@ import React, { useState, useRef } from 'react';
 import { KnowledgeGraphTab } from './KnowledgeGraphTab';
 import { NodesTab } from './NodesTab';
 import { ContradictionsPanel } from './ContradictionsPanel';
-import { Network, Radio, GitCompare } from 'lucide-react';
+import { VaultPanel } from './VaultPanel';
+import { Network, Radio, GitCompare, Folder } from 'lucide-react';
 import type { NexusBridge, MemoryStats } from '../lib/nexus-bridge';
 
 interface MemoryConsolidatedProps {
@@ -12,19 +13,20 @@ interface MemoryConsolidatedProps {
 }
 
 export function MemoryConsolidated(props: MemoryConsolidatedProps) {
-  const [subTab, setSubTab] = useState<'graph' | 'nodes' | 'contradictions'>(() =>
+  const [subTab, setSubTab] = useState<'graph' | 'nodes' | 'contradictions' | 'vault'>(() =>
     new URLSearchParams(window.location.search).get('section') === 'contradictions' ? 'contradictions' : 'graph',
   );
   const stats = props.memoryStats as (MemoryStats & { contradicted_count?: number; conflicted_count?: number }) | null;
   const contradictedCount = stats?.contradicted_count ?? stats?.conflicted_count ?? null;
-  const subTabOrder: Array<'graph' | 'nodes' | 'contradictions'> = ['graph', 'nodes', 'contradictions'];
-  const tabRefs = useRef<Record<'graph' | 'nodes' | 'contradictions', HTMLButtonElement | null>>({
+  const subTabOrder: Array<'graph' | 'nodes' | 'contradictions' | 'vault'> = ['graph', 'nodes', 'contradictions', 'vault'];
+  const tabRefs = useRef<Record<'graph' | 'nodes' | 'contradictions' | 'vault', HTMLButtonElement | null>>({
     graph: null,
     nodes: null,
     contradictions: null,
+    vault: null,
   });
 
-  const handleSubTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, current: 'graph' | 'nodes' | 'contradictions') => {
+  const handleSubTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, current: 'graph' | 'nodes' | 'contradictions' | 'vault') => {
     const idx = subTabOrder.indexOf(current);
     let nextIdx = -1;
     if (e.key === 'ArrowRight') nextIdx = (idx + 1) % subTabOrder.length;
@@ -99,6 +101,23 @@ export function MemoryConsolidated(props: MemoryConsolidatedProps) {
             </span>
           )}
         </button>
+        <button
+          ref={(el) => { tabRefs.current.vault = el; }}
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'vault'}
+          tabIndex={subTab === 'vault' ? 0 : -1}
+          onClick={() => setSubTab('vault')}
+          onKeyDown={(e) => handleSubTabKeyDown(e, 'vault')}
+          className={`flex min-w-max items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border transition-all cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none ${
+            subTab === 'vault'
+              ? 'bg-primary/10 text-primary border-primary/30 shadow-sm'
+              : 'bg-card text-muted-foreground border-border hover:bg-muted/60 hover:text-foreground'
+          }`}
+        >
+          <Folder className="w-3.5 h-3.5" aria-hidden="true" />
+          Bóveda
+        </button>
       </div>
 
       {/* Tab Panels */}
@@ -116,6 +135,11 @@ export function MemoryConsolidated(props: MemoryConsolidatedProps) {
               bridge={props.bridge}
               notify={props.notify}
             />
+          </div>
+        )}
+        {subTab === 'vault' && (
+          <div className="flex-1 overflow-y-auto">
+            <VaultPanel bridge={props.bridge} notify={props.notify} />
           </div>
         )}
         {subTab === 'contradictions' && (

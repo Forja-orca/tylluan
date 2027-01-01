@@ -5,11 +5,9 @@ Processes files and creates nodes in SilvaDB.
 Supports: text, code, config, data formats. PDF requires pdfplumber (optional).
 """
 
-import os
-import sys
 import json
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any
 from mcp.server.fastmcp import FastMCP
 from guilds.core import utils
 from guilds.core.silva_utils import add_node

@@ -4,9 +4,6 @@ biome_format_file reformats a JS/TS/JSON file in place; biome_lint_file reports 
 lint diagnostics of one file. Formatear o pasar el linter a un fichero JS/TS.
 """
 
-import logging
-import os
-import sys
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP

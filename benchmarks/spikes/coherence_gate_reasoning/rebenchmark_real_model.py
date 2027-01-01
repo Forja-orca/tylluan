@@ -11,7 +11,6 @@ Usage:
   python benchmarks/spikes/coherence_gate_reasoning/rebenchmark_real_model.py
 """
 import json
-import os
 import sys
 import time
 import urllib.request

@@ -119,7 +119,7 @@ impl SilvaDB {
     /// Detalle de un nodo para la card lateral: content truncado, edges_count
     /// reales y agent_card_id resuelto por la autoría del nodo.
     pub async fn runtime_node_detail(&self, id: &str) -> Result<Option<RuntimeNodeDetail>> {
-        tokio::task::block_in_place(|| {
+        let found = tokio::task::block_in_place(|| -> Result<Option<RuntimeNodeDetail>> {
             let conn = self.conn.blocking_lock();
             let row = conn.query_row(
                 "SELECT id, type, content, weight, COALESCE(created_at, ''), author \
@@ -172,7 +172,11 @@ impl SilvaDB {
                 agent_card_id,
                 edges_count,
             }))
-        })
+        })?;
+        // 4.3: esta lectura sirve el contenido; lo privado ajeno no existe.
+        let mut visible: Vec<RuntimeNodeDetail> = found.into_iter().collect();
+        self.retain_visible_to_request(&mut visible, |n| n.id.as_str()).await;
+        Ok(visible.pop())
     }
 
     /// ¿Existe la card? False tambien si la pieza 1 aun no creo su tabla.
@@ -201,7 +205,7 @@ impl SilvaDB {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<RuntimeCardNode>> {
-        tokio::task::block_in_place(|| {
+        let mut found = tokio::task::block_in_place(|| -> Result<Vec<RuntimeCardNode>> {
             let conn = self.conn.blocking_lock();
             if !table_exists(&conn, "agent_card_sessions") {
                 return Ok(Vec::new());
@@ -226,7 +230,9 @@ impl SilvaDB {
                 out.push(RuntimeCardNode { id, kind, label, weight });
             }
             Ok(out)
-        })
+        })?;
+        self.retain_visible_to_request(&mut found, |n| n.id.as_str()).await;
+        Ok(found)
     }
 }
 

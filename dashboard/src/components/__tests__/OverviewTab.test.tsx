@@ -50,9 +50,6 @@ vi.mock('../HomeostasisWidget', () => ({
   HomeostasisWidget: () => <div data-testid="mock-homeostasis-widget">Homeostasis Widget</div>,
 }));
 
-vi.mock('../DreamStatusWidget', () => ({
-  DreamStatusWidget: () => <div data-testid="mock-dream-status-widget">Dream Status Widget</div>,
-}));
 
 vi.mock('../CanaryStatusWidget', () => ({
   CanaryStatusWidget: () => <div data-testid="mock-canary-status-widget">Canary Status Widget</div>,

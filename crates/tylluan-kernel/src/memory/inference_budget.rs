@@ -22,10 +22,11 @@
 //! [`InferenceBudget::metrics_json`] and surfaced in
 //! `/api/v1/ops/golden-signals` (continuation of the MD-4 real-metrics work).
 //!
-//! DEFAULT PRESERVES CURRENT BEHAVIOR: with no explicit `[inference.budget]`
-//! config the budget is UNBOUNDED-WAIT (equivalent to the old raw mutex wait),
-//! so nothing breaks and no request is rejected until an operator opts in.
-//! Opt-in is one line in `tylluan.toml` (see `InferenceBudgetConfig`).
+//! DEFAULT IS BOUNDED: a caller waits at most
+//! [`DEFAULT_MAX_QUEUE_WAIT_SECS`] for its turn. Unbounded waiting is an
+//! explicit choice (`max_queue_wait_secs = 0`). The limit is for callers somebody is
+//! waiting on (queries, rerank). Text being stored uses
+//! [`InferenceBudget::acquire_patient`]: a rejection there would lose a vector.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -58,19 +59,15 @@ impl std::error::Error for InferenceBudgetError {}
 /// ONNX model processes one inference at a time; raise it only if the engine
 /// genuinely serves parallel inference (e.g. a GPU batch).
 ///
-/// DEFAULT = LEGACY: `max_queue_wait_secs = 0` means UNBOUNDED WAIT (queue
-/// like the raw mutex did, never reject). Rejection/backpressure is an
-/// explicit operator opt-in — set `max_queue_wait_secs` to a positive value
-/// (30 is a sane choice: strictly below the historical 60s client-timeout
-/// death) to enable bounded queues with 503+Retry-After.
+/// The default wait stays below the historical 60s client-timeout death.
+/// `max_queue_wait_secs = 0` means UNBOUNDED WAIT (never reject).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InferenceBudgetConfig {
     /// Max concurrent interactive inferences admitted. Default 1.
     #[serde(default = "default_permits")]
     pub permits: usize,
     /// How long a caller may wait for a permit before being explicitly
-    /// rejected. Default 0 = UNBOUNDED WAIT (legacy behavior preserved:
-    /// queue like the raw mutex did, never reject).
+    /// rejected. Default 45. 0 = UNBOUNDED WAIT.
     #[serde(default = "default_max_queue_wait_secs")]
     pub max_queue_wait_secs: u64,
 }
@@ -79,8 +76,11 @@ fn default_permits() -> usize {
     1
 }
 
+/// Longest a caller queues for inference unless configured otherwise.
+pub const DEFAULT_MAX_QUEUE_WAIT_SECS: u64 = 45;
+
 fn default_max_queue_wait_secs() -> u64 {
-    0
+    DEFAULT_MAX_QUEUE_WAIT_SECS
 }
 
 impl Default for InferenceBudgetConfig {
@@ -93,7 +93,7 @@ impl Default for InferenceBudgetConfig {
 }
 
 impl InferenceBudgetConfig {
-    /// Is rejection enabled? `max_queue_wait_secs == 0` preserves the legacy
+    /// Is rejection enabled? `max_queue_wait_secs == 0` selects the legacy
     /// unbounded-wait behavior (no caller is ever rejected).
     pub fn rejection_enabled(&self) -> bool {
         self.max_queue_wait_secs > 0
@@ -140,6 +140,8 @@ impl WaitSamples {
 /// at the call site (the engine structs embed it by value behind Arc).
 pub struct InferenceBudget {
     sem: Arc<sync_semaphore_shim::CountingPermits>,
+    /// Async front queue, so waiters do not each occupy a blocking thread.
+    gate: Arc<tokio::sync::Semaphore>,
     max_queue_wait: Duration,
     config: InferenceBudgetConfig,
     // ── Metrics (lock-free counters + one small mutex ring) ─────────────
@@ -272,6 +274,7 @@ impl InferenceBudget {
     pub fn new(config: InferenceBudgetConfig) -> Self {
         Self {
             sem: Arc::new(sync_semaphore_shim::CountingPermits::new(config.permits)),
+            gate: Arc::new(tokio::sync::Semaphore::new(config.permits.max(1))),
             max_queue_wait: Duration::from_secs(config.max_queue_wait_secs),
             config,
             admitted_total: AtomicU64::new(0),
@@ -281,8 +284,7 @@ impl InferenceBudget {
         }
     }
 
-    /// Default-config budget: UNBOUNDED WAIT (legacy raw-mutex behavior).
-    /// Used when `[inference.budget]` is absent from the config file.
+    /// UNBOUNDED WAIT (legacy raw-mutex behavior).
     pub fn legacy_unbounded() -> Self {
         Self::new(InferenceBudgetConfig {
             permits: 1,
@@ -292,6 +294,38 @@ impl InferenceBudget {
 
     pub fn config(&self) -> &InferenceBudgetConfig {
         &self.config
+    }
+
+    /// The bounded wait, or `None` when the operator removed the limit.
+    pub fn max_wait(&self) -> Option<Duration> {
+        self.config.rejection_enabled().then_some(self.max_queue_wait)
+    }
+
+    /// Wait for a turn however long it takes. For work whose result is stored.
+    pub fn acquire_patient(&self) -> InferenceGuard {
+        let t0 = Instant::now();
+        if self.sem.try_take().is_err() {
+            self.waiting_now.fetch_add(1, Ordering::Relaxed);
+            self.sem.take_blocking();
+            self.waiting_now.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.admit(t0)
+    }
+
+    /// Storage work from async code: queue before going to the blocking pool,
+    /// then run `work` there holding the permit. Never rejects.
+    pub async fn run_patient<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let turn = Arc::clone(&self.gate).acquire_owned().await?;
+        let budget = Arc::clone(self);
+        Ok(tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let _permit = budget.acquire_patient();
+            work()
+        })
+        .await?)
     }
 
     /// Synchronous bounded acquisition. This is the entry the inference path
@@ -406,6 +440,63 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::time::Duration;
+
+    /// A stock install must not queue forever.
+    #[test]
+    fn default_config_bounds_the_wait() {
+        let cfg = InferenceBudgetConfig::default();
+        assert!(cfg.rejection_enabled(), "default wait is unbounded");
+        assert!(cfg.max_queue_wait_secs >= 30, "default wait is too tight");
+    }
+
+    /// Callers queued for inference must not fill the blocking pool.
+    #[test]
+    fn queued_callers_do_not_occupy_blocking_threads() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let budget = Arc::new(InferenceBudget::new(InferenceBudgetConfig { permits: 1, max_queue_wait_secs: 10 }));
+        let held = budget.acquire_sync().expect("holder");
+        rt.block_on(async {
+            let queued: Vec<_> = (0..8)
+                .map(|i| {
+                    let b = Arc::clone(&budget);
+                    tokio::spawn(async move { b.run_patient(move || i).await })
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let other = tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| 1)).await;
+            drop(held);
+            assert!(other.is_ok(), "waiters filled the blocking pool");
+            for (i, q) in queued.into_iter().enumerate() {
+                assert_eq!(q.await.unwrap().unwrap(), i);
+            }
+        });
+    }
+
+    /// Stored work outlives the limit that rejects a query.
+    #[test]
+    fn stored_work_waits_past_the_limit() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let budget = Arc::new(InferenceBudget::new(InferenceBudgetConfig { permits: 1, max_queue_wait_secs: 1 }));
+        let held = budget.acquire_sync().expect("holder");
+        let sync = {
+            let b = Arc::clone(&budget);
+            std::thread::spawn(move || drop(b.acquire_patient()))
+        };
+        let b = Arc::clone(&budget);
+        let queued = rt.spawn(async move { b.run_patient(|| 7).await });
+        assert!(budget.acquire_sync().is_err(), "a query is still bounded");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!sync.is_finished() && !queued.is_finished(), "stored work gave up");
+        drop(held);
+        sync.join().unwrap();
+        assert_eq!(rt.block_on(queued).unwrap().unwrap(), 7);
+        assert_eq!(budget.metrics_json()["rejected_total"].as_u64(), Some(1));
+    }
 
     #[test]
     fn admission_and_release_round_trip() {

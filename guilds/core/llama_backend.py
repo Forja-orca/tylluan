@@ -429,7 +429,6 @@ def _install_llama_server():
     import subprocess as sp
     import urllib.request as _urllib
     import zipfile
-    import tempfile
 
     sys_name = platform.system().lower()
     machine = platform.machine().lower()

@@ -23,7 +23,6 @@ import { useAppStore } from '../stores/useAppStore';
 import { cn } from '../lib/utils';
 import { MetricCard, RelativeTime, MiniSparkline } from './ui/MetricPrimitives';
 import { HomeostasisWidget } from './HomeostasisWidget';
-import { DreamStatusWidget } from './DreamStatusWidget';
 import { CanaryStatusWidget } from './CanaryStatusWidget';
 import { WelcomeEmptyState } from './WelcomeEmptyState';
 
@@ -93,6 +92,7 @@ export function OverviewTab({
   const [presenceCount, setPresenceCount] = useState<number>(0);
   const [collectivePulse, setCollectivePulse] = useState<CollectivePulse | null>(null);
   const [interoceptionData, setInteroceptionData] = useState<Interoception | null>(null);
+  const [staticError, setStaticError] = useState<string | null>(null);
   const [prevSilvaCount, setPrevSilvaCount] = useState<number>(0);
   const [silvaDelta, setSilvaDelta] = useState<number>(0);
   const [cpuHistory, setCpuHistory] = useState<number[]>([]);
@@ -259,6 +259,10 @@ export function OverviewTab({
           bridge.getCollectivePulse(),
           bridge.getInteroception(),
         ]);
+        const rejected = results.filter(r => r.status === 'rejected').length;
+        setStaticError(rejected > 0
+          ? 'No se pudieron cargar todas las fuentes del resumen (pizarra, pulso colectivo, interocepción).'
+          : null);
         const bb = results[0].status === 'fulfilled' ? results[0].value : null;
         const pulse = results[1].status === 'fulfilled' ? results[1].value : null;
         const intero = results[2].status === 'fulfilled' ? results[2].value : null;
@@ -420,6 +424,12 @@ export function OverviewTab({
 
   return (
     <div className="space-y-3 font-sans">
+
+      {staticError && (
+        <div role="alert" className="rounded-md border border-rose-400/50 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+          {staticError}
+        </div>
+      )}
 
       {/* What is Tylluan doing now — human-readable status */}
       <fieldset className="border border-border p-3 bg-card rounded-lg shadow-sm">
@@ -914,10 +924,7 @@ export function OverviewTab({
           )}
         </div>
 
-        {/* Tarjeta 3 — Night Consolidation */}
-        <DreamStatusWidget bridge={bridge} />
-
-        {/* Tarjeta 4 — Canary Assertions */}
+        {/* Tarjeta 3 — Canary Assertions */}
         <CanaryStatusWidget bridge={bridge} />
       </div>
 

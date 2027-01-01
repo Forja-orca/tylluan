@@ -25,7 +25,7 @@ import tempfile
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 _MCP_AVAILABLE = False
 try:

@@ -14,7 +14,7 @@ let mockAclTokensResponse: unknown = {
   tokens: [
     // el backend real NUNCA envia `value`; se incluye aqui a propósito para
     // probar que el componente no renderiza campos desconocidos con secretos
-    { id: 'sha256:deadbeefcafe', agent_id: 'deep', scope: 'read-write', denied_tools: ['tylluan_decide'], plaintext_stored: false, value: SECRET },
+    { id: 'sha256:deadbeefcafe', agent_id: 'deep', scope: 'read-write', denied_tools: ['tylluan_ingest'], plaintext_stored: false, value: SECRET },
     { id: 'legacy', agent_id: 'qwen', scope: 'read-only', denied_tools: [], plaintext_stored: true, value: SECRET },
   ],
 };
@@ -60,7 +60,7 @@ describe('U-PANEL-UI Conectores: sin placeholder de token y lista ACL segura', (
     mockAclTokensError = null;
     mockAclTokensResponse = {
       tokens: [
-        { id: 'sha256:deadbeefcafe', agent_id: 'deep', scope: 'read-write', denied_tools: ['tylluan_decide'], plaintext_stored: false, value: SECRET },
+        { id: 'sha256:deadbeefcafe', agent_id: 'deep', scope: 'read-write', denied_tools: ['tylluan_ingest'], plaintext_stored: false, value: SECRET },
         { id: 'legacy', agent_id: 'qwen', scope: 'read-only', denied_tools: [], plaintext_stored: true, value: SECRET },
       ],
     };
@@ -74,7 +74,7 @@ describe('U-PANEL-UI Conectores: sin placeholder de token y lista ACL segura', (
     expect(screen.getByText('qwen')).toBeInTheDocument();
     expect(screen.getByText('sha256:deadbeefcafe')).toBeInTheDocument();
     expect(screen.getByText('read-write')).toBeInTheDocument();
-    expect(screen.getByText('tylluan_decide')).toBeInTheDocument();
+    expect(screen.getByText('tylluan_ingest')).toBeInTheDocument();
     expect(screen.getByText(/valor en claro en config/)).toBeInTheDocument();
     expect(screen.getByText(/solo hash sha256/)).toBeInTheDocument();
     // defensa en profundidad: aunque el payload trajera un campo secreto, no se renderiza

@@ -608,10 +608,10 @@ fn mcp_bridge_allowlist_is_bypassable_by_the_caller() {
         "mcp_call en mcp_bridge.py:{mcp_call_line}; StdioServerParameters en :{stdio_params_line}; \
          stdio_client en :{stdio_client_line}; allowlist en :{allow_start}"
     );
-    assert_eq!(allow_start, 62, "allowlist medido en mcp_bridge.py:62");
-    assert_eq!(warn_line, 176, "aviso de bypass medido en mcp_bridge.py:176");
-    assert_eq!(pass_line, 181, "propagación medido en mcp_bridge.py:181");
-    assert_eq!(mcp_call_line, 150, "mcp_call medido en mcp_bridge.py:150");
-    assert_eq!(stdio_params_line, 101, "StdioServerParameters medido en mcp_bridge.py:101");
-    assert_eq!(stdio_client_line, 106, "stdio_client medido en mcp_bridge.py:106");
+    assert_eq!(allow_start, 61, "allowlist medido en mcp_bridge.py:61");
+    assert_eq!(warn_line, 175, "aviso de bypass medido en mcp_bridge.py:175");
+    assert_eq!(pass_line, 180, "propagación medido en mcp_bridge.py:180");
+    assert_eq!(mcp_call_line, 149, "mcp_call medido en mcp_bridge.py:149");
+    assert_eq!(stdio_params_line, 100, "StdioServerParameters medido en mcp_bridge.py:100");
+    assert_eq!(stdio_client_line, 105, "stdio_client medido en mcp_bridge.py:105");
 }

@@ -507,7 +507,7 @@ mod h35_direct_tool_tests {
         // A-05: guest solo tylluan_do (prefijos+ACL deciden dentro);
         // memoria soberana exige rol de agente.
         assert!(direct_tool_allowed(&principal("guest", false), "tylluan_do", true, None, false, &acl));
-        for tool in ["tylluan_remember", "tylluan_recall", "tylluan_think", "tylluan_graph", "tylluan_decide", "tylluan_ingest"] {
+        for tool in ["tylluan_remember", "tylluan_recall", "tylluan_think", "tylluan_graph", "tylluan_ingest"] {
             assert!(!direct_tool_allowed(&principal("guest", false), tool, true, None, false, &acl), "{tool}");
         }
         assert!(direct_tool_allowed(&principal("reader", false), "tylluan_recall", true, None, false, &acl));

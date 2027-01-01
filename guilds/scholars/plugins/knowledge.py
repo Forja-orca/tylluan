@@ -15,7 +15,7 @@ import os
 import re
 import json
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Optional
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("tylluan-knowledge")
@@ -420,7 +420,6 @@ def extract_entities(text: str) -> List[Dict]:
 def _tokenize(text: str) -> list:
     """Split text into (word, start_char, end_char) tokens."""
     tokens = []
-    pos = 0
     for m in re.finditer(r'\S+', text):
         tokens.append((m.group(), m.start(), m.end()))
     return tokens
@@ -470,7 +469,6 @@ def _entities_at_tokens(tokens: list, entities: List[Dict]) -> dict:
         e_text = ent.get("text", "").strip()
         if " " not in e_text:
             continue
-        parts = e_text.lower().split()
         # Find first and last token index for this entity
         matched = [idx for idx, e in ent_at.items() if e is ent]
         if not matched:
@@ -661,7 +659,6 @@ def extract_entity_pair_triples(sentence: str, entities: List[Dict], max_pairs: 
             # Determine predicate from word between them (on surviving surface)
             a_end = ent_a.get("end", 0)
             b_start = ent_b.get("start", 0)
-            between_words = []
             for word in words:
                 pass
             # Simple: check for 'of', 'in', 'by', 'for' between them

@@ -328,7 +328,7 @@ pub async fn handle_tylluan_do(
     }
 
     // T-DSH-114: interruptor del centinela por MCP (deterministico, sin guild,
-    // sin herramienta nueva: CONTRACT-01 sigue con 6 sovereign tools).
+    // sin herramienta nueva: CONTRACT-01 sigue con 5 sovereign tools).
     if sentinel_cmd::handle_sentinel_intent(&intent).is_some()
         && let Err(e) = require_surface(
             &principal,
@@ -465,6 +465,20 @@ pub async fn handle_tylluan_do(
             // recursive async fn.
             return Box::pin(server.handle_kernel_tool(tool_name, Some(kernel_args))).await;
         }
+    }
+
+    // 2bis.2: la boveda del operador, por nombre literal (no por frases: no
+    // debe robar intents al enrutador).
+    if let Some(tool_name) = intent.split_whitespace().next()
+        .filter(|w| matches!(*w, "vault_list" | "vault_search" | "vault_read"))
+    {
+        let mut kernel_args = arguments.clone().unwrap_or_default();
+        let rest = intent.trim()[tool_name.len()..].trim();
+        crate::vault::tool::args_from_intent(tool_name, rest, &mut kernel_args);
+        if let Some(aid) = &agent_id {
+            kernel_args.entry("agent_id".to_string()).or_insert_with(|| serde_json::Value::String(aid.clone()));
+        }
+        return Box::pin(server.handle_kernel_tool(tool_name, Some(kernel_args))).await;
     }
 
     // Deterministic list_available_guilds / agent_bootstrap routing -- same
@@ -725,28 +739,6 @@ pub async fn handle_tylluan_do(
         Err(call_tool_result) => return Ok(call_tool_result),
     };
 
-    // Cognitive Scheduler — Phase 3, OBSERVATION ONLY (same pattern as
-    // CoherenceGate Layer 4 at first): build a TaskContext from the fully
-    // resolved Stage-1 data and log decide()'s verdict next to the routing
-    // trace. Dispatch still never READS the verdict — guild_name and tool
-    // selection flow exactly as before this call existed. WS3: the verdict is
-    // now also CARRIED (not consumed) to Stage 3, where the outcome half of
-    // the pair is known and the confusion collector persists it. Plan mode
-    // drops it here: plans never execute, so there is no outcome to pair.
-    let scheduler_decision = crate::router::scheduler::observe::observe_scheduling(
-        server,
-        &crate::router::scheduler::observe::SchedulingObservation {
-            intent: &intent,
-            routing_intent,
-            agent_id: agent_id.as_deref(),
-            guild_name: &resolved.guild_name,
-            tool_name: &resolved.tool_name,
-            routing_trace: &resolved.routing_trace,
-            plan_mode,
-        },
-    ).await;
-    let scheduler_decision = (!plan_mode).then_some(scheduler_decision);
-
     // M31-P2: Plan mode — return resolved guild+tool+args for approval before executing
     if plan_mode {
         // K-03: id de plan de 128 bits, no 48.
@@ -855,7 +847,7 @@ pub async fn handle_tylluan_do(
     // Stage 3: Post-process — reactive cascade, agent profiles, audit, anchor learning, lesson drain, etc.
     let (mut result, _) = post_process_outcome(
         server, &intent, &resolved.guild_name, &resolved.tool_name,
-        &agent_id, remember, scheduler_decision, result, latency_ms,
+        &agent_id, result, latency_ms,
         &resolved.tool_args,
     ).await;
 

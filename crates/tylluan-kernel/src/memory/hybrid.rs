@@ -346,7 +346,7 @@ impl HybridMemory {
     }
 
     /// Reciprocal Rank Fusion with configurable k.
-    /// Weights read from IdleLab atomics (SEMANTIC_WEIGHT), BM25 derived as 1.0 - semantic.
+    /// Weights come from `retrieval_params::SEMANTIC_WEIGHT`, BM25 derived as 1.0 - semantic.
     async fn fuse_rrf(
         &self,
         fts_results: Vec<(i64, f32)>,
@@ -354,7 +354,7 @@ impl HybridMemory {
         k: f32,
         limit: usize,
     ) -> Vec<Document> {
-        let semantic_weight = (crate::memory::idle_lab::SEMANTIC_WEIGHT.load(std::sync::atomic::Ordering::Relaxed) as f32) / 100.0;
+        let semantic_weight = (crate::memory::retrieval_params::SEMANTIC_WEIGHT as f32) / 100.0;
         let bm25_weight = 1.0 - semantic_weight;
 
         let mut fusion_map: HashMap<i64, f32> = HashMap::new();

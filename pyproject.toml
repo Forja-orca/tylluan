@@ -60,15 +60,17 @@ target-version = "py311"
 [tool.ruff.lint]
 # E=pycodestyle errors, F=pyflakes (real bugs). Style rules (I/N/UP/W) added when guild files are clean.
 select = ["E", "F"]
-ignore = ["E501", "F401"]
+ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
-# D-143: pyflakes (F) SÍ se aplica a los guilds. Antes era ["E", "F"], que apagaba
-# también los nombres indefinidos: así vivió meses un `asyncio.sleep` sin import
-# (H2 de la auditoría del 2026-11-06). Queda apagado E (624 de E501 y estilo) hasta
-# que se aborde aparte; y de F se ignoran por nombre las deudas ya censadas, para
-# que cualquier regla NUEVA de pyflakes entre por defecto en vez de por olvido.
-"guilds/**" = ["E", "F401", "F841"]
+# D-143 (reactivado 31-dic-2026): las reglas de código-no-usado de pyflakes (F401
+# imports sin usar, F841 locales sin usar) YA se aplican a los guilds; antes se
+# apagaban con ["E", "F401", "F841"] y F401 además se ignoraba en todo el repo. La
+# reactivación reveló 70 incidencias en guilds (62 F401 + 8 F841) y 43 F401 fuera;
+# todas arregladas -> 0 F401/F841 en guilds y 0 F401 en el repo. Queda apagado SOLO E
+# (pycodestyle: ~624 E501 y estilo) hasta abordarlo aparte (deuda de estilo, no de
+# código-no-usado); el ignore global perdió F401.
+"guilds/**" = ["E"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

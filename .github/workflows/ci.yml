@@ -46,7 +46,6 @@ jobs:
       - run: cargo test -p tylluan-kernel --test device_status
       - run: cargo test -p tylluan-kernel --test silva_graph_summary_route
       - run: cargo test -p tylluan-kernel --test rt_nodos_ruta
-      - run: cargo test -p tylluan-kernel --test dream_status_coverage_archived
       - run: cargo test -p tylluan-kernel --test guild_env_reads_are_covered
       - run: cargo test -p tylluan-kernel --test d5018_u44_audit_chain_readers
       - run: cargo test -p tylluan-kernel --test repo_import
@@ -65,6 +64,10 @@ jobs:
       - run: cargo test -p tylluan-kernel --test route_uniqueness
       - run: cargo test -p tylluan-kernel --test exec_tools_declarations_cover_fn_table
       - run: cargo test -p tylluan-kernel --test tool_description_corpus_v1
+      # CAMINO 2.3: search quality floor over a synthetic bank (no models,
+      # no network). Fails if BM25 retrieval gets worse.
+      - run: cargo test -p tylluan-kernel --test search_bank
+      - run: cargo test -p tylluan-kernel --test invitados_y_privacidad
       - run: cargo test -p tylluan-cli
       # Oleada4 (higiene CI): los tests de tylluan-link no los corria ningun
       # workflow (solo `cargo check --features mainline-dht` abajo), y la
@@ -86,7 +89,7 @@ jobs:
       # (found 2026-10-19). This step keeps it compiling from now on.
       - run: cargo check -p tylluan-link --features mainline-dht
 
-      - name: Check reproducible build (debug, fast)
+      - name: Reproducibility report (informative, never fails)
         run: |
           cargo build -p tylluan-kernel 2>&1
           cp target/debug/tylluan-nexus target/debug/tylluan-nexus.v1
@@ -95,7 +98,7 @@ jobs:
           if cmp target/debug/tylluan-nexus target/debug/tylluan-nexus.v1; then
             echo "✅ Reproducible: debug builds produce identical binaries"
           else
-            echo "⚠️ Non-reproducible: debug build differs between runs"
+            echo "::warning::Non-reproducible: debug build differs between runs"
             echo "Common causes: embedded file paths, timestamps."
             echo "Set --remap-path-prefix in .cargo/config.toml for release builds."
           fi
@@ -196,7 +199,7 @@ jobs:
         # Rutas explicitas extra: 5 ficheros de test viven fuera de tests/python/,
         # asi que el testpaths por defecto nunca los recolecta (BUF-D6 / T6242).
         # test_dependency_ceilings (C-08/D8): cableado en U-LOT60-GATES (T7716).
-        run: pytest tests/python/ guilds/core/test_coloquio_autor.py guilds/core/test_gemma_coordinator.py guilds/core/test_night_reasoner_feedback.py scripts/tests/test_kernel_token.py scripts/tests/test_dependency_ceilings.py
+        run: pytest tests/python/ guilds/core/test_coloquio_autor.py guilds/core/test_gemma_coordinator.py guilds/core/test_night_reasoner_feedback.py scripts/tests/test_kernel_token.py scripts/tests/test_dependency_ceilings.py scripts/tests/test_teb_provider.py scripts/tests/test_installer_pins.py
 
   dashboard-lint:
     name: Dashboard — lint
@@ -605,7 +608,6 @@ jobs:
           cargo test -p tylluan-kernel --test coloquio_author_identity
           cargo test -p tylluan-kernel --test approvals_actions
           cargo test -p tylluan-kernel --test herdr_presence_http
-          cargo test -p tylluan-kernel --test runtime_me_cache_http
 
   integration-tests:
     name: Rust — integration test binaries (MD-10, TL T2626-2/T2627)
@@ -676,8 +678,7 @@ jobs:
             --test coloquio_invisible_text \
             --test coloquio_pagination_e2e \
             --test concurrent_agents \
-            --test decide_admin_read_api \
-            --test decide_parity_e2e \
+            --test silva_conflicted_read_api \
             --test dump_catalog_test \
             --test exec_like_tool_names \
             --test exec_like_tool_names_all_guilds \

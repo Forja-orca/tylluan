@@ -1183,25 +1183,6 @@ async fn test_silva() -> SilvaDB {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_dream_cycle_dedup_and_contradictions() {
-        let db = std::sync::Arc::new(SilvaDB::in_memory().await.unwrap());
-        // Two nearly-identical nodes (no embeddings in test — nodes_are_similar returns false without embeddings)
-        db.upsert_node("a", "concept", "rust async programming", "{}").await.unwrap();
-        db.upsert_node("b", "concept", "rust async programming", "{}").await.unwrap();
-        // Contradiction: same source+predicate, two targets — nodes must exist for FK
-        db.upsert_node("alice", "person", "Alice", "{}").await.unwrap();
-        db.upsert_node("acme", "org", "Acme Corp", "{}").await.unwrap();
-        db.upsert_node("betacorp", "org", "BetaCorp", "{}").await.unwrap();
-        db.add_edge("alice", "acme", "works_at", 1.0, "{}").await.unwrap();
-        db.add_edge("alice", "betacorp", "works_at", 1.0, "{}").await.unwrap();
-
-        let cycle = crate::memory::dream_cycle::DreamCycle::new(db.clone());
-        let report = cycle.run().await;
-        // contradictions should be >= 1 (alice has works_at conflict)
-        assert!(report.contradictions_flagged >= 1, "expected contradiction flag");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn test_flag_contradiction_direct() {
         let db = SilvaDB::in_memory().await.unwrap();
         // Create nodes explicitly for good test fixture hygiene
@@ -2219,7 +2200,7 @@ async fn lifecycle_without_purge_leaves_ivf_index_alone() {
             Ok::<_, anyhow::Error>((version, ok, v29, v30, old_row))
         }).unwrap();
 
-        assert_eq!(version, 33, "user_version must be stamped to the latest (33 since oleada1 autoridad/bitemporal/BM25-es)");
+        assert_eq!(version, 34, "user_version must be stamped to the latest (34: router_anchors)");
         assert!(cols_ok, "score_rrf/score_graph/recency_score columns must exist after migration");
         assert!(v29_ok, "model_identity/model_latency_ms must exist on decision_shadow_log after v29");
         assert!(v30_ok, "agent_sessions must exist after v30 (T-DSH-152)");
@@ -2243,7 +2224,7 @@ async fn lifecycle_without_purge_leaves_ivf_index_alone() {
             assert!(has_cols(&cols2), "columns must still exist after a second init_schema run");
             Ok::<_, anyhow::Error>(version2)
         }).unwrap();
-        assert_eq!(version2, 33, "idempotencia: la segunda init_schema debe dejar la version actual (33)");
+        assert_eq!(version2, 34, "idempotencia: la segunda init_schema debe dejar la version actual (34)");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

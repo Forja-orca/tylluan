@@ -37,6 +37,7 @@ function Sparkline({ data, color, height = 16 }: { data: number[], color: string
 function ForestStatus({ interoception, guilds }: { interoception: Interoception | null, guilds: Guild[] }) {
   const { bridge } = useNexus();
   const [silva, setSilva] = useState<{ node_count?: number; edge_count?: number } | null>(null);
+  const [silvaError, setSilvaError] = useState(false);
   const edgeHistory = useRef<number[]>([]);
 
   useEffect(() => {
@@ -45,7 +46,9 @@ function ForestStatus({ interoception, guilds }: { interoception: Interoception 
       try {
         const stats = await bridge.getMemoryStats();
         setSilva(stats);
+        setSilvaError(false);
       } catch (e) {
+        setSilvaError(true);
         console.error('ForestStatus polling failed:', e);
       }
     };
@@ -55,7 +58,7 @@ function ForestStatus({ interoception, guilds }: { interoception: Interoception 
   // Polling via centralized coordinator (replaces 3 scattered setInterval calls)
   usePolling('interoception-memory', async () => {
     if (!bridge) return;
-    try { setSilva(await bridge.getMemoryStats()); } catch {}
+    try { setSilva(await bridge.getMemoryStats()); setSilvaError(false); } catch { setSilvaError(true); }
   }, { interval: 'idle', enabled: !!bridge });
 
   if (silva?.edge_count !== undefined) {
@@ -102,6 +105,11 @@ function ForestStatus({ interoception, guilds }: { interoception: Interoception 
 
   return (
     <div className="rounded-xl bg-slate-900/50 p-4 space-y-3">
+      {silvaError && (
+        <div role="alert" className="rounded-md border border-rose-400/50 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-300">
+          No se pudieron cargar las estadísticas de memoria.
+        </div>
+      )}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
           <span className="text-green-400 text-sm">🌳</span>

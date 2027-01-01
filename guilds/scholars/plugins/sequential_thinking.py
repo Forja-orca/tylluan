@@ -6,7 +6,6 @@ and problem decomposition. No external services required - all local.
 """
 
 from guilds.core import utils
-import json
 import re
 from typing import List, Dict, Optional
 from mcp.server.fastmcp import FastMCP

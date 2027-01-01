@@ -70,12 +70,25 @@ function App() {
   const [retrying, setRetrying] = useState(false);
   const [devMode, setDevMode] = useState<boolean>(false);
 
-  // Check if dev_mode is active from sysStatus or config
+  // 5b.1-a: dev_mode vive en config.nexus.dev_mode (/api/v1/config; NexusConfig
+  // del kernel, config.rs:915/960). sysStatus NO trae dev_mode, asi que antes
+  // se leia sysStatus.dev_mode (siempre undefined) y DiagnosticTab no se montaba.
   useEffect(() => {
-    if (sysStatus?.dev_mode !== undefined) {
-      setDevMode(Boolean(sysStatus.dev_mode));
-    }
-  }, [sysStatus]);
+    if (!bridge) return;
+    const controller = new AbortController();
+    const loadDevMode = async () => {
+      try {
+        const config = (await bridge.fetchRaw('/api/v1/config', { signal: controller.signal })) as Record<string, unknown> | null;
+        const nexus = config?.nexus as Record<string, unknown> | undefined;
+        setDevMode(Boolean(nexus?.dev_mode));
+      } catch {
+        // sin config accesible (offline/login/bridge mudo): dev_mode desconocido
+        // y DiagnosticTab queda oculto (estado honesto, no inventado).
+      }
+    };
+    void loadDevMode();
+    return () => controller.abort();
+  }, [bridge]);
   
   const handleTabChange = useCallback((id: string) => {
     // Los nombres antiguos de las pantallas técnicas abren su subsección

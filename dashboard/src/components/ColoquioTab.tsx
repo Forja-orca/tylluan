@@ -9,6 +9,14 @@ import { ColoquioChannelsPanel } from './ColoquioChannelsPanel';
 import { ColoquioMessagesPanel } from './ColoquioMessagesPanel';
 import { ColoquioAgentsPanel } from './ColoquioAgentsPanel';
 
+const ERR_CHANNELS = 'No se pudieron cargar los canales de Coloquio.';
+const ERR_THREAD = 'No se pudo cargar el hilo de mensajes.';
+const ERR_NEW = 'No se pudieron recibir los mensajes nuevos.';
+const ERR_UNREAD = 'No se pudieron cargar los mensajes no leídos.';
+const ERR_POST = 'No se pudo enviar el mensaje.';
+const ERR_CREATE = 'No se pudo crear el canal.';
+const ERR_UPLOAD = 'No se pudo subir el archivo.';
+
 interface ColoquioTabProps {
   bridge: NexusBridge | null;
   initialChannels?: ColoquioChannel[];
@@ -55,6 +63,9 @@ export function ColoquioTab({ bridge, initialChannels, initialMessages }: Coloqu
   const [typingStatuses, setTypingStatuses] = useState<Record<string, { ts: number; status: string }>>({});
     const [compactMode, setCompactMode] = useState(false);
 
+  const [dataError, setDataError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
   const hasSelectedInitial = useRef(false);
   const isAtBottom = useRef(true);
   const lastChRef = useRef<string | null>(null);
@@ -95,6 +106,7 @@ export function ColoquioTab({ bridge, initialChannels, initialMessages }: Coloqu
     try {
       const d = await bridge.getColoquioChannels() as { channels?: ColoquioChannel[] };
       const chs = d.channels ?? [];
+      setDataError(prev => (prev === ERR_CHANNELS ? null : prev));
       if (chs.length > 0 || !seeded.current) {
         setChannels(chs);
       }
@@ -106,7 +118,9 @@ export function ColoquioTab({ bridge, initialChannels, initialMessages }: Coloqu
           setSelectedId(chs[0].channel_id);
         }
       }
-    } catch {}
+    } catch {
+      setDataError(ERR_CHANNELS);
+    }
   }, [bridge, selectedId]);
 
   const fetchThread = useCallback(async () => {
@@ -114,11 +128,14 @@ export function ColoquioTab({ bridge, initialChannels, initialMessages }: Coloqu
     try {
       const d = await bridge.getColoquioThread(selectedId, { limit: 50 }) as { messages?: ColoquioMessage[] };
       const nm = d.messages ?? [];
+      setDataError(prev => (prev === ERR_THREAD ? null : prev));
       if (nm.length > 0 || !seeded.current) {
         setMessages(nm);
         setHasMoreOlder(nm.length >= 50);
       }
-    } catch {}
+    } catch {
+      setDataError(ERR_THREAD);
+    }
   }, [bridge, selectedId]);
 
   const fetchOlderMessages = useCallback(async () => {
@@ -168,7 +185,10 @@ export function ColoquioTab({ bridge, initialChannels, initialMessages }: Coloqu
           setNeedsScrollToBottom(true);
         }
       }
-    } catch {}
+      setDataError(prev => (prev === ERR_NEW ? null : prev));
+    } catch {
+      setDataError(ERR_NEW);
+    }
   }, [bridge, selectedId, fetchThread]);
 
   const fetchUnread = useCallback(async () => {
@@ -176,7 +196,10 @@ export function ColoquioTab({ bridge, initialChannels, initialMessages }: Coloqu
     try {
       const d = await bridge.getColoquioUnread('jose');
       setUnreadData(d.channels ?? []);
-    } catch {}
+      setDataError(prev => (prev === ERR_UNREAD ? null : prev));
+    } catch {
+      setDataError(ERR_UNREAD);
+    }
   }, [bridge]);
 
   useEffect(() => {
@@ -337,8 +360,11 @@ export function ColoquioTab({ bridge, initialChannels, initialMessages }: Coloqu
       setDraft('');
       setAttachments([]);
       isAtBottom.current = true;
+      setActionError(prev => (prev === ERR_POST ? null : prev));
       await fetchNewMessages();
-    } catch {} finally {
+    } catch {
+      setActionError(ERR_POST);
+    } finally {
       setPosting(false);
     }
   };
@@ -352,9 +378,12 @@ export function ColoquioTab({ bridge, initialChannels, initialMessages }: Coloqu
       setNewChannelId('');
       setNewChannelName('');
       setShowNewChannel(false);
+      setActionError(prev => (prev === ERR_CREATE ? null : prev));
       await fetchChannels();
       setSelectedId(id);
-    } catch {} finally {
+    } catch {
+      setActionError(ERR_CREATE);
+    } finally {
       setCreating(false);
     }
   };
@@ -390,13 +419,26 @@ export function ColoquioTab({ bridge, initialChannels, initialMessages }: Coloqu
         }
       }
       setAttachments(next);
-    } catch {} finally {
+      setActionError(prev => (prev === ERR_UPLOAD ? null : prev));
+    } catch {
+      setActionError(ERR_UPLOAD);
+    } finally {
       setUploading(false);
     }
   };
 
   return (
     <div className="rounded-lg border border-border bg-card shadow-sm overflow-hidden flex flex-col font-sans" style={{ height: 'calc(100vh - 140px)' }}>
+      {dataError && (
+        <div role="alert" className="shrink-0 border-b border-rose-400/40 bg-rose-500/10 px-3.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+          {dataError}
+        </div>
+      )}
+      {actionError && (
+        <div role="alert" className="shrink-0 border-b border-rose-400/40 bg-rose-500/10 px-3.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+          {actionError}
+        </div>
+      )}
       {/* Top bar */}
       <div className="flex items-center justify-between px-3.5 py-2 border-b border-border bg-muted/50 shrink-0">
         <div className="flex items-center gap-2.5">

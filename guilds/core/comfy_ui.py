@@ -4,7 +4,6 @@ TylluanNexus ComfyUI Guild — Cinematic AI video + image generation.
 Architecture:
     - Flux Schnell fp8 for cinematic quality (UE5 + anime + digital realism aesthetic)
     - Ken Burns motion (FFmpeg zoompan) for professional video from stills
-    - Kokoro TTS narration + FFmpeg final assembly
     - YouTube Shorts native: 576×1024 (9:16), upscaled to 1080×1920 output
     - Fallback chain: Flux → SDXL Turbo → SDXL → anything available
 
@@ -24,7 +23,6 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 from guilds.core import utils
@@ -356,31 +354,6 @@ def _save_outputs(prompt_id: str, outputs: dict) -> list[str]:
     return saved
 
 
-def _save_audio_outputs(prompt_id: str, outputs: dict) -> list[str]:
-    """Download audio outputs (wav/mp3) from ComfyUI."""
-    _OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    saved: list[str] = []
-    for node_id, node_out in outputs.items():
-        for audio in node_out.get("audio", []):
-            fname     = audio.get("filename", "")
-            subfolder = audio.get("subfolder", "")
-            ftype     = audio.get("type", "output")
-            if not fname:
-                continue
-            params = urllib.parse.urlencode({"filename": fname, "subfolder": subfolder, "type": ftype})
-            url  = f"{_BASE}/view?{params}"
-            dest = _destino_descarga(
-                fname, {".wav", ".mp3", ".flac", ".ogg", ".m4a"})
-            if dest is None:
-                continue
-            try:
-                urllib.request.urlretrieve(url, dest)
-                saved.append(str(dest))
-            except Exception as e:
-                logging.warning("Failed to download audio %s: %s", fname, e)
-    return saved
-
-
 def _detect_checkpoint(prefer_flux: bool = True) -> str:
     """Pick best available checkpoint. Flux > SDXL Turbo > SDXL > first available."""
     try:
@@ -496,42 +469,6 @@ def _crossfade_concat(clip_paths: list[str], output_path: str, fade_duration: fl
     if result.returncode != 0:
         raise RuntimeError(f"FFmpeg concat failed: {result.stderr[-400:]}")
     return output_path
-
-
-def _add_audio_track(video_path: str, audio_path: str, output_path: str) -> str:
-    """Mix narration audio into a video. Audio is trimmed/padded to match video length."""
-    ffmpeg = _ffmpeg()
-    cmd = [
-        ffmpeg, "-y",
-        "-i", video_path,
-        "-i", audio_path,
-        "-c:v", "copy",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-shortest",
-        output_path,
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-    if result.returncode != 0:
-        raise RuntimeError(f"FFmpeg audio mix failed: {result.stderr[-400:]}")
-    return output_path
-
-
-# ── TTS ───────────────────────────────────────────────────────────────────────
-
-def _kokoro_tts_workflow(text: str, voice: str = "af_heart") -> dict:
-    return {
-        "1": {"class_type": "BS_Kokoro_ONNX", "inputs": {
-            "text": text[:2000],
-            "voice": voice,
-            "speed": 1.0,
-            "output_name": "tylluan_narration",
-        }},
-        "2": {"class_type": "SaveAudio", "inputs": {
-            "audio": ["1", 0],
-            "filename_prefix": "tylluan_audio_",
-        }},
-    }
 
 
 def _upload_to_comfy(image_path: str) -> str:
@@ -776,7 +713,7 @@ async def img2img(
 
 
 @mcp.tool()
-async def list_models(model_type: str = "checkpoints", intent: str = "") -> str:
+async def list_comfy_models(model_type: str = "checkpoints", intent: str = "") -> str:
     """List available models installed in ComfyUI.
     Use for: list models, what models are installed, available checkpoints, show loras,
     what can comfyui generate with, installed models, modelos disponibles.
@@ -897,7 +834,6 @@ async def generate_short(
     scene_count: int = 5,
     duration_per_scene: float = 7.0,
     output_path: str = "",
-    voice: str = "af_heart",
     intent: str = "",
 ) -> str:
     """Generate a professional YouTube Short (9:16, 1080×1920) from a topic and research.
@@ -905,8 +841,7 @@ async def generate_short(
     Pipeline:
       1. Flux Schnell → cinematic frames (UE5 + anime + digital realism, 576×1024)
       2. Ken Burns zoom/pan (FFmpeg) → animated clips per scene
-      3. Kokoro TTS → narration audio
-      4. FFmpeg → final assembled .mp4 at 1080×1920
+      3. FFmpeg → final assembled .mp4 at 1080×1920
 
     Use for: make youtube short, create short video, generate reel, video corto,
     short youtube, crear short, video vertical, reel cinematografico, documental corto.
@@ -917,7 +852,6 @@ async def generate_short(
         scene_count: Number of scenes (3–8, each ~7s → 21–56s total).
         duration_per_scene: Seconds per scene clip (default 7.0).
         output_path: Final .mp4 output path (auto-generated if empty).
-        voice: Kokoro TTS voice (af_heart, af_sky, am_adam, am_michael, bf_emma, bm_george).
         intent: Natural language generation goal.
     """
     output_path, _motivo = _puerta_salida(output_path)
@@ -1014,38 +948,14 @@ async def generate_short(
         except Exception as e:
             return f"❌ Video concatenation failed: {e}\n\nClips:\n" + "\n".join(f"  `{p}`" for p in clip_paths)
 
-        # 6. Kokoro TTS narration
         narration_text = f"{topic}.\n\n" + "\n\n".join(scene_texts)
-        audio_path: str | None = None
-        try:
-            tts_wf     = _kokoro_tts_workflow(narration_text, voice=voice)
-            tts_pid    = await asyncio.to_thread(_submit_prompt, tts_wf)
-            tts_result = await asyncio.to_thread(_poll_until_done, tts_pid, timeout_secs=300)
-            tts_saved  = _save_audio_outputs(tts_pid, tts_result.get("outputs", {}))
-            if tts_saved:
-                audio_path = tts_saved[0]
-                log_lines.append(f"Audio: {audio_path}")
-            else:
-                log_lines.append("Audio: Kokoro returned no file")
-        except Exception as e:
-            logging.warning("Kokoro TTS failed: %s", e)
-            log_lines.append(f"Audio: SKIPPED ({e})")
 
-        # 7. Mix audio + finalize
+        # 6. Finalize
         if not output_path:
             output_path = str(_OUTPUT_DIR / f"short_{timestamp}.mp4")
 
-        if audio_path and os.path.exists(audio_path):
-            try:
-                _add_audio_track(video_silent, audio_path, output_path)
-                log_lines.append(f"Final (with audio): {output_path}")
-            except Exception as e:
-                logging.warning("Audio mix failed: %s — saving silent video", e)
-                shutil.copy(video_silent, output_path)
-                log_lines.append(f"Final (silent, audio mix failed): {output_path}")
-        else:
-            shutil.copy(video_silent, output_path)
-            log_lines.append(f"Final (no audio): {output_path}")
+        shutil.copy(video_silent, output_path)
+        log_lines.append(f"Final: {output_path}")
 
         # Save narration script
         script_path = str(_OUTPUT_DIR / f"short_{timestamp}_script.txt")
@@ -1059,7 +969,6 @@ async def generate_short(
             f"Scenes: {len(scene_images)} | Duration: {total_duration:.0f}s | Model: {checkpoint}\n"
             f"Format: 1080×1920 (9:16) | {30}fps\n\n"
             f"📺 **`{output_path}`**\n"
-            + (f"🎤 Narration: `{audio_path}`\n" if audio_path else "")
             + f"📝 Script: `{script_path}`\n\n"
             f"Scene images:\n"
             + "\n".join(f"  📸 `{p}`" for p in scene_images)

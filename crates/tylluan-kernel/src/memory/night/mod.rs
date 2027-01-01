@@ -1,16 +1,11 @@
-mod dream_phase;
 mod ouroboros_phase;
 mod autolink_phase;
 mod graphrag_phase;
 mod decay_phase;
 mod agent_phase;
 mod curriculum_phase;
-mod idlelab_phase;
 mod feedback_signal_phase;
-mod light_reranker_train_phase;
 mod lifecycle_phase;
-mod deep_eval_phase;
-mod slm_society_phase;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,19 +20,14 @@ use crate::memory::silva::SilvaDB;
 use crate::router::matcher::GuildMatcher;
 use crate::transport::server::TylluanServer;
 
-pub use dream_phase::DreamPhase;
 pub use ouroboros_phase::OuroborosPhase;
 pub use autolink_phase::AutoLinkPhase;
 pub use graphrag_phase::GraphRagPhase;
 pub use decay_phase::DecayPhase;
 pub use agent_phase::AgentPhase;
 pub use curriculum_phase::CurriculumPhase;
-pub use idlelab_phase::IdleLabPhase;
 pub use feedback_signal_phase::FeedbackSignalPhase;
-pub use light_reranker_train_phase::LightRerankerTrainPhase;
 pub use lifecycle_phase::LifecyclePhase;
-pub use deep_eval_phase::DeepEvalPhase;
-pub use slm_society_phase::SlmSocietyPhase;
 
 /// Minimum repose period in seconds between NightConsolidation cycles.
 /// Guaranteed rest after any cycle ends, even if `night_config.interval_secs` is set lower.
@@ -76,31 +66,18 @@ pub async fn run_night_consolidation_loop_with_repose(
     }
 }
 
-/// Phases NightConsolidation runs in production, in order. IdleLab is
-/// opt-in (`[night] idle_lab_enabled`, default false; ADR-007, T-DSH-104).
-pub fn production_phases(idle_lab_enabled: bool) -> Vec<Box<dyn Phase>> {
-    let mut phases: Vec<Box<dyn Phase>> = vec![
-        Box::new(DreamPhase),
+/// Phases NightConsolidation runs in production, in order.
+pub fn production_phases() -> Vec<Box<dyn Phase>> {
+    vec![
         Box::new(OuroborosPhase),
         Box::new(AutoLinkPhase),
         Box::new(GraphRagPhase),
         Box::new(DecayPhase),
         Box::new(AgentPhase),
         Box::new(CurriculumPhase),
-    ];
-    if idle_lab_enabled {
-        phases.push(Box::new(IdleLabPhase));
-    }
-    phases.push(Box::new(FeedbackSignalPhase));
-    phases.push(Box::new(LifecyclePhase));
-    // J-14: opt-in (default OFF via [eval] deep_eval_enabled). The phase
-    // self-gates on the flag and a 24h marker, so registering it is safe
-    // even with eval disabled.
-    phases.push(Box::new(DeepEvalPhase));
-    // Phase 0: opt-in (default OFF via [eval] slm_society_eval_enabled).
-    // Evaluates 3-arm SLM society benchmark (Arm A/B/C) on a 24h cadence.
-    phases.push(Box::new(SlmSocietyPhase));
-    phases
+        Box::new(FeedbackSignalPhase),
+        Box::new(LifecyclePhase),
+    ]
 }
 
 #[derive(Clone)]
@@ -261,16 +238,13 @@ mod tests {
     async fn orchestrator_runs_all_phases() {
         let ctx = test_phase_context().await;
         let phases: Vec<Box<dyn Phase>> = vec![
-            Box::new(DreamPhase),
             Box::new(OuroborosPhase),
             Box::new(AutoLinkPhase),
             Box::new(GraphRagPhase),
             Box::new(DecayPhase),
             Box::new(AgentPhase),
             Box::new(CurriculumPhase),
-            Box::new(IdleLabPhase),
             Box::new(FeedbackSignalPhase),
-            Box::new(LightRerankerTrainPhase),
             Box::new(LifecyclePhase),
         ];
         let orch = PhaseOrchestrator::new(phases, None);
@@ -307,13 +281,12 @@ mod tests {
     async fn orchestrator_panic_isolation() {
         let ctx = test_phase_context().await;
         let phases: Vec<Box<dyn Phase>> = vec![
-            Box::new(DreamPhase),
             Box::new(PanicPhase),
             Box::new(AutoLinkPhase),
         ];
         let orch = PhaseOrchestrator::new(phases, None);
         orch.run_all(&ctx).await;
-        // The panic in PanicPhase must not abort DreamPhase or AutoLinkPhase
+        // The panic in PanicPhase must not abort AutoLinkPhase
         // tokio::spawn catches panics per-task
     }
 
@@ -393,15 +366,6 @@ mod tests {
             observed_max <= 2,
             "configured cap of 2 must never be exceeded, observed {observed_max}"
         );
-    }
-
-    // ── DreamPhase ──────────────────────────────────────────────────
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn dream_phase_runs_successfully_on_empty_db() {
-        let ctx = test_phase_context().await;
-        let report = DreamPhase.run(&ctx).await;
-        assert!(report.ok, "DreamPhase should succeed on empty DB: {}", report.detail);
     }
 
     // ── OuroborosPhase ──────────────────────────────────────────────
@@ -708,16 +672,6 @@ mod tests {
         assert!(report.detail.contains("no stale entries"));
     }
 
-    // ── IdleLabPhase ────────────────────────────────────────────────
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn idlelab_phase_runs_without_engine() {
-        let ctx = test_phase_context().await;
-        let report = IdleLabPhase.run(&ctx).await;
-        // IdleLab does hill-climb with no embedding engine — should complete gracefully
-        assert!(report.ok, "IdleLabPhase: {}", report.detail);
-    }
-
     // ── PhaseReport ─────────────────────────────────────────────────
 
     #[tokio::test(flavor = "multi_thread")]
@@ -948,20 +902,6 @@ mod tests {
         );
     }
 
-    // ── SlmSocietyPhase ─────────────────────────────────────────────
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn slm_society_phase_disabled_by_default() {
-        let ctx = test_phase_context().await;
-        let report = SlmSocietyPhase.run(&ctx).await;
-        assert!(report.ok, "SlmSocietyPhase should succeed when disabled: {}", report.detail);
-        assert!(
-            report.detail.contains("disabled"),
-            "SlmSocietyPhase must self-gate as disabled by default: {}",
-            report.detail
-        );
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn test_night_consolidation_loop_waits_after_cycle() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1017,36 +957,5 @@ mod tests {
 
         loop_handle.abort();
         assert!(start.elapsed() >= Duration::from_millis(440));
-    }
-
-    // ── IdleLab is opt-in (ADR-007, T-DSH-104) ──────────────────────
-
-    #[test]
-    fn production_phases_skip_idle_lab_by_default() {
-        let names: Vec<&'static str> = production_phases(false).iter().map(|p| p.name()).collect();
-        assert!(
-            !names.contains(&"IdleLab"),
-            "IdleLab must not run unless [night] idle_lab_enabled = true; got {names:?}"
-        );
-        assert!(!names.is_empty(), "the other phases must still run");
-    }
-
-    #[test]
-    fn production_phases_include_idle_lab_when_enabled() {
-        let off: Vec<&'static str> = production_phases(false).iter().map(|p| p.name()).collect();
-        let on: Vec<&'static str> = production_phases(true).iter().map(|p| p.name()).collect();
-        assert_eq!(on.len(), off.len() + 1, "enabling IdleLab adds exactly one phase");
-        assert!(on.contains(&"IdleLab"));
-        let without: Vec<&'static str> = on.iter().copied().filter(|n| *n != "IdleLab").collect();
-        assert_eq!(without, off, "enabling IdleLab must not reorder or change the other phases");
-    }
-
-    #[test]
-    fn night_config_keeps_idle_lab_off_unless_set() {
-        assert!(!crate::config::NightConfig::default().idle_lab_enabled);
-        let absent: crate::config::NightConfig = toml::from_str("interval_secs = 600").unwrap();
-        assert!(!absent.idle_lab_enabled);
-        let on: crate::config::NightConfig = toml::from_str("idle_lab_enabled = true").unwrap();
-        assert!(on.idle_lab_enabled);
     }
 }

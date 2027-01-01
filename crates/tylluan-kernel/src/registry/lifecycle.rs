@@ -1,4 +1,5 @@
 use super::guild_process::GuildRegistry;
+use super::guild_process::ensure_guild_running_shared;
 use crate::memory::silva::SilvaDB;
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,16 +85,16 @@ pub fn start_lifecycle_reaper_with_silva(
                 .filter(|g| g.always_on && !g.is_running())
                 .map(|g| g.name.clone())
                 .collect();
+            // Starts run with the registry free: a slow one stalls nobody.
+            drop(reg);
             for name in dead_core {
-                match reg.ensure_guild_running(&name).await {
+                match ensure_guild_running_shared(&registry, &name).await {
                     Ok(()) => info!("🔄 Watchdog: guild '{}' restarted", name),
                     Err(e) => warn!("⚠️ Watchdog: guild '{}' not restartable yet: {}", name, e),
                 }
             }
-            // Hallazgo #1: soltar el write-lock ANTES del trabajo lento de
-            // Silva (checkpoint/consensus/decay/cleanup borra memorias) — el
-            // bloqueo bloqueaba TODAS las llamadas a guilds durante el borrado.
-            drop(reg);
+            // Hallazgo #1: el trabajo lento de Silva (checkpoint/consensus/
+            // decay/cleanup) corre sin ningun lock del registro.
 
             // P1 Fix: Periodic WAL checkpoint (consensus removed — see the
             // NOTE above; the conflicted queue has a single owner, the

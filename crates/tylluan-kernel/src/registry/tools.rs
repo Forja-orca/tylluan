@@ -290,9 +290,14 @@ pub static TOOL_METADATA: LazyLock<HashMap<String, ToolMetadata>> = LazyLock::ne
         risk_level: RiskLevel::Low,
         enriched_description: "Detect unused code. Read-only analysis.".to_string(),
     });
+    m.insert("analyze_file".to_string(), ToolMetadata {
+        category: "analysis".to_string(),
+        risk_level: RiskLevel::Low,
+        enriched_description: "Analyze a code file (.py/.rs/.ts/.tsx) and return structural insights. Read-only.".to_string(),
+    });
 
     // --- Code Graph ---
-    m.insert("analyze_file".to_string(), ToolMetadata {
+    m.insert("analyze_file_dependencies".to_string(), ToolMetadata {
         category: "analysis".to_string(),
         risk_level: RiskLevel::Low,
         enriched_description: "Analyze file dependencies and call graph. Read-only.".to_string(),
@@ -404,6 +409,11 @@ pub static TOOL_METADATA: LazyLock<HashMap<String, ToolMetadata>> = LazyLock::ne
         category: "media".to_string(),
         risk_level: RiskLevel::Low,
         enriched_description: "Check ComfyUI server status. Read-only.".to_string(),
+    });
+    m.insert("list_comfy_models".to_string(), ToolMetadata {
+        category: "media".to_string(),
+        risk_level: RiskLevel::Low,
+        enriched_description: "List models installed in ComfyUI. Read-only.".to_string(),
     });
     m.insert("generate_short".to_string(), ToolMetadata {
         category: "media".to_string(),
@@ -802,6 +812,21 @@ pub static TOOL_METADATA: LazyLock<HashMap<String, ToolMetadata>> = LazyLock::ne
         category: "filesystem".to_string(),
         risk_level: RiskLevel::Low,
         enriched_description: "Find files by name or pattern. Read-only.".to_string(),
+    });
+    m.insert("search_files".to_string(), ToolMetadata {
+        category: "filesystem".to_string(),
+        risk_level: RiskLevel::Low,
+        enriched_description: "Find files by name pattern or extension in a directory. Read-only.".to_string(),
+    });
+    m.insert("search_open_sources".to_string(), ToolMetadata {
+        category: "research".to_string(),
+        risk_level: RiskLevel::Low,
+        enriched_description: "Search open sources (Wikipedia, OpenAlex, arXiv, Crossref, StackExchange), not the whole web. Read-only network access.".to_string(),
+    });
+    m.insert("deep_web_search".to_string(), ToolMetadata {
+        category: "research".to_string(),
+        risk_level: RiskLevel::Low,
+        enriched_description: "Search open sources for a research topic. Read-only network access.".to_string(),
     });
     m.insert("search_code_structure".to_string(), ToolMetadata {
         category: "analysis".to_string(),

@@ -17,7 +17,6 @@ Isolation guarantees per container:
 """
 
 import asyncio
-import sys
 import uuid
 from mcp.server.fastmcp import FastMCP
 from guilds.core import utils
@@ -269,7 +268,6 @@ async def sandbox_ingest(
           - error: non-empty if analysis failed
     """
     import json as _json
-    from pathlib import Path as _Path
 
     if not repo_path:
         repo_path = path or directory or intent or ""

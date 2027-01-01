@@ -207,7 +207,7 @@ impl SilvaDB {
     }
 
     /// Count of resolved feedback rows (useful != 0) — the gate NightConsolidation
-    /// and the future LightReranker trainer check against ADR-011's minimum
+    /// and any future trainer check against ADR-011's minimum
     /// training-data threshold (5,000 rows).
     pub async fn resolved_feedback_count(&self) -> Result<i64> {
         tokio::task::block_in_place(|| {

@@ -264,7 +264,7 @@ async fn mcp_surface_still_six_tools() {
     let (st, v) = call(app.clone(), req).await;
     assert_eq!(st, StatusCode::OK);
     let tools = v["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6, "CONTRACT-01: exactamente 6 tools: {tools:?}");
+    assert_eq!(tools.len(), 5, "CONTRACT-01: exactamente 5 tools: {tools:?}");
 }
 
 fn do_call_body(intent: &str) -> Value {

@@ -6,7 +6,6 @@ M17-4 Drift Guard: summary/synthesis/agent_summary cannot be created through gui
 import os
 import sys
 import sqlite3
-import uuid
 import json
 import logging
 from pathlib import Path

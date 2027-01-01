@@ -13,10 +13,7 @@ Outputs:
   - Prints SLM_SOCIETY_RESULT_JSON={...} for Rust NightConsolidation phase.
 """
 import json
-import os
-import socket
 import subprocess
-import sys
 import time
 import urllib.request
 from pathlib import Path

@@ -192,7 +192,7 @@ pub(super) async fn resolve_and_prepare_tool_call(
         }
     }
 
-    if let Err(e) = server.registry.write().await.ensure_guild_running(&guild_name).await {
+    if let Err(e) = crate::registry::guild_process::ensure_guild_running_shared(&server.registry, &guild_name).await {
         penalize_lesson_fn(intent, server.silva.clone());
         return Err(error_result(&format!(
             "{} Failed to start guild '{guild_name}': {e}",

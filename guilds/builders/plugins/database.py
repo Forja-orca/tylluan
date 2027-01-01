@@ -29,13 +29,12 @@ Last verified: 2026-05-11
 
 import os
 import sqlite3
-import json
 import csv
 import io
 import re
 import sys
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional
 from contextlib import contextmanager
 
 _MCP_AVAILABLE = False

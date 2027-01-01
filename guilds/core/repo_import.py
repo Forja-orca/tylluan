@@ -159,3 +159,8 @@ def mission_create(url: str = "", intent: str = "", query: str = "") -> str:
     # U03-FIX: propagar el ok real del kernel en vez de forzar True.
     ok = bool(result.get("ok", True)) if isinstance(result, dict) else True
     return json.dumps({"ok": ok, "via": "tylluan_do intent", "result": result}, ensure_ascii=False)
+
+
+if __name__ == "__main__":
+    from guilds.core import utils
+    utils.safe_mcp_run(mcp)

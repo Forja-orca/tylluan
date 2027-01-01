@@ -16,7 +16,6 @@ import logging
 import warnings
 from pathlib import Path
 from typing import Optional, Any
-from contextlib import redirect_stdout
 
 # ANTI-ORPHAN: Note - FD redirection moved to safe_mcp_run() to avoid
 # corrupting stdout before MCP handshake. This module-level redirection

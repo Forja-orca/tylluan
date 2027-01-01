@@ -31,7 +31,7 @@
 
 ---
 
-> **注意（2026-12-27）：** 本中文版尚未完全更新，部分功能描述已过时。当前状态、已知问题和目标以 [English README](README.md#where-it-stands-and-where-it-is-going) 为准。已知问题：关键词搜索要求查询中的每个词都匹配；`main` 版本启动时的维护任务可能删除记忆节点，升级前请备份 `data/` 目录；节点间记忆同步计划移除。下图中彩色部分已存在，淡色虚线部分是尚未实现的目标。
+> **注意（2026-12-27）：** 本中文版尚未完全更新，部分功能描述已过时。当前状态、已知问题和目标以 [English README](README.md#where-it-stands-and-where-it-is-going) 为准。已知问题：关键词搜索已改为匹配任意词并以 BM25 排序；2026-12-28 在内核内实测，该改动本身未提高得分（前后均为 25/40，向量关闭），将用向量继续测量；`main` 版本启动时的维护任务可能删除记忆节点，升级前请备份 `data/` 目录；节点间记忆同步计划移除。下图中彩色部分已存在，淡色虚线部分是尚未实现的目标。
 
 ## 为什么会有 Tylluan
 
@@ -39,7 +39,7 @@
 
 具体来说，这意味着：
 
-- **你的数据始终属于你。** 记忆存放在本地 SQLite 数据库中，配合本地嵌入（`server` profile 用 `mxbai-embed-large` 提供完整语义搜索；`portable` profile 零下载、仅 BM25；同时支持 BGE-M3）。关键路径上没有云端往返，底层也不存在专有格式 —— 你可以用任何标准 SQLite 工具打开数据库。
+- **你的数据始终属于你。** 记忆存放在本地 SQLite 数据库中，配合本地嵌入（`server` profile 用 `mxbai-embed-large` 提供完整语义搜索；`portable` profile 零下载、仅 BM25；同时支持 BGE-M3）。这些嵌入模型是英语模型（`mxbai-embed-large` 以英语训练；`clinic` 的 `bge-small` 即 `bge-small-en-v1.5`）；关键词搜索无需模型、任何语言都可用。关键路径上没有云端往返，底层也不存在专有格式 —— 你可以用任何标准 SQLite 工具打开数据库。
 - **没有网络连接也能工作。** `portable` profile（仅 BM25）无需任何下载。2026-10-14 用已发布的 v0.17.1 Linux x86_64 二进制实测（WSL2、6 CPU、8 GB 内存、空数据库），四次冷启动：下载体积 16.7 MB，0.9–3.7 秒内达到健康状态，空闲常驻内存约 34 MB，最初 10 秒内没有任何出站 TCP 连接或 UDP socket。尚未在 Linux（含 WSL）上实测过；以上数据只来自 Windows x86_64。
 - **这里的一切都不会被夺走。** MIT 许可，无厂商锁定，没有任何功能被订阅门槛挡在后面。
 
@@ -117,9 +117,9 @@ Tylluan 自带一个 React 仪表盘，用于观察内核工作。
 </p>
 <p align="center"><sub>信任控制台（Trust Console，M40-P6）：检测运行中的内核所加载的提交与磁盘上实际代码之间的实时漂移 —— 这个项目已经不止一次真实踩到过这类陈旧性问题。</sub></p>
 
-### 六个工具，背后别无隐藏
+### 五个工具，背后别无隐藏
 
-每个连接 Tylluan 的 MCP 客户端看到的恰好是这六个工具 —— 无论底下运行着多少 guild：
+每个连接 Tylluan 的 MCP 客户端看到的恰好是这五个工具 —— 无论底下运行着多少 guild：
 
 ```
 tylluan_do        Route a task to a guild, described in natural language
@@ -128,12 +128,9 @@ tylluan_recall    Search long-term memory (hybrid keyword + vector) or an agent'
 tylluan_remember  Store knowledge, or update an agent's persona persistently
 tylluan_think     Reason over the knowledge graph
 tylluan_graph     Direct graph operations — triples, paths, PageRank
-tylluan_decide    Ask a bounded typed question (choice / score / boolean): closed-set answer or explicit abstention
 ```
 
 这是有意为之。无论最终干活的是哪个 guild —— git、视觉、还是数据库查询 —— 客户端始终只看到这一个干净的接口。
-
-> **`main` 上的新内容（2026-10-16）：`tylluan_decide`，第六个主权工具。** CONTRACT-01 现在规定恰好六个工具（已由 ADR-021 修订）。它默认开启，可通过 MCP 和 REST 两条通道访问（`POST /api/v1/decide`，同一请求体、同一响应）。今天它只用确定性规则基线回答两个命名契约（`scheduler_routing`、`human_review`），处于影子模式，并记录每一次决策以供后续比较（输入仅以哈希形式保存）。自由问题会显式弃权（`no_model_provider`），因为**尚未接入任何模型提供方**。它永远不是权限闸门。它已在 `main`，但尚未进入带标签的发布版本。见[进行中的架构决策](#进行中的架构决策)。
 
 <p align="center">
   <img src="docs/assets/memory-flow.svg" alt="Tylluan: colour = exists on main; faded = goal, not built yet" width="100%">
@@ -374,7 +371,7 @@ v0.17.3（2026-11-19）是上一个版本：路由器、实例与安装器的整
 | **团队范围网络 — ADR-019**（你的 LAN 或你自己的 VPN；没有全球 mesh） | 联邦对等节点获得**按对等节点、按空间的权限，默认拒绝**；远程工具调度需要精确的 `guild.tool` 允许清单；对等节点永远无法更改已有节点的 `protected` 或权重 | ✅ 第 1 步（能力审计）和**第 2 步（权限）已在 `main`，尚未进入带标签的发布**。📐 提议：第 3 步一次性邀请 + 密钥固定、第 4 步即时吊销、第 6 步联邦 Coloquio |
 | **认证边界加固（OAuth / operator）** | OAuth token 不能执行运维者操作；`/oauth/authorize` 仅在 `dev_mode` 下自动批准；管理端点仅限运维者 | ✅ 第 1 阶段已并入 `main`（`61bc97e`）：`/oauth/authorize` 仅在 `dev_mode=true` 时自动批准（否则 403），`redirect_uri` 严格限制为 loopback，管理端点要求运维者类调用方（OAuth JWT / peer 认证被拒），以及对可变路由的路由清单测试。尚未运行在维护者的内核上。📐 第 2 阶段（运维者同意、客户端注册、scopes）未获批；在其交付前，`mcp-remote` / Claude Desktop 的 OAuth 流程在 `dev_mode=false` 下不可用（header-Bearer 客户端不受影响）。保持内核监听 `127.0.0.1` |
 | **推理网关 — ADR-020** | 一个内部层，**按能力**（`embed`、`rerank`、`decide`、`generate`）而不是按引擎抽象推理：本地或远程，每个 provider 带隐私等级，模型身份随每个向量一并存储。**当前架构决策（不是永久不变量，可修订）：一个只出不进的客户端层 —— Tylluan 消费推理，不把推理作为服务对外提供**（唯一例外是显式的本地 llama.cpp）。默认行为保持逐字节不变 | 📐 草案评审中。无代码 |
-| **决策服务 + 第 6 个主权工具 — ADR-021** | 一个共享决策服务，两扇门：内部模块与第六个工具 `tylluan_decide`（CONTRACT-01 已从五个修订为六个）。模型永不掌权：权限与限界由确定性规则决定。模式：off / shadow / advisory / gate | ✅ 第 1 阶段已在 `main`（2026-10-16）：工具本体、其 REST 孪生、规则基线以及影子日志，带对抗测试与 MCP/REST 一致性测试。🟡 未开始：模型提供方、校准、配对评估、任何高于 `shadow` 的契约 |
+| **决策服务 + 第 6 个主权工具 — ADR-021** | 一个共享决策服务，两扇门：内部模块与第六个主权工具（CONTRACT-01 曾从五个修订为六个）。模型永不掌权：权限与限界由确定性规则决定。模式：off / shadow / advisory / gate | ⛔ 已退役（`070c3be1`）：决策服务与第六工具已从代码移除，CONTRACT-01 回到五个工具 |
 | **决策模型（LAYA / Clef-Flash / Decima）** | 在 Tylluan 自己的数据上做 Phase-0 测量：LAYA 与 Clef-Flash 为 NO-GO；Decima-small 为 GO-PROVISIONAL（245 题中净多 5 题正确，统计上尚未确立） | ✅ 已测量 · 未集成进生产 |
 | **REA（逆向工程 MCP 服务器）** | 可选的外部 MCP 服务器，位于关键路径之外 | 🟡 GO（可选）· 验证清单待办 · 未注册 |
 | **`iroh` 传输** | 本可让不同网络上的团队无需 VPN 即可互联 | ⛔ 目前 NO-GO —— 受支持的路径是 LAN 或你自己的 VPN |
@@ -392,13 +389,12 @@ flowchart LR
   CLIENTS["Clients & IDEs<br/>Claude Code · Cursor · VS Code · A2A · CLI"]
 
   subgraph SOVEREIGN["tylluan-nexus (:47004) — Sovereign Core"]
-    TOOLS["6 Sovereign Tools (CONTRACT-01)<br/>tylluan_do · remember · recall · think · graph · decide"]
-    TOOL6["tylluan_decide (6th tool, in main)<br/>MCP + REST · rules baseline · shadow log · no model yet (ADR-021)"]
+    TOOLS["5 Sovereign Tools (CONTRACT-01)<br/>tylluan_do · remember · recall · think · graph"]
     AUTH["Auth boundary hardening (Phase 1 merged, Phase 2 pending)<br/>OAuth tokens never grant operator actions"]:::future
 
     subgraph GOVERN["Cognitive Governance & Routing"]
       SCHED["Cognitive Scheduler<br/>TaskContext · RiskTier · CallerTrust"]
-      DECIDER["Decision Fabric (ADR-018)<br/>DecisionProvider · deterministic rules · served today by tylluan_decide (rules only); model providers not wired (ADR-021)"]
+      DECIDER["Decision Fabric (ADR-018)<br/>deterministic rules · model providers not wired; decision service retired (ADR-021)"]
       CGATE["CoherenceGate (ADR-011)<br/>L1-L4 Firewall · Signal Loop"]
     end
   end
@@ -445,8 +441,6 @@ flowchart LR
 
   ONNX -.-> SPARSE
   MEMORY -.-> POSTCARD
-  CLIENTS -.-> TOOL6
-  TOOL6 -.-> DECIDER
   DECIDER -.-> GATEWAY
   GATEWAY -.-> ONNX
   GATEWAY -.-> LLAMA

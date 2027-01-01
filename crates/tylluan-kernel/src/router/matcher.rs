@@ -11,6 +11,7 @@
 
 use crate::config::InferenceDevice;
 use crate::memory::cosine::cosine_similarity;
+use crate::router::tool_index::{self, ToolDoc, ToolVector};
 use crate::router::catalog::{GuildDescriptor, GuildCategory};
 use crate::router::embeddings::EmbeddingEngine;
 use std::sync::{Arc, Mutex};
@@ -117,7 +118,7 @@ fn guild_category_bonus(intent_lower: &str, category: &GuildCategory) -> (f32, &
                 "deploy", "release", "dockerfile",
             ];
             if builder_signals.iter().any(|s| intent_lower.contains(s)) {
-                let bonus = (crate::memory::idle_lab::BUILDER_BONUS.load(std::sync::atomic::Ordering::Relaxed) as f32) / 100.0;
+                let bonus = (crate::memory::retrieval_params::BUILDER_BONUS as f32) / 100.0;
                 return (bonus, "builder:architecture/implementation signal");
             }
         }
@@ -143,7 +144,7 @@ fn guild_category_bonus(intent_lower: &str, category: &GuildCategory) -> (f32, &
                 "auto-link", "link this concept",
             ];
             if scholar_signals.iter().any(|s| intent_lower.contains(s)) {
-                let bonus = (crate::memory::idle_lab::SCHOLAR_BONUS.load(std::sync::atomic::Ordering::Relaxed) as f32) / 100.0;
+                let bonus = (crate::memory::retrieval_params::SCHOLAR_BONUS as f32) / 100.0;
                 return (bonus, "scholar:research/analysis signal");
             }
         }
@@ -156,7 +157,7 @@ fn guild_category_bonus(intent_lower: &str, category: &GuildCategory) -> (f32, &
                 "compliance", "cumplimiento", "scan",
             ];
             if warden_signals.iter().any(|s| intent_lower.contains(s)) {
-                let bonus = (crate::memory::idle_lab::WARDEN_BONUS.load(std::sync::atomic::Ordering::Relaxed) as f32) / 100.0;
+                let bonus = (crate::memory::retrieval_params::WARDEN_BONUS as f32) / 100.0;
                 return (bonus, "warden:security/audit signal");
             }
         }
@@ -186,11 +187,45 @@ pub struct GuildMatcher {
     curriculum: Option<Arc<Mutex<crate::curriculum::CurriculumLearner>>>,
     hormones: Option<Arc<std::sync::Mutex<crate::hormones::HormoneSystem>>>,
     guild_health: dashmap::DashMap<String, f64>,
+    /// 3b.1: un vector por herramienta. Se llena en un hilo aparte al instalar
+    /// el motor; vacío = se enruta como antes (por gremio).
+    tool_vectors: Arc<std::sync::RwLock<Vec<ToolVector>>>,
+    /// Ya hay un hilo construyendo el índice.
+    tool_indexing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// D-160: cómo volver a cargar el motor denso tras un TTL cumplido. Lo
 /// instala `main` con la ruta y el device reales; `None` = no recargable.
 pub type EngineLoader = Arc<dyn Fn() -> anyhow::Result<EmbeddingEngine> + Send + Sync>;
+
+const TOOL_BATCH: usize = 8;
+const TOOL_BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Vectores de las herramientas, por lotes. Un lote que falla se reintenta una
+/// vez; si vuelve a fallar, sus herramientas quedan fuera.
+fn embed_tools(
+    docs: &[ToolDoc],
+    mut embed: impl FnMut(&[&str]) -> anyhow::Result<Vec<Vec<f32>>>,
+) -> Vec<ToolVector> {
+    let mut out = Vec::with_capacity(docs.len());
+    for chunk in docs.chunks(TOOL_BATCH) {
+        let texts: Vec<String> = chunk.iter().map(tool_index::index_text).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let vectors = embed(&refs).or_else(|_| {
+            std::thread::sleep(TOOL_BATCH_PAUSE);
+            embed(&refs)
+        });
+        if let Ok(vectors) = vectors {
+            out.extend(chunk.iter().zip(vectors).map(|(d, vector)| ToolVector {
+                guild: d.guild.clone(),
+                tool: d.tool.clone(),
+                vector,
+            }));
+        }
+        std::thread::sleep(TOOL_BATCH_PAUSE);
+    }
+    out
+}
 
 /// D-160: ¿ha pasado el TTL desde `last_use`? Puro para poder testearlo.
 pub(crate) fn idle_expired(last_use: u64, now: u64, ttl_secs: u64) -> bool {
@@ -218,6 +253,8 @@ impl GuildMatcher {
             curriculum: None,
             hormones: None,
             guild_health: dashmap::DashMap::new(),
+            tool_vectors: Default::default(),
+            tool_indexing: Default::default(),
         }
     }
 
@@ -240,6 +277,9 @@ impl GuildMatcher {
         let engine_arc = Arc::new(engine);
         *self.engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(engine_arc);
         self.clear_engine_load_failed();
+        if let Some(engine) = self.peek_engine() {
+            self.index_tools_in_background(engine);
+        }
         info!("✅ [HotSwap] Embedding engine '{}' loaded, guilds will embed lazily.", model_name);
         Ok(())
     }
@@ -432,9 +472,10 @@ impl GuildMatcher {
         match loader() {
             Ok(engine) => {
                 let arc = Arc::new(engine);
-                *self.engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(arc);
+                *self.engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(arc.clone());
                 self.clear_engine_load_failed();
                 self.touch_engine();
+                self.index_tools_if_missing(arc);
                 tracing::info!(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "D-160: motor de embeddings recargado"
@@ -500,7 +541,69 @@ impl GuildMatcher {
 
         self.set_embeddings(embeddings);
         self.clear_engine_load_failed();
+        self.index_tools_in_background(engine_arc.clone());
         Ok(())
+    }
+
+    /// Herramientas de los gremios del catálogo, tal como están en disco.
+    fn tool_docs(&self) -> Vec<ToolDoc> {
+        let root = crate::router::catalog::guilds_root(std::path::Path::new("."));
+        tool_index::tool_docs(&root, &self.catalog)
+    }
+
+    /// Embebe las herramientas sin retrasar el arranque: lotes pequeños (sin
+    /// pasar por la caché de consultas) con pausa, para no acaparar el modelo.
+    fn index_tools_in_background(&self, engine: Arc<EmbeddingEngine>) {
+        use std::sync::atomic::Ordering;
+        if self.tool_indexing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let docs = self.tool_docs();
+        let slot = self.tool_vectors.clone();
+        let running = self.tool_indexing.clone();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let vectors = embed_tools(&docs, |texts| engine.embed_batch(texts));
+            if vectors.len() < docs.len() {
+                tracing::warn!(
+                    "Tool index incomplete: {} of {} tools; the rest will not help routing",
+                    vectors.len(),
+                    docs.len()
+                );
+            }
+            info!(
+                "🧠 Tool index ready: {} of {} tools in {} ms",
+                vectors.len(),
+                docs.len(),
+                started.elapsed().as_millis()
+            );
+            *slot.write().unwrap_or_else(|e| e.into_inner()) = vectors;
+            running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// El modelo puede cargar tarde (falló al arrancar): construir entonces.
+    fn index_tools_if_missing(&self, engine: Arc<EmbeddingEngine>) {
+        if self.tool_vectors.read().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            self.index_tools_in_background(engine);
+        }
+    }
+
+    pub fn set_tool_vectors(&self, vectors: Vec<ToolVector>) {
+        *self.tool_vectors.write().unwrap_or_else(|e| e.into_inner()) = vectors;
+    }
+
+    /// Mejor similitud de cada gremio entre sus herramientas.
+    pub fn tool_scores(&self, query: &[f32]) -> std::collections::HashMap<String, f32> {
+        let mut best = std::collections::HashMap::new();
+        for t in self.tool_vectors.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            let sim = cosine_similarity(query, &t.vector);
+            let s = best.entry(t.guild.clone()).or_insert(sim);
+            if sim > *s {
+                *s = sim;
+            }
+        }
+        best
     }
 
     /// Get all available guilds (for lazy loading UI)
@@ -1177,6 +1280,24 @@ mod tests {
 
     fn test_matcher() -> GuildMatcher {
         GuildMatcher::new(builtin_catalog())
+    }
+
+    #[test]
+    fn el_indice_va_por_lotes_y_reintenta_una_vez() {
+        let docs: Vec<ToolDoc> = (0..20)
+            .map(|i| ToolDoc { guild: "g".into(), tool: format!("t{i}"), doc: String::new() })
+            .collect();
+        let mut calls = Vec::new();
+        let v = embed_tools(&docs, |texts| {
+            calls.push(texts.len());
+            // El segundo lote falla una vez; el tercero falla siempre.
+            if calls.len() == 2 || calls.len() >= 4 {
+                anyhow::bail!("saturado");
+            }
+            Ok(vec![vec![1.0]; texts.len()])
+        });
+        assert_eq!(calls, [8, 8, 8, 4, 4]);
+        assert_eq!(v.len(), 16);
     }
 
     #[test]

@@ -29,6 +29,8 @@ irm https://raw.githubusercontent.com/Forja-orca/tylluan/v0.17.4/install.ps1 | i
 
 The installer downloads the pre-built release binaries (`tylluan-nexus` and `tylluan-cli`) into `~/.tylluan/bin/`, adds them to your PATH, creates `~/.tylluan/.venv` and installs the Python guild dependencies there from the hash-locked `guilds/requirements-hashes.txt` (one time, needs network, never into your system Python), writes a `tylluan.toml` with the `portable` profile and starts the kernel. Open a new terminal afterwards so the PATH change takes effect. `--no-start` writes the config without starting the kernel, and `--skip-guild-deps` / `-SkipGuildDeps` skips the Python dependencies. The commands above are pinned to the v0.17.4 release (not the moving `main` branch); the installer verifies the tarball's SHA-256 against the release's external `checksums.txt` manifest before extracting, and the published binary embeds the dashboard at <http://127.0.0.1:47004/> (source builds need `--features bundled-dashboard`).
 
+**Supported platforms.** Tylluan tests and supports Windows x86_64 and Linux x86_64 (WSL included): those are the only platforms current releases ship binaries for. Releases up to 0.17.x also shipped macOS (Apple Silicon) and Linux ARM64 binaries; they remain on the [releases page](https://github.com/forja-orca/tylluan/releases) but are no longer tested or supported, and the installers reject them with the reason instead of failing as if the network were down (`install.sh:49-63`). On those platforms, build from source (Option B).
+
 ### Option B: Build from Source
 
 ```bash
@@ -40,6 +42,14 @@ cd tylluan
 cargo build --release -p tylluan-kernel --features encryption
 cargo build --release -p tylluan-cli --features encryption
 
+# (Optional) Embed the web dashboard so the kernel serves it at /, like the
+# installed release does: build the dashboard first, then rebuild the kernel
+# with the feature (same order as the release pipeline, release.yml)
+cd dashboard
+pnpm install --frozen-lockfile && pnpm run build
+cd ..
+cargo build --release -p tylluan-kernel --features encryption,bundled-dashboard
+
 # (Optional) Set up Python virtual environment for guilds
 python -m venv .venv
 source .venv/bin/activate    # On Windows: .venv\Scripts\activate
@@ -47,6 +57,8 @@ pip install --require-hashes -r guilds/requirements-hashes.txt
 ```
 
 The compiled binary will be located at `target/release/tylluan-nexus` (or `target/release/tylluan-nexus.exe` on Windows).
+
+Without `bundled-dashboard` the kernel answers `Dashboard not built. Run: cd dashboard && pnpm build` at <http://127.0.0.1:47004/> (`crates/tylluan-kernel/src/transport/http/mod.rs:2193`).
 
 ---
 
@@ -120,14 +132,13 @@ Code has been tested end to end with these instructions.
 
 ## 6. Sovereign Tools (CONTRACT-01)
 
-The kernel exposes exactly 6 sovereign tools:
+The kernel exposes exactly 5 sovereign tools:
 
 1. **`tylluan_remember`**: Store episodic or semantic facts in the Silva memory graph with automatic decay (duplicate merging runs later in the DreamCycle consolidation, not on the write path).
 2. **`tylluan_recall`**: Hybrid retrieval combining BM25, vector embeddings, and Personalized PageRank graph exploration.
 3. **`tylluan_think`**: Structured internal reasoning and multi-hop hypothesis testing.
 4. **`tylluan_graph`**: Direct topology queries, neighbor traversal, and semantic relationship discovery.
 5. **`tylluan_do`**: Dispatch tasks to routable Python guilds (vision, scraping, system diagnostics, audio).
-6. **`tylluan_decide`**: High-speed typed decision evaluation (Choice, Score, Boolean) backed by deterministic rules and shadow ML models.
 
 ---
 

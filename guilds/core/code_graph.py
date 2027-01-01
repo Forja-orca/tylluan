@@ -6,16 +6,14 @@ and imports them as code_entities and relations (calls, imports, defines) in Sil
 """
 
 import os
-import sys
 import json
 import logging
-import sqlite3
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any
 
 from mcp.server.fastmcp import FastMCP
 from guilds.core import utils
-from guilds.core.silva_utils import add_node, add_edge_direct, get_silva_db_path, ensure_node_exists
+from guilds.core.silva_utils import add_node, add_edge_direct, ensure_node_exists
 
 mcp = FastMCP("tylluan-code-graph")
 logger = logging.getLogger("tylluan-code-graph")
@@ -244,7 +242,6 @@ def save_to_silva(results: Dict[str, Any], filepath: Path) -> int:
     nodes_created = 0
     
     # Ensure source file node exists
-    file_id = results["file_id"]
     file_meta = {
         "source_path": str(filepath),
         "filename": filepath.name,
@@ -305,7 +302,7 @@ def save_to_silva(results: Dict[str, Any], filepath: Path) -> int:
 # ── MCP Tools ──────────────────────────────────────────────────────────────────
 
 @mcp.tool()
-async def analyze_file(path: str) -> str:
+async def analyze_file_dependencies(path: str) -> str:
     """Analyze a single Python (.py) or Rust (.rs) file using tree-sitter,
     and save its class/struct and function definitions to SilvaDB as code_entities.
 

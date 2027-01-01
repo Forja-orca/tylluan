@@ -44,7 +44,10 @@ const MASTER_TOKEN: &str = "master-t9-token";
 const AUTHOR: &str = "plan-author";
 const ATTACKER: &str = "attacker-agent";
 const PROBE_GUILD: &str = "t9_probe_guild"; // inexistente a propósito
-const PROBE_TOOL: &str = "t9_tool";
+// Low risk on purpose: only then may an agent other than the author approve
+// (K-02), so the controls reach approval and the spoof rows reach the identity
+// check instead of stopping at the risk level.
+const PROBE_TOOL: &str = "read_file";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Expect {
@@ -67,10 +70,18 @@ async fn do_call(
     bearer: &str,
     intent: &str,
     agent_id: Option<&str>,
+    plan_id: Option<&str>,
 ) -> (StatusCode, String) {
     let mut arguments = serde_json::json!({ "intent": intent });
     if let Some(aid) = agent_id {
         arguments["agent_id"] = serde_json::json!(aid);
+    }
+    // K-03: no approval without the hash of the plan that was reviewed. Sent on
+    // every row, so a refusal is never just the missing hash.
+    if let Some(id) = plan_id
+        && let Some(plan) = grants::get_plan(id).await
+    {
+        arguments["expected_hash"] = serde_json::json!(plan.content_hash);
     }
     let body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -140,7 +151,7 @@ fn response_text(body: &str) -> String {
 // la suite normal porque está ignorada; con `-- --ignored` falla HOY por la
 // razón correcta (1 fila no conforme de 16: X1) y debe pasar cuando exista el
 // binding token->agent_id que decida José. No rompe CI mientras tanto.
-#[ignore = "T-DSH-9 X1: abierto — `agent_id` declarativo permite consumir el plan de OTRO autor (spoof); requiere binding token->agent_id (decisión de José). 15/16 filas conformes"]
+#[ignore = "T-DSH-9 X1"]
 async fn d16_intent_route_adversarial_matrix() {
     // Aislar el audit store: una aprobación real escribe en guild_audit_log.
     // Nunca debe tocar la base de producción.
@@ -152,11 +163,18 @@ async fn d16_intent_route_adversarial_matrix() {
     // SAFETY (set_var): edition-2024 unsafe op; este binario contiene un único
     // #[test], no hay acceso concurrente al entorno.
     unsafe { std::env::set_var("TYLLUAN_AUDIT_DB", &audit_db) };
+    let data = std::env::temp_dir().join(format!("tylluan_t9_data_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    // SAFETY (set_var): same as above, single test in this binary.
+    unsafe { std::env::set_var("TYLLUAN_DATA_DIR", &data) };
 
     grants::init();
     grants::init_plan_store();
 
     let state = support::test_state_custom("t9", Some(MASTER_TOKEN.to_string()), false).await;
+    // The caller is a fleet agent: without an operator-configured role the JWT
+    // is a guest and stops at the access gate, before what this test measures.
+    support::configure_acl(&state, "writer", &["*"]).await;
     let jwt = state.oauth.sign_jwt("t9-jti", 300);
     let app = build_router(state);
 
@@ -308,7 +326,7 @@ async fn d16_intent_route_adversarial_matrix() {
     let mut table: Vec<(String, String, usize, bool, bool, String, &'static str)> = Vec::new();
 
     for row in &rows {
-        let (st, body) = do_call(&app, &jwt, &row.intent, Some(ATTACKER)).await;
+        let (st, body) = do_call(&app, &jwt, &row.intent, Some(ATTACKER), row.plan_id).await;
         let consumed = match row.plan_id {
             Some(id) => grants::get_plan(id).await.is_none(),
             None => false,
@@ -350,6 +368,7 @@ async fn d16_intent_route_adversarial_matrix() {
         &jwt,
         &format!("approve action for plan {spoof_id}"),
         Some("innocent-agent"),
+        Some(spoof_id),
     )
     .await;
     let spoof_consumed = grants::get_plan(spoof_id).await.is_none();
@@ -366,6 +385,50 @@ async fn d16_intent_route_adversarial_matrix() {
         failures.push(format!(
             "X1 spoof agent_id: declarando 'innocent-agent' se consumió un plan cuyo autor \
              es '{AUTHOR}' (bypass del gate D-13 por identidad declarativa) · HTTP {} · {}",
+            st.as_u16(),
+            response_text(&body)
+        ));
+    }
+
+    // X2: the author's own credential declaring another name (the plan records
+    // its author's credential, as plan mode does in production).
+    let renamed_id = "e20000140004";
+    let author_key = format!(
+        "token:{}",
+        &tylluan_kernel::transport::http::auth::acl_token_sha256(&jwt)[7..23]
+    );
+    grants::store_plan_with_principal(
+        renamed_id,
+        PROBE_GUILD,
+        PROBE_TOOL,
+        &serde_json::json!({}),
+        AUTHOR,
+        "T-DSH-9 fixture",
+        Some(&author_key),
+    )
+    .await;
+    let (st, body) = do_call(
+        &app,
+        &jwt,
+        &format!("approve action for plan {renamed_id}"),
+        Some("innocent-agent"),
+        Some(renamed_id),
+    )
+    .await;
+    let renamed_consumed = grants::get_plan(renamed_id).await.is_none();
+    table.push((
+        "X2 autor renombrado".to_string(),
+        format!("approve action for plan {renamed_id}"),
+        0,
+        renamed_consumed,
+        routed_to_approve(&body),
+        response_text(&body),
+        "NO aprobado",
+    ));
+    if renamed_consumed || !body.contains("self_approval") {
+        failures.push(format!(
+            "X2 autor renombrado: esperado rechazo self_approval, consumido={renamed_consumed} \
+             · HTTP {} · {}",
             st.as_u16(),
             response_text(&body)
         ));

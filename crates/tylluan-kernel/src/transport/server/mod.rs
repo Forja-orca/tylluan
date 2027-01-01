@@ -7,7 +7,6 @@ pub mod handler_recall;
 pub mod handler_think;
 pub mod handler_graph;
 pub mod handler_ingest;
-pub mod handler_decide;
 pub mod logic;
 pub mod utils;
 pub mod intent_enhancer;
@@ -27,8 +26,6 @@ use crate::transport::http::api_v1::api_journal::JournalDb;
 use crate::doctor::Doctor;
 use crate::hormones::HormoneSystem;
 use crate::memory::agent_profile::AgentProfileStore;
-use crate::mlp::MlpScorer;
-use crate::mlp::replay::ReplayBuffer;
 
 use rmcp::{
     ErrorData as McpError,
@@ -39,7 +36,6 @@ use rmcp::{
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use std::sync::Mutex;
-use std::path::{Path, PathBuf};
 
 use std::collections::{VecDeque};
 use crate::transport::server::handler_recall::{RecallCache, HotContext};
@@ -91,21 +87,6 @@ pub struct TylluanServer {
     /// `"strict"` exige mismo agente, mismo tipo y similitud >= 0.95 para
     /// fusionar, y enlaza sin fusionar por debajo. Se inyecta desde main.
     pub dcr_policy: String,
-    /// Opt-in gate for the DeepEvalPhase night phase ([eval] deep_eval_enabled).
-    /// Defaults to false: the phase runs the J-6/J-7 DeepEval pilot as a
-    /// subprocess whose llama_backend judge can auto-start a real
-    /// llama-server — same class of side effect as coherence_gate_hybrid,
-    /// must stay off until the human opts in.
-    pub deep_eval_enabled: bool,
-    /// Minimum hours between DeepEval attempts ([eval] deep_eval_interval_hours,
-    /// default 24). Read by the phase each night cycle.
-    pub deep_eval_interval_hours: u64,
-    /// Opt-in gate for the SlmSocietyPhase night phase ([eval] slm_society_eval_enabled).
-    /// Defaults to false: evaluates local SLM deliberation architectures (Arm A/B/C).
-    pub slm_society_eval_enabled: bool,
-    /// Minimum hours between SLM society evaluation runs ([eval] slm_society_eval_interval_hours,
-    /// default 24). Read by the phase each night cycle.
-    pub slm_society_eval_interval_hours: u64,
     pub recall_cache: Arc<tokio::sync::Mutex<RecallCache>>,
     pub hot_context: Arc<tokio::sync::Mutex<HotContext>>,
     pub coloquio: Option<Arc<ColoquioDb>>,
@@ -116,25 +97,10 @@ pub struct TylluanServer {
     pub episodes: Option<Arc<crate::memory::episodes::EpisodeLog>>,
     pub expose_guild_tools: bool,
     pub jobs: Option<Arc<crate::memory::jobs::JobQueue>>,
-    pub mlp_scorer: Option<Arc<MlpScorer>>,
-    pub mlp_replay: Option<Arc<std::sync::Mutex<ReplayBuffer>>>,
-    /// Read-only access to the shared background-work semaphore for
-    /// observers (scheduler observation): "does at least one permit exist
-    /// right now?". Acquiring remains exclusive to the background loops.
-    pub background_budget: Option<Arc<crate::memory::background_budget::BackgroundBudget>>,
     /// M40-P3: last reversible action per agent_id (see ReversibleAction).
     /// In-memory only by design — survives within a kernel session; the
     /// rollback contract itself is declared in GuildDescriptor, not here.
     pub undo_log: Arc<std::sync::Mutex<std::collections::HashMap<String, ReversibleAction>>>,
-    pub models_dir: PathBuf,
-    /// 6th sovereign tool (ADR-021): the decision service behind `tylluan_decide`
-    /// and `POST /api/v1/decide`. Built with default `[decision]` settings;
-    /// `main` swaps in the real config via [`Self::set_decision_config`].
-    pub decision_service: Arc<crate::router::decision::DecisionService>,
-    /// Cached LightReranker instance — created once in `set_mlp` when
-    /// models_dir is set, reused across all recall calls. Avoids reloading
-    /// ONNX/weights on every request.
-    pub light_reranker: Option<Arc<crate::router::light_reranker::LightReranker>>,
 }
 
 impl TylluanServer {
@@ -152,11 +118,6 @@ impl TylluanServer {
         { let mut c = ResourcesCapability::default(); c.subscribe = Some(false); c.list_changed = Some(false); capabilities.resources = Some(c); }
         let info = ServerInfo::new(capabilities)
             .with_server_info(Implementation::new("tylluan-nexus-sovereign-hub", env!("CARGO_PKG_VERSION")));
-
-        let decision_service = Arc::new(crate::router::decision::DecisionService::new(
-            Arc::new(RwLock::new(crate::config::TylluanConfig::default())),
-            Some(silva.clone()),
-        ));
 
         Self {
             peer: Arc::new(RwLock::new(None)),
@@ -181,10 +142,6 @@ impl TylluanServer {
             coherence_gate_hybrid_enabled: false,
             coherence_gate_semantic_scope: "off".to_string(),
             dcr_policy: "legacy".to_string(),
-            deep_eval_enabled: false,
-            deep_eval_interval_hours: 24,
-            slm_society_eval_enabled: false,
-            slm_society_eval_interval_hours: 24,
             recall_cache: Arc::new(tokio::sync::Mutex::new(RecallCache::new(20))),
             hot_context: Arc::new(tokio::sync::Mutex::new(HotContext::new(20))),
             coloquio: None,
@@ -193,13 +150,7 @@ impl TylluanServer {
             episodes: None,
             expose_guild_tools: false,
             jobs: None,
-            mlp_scorer: None,
-            mlp_replay: None,
-            background_budget: None,
             undo_log: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            models_dir: PathBuf::from("models"),
-            decision_service,
-            light_reranker: None,
         }
     }
 
@@ -214,34 +165,8 @@ impl TylluanServer {
         self.episodes = Some(log);
     }
 
-    /// Rebuild the decision service from the loaded kernel config (`[decision]`).
-    pub fn set_decision_config(&mut self, config: &crate::config::TylluanConfig) {
-        self.decision_service = Arc::new(crate::router::decision::DecisionService::new(
-            Arc::new(RwLock::new(config.clone())),
-            Some(self.silva.clone()),
-        ));
-    }
-
-    pub fn set_mlp(&mut self, scorer: MlpScorer, data_dir: &Path) {
-        self.mlp_scorer = Some(Arc::new(scorer));
-        self.mlp_replay = Some(Arc::new(std::sync::Mutex::new(ReplayBuffer::new(data_dir))));
-        self.models_dir = data_dir.join("models");
-        // Cache LightReranker now that models_dir is known.
-        self.light_reranker = Some(Arc::new(
-            crate::router::light_reranker::LightReranker::new(&self.models_dir),
-        ));
-    }
-
     pub fn set_jobs(&mut self, jobs: Arc<crate::memory::jobs::JobQueue>) {
         self.jobs = Some(jobs);
-    }
-
-    /// Read-only handle to the shared background-budget semaphore. Only
-    /// consumers that need a non-acquiring snapshot (the Scheduler's
-    /// observation path) should use it; heavy background loops receive their
-    /// own clone in main.rs as before.
-    pub fn set_background_budget(&mut self, budget: Arc<crate::memory::background_budget::BackgroundBudget>) {
-        self.background_budget = Some(budget);
     }
 
     pub async fn push_to_bridge(&self, guild: &str, tool: &str, output: &str) {
@@ -277,7 +202,7 @@ impl TylluanServer {
         Ok(ListPromptsResult {
             prompts: vec![Prompt::new(
                 "tylluan_capabilities",
-                Some("What TylluanNexus can do — read this before your first call to understand the 6 sovereign tools and example intents"),
+                Some("What TylluanNexus can do — read this before your first call to understand the 5 sovereign tools and example intents"),
                 None,
             )],
             ..Default::default()
@@ -289,7 +214,7 @@ impl TylluanServer {
             return Err(McpError::invalid_params("unknown prompt", None));
         }
         let text = concat!(
-            "# TylluanNexus — 6 Sovereign Tools\n\n",
+            "# TylluanNexus — 5 Sovereign Tools\n\n",
             "## tylluan_do\n",
             "Execute any task in natural language. The kernel routes to the right guild automatically.\n",
             "Examples:\n",
@@ -318,10 +243,6 @@ impl TylluanServer {
             "- tylluan_graph(command='stats')\n",
             "- tylluan_graph(command='add_triple', subject='auth', predicate='uses', object='JWT')\n",
             "- tylluan_graph(command='list_neighbors', entity='auth')\n\n",
-            "## tylluan_decide\n",
-            "Ask a bounded, typed question (choice, score or boolean) and get an answer from a closed set, or an explicit abstention. Never a permission gate.\n",
-            "Examples:\n",
-            "- tylluan_decide(state={\"risk\":0.2}, questions={\"route\":{\"kind\":\"choice\",\"options\":[\"local_fast\",\"human\"]}}, contract='scheduler_routing')\n\n",
             "## Workflow pattern for new sessions\n",
             "1. tylluan_think(query='<topic>') — understand what is known\n",
             "2. tylluan_recall(query='<topic>') — retrieve relevant memory\n",
