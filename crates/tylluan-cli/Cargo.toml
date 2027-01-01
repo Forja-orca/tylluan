@@ -52,6 +52,7 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 # versiones que el kernel: ya están en Cargo.lock.
 argon2 = { version = "0.5", optional = true }
 keyring = { version = "3", optional = true }
+iroh = "1.7.0"
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,5 +1,6 @@
 mod instances;
 mod join;
+mod link;
 
 use clap::{Parser, Subcommand, ValueEnum, ValueHint};
 use anyhow::{Result, Context};
@@ -65,6 +66,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Reach a guest channel on another Tylluan over an encrypted link
+    Link {
+        /// Node id the host printed. Omit with --my-id.
+        host: Option<String>,
+        /// Print the key the host must add to [guest_link].allow
+        #[arg(long)]
+        my_id: bool,
+        /// Direct address of the host (ip:port), if known
+        #[arg(long)]
+        addr: Option<std::net::SocketAddr>,
+        /// `default`, `disabled` or the URL of a relay
+        #[arg(long, default_value = "default")]
+        relay: String,
+        /// Local port that leads to the host
+        #[arg(long, default_value_t = 47100)]
+        listen: u16,
+    },
     /// Run benchmarks or list past results
     Eval {
         #[command(subcommand)]
@@ -1102,6 +1120,15 @@ async fn main() -> Result<()> {
             } else {
                 println!("⚠️ Some checks failed — review items marked ❌ above.");
                 println!("   Run 'tylluan doctor' again after resolving issues.");
+            }
+        }
+        Commands::Link { host, my_id, addr, relay, listen } => {
+            let dir = default_install_dir().context("no home directory")?;
+            if my_id {
+                println!("{}", link::load_or_create_key(&dir)?.public());
+            } else {
+                let host = host.context("give the host node id, or --my-id")?;
+                link::run(&dir, &host, addr, &relay, listen).await?;
             }
         }
         Commands::Nebula { action } => {

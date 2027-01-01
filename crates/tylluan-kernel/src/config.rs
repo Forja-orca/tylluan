@@ -139,6 +139,9 @@ pub struct TylluanConfig {
     pub nexus: NexusConfig,
 
     #[serde(default)]
+    pub guest_link: GuestLinkConfig,
+
+    #[serde(default)]
     pub memory: MemoryConfig,
 
     #[serde(default)]
@@ -8660,6 +8663,27 @@ mod ps_comillas_tipograficas_tests {
         for q in ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
             let dentro = ps_single_quote(&format!("a{q});x;#"));
             assert_eq!(dentro, format!("'a{q}{q});x;#'"), "comilla U+{:04X}", q as u32);
+        }
+    }
+}
+
+/// `[guest_link]`: reach a guest channel over iroh. Off by default.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GuestLinkConfig {
+    pub enabled: bool,
+    /// `default` (public n0 relays), `disabled` or the URL of your relay.
+    pub relay: String,
+    /// Keys (endpoint ids) allowed to connect. Empty: nobody.
+    pub allow: Vec<String>,
+}
+
+impl Default for GuestLinkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            relay: "default".to_string(),
+            allow: Vec::new(),
         }
     }
 }

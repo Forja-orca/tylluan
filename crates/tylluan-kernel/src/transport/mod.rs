@@ -7,5 +7,6 @@
 //! Both transports feed into the same ToolRegistry for unified tool execution.
 
 pub mod server;
+pub mod guest_link;
 pub mod http;
 pub mod mdns;
