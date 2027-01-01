@@ -12,25 +12,13 @@
  * - Métrica de presupuesto: RAM PRIVADA (PrivateMemorySize64), no Working Set.
  */
 
-export type ModelType = 'generative' | 'decision' | 'embedding' | 'reranker' | 'guard';
-export type DecisionInterface = 'Choice' | 'Noul' | 'Score';
+export type ModelType = 'generative' | 'embedding' | 'reranker' | 'guard';
 export type LocalityType = 'local' | 'remote';
 export type ExecutionMode = 'local_ephemeral' | 'local_persistent' | 'external_server' | 'cloud';
 export type ModelOrigin = 'tylluan' | 'user';
 
 export type ModelCapability = 'reasoning' | 'coding' | 'tools' | 'json_output' | 'vision';
-export type ModelRole = 'chat' | 'decision' | 'consensus' | 'sentinel' | 'grammar_judge' | 'embedding' | 'reranker' | 'router';
-
-export interface DecisionMetadata {
-  /** Interfaz de decisión tipada: Choice (N opciones), Noul (sí/no), Score (escala ordenada) */
-  interface: DecisionInterface;
-  /** Número máximo de opciones evaluables en Choice (2 - 255) */
-  max_options?: number;
-  /** Si el modelo devuelve distribución de probabilidad calibrada 0.0 - 1.0 */
-  calibrated_confidence: boolean;
-  /** Latencia típica estimada o medida en pase único (ms) */
-  typical_latency_ms?: number;
-}
+export type ModelRole = 'chat' | 'consensus' | 'sentinel' | 'grammar_judge' | 'embedding' | 'reranker' | 'router';
 
 export interface ProviderHealthInfo {
   provider: string;
@@ -59,8 +47,6 @@ export interface ModelCatalogEntry {
   pinned?: boolean;
   /** Tipo arquitectónico de modelo */
   model_type: ModelType;
-  /** Metadatos adicionales para modelos de decisión */
-  decision_metadata?: DecisionMetadata;
   /** Capacidades soportadas verificadas por el backend */
   capabilities: ModelCapability[];
   /** Ventana de contexto máxima en tokens */
@@ -94,8 +80,6 @@ export interface ModelCatalogResponse {
   models: ModelCatalogEntry[];
   /** Salud y estado de los proveedores a nivel superior [Deep §1.3] */
   providers: ProviderHealthInfo[];
-  /** ID del modelo de decisión actualmente asignado en el plano de decisión automático */
-  active_decision_model?: string;
   /** Toggle general de enrutamiento automático */
   decision_plane_enabled: boolean;
   /** Umbral de confianza de corte (ej. 0.75) */

@@ -3,7 +3,7 @@ Actual audit.db has 0 friction events — no production data yet.
 This script generates synthetic sessions with realistic event distributions
 and tests whether the current weights produce stable rankings.
 """
-import json, math, random
+import random
 from collections import Counter
 
 random.seed(20260730)

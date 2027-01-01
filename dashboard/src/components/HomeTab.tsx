@@ -28,6 +28,7 @@ export function HomeTab({ bridge, online, contradictions, healthDetailed, onOpen
   const [messages, setMessages] = useState<Message[]>([]);
   // undefined = consultando; null = la consulta falló.
   const [approvals, setApprovals] = useState<number | null | undefined>(undefined);
+  const [coloquioError, setColoquioError] = useState(false);
   const health = healthDetailed as HomeHealth | null;
   const items = homeAttention({ online, approvals: approvals === undefined ? 0 : approvals, contradictions, health });
   const silva = health?.components?.silva;
@@ -45,7 +46,9 @@ export function HomeTab({ bridge, online, contradictions, healthDetailed, onOpen
     try {
       const data = (await bridge.fetchRaw('/api/v1/coloquio/channels/general/messages?limit=3', {})) as { messages?: Message[] };
       setMessages([...(data.messages ?? [])].slice(-3).reverse());
+      setColoquioError(false);
     } catch (e) {
+      setColoquioError(true);
       console.error('[Home] coloquio', e);
     }
   }, [bridge]);
@@ -69,6 +72,12 @@ export function HomeTab({ bridge, online, contradictions, healthDetailed, onOpen
           ? t(online && health && approvals !== undefined ? 'home.nothing' : 'home.loading')
           : items.length === 1 ? t('home.one') : t('home.many').replace('{0}', String(items.length))}
       </h1>
+
+      {coloquioError && (
+        <div role="alert" className="rounded-md border border-amber-400/50 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+          {t('home.coloquio_error')}
+        </div>
+      )}
 
       {items.length > 0 && (
         <section aria-label={t('home.decide')} className="bg-card border border-border rounded-xl p-4">

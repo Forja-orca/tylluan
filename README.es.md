@@ -28,7 +28,7 @@
 
 Tylluan es un servidor local al que se conectan tus herramientas de IA por [MCP](https://modelcontextprotocol.io) o por REST. Les da tres cosas que no tienen por sí solas:
 
-- **Memoria que sobrevive a la sesión.** Se guarda en un fichero SQLite de tu disco. La búsqueda por palabras funciona sin ningún modelo; la similitud vectorial y el grafo de conocimiento necesitan un perfil de embeddings. La calidad de la búsqueda se está arreglando: ver [Dónde está](#dónde-está-y-adónde-va).
+- **Memoria que sobrevive a la sesión.** Se guarda en un fichero SQLite de tu disco. La búsqueda por palabras funciona sin ningún modelo y en cualquier idioma; la similitud vectorial y el grafo de conocimiento necesitan un perfil de embeddings, y esos modelos son de inglés (el perfil `clinic` usa `bge-small-en-v1.5`; el predeterminado `mxbai-embed-large` es un modelo de inglés). La calidad de la búsqueda se está arreglando: ver [Dónde está](#dónde-está-y-adónde-va).
 - **Herramientas que se ejecutan de verdad.** Shell, git, ficheros, Docker, búsqueda web, bases de datos y más, a través de [46 guilds](guilds/README.md) («gremios», programas de herramientas independientes). `tylluan_do` tiene un modo de plan (simulación), y las llamadas hechas por las herramientas MCP quedan auditadas.
 - **Un lugar compartido para varios agentes.** Los clientes que conectas con el token del operador comparten la memoria y pueden hablar en canales comunes.
 
@@ -47,7 +47,7 @@ Tylluan se está reduciendo a lo que puede hacer bien: **herramientas básicas, 
 
 **Problemas conocidos hoy**
 
-- **La búsqueda acaba de cambiar, aún sin medir de punta a punta.** Antes exigía que aparecieran todas las palabras de la consulta (8 de 40 en nuestro banco privado de preguntas sobre notas reales). Ahora casa cualquier palabra y ordena con BM25, sin palabras vacías en español e inglés; eso acertó 25 de 40 en una prueba fuera del kernel. El mismo banco dentro del kernel, comprobado por CI, sigue pendiente, así que el objetivo de abajo sigue abierto.
+- **La búsqueda cambió; el cambio por sí solo no subió la nota.** Antes exigía que aparecieran todas las palabras de la consulta (8 de 40 en nuestro banco privado de preguntas sobre notas reales). Ahora casa cualquier palabra y ordena con BM25, sin palabras vacías en español e inglés; fuera del kernel eso acertó 25 de 40. Dentro del kernel, medido el 2026-12-28, el mismo banco anotó 25 de 40 con el comportamiento viejo y 25 de 40 con el nuevo, con los vectores apagados: el cambio por sí solo no lo mejoró. El banco aún no corre en CI y la nota se medirá con los vectores encendidos, así que el objetivo de abajo sigue abierto.
 - **El mantenimiento ahora archiva en vez de borrar (en `main`, aún sin publicar).** Compilaciones anteriores de `main` eliminaron 2.174 nodos de una copia de una base real en un solo arranque. Con el arreglo, una copia de 21.742 nodos no perdió ninguno en 81 minutos y dos ciclos de mantenimiento. Copia la carpeta `data/` antes de actualizar.
 - **Un agente recién aprobado puede hacer poco.** [`tylluan-cli join`](docs/guides/JOIN.md) lo conecta sin copiar tokens, pero por defecto entra como `reader`: no puede guardar recuerdos ni usar la mayoría de los gremios hasta que le des un rol más amplio.
 - Un gremio (`repo_import`) no respondió en nuestra última comprobación; los otros 45 sí.
@@ -56,7 +56,6 @@ Tylluan se está reduciendo a lo que puede hacer bien: **herramientas básicas, 
 
 | Objetivo | Hecho cuando |
 |---|---|
-| Nada se borra solo | un arranque y una noche de trabajo de fondo dejan los mismos registros |
 | Mejor búsqueda, sin descargar modelos | 25 de 40 o más dentro del kernel, comprobado por CI |
 | Un producto más pequeño y una primera instalación limpia | una instalación nueva empieza con la memoria vacía |
 | Modo programa: el agente escribe un programa sobre todas las herramientas | con 500 herramientas el contexto del modelo no crece |
@@ -184,9 +183,9 @@ curl "http://127.0.0.1:47004/api/v1/memory/search?q=notas" \
 
 Desde un cliente MCP no llamas a estos endpoints. Le pides a tu agente que recuerde o recupere algo, o que ejecute una tarea («muéstrame los últimos 10 commits de este repositorio»), y usa las herramientas de abajo.
 
-## Las seis herramientas
+## Las cinco herramientas
 
-Con la configuración por defecto de la rama `main` actual, cada cliente conectado ve exactamente estas seis herramientas, por muchos gremios que haya debajo. Todas las releases publicadas desde v0.17.2 exponen exactamente estas seis; la v0.17.1 tenía cinco, sin `tylluan_decide`.
+Con la configuración por defecto de la rama `main` actual, cada cliente conectado ve exactamente estas cinco herramientas, por muchos gremios que haya debajo.
 
 | Herramienta | Qué hace |
 |-------------|----------|
@@ -195,10 +194,9 @@ Con la configuración por defecto de la rama `main` actual, cada cliente conecta
 | `tylluan_recall` | Busca en la memoria a largo plazo (palabras clave; vectores y grafo con un perfil de embeddings) |
 | `tylluan_think` | Razona sobre el grafo de conocimiento |
 | `tylluan_graph` | Operaciones directas sobre el grafo: tripletas, caminos, PageRank |
-| `tylluan_decide` | Responde una pregunta acotada o se abstiene. **Está previsto retirarla.** |
 
 <p align="center">
-  <img src="docs/assets/memory-flow.es.svg" alt="Memoria. Existe hoy: tylluan_remember pasa un filtro de inyección y se guarda en SilvaDB; tylluan_recall hace una búsqueda ordenada por cualquier palabra (BM25, sin modelos), opcionalmente vectores y grafo, y una puerta de coherencia filtra los resultados. Sin construir: la regla de que nada se borra solo." width="100%">
+  <img src="docs/assets/memory-flow.es.svg" alt="Memoria. Existe hoy: tylluan_remember pasa un filtro de inyección y se guarda en SilvaDB; tylluan_recall hace una búsqueda ordenada por cualquier palabra (BM25, sin modelos), opcionalmente vectores y grafo, una puerta de coherencia filtra los resultados, y nada se borra solo: el mantenimiento archiva en vez de borrar." width="100%">
 </p>
 
 ## Perfiles

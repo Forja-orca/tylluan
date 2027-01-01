@@ -154,35 +154,13 @@ checkpoint_interval_secs = 300
 # = target − 1.0 pp. Default 99.9 (comportamiento histórico).
 slo_target = 99.9
 
-[decision]
-# ADR-021: servicio tylluan_decide (6ª herramienta soberana). Encendido por
-# defecto; los contratos internos por defecto están en "shadow" y el resto en
-# "off". Servicio apagado = status "disabled", sin ninguna llamada externa.
-# Fase 2 (ADR-020, aprobada 2026-10-16): proveedor de modelo HTTP del
-# dialecto System One, SOLO loopback (p. ej. `decima serve` :11436,
-# `llama-server` :8080 u Ollama >= 0.35):
-# [decision.provider]
-# kind = "systemone_http"
-# endpoint = "http://127.0.0.1:11436"
-# model = "decima-small"
-# request_timeout_ms = 5000    # carril síncrono (consultas libres)
-# shadow_timeout_ms = 30000    # carril asíncrono (contratos en sombra)
-# max_inflight = 1             # llama.cpp local suele ser single-slot
-
 # Local LLM inference via llama.cpp
 # T-DSH-116: REGISTRO DE PUNTOS DE INFERENCIA (por funcion). Cada punto elige
 # proveedor: local_ephemeral | user_llama_server | openai_compatible |
-# anthropic_compatible | ollama_compatible | systemone_http.
+# anthropic_compatible | ollama_compatible.
 # La nube SOLO se usa si el punto activa cloud_enabled = true; la clave va por
 # NOMBRE de variable de entorno (api_key_env), nunca en claro. Default: local
-# efimero para los cuatro puntos.
-# [inference.points.decision]
-# provider = "local_ephemeral"
-# endpoint = ""
-# model = ""
-# api_key_env = ""
-# cloud_enabled = false
-#
+# efimero para los tres puntos.
 # [inference.points.grammar_judge]
 # provider = "local_ephemeral"
 # [inference.points.sentinel]
@@ -422,8 +400,8 @@ admin = ["*"]
 #   role = "reader"
 #   description = "read-only OAuth client"
 
-# M31-P0: deterministic pre/post hooks around the 6 sovereign tools (tylluan_do,
-# tylluan_remember, tylluan_recall, tylluan_think, tylluan_graph, tylluan_decide) plus tylluan_ingest.
+# M31-P0: deterministic pre/post hooks around the 5 sovereign tools (tylluan_do,
+# tylluan_remember, tylluan_recall, tylluan_think, tylluan_graph) plus tylluan_ingest.
 # Runs once for every MCP client (Claude Desktop, Claude Code, LM Studio, ...) --
 # a single choke point to allow/deny/redact/inject context, not per-client logic.
 # No LLM in this path by design: pure regex matching, deterministic and auditable.
@@ -464,8 +442,6 @@ admin = ["*"]
 # [night]
 # interval_secs = 1800        # rest between cycles, counted from the END of the previous cycle (60 s floor)
 # max_parallel_phases = 2
-# idle_lab_enabled = false    # IdleLab (retrieval hill-climbing) is OFF by default: measured at 0.0% gain
-#                             # while using ~99.8% of the cycle on CPU (ADR-007, T-DSH-104). Turn on only to experiment.
 
 # ── T-DSH-109: centinela local OPT-IN de write_gate L2 (juez Qwen3Guard) ──
 # APAGADO por defecto. Con enabled=true el kernel arranca BAJO DEMANDA un
@@ -645,21 +621,3 @@ shutdown_force_exit = false
 #                      # solo si confirmas. "apagado": ni propone.
 #                      # "automatica": aplica solo esa lista blanca
 #                      # con snapshot, verificacion y rollback.
-
-[workflows]
-# E2.1 Runtime: equipos de agentes completos con su propio arnes
-# (Claude Code, Muse, opencode, pi, DSH...) conectados por MCP o REST.
-# Tylluan NO los ejecuta ni los despierta y no es un endpoint de modelo:
-# coordina puestos, workflows, artefactos, revisiones y puertas, e impone
-# su ACL solo sobre las herramientas que pasan por Tylluan. El perfil no
-# encierra al agente en su arnes ni puede obligarle a obedecer un prompt.
-# PraisonAI, si entra, sera un agente externo mas por MCP/REST.
-# enabled = true
-# seed_builtins = true        # pila de serie; solo antes del primer arranque
-# strict_separation_same_agent = true  # quien hace no revisa (bloqueo);
-#                             # false = aviso visible, decision del operador
-# peer_delegation_enabled = false  # delegacion entre pares; apagada por defecto
-# allow_bounded_cycles = true # bucles con cota de vueltas sin humano dentro
-# human_terminal_required = true
-# max_nodes = 256
-# max_edges = 1024

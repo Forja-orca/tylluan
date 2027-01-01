@@ -713,8 +713,8 @@ Write-Host ""
 Write-Host "Python guilds (45 tools):" -ForegroundColor White
 $VenvDir = Join-Path $TylluanHome ".venv"
 $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
+# Solo la carpeta instalada: el directorio actual nunca aporta listas (R11).
 $GuildReq = Join-Path $BinDir "guilds"
-if (-not (Test-Path (Join-Path $GuildReq "requirements.txt"))) { $GuildReq = "guilds" }
 $ReqHashes = Join-Path $GuildReq "requirements-hashes.txt"
 $ReqPlain = Join-Path $GuildReq "requirements.txt"
 $GuildImport = 'from mcp.server.fastmcp import FastMCP; import psutil'
@@ -755,6 +755,16 @@ if ($SkipGuildDeps) {
         $VenvReady = ($LASTEXITCODE -eq 0)
     }
     if ($VenvReady) {
+        # CAMINO 6.5: una instalacion vieja se pone al dia con las versiones
+        # fijadas de este release. Si falla (sin red) se queda lo que habia.
+        # Solo la lista del release instalado, nunca una carpeta del directorio actual.
+        $PinnedHashes = Join-Path (Join-Path $BinDir "guilds") "requirements-hashes.txt"
+        if (Test-Path -LiteralPath $PinnedHashes -PathType Leaf) {
+            & $VenvPy -I -m pip install --require-hashes --only-binary=:all: --disable-pip-version-check --quiet --timeout 10 --retries 1 -r $PinnedHashes
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "  AVISO: no se pudieron actualizar las dependencias; siguen las que habia." -ForegroundColor Yellow
+            }
+        }
         Write-Host "  guild deps OK in $VenvDir" -ForegroundColor Green
     } elseif (-not $GuildPy) {
         # Sin Python real NO se finge que la instalacion esta completa: el kernel

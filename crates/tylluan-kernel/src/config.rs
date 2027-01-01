@@ -107,7 +107,6 @@ pub fn load_guild_config(config: &TylluanConfig) -> Vec<GremioDiscovery> {
     discoveries
 }
 
-use crate::router::decision::api_types::DecisionMode;
 
 /// Sección legada documentada en el ejemplo (`[performance]`): se
 /// conserva sin romper configs viejas, pero sus claves también son
@@ -198,7 +197,7 @@ pub struct TylluanConfig {
     #[serde(default)]
     pub workspace: WorkspaceConfig,
 
-    /// M31-P0: deterministic pre/post hooks around the 6 sovereign tools.
+    /// M31-P0: deterministic pre/post hooks around the 5 sovereign tools.
     /// `[[hooks]]` array-of-tables in TOML, see security::hooks::HookRule.
     #[serde(default)]
     pub hooks: Vec<crate::security::hooks::HookRule>,
@@ -230,22 +229,17 @@ pub struct TylluanConfig {
     #[serde(default)]
     pub nat: NatConfig,
 
-    /// J-14: evaluation settings. All opt-in by default — no phase that can
-    /// trigger real local inference is born enabled (CLAUDE.md standing rule,
-    /// same precedent as [security] coherence_gate_hybrid_enabled).
-    #[serde(default)]
-    pub eval: EvalConfig,
+    /// Seccion retirada: `[eval]` se acepta en configs viejas y se ignora.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval: Option<Value>,
 
     /// NightConsolidation scheduling and concurrency settings.
     #[serde(default)]
     pub night: NightConfig,
 
-    /// ADR-021: servicio de decisión `tylluan_decide` — interruptor global,
-    /// modos por contrato y límites por petición. Encendido por defecto
-    /// (decisión de José, 2026-10-16); apagado responde `status: disabled`
-    /// sin ninguna llamada externa.
-    #[serde(default)]
-    pub decision: DecisionConfig,
+    /// Seccion retirada: `[decision]` se acepta en configs viejas y se ignora.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Value>,
 
     /// TC-03: umbrales de observabilidad configurables (`slo_target` era el
     /// literal 99.9 hardcodeado en tres handlers — última instancia viva de
@@ -262,10 +256,9 @@ pub struct TylluanConfig {
     #[serde(default)]
     pub runtime: RuntimeConfig,
 
-    /// E2.1 Runtime workflows: equipos de agentes con arnes propio via
-    /// MCP/REST. Tylluan no los ejecuta; coordina puestos/workflows.
-    #[serde(default)]
-    pub workflows: WorkflowsConfig,
+    /// Seccion retirada: `[workflows]` se acepta en configs viejas y se ignora.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflows: Option<Value>,
 
     /// HERDR-F1 (Jose, 2026-12-24): presencia de Herdr, companero externo
     /// supervisado. Apagado por defecto; encenderlo solo lee `agent.list`
@@ -304,63 +297,6 @@ fn default_herdr_timeout_ms() -> u64 { 500 }
 impl Default for HerdrConfig {
     fn default() -> Self {
         Self { enabled: false, socket_path: String::new(), timeout_ms: default_herdr_timeout_ms() }
-    }
-}
-
-/// `[workflows]` (E2.1): interruptores del operador en lenguaje llano.
-/// Ninguno afloja una puerta existente; relajar J1 es decision expresa.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkflowsConfig {
-    /// Usar equipos y workflows (inerte sin asignaciones).
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Sembrar la pila de serie; solo antes del primer arranque.
-    #[serde(default = "default_true")]
-    pub seed_builtins: bool,
-    /// Separacion estricta: quien hace no revisa. ENCENDIDO por defecto
-    /// (J1); apagarlo deja aviso visible, nunca silencio.
-    #[serde(default = "default_true")]
-    pub strict_separation_same_agent: bool,
-    /// Bucles con cota de vueltas sin humano dentro.
-    #[serde(default = "default_true")]
-    pub allow_bounded_cycles: bool,
-    /// Todo workflow termina en puerta humana.
-    #[serde(default = "default_true")]
-    pub human_terminal_required: bool,
-    /// Delegacion entre pares sin pasar por el Coordinador: APAGADA por
-    /// defecto (TL 20:32); encenderla es decision del operador.
-    #[serde(default)]
-    pub peer_delegation_enabled: bool,
-    /// E3.1: ofrecer el paquete del puesto (prompt/normas/permisos en
-    /// llano) al agente que llega, por /runtime/me e
-    /// initialize.instructions. Ofrecer no concede permisos.
-    #[serde(default = "default_true")]
-    pub prompt_delivery: bool,
-    /// Tope del paquete; si no cabe, indice + aviso, sin truncar.
-    #[serde(default = "default_max_package_bytes")]
-    pub max_package_bytes: usize,
-    #[serde(default = "default_workflow_max_nodes")]
-    pub max_nodes: usize,
-    #[serde(default = "default_workflow_max_edges")]
-    pub max_edges: usize,
-}
-fn default_max_package_bytes() -> usize { 16384 }
-fn default_workflow_max_nodes() -> usize { 256 }
-fn default_workflow_max_edges() -> usize { 1024 }
-impl TylluanConfig {
-    /// `[workflows]` efectivo o defectos seguros si la config no carga.
-    pub fn workflows_or_default() -> WorkflowsConfig {
-        Self::load_cached()
-            .ok()
-            .and_then(|c| c.try_read().ok().map(|cfg| cfg.workflows.clone()))
-            .unwrap_or_default()
-    }
-}
-impl Default for WorkflowsConfig {
-    fn default() -> Self {
-        Self { enabled: true, seed_builtins: true, strict_separation_same_agent: true,
-               allow_bounded_cycles: true, human_terminal_required: true, peer_delegation_enabled: false, prompt_delivery: true,
-               max_package_bytes: default_max_package_bytes(), max_nodes: default_workflow_max_nodes(), max_edges: default_workflow_max_edges() }
     }
 }
 
@@ -583,14 +519,6 @@ pub struct NightConfig {
     #[serde(default = "default_night_interval_secs")]
     pub interval_secs: u64,
 
-    /// Opt-in gate for the IdleLab phase (hill-climbing of retrieval
-    /// parameters). Defaults to FALSE, as ADR-007 recommended: on 2026-10-27
-    /// T-DSH-104 measured IdleLab at 0.0% in every variant and in production
-    /// while it took 99.8% of the cycle (~1200 s at 27-34 cores, ~190 hybrid
-    /// searches plus cross-encoder reranks on CPU). Parameters already saved
-    /// in `idle_lab_best.json` are still restored at startup.
-    #[serde(default)]
-    pub idle_lab_enabled: bool,
 }
 
 impl Default for NightConfig {
@@ -598,7 +526,6 @@ impl Default for NightConfig {
         Self {
             max_parallel_phases: default_max_parallel_phases(),
             interval_secs: default_night_interval_secs(),
-            idle_lab_enabled: false,
         }
     }
 }
@@ -606,45 +533,6 @@ impl Default for NightConfig {
 fn default_max_parallel_phases() -> Option<usize> { Some(2) }
 
 fn default_night_interval_secs() -> u64 { 1800 }
-
-/// J-14 DeepEval (J-6 faithfulness / J-7 contextual precision) settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EvalConfig {
-    /// Opt-in gate for the DeepEvalPhase NightConsolidation phase, which
-    /// runs benchmarks/benchmark_j6_j7_deepeval.py (subprocess, llama_backend
-    /// judge — can auto-start a real llama-server). Defaults to FALSE.
-    #[serde(default)]
-    pub deep_eval_enabled: bool,
-    /// Minimum hours between DeepEval attempts (the pilot spawns real
-    /// inference per trace; it must not run on every 30-minute night slot).
-    /// Default 24. Marker file: <data_dir>/deep_eval_last_run.
-    #[serde(default = "default_deep_eval_interval_hours")]
-    pub deep_eval_interval_hours: u64,
-    /// Opt-in gate for the SlmSocietyPhase NightConsolidation phase, which
-    /// runs benchmarks/spikes/slm_society/slm_society_harness.py (Phase 0
-    /// 3-arm SLM society benchmark — Arm A Baseline, Arm B Self-MoA, Arm C A-SSA).
-    /// Defaults to FALSE.
-    #[serde(default)]
-    pub slm_society_eval_enabled: bool,
-    /// Minimum hours between SLM society evaluation attempts (default 24).
-    /// Marker file: <data_dir>/slm_society_eval_last_run.
-    #[serde(default = "default_slm_society_eval_interval_hours")]
-    pub slm_society_eval_interval_hours: u64,
-}
-
-impl Default for EvalConfig {
-    fn default() -> Self {
-        Self {
-            deep_eval_enabled: false,
-            deep_eval_interval_hours: default_deep_eval_interval_hours(),
-            slm_society_eval_enabled: false,
-            slm_society_eval_interval_hours: default_slm_society_eval_interval_hours(),
-        }
-    }
-}
-
-fn default_deep_eval_interval_hours() -> u64 { 24 }
-fn default_slm_society_eval_interval_hours() -> u64 { 24 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -937,7 +825,7 @@ pub struct NexusConfig {
     // sse. It printed "✅ TylluanNexus Kernel operational" and "[OK] Kernel
     // operational — http://127.0.0.1:0" (using the *configured* port 0
     // literally, since the HTTP block that would resolve the real bound
-    // port never ran) and kept running background jobs (guilds, IdleLab)
+    // port never ran) and kept running background jobs (guilds, night cycle)
     // forever, with no error and no crash -- a completely silent footgun
     // for any operator whose config omits `transport`.
     #[serde(default = "default_transports")]
@@ -969,7 +857,7 @@ pub struct NexusConfig {
     #[serde(default)]
     pub oauth_remembered_consent: bool,
 
-    /// Expose all kernel utility tools via MCP (not just the 6 sovereign).
+    /// Expose all kernel utility tools via MCP (not just the 5 sovereign).
     /// Enables agents without native tools to call
     /// health, doctor, memory_search, graph ops directly without tylluan_do routing.
     #[serde(default)]
@@ -1334,9 +1222,8 @@ pub struct InferenceConfig {
     #[serde(default)]
     pub llama: InferenceLlamaConfig,
     /// Tarea Raíz 1 (2026-09-28): bounded queue + explicit rejection for the
-    /// interactive inference path (embeddings + reranker). DEFAULT = legacy
-    /// (unbounded wait, zero rejections) — backpressure is an explicit
-    /// operator opt-in via `[inference.budget] max_queue_wait_secs > 0`.
+    /// interactive inference path (embeddings + reranker). The wait is bounded
+    /// by default; `[inference.budget] max_queue_wait_secs = 0` removes it.
     #[serde(default)]
     pub budget: crate::memory::inference_budget::InferenceBudgetConfig,
     /// Maximum thread count for ONNX Runtime inference sessions and global pool.
@@ -1391,16 +1278,15 @@ pub struct InferenceLlamaConfig {
 }
 
 /// T-DSH-116: proveedores admitidos por un punto de inferencia.
-pub const INFERENCE_POINT_PROVIDERS: [&str; 6] = [
+pub const INFERENCE_POINT_PROVIDERS: [&str; 5] = [
     "local_ephemeral",
     "user_llama_server",
     "openai_compatible",
     "anthropic_compatible",
     "ollama_compatible",
-    "systemone_http",
 ];
 
-/// Un punto de inferencia configurable (decision, juez de gramatica, centinela,
+/// Un punto de inferencia configurable (juez de gramatica, centinela,
 /// chat/razonamiento). `None`/vacio = default local efimero.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -1426,8 +1312,7 @@ impl InferencePointConfig {
             .unwrap_or("local_ephemeral")
     }
 
-    /// Host loopback (ADR-020: `systemone_http` es local mientras el endpoint
-    /// sea loopback; solo pasa a nube si el endpoint no lo es).
+    /// Host loopback (ADR-020).
     pub fn endpoint_is_loopback(&self) -> bool {
         let Some(endpoint) = self.endpoint.as_deref().map(str::trim) else {
             return false;
@@ -1450,7 +1335,7 @@ impl InferencePointConfig {
         }
         matches!(
             self.provider(),
-            "openai_compatible" | "anthropic_compatible" | "ollama_compatible" | "systemone_http"
+            "openai_compatible" | "anthropic_compatible" | "ollama_compatible"
         )
     }
 
@@ -1504,11 +1389,10 @@ impl InferencePointConfig {
     }
 }
 
-/// Los cuatro puntos de inferencia del kernel (T-DSH-116).
+/// Los tres puntos de inferencia del kernel (T-DSH-116).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct InferencePointsConfig {
-    pub decision: InferencePointConfig,
     pub grammar_judge: InferencePointConfig,
     pub sentinel: InferencePointConfig,
     pub chat: InferencePointConfig,
@@ -1518,7 +1402,6 @@ impl InferencePointsConfig {
     pub fn validate(&self) -> Vec<String> {
         let mut errors = Vec::new();
         for (name, point) in [
-            ("decision", &self.decision),
             ("grammar_judge", &self.grammar_judge),
             ("sentinel", &self.sentinel),
             ("chat", &self.chat),
@@ -1532,7 +1415,6 @@ impl InferencePointsConfig {
         let errors = self.validate();
         serde_json::json!({
             "points": {
-                "decision": self.decision.public_json(),
                 "grammar_judge": self.grammar_judge.public_json(),
                 "sentinel": self.sentinel.public_json(),
                 "chat": self.chat.public_json(),
@@ -5343,142 +5225,6 @@ impl GuildWeight {
 static CONFIG_CACHE: std::sync::OnceLock<Arc<RwLock<TylluanConfig>>> = std::sync::OnceLock::new();
 static CONFIG_PATH_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// ADR-021: `[decision]` — núcleo del servicio de decisión `tylluan_decide`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionConfig {
-    /// Interruptor global (§3.2). Encendido por defecto (José 2026-10-16):
-    /// apagado → `status: disabled`, cero llamadas, cero efectos.
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Modo por defecto de los contratos internos sin entrada en
-    /// `[decision.contracts]` — `off` (ADR-021 §3.2).
-    #[serde(default)]
-    pub default_mode: DecisionMode,
-    /// Modo por contrato interno (nombre → off|shadow|advisory|gate).
-    /// Decidido por José (2026-10-16): `scheduler_routing` y `human_review`
-    /// en `shadow`; el resto `off`.
-    #[serde(default = "default_decision_contracts")]
-    pub contracts: std::collections::HashMap<String, DecisionMode>,
-    /// Proveedor del servicio. Forma histórica `provider = "rules"`
-    /// (baseline determinista) o tabla fase 2 `[decision.provider]`
-    /// (`kind = "systemone_http"`, ver `DecisionProviderTable`).
-    /// Config inválida o endpoint no-loopback → avisa y cae a `rules`.
-    #[serde(default = "default_decision_provider")]
-    pub provider: DecisionProviderConfig,
-    /// Techo de preguntas por petición (§1217: 1..=16).
-    #[serde(default = "default_decision_max_questions")]
-    pub max_questions: usize,
-    /// Techo del `state` serializado, en bytes (§1217: 16 KiB).
-    #[serde(default = "default_decision_max_state_bytes")]
-    pub max_state_bytes: usize,
-    /// Auditoría por decisión en `decision_shadow_log` (§3.5, §9-F1).
-    #[serde(default = "default_true")]
-    pub shadow_log: bool,
-}
-
-fn default_decision_contracts() -> std::collections::HashMap<String, DecisionMode> {
-    let mut m = std::collections::HashMap::new();
-    m.insert("scheduler_routing".to_string(), DecisionMode::Shadow);
-    m.insert("human_review".to_string(), DecisionMode::Shadow);
-    m
-}
-
-/// ADR-020 Fase 2: forma de `[decision.provider]`. Untagged para conservar
-/// byte-idéntica la forma histórica `provider = "rules"`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(untagged)]
-pub enum DecisionProviderConfig {
-    /// Forma histórica: string ("rules").
-    Name(String),
-    /// Forma fase 2: tabla con `kind`.
-    Table(DecisionProviderTable),
-}
-
-/// Proveedores de modelo fase 2 (interno etiquetado por `kind`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum DecisionProviderTable {
-    /// Cliente HTTP aislado del dialecto System One (`POST /v1/systemone`),
-    /// SOLO loopback en esta fase (dato clínico nunca sale de la máquina).
-    SystemoneHttp(SystemoneHttpConfig),
-}
-
-/// `[decision.provider]` con `kind = "systemone_http"` (ADR-020 Fase 2).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct SystemoneHttpConfig {
-    /// Base sin path (el cliente añade `/v1/systemone`). Debe ser loopback.
-    pub endpoint: String,
-    /// Etiqueta que viaja como campo `model` en el cuerpo.
-    pub model: String,
-    /// Techo del carril síncrono (consultas libres), ms. Default 5000.
-    #[serde(default = "default_decision_request_timeout_ms")]
-    pub request_timeout_ms: u64,
-    /// Deadline del carril asíncrono (contratos en sombra), ms. Default
-    /// 30000 — cubre el p99 medido de clef-flash (~13.5 s) con margen x2.
-    #[serde(default = "default_decision_shadow_timeout_ms")]
-    pub shadow_timeout_ms: u64,
-    /// Llamadas concurrentes al servidor. Default 1 (single-slot llama.cpp).
-    #[serde(default = "default_decision_max_inflight")]
-    pub max_inflight: usize,
-    /// Fallos consecutivos antes de abrir el cortacircuitos. Default 3.
-    #[serde(default = "default_decision_breaker_failures")]
-    pub breaker_failures: u32,
-    /// Enfriamiento del cortacircuitos abierto, segundos. Default 60.
-    #[serde(default = "default_decision_breaker_cooldown_s")]
-    pub breaker_cooldown_s: u64,
-    /// Tope opcional de la representación JSON de `state` (caracteres): por
-    /// encima, el proveedor ni siquiera llama al servidor (abstención
-    /// `state_too_long` sin coste de red). `0` (default) = sin límite. El
-    /// contrato wire ya impone 16 KiB (`MAX_STATE_BYTES`); este tope es el
-    /// límite real del modelo (T1241, hallazgo en vivo con Decima).
-    #[serde(default)]
-    pub state_max_chars: usize,
-    /// T-DSH-116 / ADR-020 E-3: `systemone_http` fuera de loopback es nube y
-    /// exige activación explícita por punto. Default false (fail-closed).
-    #[serde(default)]
-    pub cloud_enabled: bool,
-}
-
-fn default_decision_request_timeout_ms() -> u64 {
-    5000
-}
-fn default_decision_shadow_timeout_ms() -> u64 {
-    30_000
-}
-fn default_decision_max_inflight() -> usize {
-    1
-}
-fn default_decision_breaker_failures() -> u32 {
-    3
-}
-fn default_decision_breaker_cooldown_s() -> u64 {
-    60
-}
-
-fn default_decision_provider() -> DecisionProviderConfig {
-    DecisionProviderConfig::Name("rules".to_string())
-}
-fn default_decision_max_questions() -> usize {
-    16
-}
-fn default_decision_max_state_bytes() -> usize {
-    16 * 1024
-}
-
-impl Default for DecisionConfig {
-    fn default() -> Self {
-        Self {
-            enabled: default_true(),
-            default_mode: DecisionMode::default(),
-            contracts: default_decision_contracts(),
-            provider: default_decision_provider(),
-            max_questions: default_decision_max_questions(),
-            max_state_bytes: default_decision_max_state_bytes(),
-            shadow_log: default_true(),
-        }
-    }
-}
-
 impl TylluanConfig {
     pub fn security_intent_filter_enabled(&self) -> bool {
         self.security.intent_filter
@@ -7677,7 +7423,7 @@ mod inference_points_tests {
         assert!(points.validate().is_empty(), "{:?}", points.validate());
         let json = points.public_json();
         assert_eq!(json["valid"], serde_json::json!(true));
-        for name in ["decision", "grammar_judge", "sentinel", "chat"] {
+        for name in ["grammar_judge", "sentinel", "chat"] {
             assert_eq!(json["points"][name]["provider"], "local_ephemeral");
             assert_eq!(json["points"][name]["locality"], "local");
             assert_eq!(json["points"][name]["cloud_enabled"], serde_json::json!(false));
@@ -7687,9 +7433,9 @@ mod inference_points_tests {
     #[test]
     fn cloud_provider_without_opt_in_is_invalid() {
         let mut points = InferencePointsConfig::default();
-        points.decision.provider = Some("openai_compatible".to_string());
-        points.decision.endpoint = Some("https://api.example.com/v1".to_string());
-        points.decision.api_key_env = Some("OPENAI_API_KEY".to_string());
+        points.chat.provider = Some("openai_compatible".to_string());
+        points.chat.endpoint = Some("https://api.example.com/v1".to_string());
+        points.chat.api_key_env = Some("OPENAI_API_KEY".to_string());
         let errors = points.validate();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("cloud_enabled=false"), "{errors:?}");
@@ -7712,30 +7458,6 @@ mod inference_points_tests {
     }
 
     #[test]
-    fn systemone_loopback_is_local_and_needs_no_cloud_opt_in() {
-        let mut points = InferencePointsConfig::default();
-        points.sentinel.provider = Some("systemone_http".to_string());
-        points.sentinel.endpoint = Some("http://127.0.0.1:8787/v1".to_string());
-        assert!(points.validate().is_empty(), "{:?}", points.validate());
-        let json = points.public_json();
-        assert_eq!(json["points"]["sentinel"]["locality"], "local");
-    }
-
-    #[test]
-    fn systemone_non_loopback_requires_cloud_opt_in() {
-        let mut points = InferencePointsConfig::default();
-        points.decision.provider = Some("systemone_http".to_string());
-        points.decision.endpoint = Some("https://systemone.example.com/v1".to_string());
-        let errors = points.validate();
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("cloud_enabled=false"), "{errors:?}");
-        assert_eq!(points.public_json()["points"]["decision"]["locality"], "cloud");
-
-        points.decision.cloud_enabled = true;
-        assert!(points.validate().is_empty(), "{:?}", points.validate());
-    }
-
-    #[test]
     fn unknown_provider_is_invalid() {
         let mut points = InferencePointsConfig::default();
         points.sentinel.provider = Some("magia".to_string());
@@ -7747,7 +7469,7 @@ mod inference_points_tests {
     #[test]
     fn points_parse_from_toml_section() {
         let raw = r#"
-            [points.decision]
+            [points.grammar_judge]
             provider = "ollama_compatible"
             endpoint = "http://127.0.0.1:11434"
             model = "qwen2.5"
@@ -7755,8 +7477,8 @@ mod inference_points_tests {
         "#;
         let cfg: InferenceConfig = toml::from_str(raw).expect("parse");
         assert!(cfg.points.validate().is_empty(), "{:?}", cfg.points.validate());
-        assert_eq!(cfg.points.decision.provider(), "ollama_compatible");
-        assert_eq!(cfg.points.decision.model.as_deref(), Some("qwen2.5"));
+        assert_eq!(cfg.points.grammar_judge.provider(), "ollama_compatible");
+        assert_eq!(cfg.points.grammar_judge.model.as_deref(), Some("qwen2.5"));
     }
 }
 
@@ -7817,10 +7539,10 @@ interval_secs = 86400
     #[test]
     fn render_appends_missing_section_without_touching_rest() {
         let raw = "[nexus]\nport = 47004\n";
-        let p = point("systemone_http", "http://127.0.0.1:8787", "");
-        let out = render_inference_point_section(raw, "decision", &p);
-        assert!(out.contains("[inference.points.decision]"));
-        assert!(out.contains("provider = \"systemone_http\""));
+        let p = point("ollama_compatible", "http://127.0.0.1:8787", "");
+        let out = render_inference_point_section(raw, "sentinel", &p);
+        assert!(out.contains("[inference.points.sentinel]"));
+        assert!(out.contains("provider = \"ollama_compatible\""));
         assert!(out.contains("[nexus]"));
         assert!(out.contains("port = 47004"));
         // El render debe seguir siendo TOML valido.

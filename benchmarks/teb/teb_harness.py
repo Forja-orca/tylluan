@@ -21,13 +21,6 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.teb.teb_orchestrator import (
     main,
-    run_orchestrator,
-    evaluate_task_c0,
-    evaluate_task_c1,
-    query_silva_memory,
-    log_real_audit,
-    score_task_exact_tokens,
-    LlmClient,
 )
 
 if __name__ == "__main__":

@@ -31,9 +31,6 @@ import type { NexusBridge } from '../../lib/nexus-bridge';
 vi.mock('../HomeostasisWidget', () => ({
   HomeostasisWidget: () => <div data-testid="mock-homeostasis-widget">Homeostasis</div>,
 }));
-vi.mock('../DreamStatusWidget', () => ({
-  DreamStatusWidget: () => <div data-testid="mock-dream-widget">Dream</div>,
-}));
 vi.mock('../CanaryStatusWidget', () => ({
   CanaryStatusWidget: () => <div data-testid="mock-canary-widget">Canary</div>,
 }));
@@ -84,7 +81,7 @@ const fetchRaw = vi.fn().mockImplementation((url: string) => {
       version: '0.17.1',
       commit: '7f356a7',
       components: {
-        sovereign_tools: { ok: true, count: 6 },
+        sovereign_tools: { ok: true, count: 5 },
         embeddings: { ok: true },
         reranker: { ok: true },
         guilds: { active: 14, total: 50 },

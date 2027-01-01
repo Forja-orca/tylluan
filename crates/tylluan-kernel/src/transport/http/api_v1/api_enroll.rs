@@ -10,7 +10,9 @@
 //! * `pending` and `decide` are operator class (`auth::operator_class_required`);
 //! * they refuse any request carrying `Origin`: a web page cannot fill the queue;
 //! * claiming needs the secret returned to whoever made the request (only its hash is kept);
-//! * only non-wildcard roles can be granted, reserved and already-bound identities are refused;
+//! * an approved agent gets full agent access (`pleno`, never the operator class) unless the
+//!   operator picks `reader`/`writer`, or `invitado` (its own guest channel and nothing else);
+//!   reserved and already-bound identities are refused;
 //! * pending requests expire and are capped; tokens never reach logs or the audit trail.
 //!
 //! What it does not protect against: a program already running as the same OS user can read the
@@ -35,8 +37,28 @@ const TTL: Duration = Duration::from_secs(600);
 const MAX_PENDING: usize = 5;
 /// Identities that can never be handed out by enrolment.
 const RESERVED_IDS: [&str; 6] = ["admin", "anonymous", "dashboard", "jose", "operator", "agent"];
-/// Roles enrolment may grant. `admin` is deliberately absent.
+/// Limited roles enrolment may grant; they must be narrow in the config.
 const GRANTABLE_ROLES: [&str; 2] = ["reader", "writer"];
+/// 4.2: what an approved agent gets by default: every guild and memory. Stored as the
+/// `admin` ACL role, which is still agent class: operator routes need the master token.
+const FULL_ROLE: &str = "pleno";
+/// 5.4: a guest from another Tylluan; only its own Coloquio channel.
+const GUEST_ROLE: &str = "invitado";
+
+/// Turns the role the operator chose into the one written to the config.
+fn stored_role(choice: &str, agent_id: &str, acl: &crate::config::AclConfig) -> Option<String> {
+    use crate::transport::http::auth::{GUEST_CHANNEL_PREFIX, GUEST_ROLE_PREFIX};
+    match choice {
+        FULL_ROLE => Some("admin".to_string()),
+        GUEST_ROLE => {
+            let channel = format!("{GUEST_CHANNEL_PREFIX}{agent_id}");
+            (channel.len() <= 64).then(|| format!("{GUEST_ROLE_PREFIX}{channel}"))
+        }
+        role => (GRANTABLE_ROLES.contains(&role)
+            && acl.roles.get(role).is_some_and(|tools| !tools.iter().any(|t| t == "*")))
+        .then(|| role.to_string()),
+    }
+}
 
 enum Outcome {
     Waiting,
@@ -303,6 +325,13 @@ pub async fn enroll_claim_handler(
     };
     pending().remove(&body.request_id);
 
+    // 5.4: el canal del invitado nace en el almacen de invitados.
+    if let Some(channel) = crate::transport::http::auth::guest_channel_of(&role)
+        && let Err(e) = super::api_coloquio::create_guest_channel(channel).await
+    {
+        tracing::warn!("alta de invitado: no se pudo crear el canal {channel}: {e}");
+    }
+
     // U-RT-ALTA: al completarse el claim, el kernel crea o reutiliza la card del
     // reclamante (arnes = client_name declarado, nombre = card_name o agent_id).
     // Un fallo aqui NO rompe el claim: el token ya se emitio; queda en el log.
@@ -478,24 +507,16 @@ pub async fn enroll_decide_handler(
             "agent_id: 1-64 of a-z, 0-9, '-', '_' and not a reserved name",
         );
     };
-    let role = body.role.as_deref().unwrap_or("reader").trim().to_string();
-    let narrow = state
-        .config
-        .read()
-        .await
-        .security
-        .acl
-        .roles
-        .get(&role)
-        .is_some_and(|tools| !tools.iter().any(|t| t == "*"));
-    if !GRANTABLE_ROLES.contains(&role.as_str()) || !narrow {
+    let choice = body.role.as_deref().unwrap_or(FULL_ROLE).trim();
+    let role = stored_role(choice, &agent_id, &state.config.read().await.security.acl);
+    let Some(role) = role else {
         return error(
             StatusCode::BAD_REQUEST,
             "role_not_grantable",
-            "enrolment grants only the 'reader' or 'writer' role, and it must be defined \
-             without '*' under [security.acl.roles] in tylluan.toml, e.g. writer = [\"knowledge\", \"coloquio\"]",
+            "enrolment grants 'pleno', 'invitado', or 'reader'/'writer' when defined without '*' \
+             under [security.acl.roles] in tylluan.toml",
         );
-    }
+    };
     let reserved_by_approval = pending()
         .values()
         .any(|p| matches!(&p.outcome, Outcome::Approved { agent_id: a, .. } | Outcome::Claiming { agent_id: a, .. } if *a == agent_id));

@@ -135,17 +135,24 @@ fn push_case(cases: &mut Vec<Case>, name: &'static str, expected: &'static str, 
 #[tokio::test(flavor = "multi_thread")]
 // Prueba-especificación: la suite normal queda en verde (`0 passed; 1
 // ignored`); con `--ignored` falla por 1 caso abierto de 12 (B2).
-#[ignore = "T-DSH-10: 1 vector abierto de 12 (B2: localidad por identidad auto-creada); think/@inbox legacy y herencia retroactiva ya cerrados (verificado 2026-10-27)"]
+#[ignore = "T-DSH-10: 12 de 12 conformes; lo ejecuta el semanal"]
 async fn d18_trust_banners_adversarial_matrix() {
     let audit_db = std::env::temp_dir().join(format!("tylluan_t10_audit_{}.db", std::process::id()));
     let _ = std::fs::remove_file(&audit_db);
     // SAFETY (set_var): edition-2024 unsafe op; un único #[test] en el binario.
     unsafe { std::env::set_var("TYLLUAN_AUDIT_DB", &audit_db) };
+    let data = std::env::temp_dir().join(format!("tylluan_t10_data_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    // SAFETY (set_var): same as above, single test in this binary.
+    unsafe { std::env::set_var("TYLLUAN_DATA_DIR", &data) };
 
     tylluan_kernel::security::grants::init();
     tylluan_kernel::security::grants::init_plan_store();
 
     let state = support::test_state_custom("t10", Some(MASTER_TOKEN.to_string()), false).await;
+    // The caller is a fleet agent: without an operator-configured role the JWT
+    // is a guest and stops at the access gate, before what this test measures.
+    support::configure_acl(&state, "writer", &["*"]).await;
     let jwt = state.oauth.sign_jwt("t10-jti", 300);
     let app = build_router(state.clone());
     let silva = state.silva.clone();

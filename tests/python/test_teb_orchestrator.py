@@ -2,8 +2,6 @@
 import unittest
 import sqlite3
 import tempfile
-import json
-import os
 import sys
 from pathlib import Path
 
@@ -18,8 +16,7 @@ from benchmarks.teb.teb_orchestrator import (  # noqa: E402
     evaluate_task_c0,
     evaluate_task_c1,
     export_traffic_to_recall_feedback,
-    LlmClient,
-    run_orchestrator
+    LlmClient
 )
 
 

@@ -61,7 +61,6 @@ vi.mock('../../hooks/useColoquioMentions', () => ({ useColoquioMentions: () => (
 vi.mock('../../hooks/useSSEBridgeEvents', () => ({ useSSEBridgeEvents: () => ({}) }));
 vi.mock('../OverviewConsolidated', () => ({ OverviewConsolidated: () => <div data-testid="mock-overview-consolidated" /> }));
 vi.mock('../HomeostasisWidget', () => ({ HomeostasisWidget: () => <div /> }));
-vi.mock('../DreamStatusWidget', () => ({ DreamStatusWidget: () => <div /> }));
 vi.mock('../CanaryStatusWidget', () => ({ CanaryStatusWidget: () => <div /> }));
 vi.mock('../ui/MetricPrimitives', async () => {
   const actual = await vi.importActual<Record<string, unknown>>('../ui/MetricPrimitives');

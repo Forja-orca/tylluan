@@ -446,8 +446,8 @@ interface HeatmapViewProps {
 export function AgentHeatmapView({ messages }: HeatmapViewProps) {
   // Aggregate real activity from Coloquio messages
   const { agents, hours, matrix, maxCount } = useMemo(() => {
-    const knownAgents = ['claude-code', 'dsh', 'hermes', 'antigravity', 'buffy', 'deep', 'jose'];
-    const activeAgentsSet = new Set<string>(knownAgents);
+    // 5b.1-c: lista desde datos (autores de mensajes), no de una lista fija que incluia a 'jose'.
+    const activeAgentsSet = new Set<string>();
 
     if (messages && Array.isArray(messages)) {
       messages.forEach((m) => {

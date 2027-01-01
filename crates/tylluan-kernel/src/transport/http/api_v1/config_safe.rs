@@ -96,7 +96,6 @@ pub const SCHEMA: &[SchemaField] = &[
     SchemaField { key: "inference.points.chat.cloud_enabled", section: "cloud", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"false"#, reason: "privacidad: solo el operador (D213); la nube no se enciende por API" },
     SchemaField { key: "inference.points.chat.model", section: "cloud", kind: "string", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"null"#, reason: "solo el operador: el modelo de chat lo elige el usuario" },
     SchemaField { key: "inference.points.chat.api_key_env", section: "cloud", kind: "string", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"null"#, reason: "solo el operador: apunta a una credencial de nube" },
-    SchemaField { key: "inference.points.decision.cloud_enabled", section: "cloud", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"false"#, reason: "privacidad: solo el operador (D213); la nube no se enciende por API" },
     SchemaField { key: "inference.points.grammar_judge.cloud_enabled", section: "cloud", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"false"#, reason: "privacidad: solo el operador (D213); la nube no se enciende por API" },
     SchemaField { key: "inference.points.sentinel.cloud_enabled", section: "cloud", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"false"#, reason: "privacidad: solo el operador (D213); la nube no se enciende por API" },
     SchemaField { key: "nexus.allow_hf_download", section: "cloud", kind: "boolean", editable: false, requires_restart: false, sensitive: true, min: None, max: None, options: &[], level: "essential", default: r#"false"#, reason: "descarga de modelos: solo el operador (sale a internet)" },
@@ -153,16 +152,6 @@ pub const SCHEMA: &[SchemaField] = &[
     // pantalla (Ajustes). Editables SOLO por humano real (D s5.2): la
     // guarda de edit_config_handler/save_config_handler lo exige para
     // claves workflows.*; dev-bypass no basta.
-    SchemaField { key: "workflows.enabled", section: "security", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"true"#, reason: "Usar equipos y workflows; apagarlo deja el Runtime en 503 sin borrar nada" },
-    SchemaField { key: "workflows.seed_builtins", section: "security", kind: "boolean", editable: true, requires_restart: true, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"true"#, reason: "Sembrar la pila de serie; solo antes del primer arranque" },
-    SchemaField { key: "workflows.strict_separation_same_agent", section: "security", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"true"#, reason: "J1 separacion estricta quien hace no revisa; apagarlo deja aviso y residual: un agente enganado podra aprobarse su revision" },
-    SchemaField { key: "workflows.allow_bounded_cycles", section: "security", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"true"#, reason: "Bucles con cota de vueltas sin humano dentro" },
-    SchemaField { key: "workflows.human_terminal_required", section: "security", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"true"#, reason: "Todo workflow termina en puerta humana" },
-    SchemaField { key: "workflows.peer_delegation_enabled", section: "security", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"false"#, reason: "Delegacion entre pares apagada por defecto" },
-    SchemaField { key: "workflows.prompt_delivery", section: "security", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"true"#, reason: "E3.1 ofrecer el paquete del puesto al agente que llega; apagarlo deja solo el indice, no concede permisos" },
-    SchemaField { key: "workflows.max_package_bytes", section: "security", kind: "integer", editable: true, requires_restart: false, sensitive: false, min: Some(1024.0), max: Some(262144.0), options: &[], level: "advanced", default: r#"16384"#, reason: "Tamano maximo del paquete del perfil; si no cabe, indice y aviso sin truncar" },
-    SchemaField { key: "workflows.max_nodes", section: "security", kind: "integer", editable: true, requires_restart: false, sensitive: false, min: Some(1.0), max: Some(4096.0), options: &[], level: "advanced", default: r#"256"#, reason: "Nodos maximos por workflow" },
-    SchemaField { key: "workflows.max_edges", section: "security", kind: "integer", editable: true, requires_restart: false, sensitive: false, min: Some(1.0), max: Some(16384.0), options: &[], level: "advanced", default: r#"1024"#, reason: "Aristas maximas por workflow" },
     // HERDR-F1: interruptor del operador con control en pantalla (pestana
     // Equipo y workflows + Ajustes); apagado por defecto, solo lectura.
     SchemaField { key: "herdr.enabled", section: "connectors", kind: "boolean", editable: true, requires_restart: false, sensitive: false, min: None, max: None, options: &[], level: "advanced", default: r#"false"#, reason: "presencia de Herdr solo lectura; el socket no se entrega a agentes" },
@@ -226,16 +215,6 @@ pub const EDITABLES_NUEVOS_PERMITIDOS: &[&str] = &[
     "security.bash.allow_interpreters",
     // E2.2 (Jose): interruptores del Runtime con control en pantalla,
     // editables solo por humano real (guarda workflows.*).
-    "workflows.enabled",
-    "workflows.seed_builtins",
-    "workflows.strict_separation_same_agent",
-    "workflows.allow_bounded_cycles",
-    "workflows.human_terminal_required",
-    "workflows.peer_delegation_enabled",
-    "workflows.prompt_delivery",
-    "workflows.max_package_bytes",
-    "workflows.max_nodes",
-    "workflows.max_edges",
     // HERDR-F1: interruptor de presencia, apagado por defecto y solo
     // lectura; encenderlo no concede nada a ningun agente.
     "herdr.enabled",
@@ -244,7 +223,6 @@ pub const EDITABLES_NUEVOS_PERMITIDOS: &[&str] = &[
 /// D227 v2: privacidad y red que la API **no** puede tocar (orden del TL en T4775).
 pub const FUERA_DE_LA_API: &[&str] = &[
     "inference.points.chat.cloud_enabled",
-    "inference.points.decision.cloud_enabled",
     "inference.points.grammar_judge.cloud_enabled",
     "inference.points.sentinel.cloud_enabled",
     "inference.points.chat.api_key_env",
@@ -992,29 +970,12 @@ pub async fn validate_config_handler(Json(req): Json<ConfigEditsRequest>) -> imp
     }
 }
 
-/// E2.2: tocar un interruptor del Runtime exige humano real (D s5.2),
-/// no basta la clase operador (dev-bypass/interno quedan fuera).
-pub fn workflows_change_allowed<'a>(
-    keys: impl IntoIterator<Item = &'a str>,
-    principal: &crate::transport::http::auth::Principal,
-) -> bool {
-    let touches = keys.into_iter().any(|k| k == "workflows" || k.starts_with("workflows."));
-    !touches || principal.is_human_operator()
-}
-
 pub async fn edit_config_handler(
     State(_state): State<Arc<HttpState>>,
     Json(req): Json<ConfigEditsRequest>,
 ) -> impl IntoResponse {
     if req.edits.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "errors": ["no hay ediciones"]}))).into_response();
-    }
-    if !workflows_change_allowed(
-        req.edits.iter().map(|e| e.key.as_str()),
-        &crate::transport::http::auth::Principal::capture(),
-    ) {
-        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": {"code": "operator_only",
-            "message": "Los interruptores del Runtime solo los cambia el operador humano (panel o token maestro)."}}))).into_response();
     }
     let path = config_path();
     // S02 (H-DEEP-AP-12): el candado cubre leer + modificar + escribir.
@@ -1451,33 +1412,6 @@ env = { API_TOKEN = "vault:github-env" }
         assert_eq!(json["services"]["foo"]["env"]["API_KEY"], REDACTED);
     }
 
-    // E2.2 hueco de pantalla: cada interruptor [workflows] tiene campo
-    // editable en el esquema de Ajustes y la guarda solo-humano muerde.
-    // MUTACION: quitar un campo workflows.* del SCHEMA, o aceptar
-    // dev-bypass en workflows_change_allowed, pone esto en rojo.
-    #[test]
-    fn e22_interruptores_workflows_con_control_en_pantalla() {
-        let cfg = serde_json::to_value(crate::config::WorkflowsConfig::default()).unwrap();
-        for key in cfg.as_object().unwrap().keys() {
-            let full = format!("workflows.{key}");
-            let field = schema_field(&full)
-                .unwrap_or_else(|| panic!("{full} sin control en pantalla (SCHEMA)"));
-            assert!(field.editable, "{full} debe poder cambiarse en pantalla");
-        }
-        use crate::transport::http::auth::{AclAuthKind, AclContext, Principal};
-        let human = Principal { role: Some("admin".into()),
-            auth_kind: Some(AclAuthKind::PanelSession), bound_agent_id: None,
-            principal_key: None, context: None };
-        let dev = Principal { role: Some("admin".into()),
-            auth_kind: Some(AclAuthKind::DevBypass), bound_agent_id: None,
-            principal_key: None, context: Some(AclContext::DevBypass) };
-        let keys = ["workflows.strict_separation_same_agent"];
-        assert!(workflows_change_allowed(keys, &human));
-        assert!(!workflows_change_allowed(keys, &dev), "dev-bypass no relaja J1");
-        assert!(workflows_change_allowed(["memory.reindex_tick_secs"], &dev),
-            "lo demas no cambia de clase");
-    }
-
     #[test]
     fn schema_marks_b1_keys_read_only_and_sensitive() {
         let schema = schema_json();
@@ -1849,9 +1783,7 @@ token_agent_bindings = { "TOKEN_SECRETO_123" = "a1" }
 
     /// Tamano y unicidad: 40-74 campos (74 al integrar la oleada 5: [defense] solo-TOML,
     /// modo_menor, escaneo REST y aviso del webhook); antes 40-66 campos (T4771 pedia ~40-50; el tope subio a 56 con
-    /// U-PANEL-PERMISOS-OPE y a 64 en E2.2 con los 8 interruptores workflows.*
-    /// que Jose exige con control en pantalla; a 66 en E3.1 con los 2
-    /// interruptores de entrega del perfil) y sin repetidas.
+    /// U-PANEL-PERMISOS-OPE) y sin repetidas.
     #[test]
     fn d227_esquema_en_rango_y_sin_claves_repetidas() {
         assert!(

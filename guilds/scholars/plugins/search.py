@@ -257,7 +257,7 @@ def parse_rg_output(output: str, max_results: int) -> str:
 
 
 @mcp.tool()
-async def find_files(
+async def search_files(
     name_pattern: str = "",
     path: str = ".",
     intent: str = "",
@@ -396,7 +396,7 @@ async def search_code_structure(
 
 
 @mcp.tool()
-async def web_search(query: str, max_results: int = 5) -> str:
+async def search_open_sources(query: str, max_results: int = 5) -> str:
     """Search open sources (Wikipedia, OpenAlex, arXiv, Crossref, StackExchange), not the whole web.
 
     Args:
@@ -428,7 +428,7 @@ async def search_and_remember(
     """
     import time
     from datetime import datetime as _dt
-    result_text = await web_search(query, max_results)
+    result_text = await search_open_sources(query, max_results)
     if not result_text or result_text.startswith(("No results", "❌")):
         return json.dumps({"status": "no_results", "query": query})
     first_line = f"[WEB] {query}"

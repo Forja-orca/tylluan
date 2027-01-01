@@ -4,6 +4,7 @@
 //! them if they crash or stop unexpectedly. Mimics systemd behavior.
 
 use super::guild_process::GuildRegistry;
+use super::guild_process::ensure_guild_running_shared;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::collections::HashMap;
@@ -190,7 +191,7 @@ pub fn start_supervisor(
         loop {
             tokio::time::sleep(interval).await;
             
-            let mut reg = registry.write().await;
+            let reg = registry.read().await;
             
             // D-115: se miran TODOS los always-on, no solo los caídos: el contador
             // solo se puede perdonar si vemos vivo al que acabamos de restaurar.
@@ -200,6 +201,9 @@ pub fn start_supervisor(
                 .map(|g| (g.name.clone(), g.is_running()))
                 .collect();
             
+            // Starts run with the registry free: a slow one stalls nobody.
+            drop(reg);
+
             for (name, running) in guilds {
                 let entry = backoffs
                     .entry(name.clone())
@@ -231,7 +235,7 @@ pub fn start_supervisor(
                         // D-138: si vuelve a degradarse tras recuperarse, el aviso sale otra vez.
                         entry.degraded_logged = false;
                         entry.degraded_just_now = false;
-                        match reg.ensure_guild_running(&name).await {
+                        match ensure_guild_running_shared(&registry, &name).await {
                             Ok(_) => {
                                 info!("✅ [Supervisor] Successfully restored guild '{}'", name);
                                 // D-115: conectar no es servir. NO se resetea aquí:

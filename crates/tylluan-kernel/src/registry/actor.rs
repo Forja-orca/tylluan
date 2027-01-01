@@ -1,10 +1,13 @@
 use crate::config::ServiceConfig;
 use crate::registry::service_manager::ServiceManager;
-use crate::registry::guild_process::{GuildRegistry, GuildProcess, GuildStatus, GuildCallStats, GuardedKill};
+use crate::registry::call_limits::CallLimits;
+use crate::registry::guild_process::{deadline_result, ensure_guild_running_shared, GuildRegistry, DEADLINE_FLOOR, GuildProcess, GuildStatus, GuildCallStats, GuardedKill};
 use anyhow::Result;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::time::{timeout, timeout_at, Instant};
 use tracing::info;
 
 /// Mensajes que el RegistryActor puede procesar
@@ -62,6 +65,25 @@ pub struct RegistryActor {
     registry: Arc<RwLock<GuildRegistry>>,
     services: Option<Arc<ServiceManager>>,
     service_configs: std::collections::HashMap<String, ServiceConfig>,
+    call_limits: CallLimits,
+    /// Smallest total budget of a tool call, whatever the guild ceiling.
+    deadline_floor: Duration,
+    /// Serialises service starts, so a second caller waits for readiness.
+    service_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+async fn ensure_service(
+    services: Option<&Arc<ServiceManager>>,
+    configs: &std::collections::HashMap<String, ServiceConfig>,
+    gate: &tokio::sync::Mutex<()>,
+    guild: &str,
+) -> Result<()> {
+    let Some(sm) = services else { return Ok(()) };
+    if ServiceManager::service_for_guild(configs, guild).is_none() {
+        return Ok(());
+    }
+    let _one_at_a_time = gate.lock().await;
+    sm.ensure_for_guild(configs, guild).await
 }
 
 /// A transport-level failure (child process died / stdio closed) vs a business
@@ -147,6 +169,9 @@ impl RegistryActor {
             registry: registry.clone(),
             services: None,
             service_configs: std::collections::HashMap::new(),
+            call_limits: CallLimits::process_wide(),
+            deadline_floor: DEADLINE_FLOOR,
+            service_gate: Arc::default(),
         };
         let handle = RegistryHandle::new(sender, registry);
         (actor, handle)
@@ -155,6 +180,18 @@ impl RegistryActor {
     pub fn with_services(mut self, sm: Arc<ServiceManager>, configs: std::collections::HashMap<String, ServiceConfig>) -> Self {
         self.services = Some(sm);
         self.service_configs = configs;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_call_limits(mut self, limits: CallLimits) -> Self {
+        self.call_limits = limits;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_deadline_floor(mut self, floor: Duration) -> Self {
+        self.deadline_floor = floor;
         self
     }
 
@@ -167,20 +204,41 @@ impl RegistryActor {
                     let _ = resp.send(());
                 }
                 RegistryMessage::EnsureRunning { name, resp } => {
-                    if let Some(sm) = &self.services
-                        && let Err(e) = sm.ensure_for_guild(&self.service_configs, &name).await
-                    {
-                        let _ = resp.send(Err(anyhow::anyhow!("servicio on-demand asociado a '{name}' fallo: {e}")));
-                        continue;
-                    }
-                    let result = self.registry.write().await.ensure_guild_running(&name).await;
-                    let _ = resp.send(result);
+                    // Off the actor loop: a slow start must not stall it.
+                    let registry = Arc::clone(&self.registry);
+                    let services = self.services.clone();
+                    let configs = self.service_configs.clone();
+                    let gate = Arc::clone(&self.service_gate);
+                    tokio::spawn(async move {
+                        let result = match ensure_service(services.as_ref(), &configs, &gate, &name).await {
+                            Ok(()) => ensure_guild_running_shared(&registry, &name).await,
+                            Err(e) => Err(anyhow::anyhow!("servicio on-demand asociado a '{name}' fallo: {e}")),
+                        };
+                        let _ = resp.send(result);
+                    });
                 }
                 RegistryMessage::CallTool { guild_name, params, requested_by, resp } => {
                     let registry = Arc::clone(&self.registry);
                     let services = self.services.clone();
                     let service_configs = self.service_configs.clone();
+                    let service_gate = Arc::clone(&self.service_gate);
+                    let deadline_floor = self.deadline_floor;
+                    let slot = match self.call_limits.try_admit(&guild_name) {
+                        Ok(slot) => slot,
+                        Err(e) => {
+                            tracing::warn!("{e}");
+                            let _ = resp.send(Err(e));
+                            continue;
+                        }
+                    };
+                    let received = Instant::now();
                     tokio::spawn(async move {
+                        let _slot = slot;
+                        let total = registry.read().await.call_deadline(&guild_name, deadline_floor);
+                        // A budget too large for the clock means none.
+                        let deadline = received
+                            .checked_add(total)
+                            .unwrap_or_else(|| received + Duration::from_secs(86_400 * 365));
                         let call_started_unix = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
@@ -197,17 +255,21 @@ impl RegistryActor {
                         let mut last_attempt_proxy: Option<Arc<crate::registry::proxy::ProxyKind>> = None;
 
                         while attempt < timeouts_secs.len() {
+                            if Instant::now() >= deadline {
+                                final_result = Some(Ok(deadline_result(&guild_name, total)));
+                                break;
+                            }
                             let timeout_secs = timeouts_secs[attempt];
                             let timeout_dur = std::time::Duration::from_secs(timeout_secs);
 
                             // Step 1: Ensure guild is running — lazy guilds start on first demand
                             {
-                                let mut reg = registry.write().await;
-                                if !reg.guilds.contains_key(&guild_name) {
+                                if !registry.read().await.guilds.contains_key(&guild_name) {
                                     let _ = resp.send(Err(anyhow::anyhow!("Guild '{guild_name}' not found")));
                                     return;
                                 }
                                 if attempt > 0 {
+                                    let mut reg = registry.write().await;
                                     // Fresh spawn for this retry — but only when no
                                     // other caller is mid-call: kill() yanks the
                                     // proxy out from under concurrent callers (T981).
@@ -239,54 +301,53 @@ impl RegistryActor {
                                         }
                                     }
                                 }
-                                if let Some(sm) = &services
-                                    && let Err(e) = sm.ensure_for_guild(&service_configs, &guild_name).await
-                                {
-                                    tracing::warn!("servicio on-demand de '{guild_name}' no arranco: {e}");
-                                }
-                                let needs_start = reg.guilds.get(&guild_name).map(|g| !g.is_running()).unwrap_or(false);
-                                if needs_start {
-                                    let ao = reg.guilds.get(&guild_name).map(|g| g.always_on).unwrap_or(false);
-                                    tracing::info!("🚀 [{}] Starting guild '{}' on demand (attempt {})",
-                                        if ao { "always-on" } else { "lazy" }, guild_name, attempt);
-                                    let ensured = reg.ensure_guild_running(&guild_name).await;
-                                    // U110: the guarded kill in the TransportFailure arm counts the
-                                    // death (D-110), which arms the T13 backoff — 2 s after the
-                                    // first death. Without the wait below, ensure_guild_running
-                                    // bails instantly with "crash backoff", the Result was dropped
-                                    // on the floor, and every retry attempt burned in under 1 ms
-                                    // with "proxy or semaphore missing": the call that detected the
-                                    // death could never respawn it in place (measured live
-                                    // 2026-12-08: websearch / deep_web_research -> HTTP 500).
-                                    // Wait the short backoff out (capped: repeated deaths keep the
-                                    // D-110 spacing) and drop the write lock while doing it so the
-                                    // registry never stalls on the wait.
-                                    let backoff_wait = u110_retry_backoff_wait(
-                                        ensured.as_ref().err(),
-                                        reg.guilds.get(&guild_name).and_then(|g| g.crash_backoff_remaining_secs()),
+                            }
+                            // Start outside the registry lock, within the deadline.
+                            match timeout_at(deadline, ensure_service(services.as_ref(), &service_configs, &service_gate, &guild_name)).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => tracing::warn!("servicio on-demand de '{guild_name}' no arranco: {e}"),
+                                Err(_) => continue,
+                            }
+                            let (needs_start, ao) = registry.read().await.guilds.get(&guild_name)
+                                .map(|g| (!g.is_running(), g.always_on))
+                                .unwrap_or((false, false));
+                            if needs_start {
+                                tracing::info!("🚀 [{}] Starting guild '{}' on demand (attempt {})",
+                                    if ao { "always-on" } else { "lazy" }, guild_name, attempt);
+                                let Ok(ensured) = timeout_at(deadline, ensure_guild_running_shared(&registry, &guild_name)).await else {
+                                    continue;
+                                };
+                                // U110: the guarded kill in the TransportFailure arm counts the
+                                // death (D-110), which arms the T13 backoff — 2 s after the
+                                // first death. Without the wait below, ensure_guild_running
+                                // bails instantly with "crash backoff" and every retry burns in
+                                // under 1 ms (measured live 2026-12-08: HTTP 500). Wait the
+                                // short backoff out (capped: repeated deaths keep the D-110
+                                // spacing).
+                                let backoff_wait = u110_retry_backoff_wait(
+                                    ensured.as_ref().err(),
+                                    registry.read().await.guilds.get(&guild_name).and_then(|g| g.crash_backoff_remaining_secs()),
+                                );
+                                if let Some(wait_secs) = backoff_wait {
+                                    tracing::info!(
+                                        "⏳ [Retry Loop] Guild '{}' en backoff T13 ({}s restantes) — esperando a respawnear (tope {}s, U110)",
+                                        guild_name, wait_secs, U110_BACKOFF_WAIT_CAP_SECS
                                     );
-                                    drop(reg);
-                                    if let Some(wait_secs) = backoff_wait {
-                                        tracing::info!(
-                                            "⏳ [Retry Loop] Guild '{}' en backoff T13 ({}s restantes) — esperando a respawnear (tope {}s, U110)",
-                                            guild_name, wait_secs, U110_BACKOFF_WAIT_CAP_SECS
-                                        );
-                                        tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
-                                        let mut reg2 = registry.write().await;
-                                        if let Err(e2) = reg2.ensure_guild_running(&guild_name).await {
-                                            tracing::warn!(
-                                                "🛑 [Retry Loop] ensure_guild_running falló para '{}' tras esperar el backoff: {e2}",
-                                                guild_name
-                                            );
-                                        }
-                                    } else if let Err(e) = ensured {
-                                        // Never drop the Result silently again (U110): the old
-                                        // `let _ =` hid the backoff bail for months.
-                                        tracing::warn!(
-                                            "🛑 [Retry Loop] ensure_guild_running falló para '{}': {e}",
+                                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                                    match timeout_at(deadline, ensure_guild_running_shared(&registry, &guild_name)).await {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(e2)) => tracing::warn!(
+                                            "🛑 [Retry Loop] ensure_guild_running falló para '{}' tras esperar el backoff: {e2}",
                                             guild_name
-                                        );
+                                        ),
+                                        Err(_) => continue,
                                     }
+                                } else if let Err(e) = ensured {
+                                    // Never drop the Result silently again (U110).
+                                    tracing::warn!(
+                                        "🛑 [Retry Loop] ensure_guild_running falló para '{}': {e}",
+                                        guild_name
+                                    );
                                 }
                             }
                             // For lazy guilds just started, yield briefly so MCP handshake can complete
@@ -319,7 +380,7 @@ impl RegistryActor {
 
                             if tool_timeout.is_none() {
                                 tracing::info!(
-                                    "🔄 [Retry Loop] Guild '{}' tool call attempt {}/{} (CPU inference, unlimited timeout)",
+                                    "🔄 [Retry Loop] Guild '{}' tool call attempt {}/{} (CPU inference, no per-attempt timeout)",
                                     guild_name, attempt + 1, timeouts_secs.len()
                                 );
                              } else {
@@ -330,8 +391,10 @@ impl RegistryActor {
                              }
 
                             // Step 3: Execute tool call outside of any lock!
-                            let permit = semaphore.acquire()
-                                .await
+                            let Ok(permit) = timeout_at(deadline, semaphore.acquire()).await else {
+                                continue;
+                            };
+                            let permit = permit
                                 .map_err(|_| anyhow::anyhow!("Guild '{guild_name}' semaphore closed"));
 
                             let call_start = std::time::Instant::now();
@@ -342,35 +405,26 @@ impl RegistryActor {
                             let call_result = match permit {
                                 Ok(_permit) => {
                                     let call_fut = proxy.call_tool(params.clone());
-                                    if tool_timeout.is_some() {
-                                        match tokio::time::timeout(timeout_dur, call_fut).await {
-                                            Ok(Ok(res)) => {
-                                                outcome = classify_ok(&res);
-                                                res
-                                            }
-                                            Ok(Err(e)) => {
-                                                outcome = classify_err(&e.to_string());
-                                                crate::registry::proxy::error_result(&format!("GUILD_ERROR|{guild_name}|{e}"))
-                                            }
-                                            Err(_) => {
-                                                outcome = AttemptOutcome::Timeout;
-                                                crate::registry::proxy::error_result(&format!("GUILD_TIMEOUT|{guild_name}|{timeout_secs}s"))
-                                            }
+                                    // The attempt gets its own ladder step, never more
+                                    // than what is left of the total budget.
+                                    let left = deadline.saturating_duration_since(Instant::now());
+                                    let step = tool_timeout.map(|_| timeout_dur).filter(|d| *d < left);
+                                    match timeout(step.unwrap_or(left), call_fut).await {
+                                        Ok(Ok(res)) => {
+                                            outcome = classify_ok(&res);
+                                            res
                                         }
-                                    } else {
-                                        tracing::info!(
-                                            "⚡ [Actor] Guild '{}' tool '{}' — CPU inference mode, no timeout",
-                                            guild_name, params.name
-                                        );
-                                        match call_fut.await {
-                                            Ok(res) => {
-                                                outcome = classify_ok(&res);
-                                                res
-                                            }
-                                            Err(e) => {
-                                                outcome = classify_err(&e.to_string());
-                                                crate::registry::proxy::error_result(&format!("GUILD_ERROR|{guild_name}|{e}"))
-                                            }
+                                        Ok(Err(e)) => {
+                                            outcome = classify_err(&e.to_string());
+                                            crate::registry::proxy::error_result(&format!("GUILD_ERROR|{guild_name}|{e}"))
+                                        }
+                                        Err(_) if step.is_some() => {
+                                            outcome = AttemptOutcome::Timeout;
+                                            crate::registry::proxy::error_result(&format!("GUILD_TIMEOUT|{guild_name}|{timeout_secs}s"))
+                                        }
+                                        Err(_) => {
+                                            outcome = AttemptOutcome::TerminalError;
+                                            deadline_result(&guild_name, total)
                                         }
                                     }
                                 }

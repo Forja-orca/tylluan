@@ -9,7 +9,7 @@ Zones:
 Uses live tylluan_recall for provenance/weight data.
 Saves raw recall data + trigger analysis to working tree.
 """
-import json, os, time, urllib.request
+import json, time, urllib.request
 from pathlib import Path
 
 KERNEL = "http://127.0.0.1:47004"

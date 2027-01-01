@@ -182,8 +182,11 @@ pub const KERNEL_TOOL_CLASSES: &[(&str, MinClass, Option<MinClass>)] = &[
     ("tylluan_recall", MinClass::AgentRead, None),
     ("tylluan_think", MinClass::AgentRead, None),
     ("tylluan_graph", MinClass::AgentRead, Some(MinClass::AgentWrite)),
-    ("tylluan_decide", MinClass::AgentRead, None),
     ("tylluan_ingest", MinClass::AgentWrite, None),
+    ("vault_list", MinClass::AgentRead, None),
+    ("vault_search", MinClass::AgentRead, None),
+    ("vault_read", MinClass::AgentRead, None),
+    ("tylluan_sandbox", MinClass::AgentWrite, None),
     ("health", MinClass::AgentRead, None),
     ("list_available_guilds", MinClass::AgentRead, None),
     ("request_guild", MinClass::Operator, None),
@@ -377,6 +380,19 @@ fn decide_base(req: &CanonicalRequest, acl: &AclConfig) -> Decision {
         && declared_identity_is_bound(declared, acl)
     {
         return Decision::Deny(DenyReason::Impersonation(declared.to_string()));
+    }
+
+    // 5.4: un invitado solo alcanza su canal; cualquier otra superficie
+    // (memoria, herramientas, MCP, otros canales) queda denegada.
+    if let Some(channel) = principal.role.as_deref().and_then(super::guest_channel_of) {
+        return match &req.surface {
+            Surface::Rest { method, path }
+                if super::guest_route_allowed(channel, method, path) =>
+            {
+                Decision::Allow
+            }
+            _ => Decision::Deny(DenyReason::InsufficientClass { min: MinClass::Operator }),
+        };
     }
 
     match &req.surface {
@@ -696,7 +712,7 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "inventario kernel tools:\n{}", problems.join("\n"));
-        assert!(announced.len() >= 22, "parser sanity: {} tools", announced.len());
+        assert!(announced.len() >= 21, "parser sanity: {} tools", announced.len());
     }
 
     /// Todo prefijo juzgado con `Surface::do_prefix("…")` en las

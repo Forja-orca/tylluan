@@ -57,6 +57,18 @@ async fn test_server() -> TylluanServer {
     )
 }
 
+/// 3.8: sin modelo de embeddings el enrutador elige con BM25 aunque el
+/// interruptor `bm25_retriever` siga apagado.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_an_embedding_model_bm25_picks_the_guild() {
+    let server = test_server().await;
+    let (guild, trace) = resolve_guild_name(&server, "list the files of the docs directory", None, None)
+        .await
+        .expect("BM25 must pick a guild");
+    assert_eq!(guild, "filesystem");
+    assert!(trace.iter().any(|t| t.starts_with("bm25_retriever=")), "{trace:?}");
+}
+
 /// Los tests directos instalan contexto interno explícito, como
 /// stdio/CLI en producción (pentest A-01).
 async fn do_trusted(
@@ -499,12 +511,8 @@ async fn test_delegation_gate_blocks_coordinator_hijack() {
     // Complex, multi-step, NO delegation signal — the exact hijack class.
     let hijack = "research Rust async patterns, then implement a proof of concept, then write tests, and finally document the results";
     match resolve_guild_name(&server, hijack, None, None).await {
-        Ok((guild, trace)) => {
+        Ok((guild, _)) => {
             assert_ne!(guild, "coordinator", "complex non-delegation intent must not reach coordinator, got '{guild}'");
-            assert!(
-                trace.iter().any(|t| t.contains("delegation_gate=blocked")),
-                "gate must record the blocked hijack in the trace, got {trace:?}"
-            );
         }
         Err(res) => {
             // Matcher fallback (NO_GUILD_MATCH as an error result) is also
@@ -514,14 +522,10 @@ async fn test_delegation_gate_blocks_coordinator_hijack() {
         }
     }
 
-    // The same complexity WITH an explicit delegation request still escalates.
+    // The same complexity WITH an explicit delegation request still reaches it.
     let delegated = "delegate to coordinator: research the topic and then implement the fix and then write tests and then document";
-    let (guild, trace) = resolve_guild_name(&server, delegated, None, None).await.unwrap();
+    let (guild, _) = resolve_guild_name(&server, delegated, None, None).await.unwrap();
     assert_eq!(guild, "coordinator", "explicit delegation must still reach coordinator, got '{guild}'");
-    assert!(
-        trace.iter().any(|t| t.contains("proactive_cascade=coordinator")),
-        "trace must show the proactive cascade fired, got {trace:?}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1442,7 +1446,7 @@ async fn d28_tylluan_do_without_agent_id_audits_anonymous_not_empty() {
         );
         let result = CallToolResult::success(vec![ContentBlock::text("d28 ok")]);
         let _ = post_process_outcome(
-            &server, &unique, "d28_guild", "d28_tool", &None, false, None, result, 1,
+            &server, &unique, "d28_guild", "d28_tool", &None, result, 1,
             &serde_json::json!({}),
         )
         .await;

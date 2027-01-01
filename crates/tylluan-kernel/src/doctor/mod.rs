@@ -509,8 +509,7 @@ impl Doctor {
             "guild" => {
                 if let Some(gname) = name {
                     info!("🩹 Repair: Restarting guild '{}'...", gname);
-                    let mut reg = self.registry.write().await;
-                    match reg.ensure_guild_running(gname).await {
+                    match crate::registry::guild_process::ensure_guild_running_shared(&self.registry, gname).await {
                         Ok(_) => Ok(format!("✅ Guild '{gname}' successfully restarted.")),
                         Err(e) => Err(format!("❌ Failed to repair guild '{gname}': {e}")),
                     }

@@ -4,7 +4,6 @@ import type {
   MemoryRetention, 
   HormoneAmbient, 
   DashboardSummary, 
-  AutoResearchSummary, 
   NodeTrace, 
   AgentMemory, 
   AgentMemorySummary, 
@@ -86,39 +85,6 @@ export async function getHormones(client: Fetcher): Promise<HormoneAmbient> {
 
 export async function getDashboardSummary(client: Fetcher): Promise<DashboardSummary> {
   return await client.fetch('/api/v1/dashboard/summary');
-}
-
-export async function getAutoResearchSummary(client: Fetcher): Promise<AutoResearchSummary> {
-  try {
-    return await client.fetch('/api/v1/autoresearch/summary');
-  } catch {
-    return {
-      status: "Idle",
-      current_mutation: null,
-      progress: {
-        current_step: 0,
-        total_steps: 100,
-        last_improvement_at: 0
-      },
-      metrics: {
-        baseline: { recall_1: 0.65, recall_5: 0.90, latency_ms: 202.0 },
-        current: { recall_1: 0.65, recall_5: 0.90, latency_ms: 202.0 }
-      },
-      lineage: []
-    };
-  }
-}
-
-export async function startAutoResearch(client: Fetcher): Promise<{ status: string; active: boolean }> {
-  return await client.fetch('/api/v1/autoresearch/start', { method: 'POST' });
-}
-
-export async function stopAutoResearch(client: Fetcher): Promise<{ status: string; active: boolean }> {
-  return await client.fetch('/api/v1/autoresearch/stop', { method: 'POST' });
-}
-
-export async function evaluateAutoResearch(client: Fetcher): Promise<{ status: string; experiment_run: boolean }> {
-  return await client.fetch('/api/v1/autoresearch/evaluate', { method: 'POST' });
 }
 
 export async function getNodeTraces(client: Fetcher, nodeId: string): Promise<NodeTrace[]> {

@@ -6,8 +6,7 @@
 //! (DevBypassDocumentado → 200), trailing slash y
 //! variante de mayúsculas (404, sin bypass del gate), límites degenerados
 //! (negativo / no numérico / desbordado → 400 sin panic), excerpt con
-//! emoji multibyte y CRLF (300 chars Unicode, no bytes), excerpt vacío,
-//! y coherencia sum(n) == len(rows) del resumen por contrato.
+//! emoji multibyte y CRLF (300 chars Unicode, no bytes) y excerpt vacío.
 
 mod support;
 
@@ -78,7 +77,7 @@ async fn u67f_agent_token_is_rejected_on_operator_reads() {
         .insert(AGENT.to_string(), "admin".to_string());
     let app = authed_app(state);
 
-    for path in ["/api/v1/decide/shadow", "/api/v1/silva/conflicted"] {
+    for path in ["/api/v1/silva/conflicted"] {
         let status = status_of(&app, "GET", path, Some(AGENT)).await;
         assert_eq!(
             status,
@@ -97,7 +96,7 @@ async fn dev_mode_bypass_is_loopback_only() {
     let state = support::test_state("buffy_rev_devmode").await; // dev_mode=true, sin token
     let app = authed_app(state);
 
-    for path in ["/api/v1/decide/shadow", "/api/v1/silva/conflicted"] {
+    for path in ["/api/v1/silva/conflicted"] {
         let loopback = status_of_peer(&app, "GET", path, None, "127.0.0.1:50217").await;
         assert_eq!(loopback, StatusCode::OK, "dev_mode abre con par loopback: {path}");
         let remoto = status_of_peer(&app, "GET", path, None, "192.0.2.12:50217").await;
@@ -114,10 +113,9 @@ async fn trailing_slash_and_case_variants_do_not_bypass() {
 
     // Con el token maestro legítimo igualmente no existen: 404, no datos.
     for uri in [
-        "/api/v1/decide/shadow/",
         "/api/v1/silva/conflicted/",
-        "/api/v1/Decide/shadow",
-        "/api/v1/decide/Shadow",
+        "/api/v1/Silva/conflicted",
+        "/api/v1/silva/Conflicted",
     ] {
         let status = status_of(&app, "GET", uri, Some(MASTER)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri} must 404, got {status}");
@@ -132,7 +130,7 @@ async fn degenerate_limits_reject_cleanly() {
     let state = support::test_state_custom("buffy_rev_limits", Some(MASTER.to_string()), false).await;
     let app = authed_app(state);
 
-    for base in ["/api/v1/decide/shadow", "/api/v1/silva/conflicted"] {
+    for base in ["/api/v1/silva/conflicted"] {
         for bad in ["-1", "abc", "1e3", "500.5", "18446744073709551616"] {
             let uri = format!("{base}?limit={bad}");
             let status = status_of(&app, "GET", &uri, Some(MASTER)).await;
@@ -143,56 +141,6 @@ async fn degenerate_limits_reject_cleanly() {
             );
         }
     }
-}
-
-/// (1)+(4) Sombra: ninguna clave de state/preguntas/instructions en la
-/// respuesta; EXACTAMENTE los 11 campos congelados; y coherencia del
-/// resumen: sum(n por contrato) == len(rows) y n == n_agreed+n_disagreed+n_null.
-#[tokio::test(flavor = "multi_thread")]
-async fn shadow_no_question_text_and_summary_coherent() {
-    let state = support::test_state_custom("buffy_rev_leak", Some(MASTER.to_string()), false).await;
-    {
-        let g = state.silva.conn_lock();
-        let conn = g.lock().await;
-        for (contract, agreed) in [("c_a", Some(1i64)), ("c_a", Some(0)), ("c_b", None)] {
-            conn.execute(
-                "INSERT INTO decision_shadow_log
-                 (ts, contract, request_hash, rules_value, provider, latency_ms, agreed, mode)
-                 VALUES ('2026-10-18T00:00:00Z', ?1, ?2, 'v', 'rules', 1, ?3, 'shadow')",
-                rusqlite::params![contract, format!("h-{contract}-{agreed:?}"), agreed],
-            )
-            .expect("seed");
-        }
-    }
-    let app = authed_app(state);
-    let v = get_json(&app, "/api/v1/decide/shadow?limit=50", MASTER).await;
-
-    let body = v.to_string();
-    for banned in [
-        "state",
-        "question",
-        "instructions",
-        "model_probs_json",
-        "model_latency_ms",
-    ] {
-        assert!(
-            !body.contains(&format!("\"{banned}\"")),
-            "response must not carry the key {banned:?}: {body}"
-        );
-    }
-
-    let rows = v["rows"].as_array().unwrap();
-    let summary = v["summary"].as_array().unwrap();
-    let sum_n: i64 = summary.iter().map(|s| s["n"].as_i64().unwrap()).sum();
-    assert_eq!(sum_n as usize, rows.len(), "summary n adds up to the window");
-    for s in summary {
-        let n = s["n"].as_i64().unwrap();
-        let acc = s["n_agreed"].as_i64().unwrap()
-            + s["n_disagreed"].as_i64().unwrap()
-            + s["n_null"].as_i64().unwrap();
-        assert_eq!(n, acc, "per-contract n = agreed+disagreed+null");
-    }
-    assert!(v["total"].as_i64().unwrap() >= sum_n, "total >= window");
 }
 
 /// (4) Excerpt: emoji multibyte (4 bytes/carácter) — el tope es de 300

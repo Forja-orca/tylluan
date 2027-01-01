@@ -10,7 +10,6 @@ import io
 import json
 import sys
 import tempfile
-import urllib.parse
 from pathlib import Path
 
 import pytest

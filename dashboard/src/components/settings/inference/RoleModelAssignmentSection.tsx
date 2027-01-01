@@ -104,22 +104,12 @@ export function RoleModelAssignmentSection({
 
   const embStyle = getStatusBadgeStyle(embeddingsStatus);
   const rerankStyle = getStatusBadgeStyle(rerankerStatus);
-  // Modelos para Decisión: filtrados por role === 'decision' o nombres que contengan 'decision'/'decima'
-  const decisionModels = detectedModels.filter(
-    m => m.role === 'decision' || m.name?.toLowerCase().includes('decision') || m.name?.toLowerCase().includes('decima')
-  );
-  // Si no hay ninguno clasificado aún como decision, mostrar todos los modelos excepto embeddings y vision
-  const fallbackDecisionOptions = decisionModels.length > 0
-    ? decisionModels
-    : detectedModels.filter(m => m.role !== 'embedding' && m.role !== 'vision');
-
   // Modelos para Visión: filtrados por role === 'vision' o modelos smolvlm
   const visionModels = detectedModels.filter(
     m => (m.role === 'vision' || m.name?.toLowerCase().includes('smolvlm') || m.name?.toLowerCase().includes('vlm')) &&
          !m.name?.toLowerCase().includes('guard')
   );
 
-  const currentDecisionModel = pointsState.decision?.model || (fallbackDecisionOptions[0]?.id || fallbackDecisionOptions[0]?.name || '');
 
   return (
     <section aria-labelledby="heading-modelos-por-uso" className="space-y-3" data-testid="role-assignment-section">
@@ -129,53 +119,11 @@ export function RoleModelAssignmentSection({
           Modelos por uso
         </h3>
         <p className="text-xs text-muted-foreground">
-          Asigna los modelos internos del kernel para decisión, embeddings y visión.
+          Asigna los modelos internos del kernel para embeddings y visión.
         </p>
       </div>
 
       <div className="border border-border rounded-lg divide-y divide-border bg-card shadow-sm overflow-hidden" data-testid="modelos-por-uso-list">
-        {/* FILA 1: Decisión */}
-        <div className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-muted/20 transition-colors">
-          <div className="space-y-0.5 sm:w-1/3">
-            <span className="text-xs font-bold text-foreground block">Decision</span>
-            <span className="text-[11px] text-muted-foreground">
-              Consenso cognitivo y arbitraje de agentes
-            </span>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0 max-w-md">
-            <select
-              aria-label="Modelo para Decisión"
-              value={currentDecisionModel}
-              onChange={e => onUpdatePoint('decision', { model: e.target.value })}
-              className="flex-1 min-w-0 w-full px-3 py-1.5 text-xs font-mono rounded-md border border-border bg-background text-foreground focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-              disabled={fallbackDecisionOptions.length === 0}
-            >
-              {fallbackDecisionOptions.length > 0 ? (
-                fallbackDecisionOptions.map(m => (
-                  <option key={m.id || m.name} value={m.id || m.name}>
-                    {formatModelLabel(m.name, m.role)}
-                  </option>
-                ))
-              ) : (
-                <option value="" disabled>Sin modelos de decisión detectados en disco</option>
-              )}
-            </select>
-
-            <button
-              type="button"
-              onClick={() => onSavePoint('decision')}
-              disabled={savingPoint['decision'] || fallbackDecisionOptions.length === 0}
-              aria-label="Guardar modelo de decisión"
-              className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-border bg-muted/40 hover:bg-muted text-foreground transition-colors disabled:opacity-50 cursor-pointer shrink-0 flex items-center gap-1 min-h-[24px] focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
-              title="Guardar modelo de decisión"
-            >
-              <Save className="w-3 h-3" />
-              <span>{savingPoint['decision'] ? 'Guardando...' : 'Guardar'}</span>
-            </button>
-          </div>
-        </div>
-
         {/* FILA 2: Embeddings */}
         <div className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-muted/20 transition-colors" data-testid="role-row-embeddings">
           <div className="space-y-0.5 sm:w-1/3">

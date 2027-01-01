@@ -268,7 +268,7 @@ async fn dashboard_events_handler(
                             Some(NexusEvent::SystemStatus { silva_healthy, mailbox_healthy, curriculum_entries, uptime_secs, embeddings_loaded, score })
                         }
                         "doc:updated" | "doc:created" | "coloquio:new_turn"
-                        | "federation_sync" | "dream_cycle_complete" => {
+                        | "federation_sync" => {
                             if is_operator {
                                 Some(NexusEvent::Raw(json.clone()))
                             } else {

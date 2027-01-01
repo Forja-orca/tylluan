@@ -495,7 +495,7 @@ fi
 # ── 7. Sovereign tool-count claims (T-DSH-20) ─────────────────────────────
 # Misma clase de deriva que el recuento de guilds: QUICKSTART/STATUS/architecture.svg
 # dicen "6 sovereign tools". La fuente de verdad es `sovereign_tool_names()` en
-# `transport/server/tools.rs` (CONTRACT-01 fija exactamente 6, ADR-021). Solo se
+# `transport/server/tools.rs` (CONTRACT-01 fija exactamente 5, ADR-021). Solo se
 # juzgan las formas con dígito; la prosa ("exactly six tools") queda al lector.
 if [ -f crates/tylluan-kernel/src/transport/server/tools.rs ]; then
     tools_real=$(awk '/pub fn sovereign_tool_names/{f=1;next} f&&/^[[:space:]]*\]/{exit} f&&/"tylluan_/{c++} END{print c+0}' \

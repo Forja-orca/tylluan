@@ -108,7 +108,6 @@
   "settings.token.help": "Token de acceso al kernel.",
   "diagnostic.title": "Diagnóstico",
   "diagnostic.guilds": "guilds",
-  "diagnostic.lab": "Laboratorio",
   "diagnostic.vision": "Visión",
   "diagnostic.logs": "Registros",
   "diagnostic.a2a": "A2A",
@@ -208,7 +207,7 @@
   "connectors.guides.vscode_desc": "Añada TylluanNexus como servidor MCP personalizado en la configuración de Cline o Roo Code.",
   "connectors.guides.vscode_add_file": "Añada esta configuración a su archivo",
   "connectors.guides.vscode_contract": "CONTRATO SOBERANO:",
-  "connectors.guides.vscode_contract_fragment_1": "El agente Cline verá exactamente 6 herramientas soberanas. Llamará a",
+  "connectors.guides.vscode_contract_fragment_1": "El agente Cline verá exactamente 5 herramientas soberanas. Llamará a",
   "connectors.guides.vscode_contract_fragment_2": "para indexación de memoria, y enrutará acciones de archivos, git y terminal mediante",
   "connectors.guides.claude_title": "Integración con Claude Desktop",
   "connectors.guides.claude_desc": "Integre TylluanNexus en el cliente oficial Claude Desktop de Anthropic.",
@@ -238,7 +237,7 @@
   "conectores.colisiones.desc_external": "Múltiples guilds o servidores MCP declaran herramientas con el mismo nombre. Tylluan aplica precedencia determinista en orden alfabético: el primer servidor retiene la herramienta activa y los restantes quedan enmascarados.",
   "conectores.colisiones.desc_catalog": "Múltiples guilds declaran herramientas con el mismo nombre. Se aplica precedencia determinista en orden alfabético: el servidor retenido ejecuta las llamadas y los demás quedan enmascarados.",
   "conectores.catalogo.contrato_titulo": "Contrato Soberano (6 Herramientas)",
-  "conectores.catalogo.contrato_desc": "CONTRACT-01 garantiza que los clientes expongan exactamente estas 6 herramientas soberanas. El trabajo especializado se canaliza a través de ellas evitando la saturación de contexto.",
+  "conectores.catalogo.contrato_desc": "CONTRACT-01 garantiza que los clientes expongan exactamente estas 5 herramientas soberanas. El trabajo especializado se canaliza a través de ellas evitando la saturación de contexto.",
   "conectores.catalogo.registro_titulo": "Registro de Descubrimiento MCP",
   "conectores.catalogo.guilds_titulo": "Módulos de Guilds Activos",
   "conectores.catalogo.total_herramientas": "Total de herramientas subyacentes:",
@@ -553,5 +552,6 @@
   "tools.exposed_tools": "Funciones que ofrece",
   "home.approvals_unknown.title": "No se pudieron consultar las aprobaciones",
   "home.approvals_unknown.why": "Puede haber un agente esperando su permiso.",
-  "home.approvals_unknown.action": "Revisar"
+  "home.approvals_unknown.action": "Revisar",
+  "home.coloquio_error": "El coloquio no está disponible ahora mismo."
 }

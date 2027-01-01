@@ -23,6 +23,7 @@ export function HomeostasisWidget({ bridge, health: sharedHealth }: HomeostasisW
   const ownsFetch = sharedHealth === undefined;
   const [ownHealth, setHealth] = useState<HomeostasisHealth | null>(null);
   const [ownLoading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState(false);
   const health = ownsFetch ? ownHealth : sharedHealth;
   const loading = ownsFetch ? ownLoading : sharedHealth === null;
 
@@ -32,7 +33,9 @@ export function HomeostasisWidget({ bridge, health: sharedHealth }: HomeostasisW
       try {
         const h = (await bridge.health_detailed()) as HomeostasisHealth;
         setHealth(h);
+        setFetchError(false);
       } catch (e: unknown) {
+        setFetchError(true);
         console.error('Failed to fetch detailed health in HomeostasisWidget:', e);
       } finally {
         setLoading(false);
@@ -44,7 +47,7 @@ export function HomeostasisWidget({ bridge, health: sharedHealth }: HomeostasisW
   // Polling via centralized coordinator (replaces 1 scattered setInterval)
   usePolling('homeostasis-health', async () => {
     if (!bridge) return;
-    try { setHealth(await bridge.health_detailed()); } catch {}
+    try { setHealth(await bridge.health_detailed()); setFetchError(false); } catch { setFetchError(true); }
   }, { interval: 'medium', enabled: !!bridge && ownsFetch });
 
   // Prefer authoritative score from /api/v1/health/detailed; fallback only if endpoint omits score
@@ -83,6 +86,11 @@ export function HomeostasisWidget({ bridge, health: sharedHealth }: HomeostasisW
 
   return (
     <div className="rounded-lg border border-border bg-card shadow-sm p-4 relative font-sans">
+      {fetchError && (
+        <div role="alert" className="mb-2 rounded-md border border-rose-400/50 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-700 dark:text-rose-300">
+          No se pudo consultar la salud detallada del sistema.
+        </div>
+      )}
       <div className="flex flex-col sm:flex-row items-center gap-6 justify-between">
         {/* Left Side: Text and status description */}
         <div className="space-y-2 text-center sm:text-left flex-1">

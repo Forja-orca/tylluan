@@ -26,7 +26,6 @@ import {
   EngineAdvancedAccordion
 } from './inference/EngineAdvancedAccordion';
 import { AddProviderDrawer } from './inference/AddProviderDrawer';
-import { StrataConcurrencyPanel } from './inference/StrataConcurrencyPanel';
 
 export interface InferenceSettingsPanelProps {
   bridge: NexusBridge | null;
@@ -65,7 +64,6 @@ interface ModelsResponse {
 interface InferencePointsResponse {
   points?: {
     chat?: CognitivePointConfig;
-    decision?: CognitivePointConfig;
     grammar_judge?: CognitivePointConfig;
     sentinel?: CognitivePointConfig;
     [key: string]: CognitivePointConfig | undefined;
@@ -529,7 +527,7 @@ export function InferenceSettingsPanel({
               Configuración de Inferencia & Modelos
             </h2>
             <p className="text-xs text-muted-foreground">
-              Selecciona el proveedor y asigna modelos para decisiones, embeddings y visión. Embeddings de SilvaDB anclados a mxbai-embed-large (1024d).
+              Selecciona el proveedor y asigna modelos para embeddings y visión. Embeddings de SilvaDB anclados a mxbai-embed-large (1024d).
             </p>
           </div>
 
@@ -673,9 +671,6 @@ export function InferenceSettingsPanel({
         vectorDimensions={vectorDimensions}
         engineCapabilities={engineCapabilities}
       />
-
-      {/* SECCIÓN 2b: Concurrencia Strata (Mock GET /v1/status) */}
-      <StrataConcurrencyPanel />
 
       {/* SECCIÓN 3: Ajustes Avanzados & Motor de Inferencia (Acordeón Colapsable) */}
       <EngineAdvancedAccordion

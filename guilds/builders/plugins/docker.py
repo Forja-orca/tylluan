@@ -5,9 +5,7 @@ This guild provides tools to list, run, and monitor Docker containers.
 """
 
 import asyncio
-import os
 import re as _re
-import sys
 from mcp.server.fastmcp import FastMCP
 from guilds.builders.plugins import utils
 

@@ -1,15 +1,16 @@
 use rmcp::{ErrorData as McpError, model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject}};
 use crate::registry::proxy::error_result;
 use serde_json;
-use super::{handler_do, handler_remember, handler_recall, handler_think, handler_graph, handler_ingest, handler_decide, TylluanServer};
+use super::{handler_do, handler_remember, handler_recall, handler_think, handler_graph, handler_ingest, TylluanServer};
 
-/// The 6 sovereign tools plus tylluan_ingest -- the single dispatch point
+/// The 5 sovereign tools plus tylluan_ingest -- the single dispatch point
 /// M31-P0's hooks apply to, so every MCP client (Claude Desktop, Claude
 /// Code, LM Studio, Qwen, ...) gets the same pre/post behavior regardless
 /// of which one it is, rather than per-client logic bolted on separately.
 const SOVEREIGN_TOOLS: [&str; 7] = [
     "tylluan_do", "tylluan_remember", "tylluan_recall",
-    "tylluan_think", "tylluan_graph", "tylluan_decide", "tylluan_ingest",
+    "tylluan_think", "tylluan_graph", "tylluan_ingest",
+    "tylluan_sandbox",
 ];
 
 impl TylluanServer {
@@ -266,7 +267,7 @@ impl TylluanServer {
                 &principal.origin_id(), principal.principal_key.as_deref());
             let dangerous = matches!(name,
                 "tylluan_do" | "tylluan_remember" | "tylluan_ingest"
-                | "approve_action" | "execute_plan")
+                | "approve_action" | "execute_plan" | "tylluan_sandbox")
                 || (name == "tylluan_graph" && matches!(
                     arguments.as_ref()
                         .and_then(|a| a.get("command").or_else(|| a.get("action")))
@@ -332,9 +333,12 @@ impl TylluanServer {
             "tylluan_recall" => handler_recall::handle_tylluan_recall(self, arguments).await,
             "tylluan_think" => handler_think::handle_tylluan_think(self, arguments).await,
             "tylluan_graph" => handler_graph::handle_tylluan_graph(self, arguments).await,
-            "tylluan_decide" => handler_decide::handle_tylluan_decide(self, arguments).await,
             "tylluan_ingest" => handler_ingest::handle_tylluan_ingest(self, arguments).await,
+            "tylluan_sandbox" => crate::sandbox_vm::tool::handle(arguments).await,
 
+            "vault_list" => crate::vault::tool::handle(name, arguments).await,
+            "vault_search" => crate::vault::tool::handle(name, arguments).await,
+            "vault_read" => crate::vault::tool::handle(name, arguments).await,
             "health" => {
                 let reg = self.registry.read().await;
                 let statuses = reg.status_all();
@@ -406,7 +410,7 @@ impl TylluanServer {
             "request_guild" => {
                 let query = arguments.as_ref().and_then(|a| a.get("query")).and_then(|v| v.as_str()).unwrap_or("");
                 if query.is_empty() { return Ok(error_result("Query required.")); }
-                match self.registry.write().await.ensure_guild_running(query).await {
+                match crate::registry::guild_process::ensure_guild_running_shared(&self.registry, query).await {
                     Ok(_) => Ok(CallToolResult::success(vec![ContentBlock::text(format!("✅ Guild '{query}' is now running."))])),
                     Err(e) => Ok(error_result(&format!("Failed to load guild: {e}"))),
                 }
@@ -2357,6 +2361,61 @@ mod tests {
                 .unwrap();
             assert_eq!(result.is_error, Some(true), "{role} {tool}");
             assert!(tool_text(&result).contains("ACCESS_DENIED"), "{role} {tool}: {}", tool_text(&result));
+        }
+    }
+
+    /// 2bis: la bóveda no la ven los invitados, un agente reader la lee
+    /// (también por `tylluan_do`) y la memoria no gana ni un nodo.
+    // La cerradura de entorno se mantiene a proposito durante todo el test.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn boveda_invitado_fuera_lector_dentro_y_memoria_intacta() {
+        let _env = crate::test_env::serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("TYLLUAN_DATA_DIR");
+        unsafe { std::env::set_var("TYLLUAN_DATA_DIR", tmp.path().join("data")) };
+        let folder = tmp.path().join("docs");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("nota.md"), "el autillo duerme\n").unwrap();
+
+        let server = test_server().await;
+        let nodes = server.silva.node_count().await.unwrap();
+        let store = crate::vault::global().unwrap();
+        let id = store.add_folder(folder.to_str().unwrap()).unwrap().id;
+        store.scan(id, &NoMedia, false).unwrap();
+        assert_eq!(server.silva.node_count().await.unwrap(), nodes, "la memoria no gana nodos");
+
+        let search = serde_json::json!({ "query": "autillo" }).as_object().unwrap().clone();
+        for (tool, args) in [
+            ("vault_list", serde_json::Map::new()),
+            ("vault_search", search.clone()),
+            ("vault_read", serde_json::json!({ "folder": id, "path": "nota.md" }).as_object().unwrap().clone()),
+        ] {
+            let denied = principal_for("guest", None, "token:guest")
+                .scope(server.handle_kernel_tool(tool, Some(args.clone()))).await.unwrap();
+            assert!(tool_text(&denied).contains("ACCESS_DENIED"), "guest {tool}: {}", tool_text(&denied));
+            assert!(!tool_text(&denied).contains("autillo duerme"));
+            let allowed = principal_for("reader", None, "token:reader")
+                .scope(server.handle_kernel_tool(tool, Some(args))).await.unwrap();
+            assert_ne!(allowed.is_error, Some(true), "reader {tool}: {}", tool_text(&allowed));
+        }
+        for (role, visible) in [("reader", true), ("guest", false)] {
+            let intent = serde_json::json!({ "intent": format!("vault_read {id} nota.md") });
+            let result = principal_for(role, None, &format!("token:do-{role}"))
+                .scope(server.handle_kernel_tool("tylluan_do", intent.as_object().cloned())).await.unwrap();
+            assert_eq!(tool_text(&result).contains("autillo duerme"), visible, "{role}: {}", tool_text(&result));
+        }
+
+        match previous {
+            Some(v) => unsafe { std::env::set_var("TYLLUAN_DATA_DIR", v) },
+            None => unsafe { std::env::remove_var("TYLLUAN_DATA_DIR") },
+        }
+    }
+
+    struct NoMedia;
+    impl crate::vault::Extractor for NoMedia {
+        fn media(&self, _: &std::path::Path, _: crate::vault::Kind) -> crate::vault::Extracted {
+            crate::vault::Extracted::NameOnly("sin extractor".into())
         }
     }
 

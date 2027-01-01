@@ -6,7 +6,6 @@ Hablar con un modelo local: no manda nada a la nube.
 """
 
 import json
-import logging
 import os
 
 import httpx

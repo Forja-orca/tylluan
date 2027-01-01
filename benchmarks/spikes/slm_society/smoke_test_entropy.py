@@ -17,11 +17,8 @@ Evaluates Gate:
   GO if Arm C > Arm B with verifiable variance.
 """
 import json
-import os
-import signal
 import socket
 import subprocess
-import sys
 import time
 import urllib.request
 from pathlib import Path

@@ -42,8 +42,7 @@ impl BackgroundBudget {
 
     /// Non-blocking, read-only snapshot: is at least one permit free right
     /// now? Never acquires — an observer must not consume background budget
-    /// or stall dispatch behind `max_wait` just by looking. Used by the
-    /// Cognitive Scheduler's observation path (router::scheduler::observe).
+    /// or stall dispatch behind `max_wait` just by looking.
     pub fn available(&self) -> bool {
         self.sem.available_permits() > 0
     }

@@ -238,6 +238,22 @@ impl ToolIntegrity {
         result
     }
 
+    /// Take the result of a start that ran on a copy of this state. What was
+    /// approved or revoked here in the meantime wins over the copy.
+    pub(crate) fn absorb(&mut self, staged: ToolIntegrity) {
+        let decided = std::mem::replace(self, staged);
+        for (tool, fp) in decided.approved {
+            if fp == REVOKED || self.quarantined.get(&tool).is_some_and(|(q, _)| *q == fp) {
+                self.quarantined.remove(&tool);
+            }
+            self.approved.insert(tool, fp);
+        }
+    }
+
+    pub(crate) fn is_revoked(&self, name: &str) -> bool {
+        self.approved.get(name).is_some_and(|fp| fp == REVOKED)
+    }
+
     /// Approve a quarantined tool only when the caller approves the current
     /// fingerprint, and persist the approval (D-90). Called after the D-86
     /// one-time code succeeds.

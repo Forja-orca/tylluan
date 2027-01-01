@@ -9,7 +9,7 @@ import re
 import ast
 import json
 import subprocess
-from typing import Optional, Dict, List, Any
+from typing import Dict, Any
 
 _MCP_AVAILABLE = False
 try:
@@ -119,7 +119,6 @@ def _analyze_typescript(source: str, path: str) -> Dict[str, Any]:
     loc = sum(1 for l in lines if l.strip() and not l.strip().startswith("//"))
     
     exports = re.findall(r'export\s+(?:const|class|interface|type|function)\s+(\w+)', source)
-    interfaces = re.findall(r'interface\s+(\w+)', source)
     hooks = re.findall(r'(use[A-Z]\w+)', source)
     # Simple heuristic for components: function starting with Uppercase returning JSX-like
     components = re.findall(r'function\s+([A-Z]\w+).*{', source)

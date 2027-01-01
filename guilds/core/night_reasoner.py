@@ -309,7 +309,6 @@ def analyze_feedback(min_age_secs: int = 300) -> str:
 - Resolved useful: {useful or 0}
 - Resolved not-useful: {not_useful or 0}
 - Pending: {pending or 0}
-- Progress toward LightReranker (5000): {(total or 0)/50:.0f}%
 
 ## Recent Resolved Feedback
 """
@@ -328,7 +327,6 @@ def analyze_feedback(min_age_secs: int = 300) -> str:
     try:
         prompt = f"""You are Tylluan's nightly memory analyst.
 Today's feedback: {useful or 0} useful, {not_useful or 0} not-useful, {pending or 0} pending.
-Total toward LightReranker: {(total or 0)}/5000.
 Write a 2-sentence recommendation for tomorrow."""
         gen = _generate_smol(prompt, max_tokens=30)
         report += f"\n## SmolLM2 Analysis\n{gen}\n"

@@ -1037,10 +1037,8 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
         ),
         agent_registry: crate::transport::http::api_v1::api_agents::AgentRegistry::new(7200),
         agent_cards: Arc::new(
-            crate::agent_cards::AgentCardStore::new_with_options(
+            crate::agent_cards::AgentCardStore::new(
                 &crate::config::data_file("agent_cards.db").to_string_lossy(),
-                crate::config::TylluanConfig::workflows_or_default().seed_builtins,
-                crate::config::TylluanConfig::workflows_or_default().strict_separation_same_agent,
             )
                 .expect("agent_cards.db init failed"),
         ),
@@ -1672,24 +1670,6 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
             }
         }
         write_autolink_last_run(&cooldown_path);
-    });
-
-    // --- M18-1 AutoResearch Daemon Spawning ---
-    let ar_silva = state.silva.clone();
-    let data_dir = std::path::PathBuf::from("data");
-    // D-160: se pasa el MATCHER, no una copia del motor: el daemon lo pide
-    // sólo cuando va a usarlo, así no impide que el TTL lo libere.
-    let ar_matcher = state.matcher.clone();
-    // D-160 f2: se pasa el SLOT, no una copia del motor (si no, lo retiene para
-    // siempre y el TTL del reranker nunca libera RAM).
-    let ar_reranker = if let Some(ref s) = server {
-        s.read().await.reranker.clone()
-    } else {
-        std::sync::Arc::new(crate::router::embeddings::RerankerSlot::new())
-    };
-    tokio::spawn(async move {
-        let idle_lab = std::sync::Arc::new(crate::memory::idle_lab::IdleLab::new(ar_silva, &data_dir));
-        crate::memory::autoresearch::autoresearch_daemon(idle_lab, ar_matcher, ar_reranker).await;
     });
 
     // M14-F Phase 3: P2P dispatch listener
@@ -2775,7 +2755,7 @@ async fn health_handler(
                 "mesh":       { "ok": p2p_sessions > 0 || dht_peers > 0,
                                 "p2p_sessions": p2p_sessions, "dht_peers": dht_peers },
                 "sovereign_tools": {
-                    "ok": sovereign_tool_count == 6,
+                    "ok": sovereign_tool_count == 5,
                     "count": sovereign_tool_count,
                 },
                 // D-23: el índice FTS es `ok` solo si nodos e índice coinciden.
@@ -2878,7 +2858,7 @@ async fn health_handler(
     (readiness.http_status(), Json(resp)).into_response()
 }
 
-/// Returns the 6 sovereign MCP tools for agent discovery.
+/// Returns the 5 sovereign MCP tools for agent discovery.
 async fn discovery_handler(
     State(state): State<Arc<HttpState>>,
     headers: axum::http::HeaderMap,
@@ -2900,7 +2880,6 @@ async fn discovery_handler(
             { "name": "tylluan_recall",   "description": "Retrieve knowledge from SilvaDB via hybrid BM25+vector search" },
             { "name": "tylluan_think",    "description": "Structured multi-step reasoning with hypothesis tracking" },
             { "name": "tylluan_graph",    "description": "Query and traverse the knowledge graph (PPR, BFS, edges)" },
-            { "name": "tylluan_decide",   "description": "Answer a bounded typed question (choice, score, boolean) from a closed set, or abstain" }
         ],
         "endpoints": {
             "sse":      "/sse",

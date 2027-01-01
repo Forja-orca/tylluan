@@ -92,6 +92,7 @@ fn text_field_name(tool_name: &str) -> &'static str {
     match tool_name {
         "tylluan_remember" | "tylluan_ingest" => "content",
         "tylluan_recall" | "tylluan_think" => "query",
+        "tylluan_sandbox" => "command",
         _ => "intent", // tylluan_do, tylluan_graph, and anything else
     }
 }
@@ -244,7 +245,7 @@ mod tests {
             tool: "*".into(), phase: HookPhase::Pre, pattern: None,
             action: HookAction::Deny, message: Some("blocked".into()), replacement: None, inject: None,
         }];
-        for tool in ["tylluan_do", "tylluan_remember", "tylluan_recall", "tylluan_think", "tylluan_graph", "tylluan_decide"] {
+        for tool in ["tylluan_do", "tylluan_remember", "tylluan_recall", "tylluan_think", "tylluan_graph"] {
             let mut args = args_with("intent", "x");
             assert!(matches!(run_pre_hooks(&rules, tool, &mut args), PreHookOutcome::Deny(_)));
         }
@@ -291,5 +292,13 @@ mod tests {
         }];
         let mut args = args_with("intent", "x");
         assert!(matches!(run_pre_hooks(&rules, "tylluan_do", &mut args), PreHookOutcome::Continue));
+    }
+}
+
+#[cfg(test)]
+mod sandbox_field_tests {
+    #[test]
+    fn a_hook_reads_the_command_of_the_sandbox() {
+        assert_eq!(super::text_field_name("tylluan_sandbox"), "command");
     }
 }

@@ -485,10 +485,6 @@ const VIEW_SPECS = {
   },
 
   // 5. Laboratory (5)
-  'Laboratory > LABORATORY': {
-    component: 'LaboratoryTab.tsx',
-    keywords: ['Retrieval Latency', 'Recall @ 1', 'AutoResearch', 'Precision', 'Context']
-  },
   'Laboratory > VISION': {
     component: 'VisionTab.tsx',
     keywords: ['Sovereign Visual Intelligence', 'Vision guild', 'Image Path', 'SmolVLM2']

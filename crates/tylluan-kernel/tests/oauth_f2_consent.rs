@@ -187,7 +187,6 @@ async fn p1_renders_and_issues_nothing() {
         "tylluan_recall",
         "tylluan_think",
         "tylluan_graph",
-        "tylluan_decide",
     ] {
         assert!(reply.body.contains(tool), "P1 declara el scope mcp: falta {tool}");
     }

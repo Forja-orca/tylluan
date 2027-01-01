@@ -1,11 +1,10 @@
 use rmcp::{ErrorData as McpError, model::*};
 use serde_json;
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
 use rusqlite::params;
 
 use crate::memory::silva::{GraphNode, jaccard_similarity};
-use crate::memory::idle_lab::{CANDIDATE_POOL_MULT, RERANK_WINDOW};
+use crate::memory::retrieval_params::{CANDIDATE_POOL_MULT, RERANK_WINDOW};
 use crate::registry::proxy::error_result;
 use super::TylluanServer;
 use crate::memory::mailbox::BlackboardMessage;
@@ -645,8 +644,16 @@ if let Some(ref mut s) = stmt {
     let (sqlite_w0, sqlite_a0) = server.silva.sqlite_lock_wait_snapshot();
 
     // Jaccard LRU cache: skip expensive embedding + search if similar query exists
+    // 4.3: la cache no se comparte entre lectores, o uno recibiria lo que
+    // solo otro puede ver.
+    let principal = crate::transport::http::auth::Principal::capture();
+    let cache_key = if principal.is_present() {
+        format!("{effective_query}\u{1}{}", principal.origin_id())
+    } else {
+        effective_query.clone()
+    };
     let mut cache = server.recall_cache.lock().await;
-    let cached_docs = cache.get(&effective_query, include_archived).cloned();
+    let cached_docs = cache.get(&cache_key, include_archived).cloned();
     drop(cache);
     let embed_t0 = std::time::Instant::now();
 
@@ -760,6 +767,7 @@ if let Some(cached) = cached_docs {
         scored.retain(|(d, _)| d.node_type != "routing_anchor" && d.node_type != "session_digest");
 
         apply_memory_isolation(&mut scored, &rec_agent_id).await;
+        server.silva.retain_visible(&mut scored, |(n, _)| n.id.as_str()).await;
 
         let (scored, authority_note, authority_verdicts) =
             apply_authority_selection(server, scored, limit).await;
@@ -871,14 +879,14 @@ if let Some(cached) = cached_docs {
     };
 
     // ADR-011 §Fase 3: per-node LightRAG graph contribution from the fusion,
-    // consumed by the LightReranker features and log_recall_feedback so
+    // consumed by log_recall_feedback so
     // score_graph is a real signal instead of the fused score or 0.0.
     let mut graph_meta: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
     if candidates.is_empty() {
         // Stage 1: gather broad candidate pool from SilvaDB (always) — F2:
         // the HybridMemory fallback leg is gone; F3 migrated its unique
         // content into silva, so this pool is already complete without it.
-        let candidate_pool = (limit * CANDIDATE_POOL_MULT.load(Ordering::Relaxed)).max(100);
+        let candidate_pool = (limit * CANDIDATE_POOL_MULT).max(100);
         let filter = if episodic { Some("episodic") } else { None };
         if cascade {
             // Two-stage cascade: lexical-first with agreement gate; stage 2
@@ -927,7 +935,7 @@ if let Some(cached) = cached_docs {
     let reranker_actual = server.reranker.get();
     let docs: Result<Vec<(GraphNode, f32)>, anyhow::Error> = if let Some(ref reranker) = reranker_actual {
         let rerank_t0 = std::time::Instant::now();
-        let rerank_pool = candidates.iter().take(RERANK_WINDOW.load(Ordering::Relaxed)).collect::<Vec<_>>();
+        let rerank_pool = candidates.iter().take(RERANK_WINDOW).collect::<Vec<_>>();
         let texts: Vec<&str> = rerank_pool.iter().map(|(n, _)| n.content.as_str()).collect();
         let ranked = tokio::task::block_in_place(|| reranker.rerank(&effective_query, &texts)).unwrap_or_else(|err| {
             // Tarea Raíz 1: a rerank budget rejection after the bounded wait
@@ -958,7 +966,7 @@ if let Some(cached) = cached_docs {
         Ok(docs) if docs.is_empty() => Ok(CallToolResult::success(vec![ContentBlock::text(NO_MEMORIES_FOUND)])),
         Ok(docs) => {
             // Cache the full results before filtering
-            server.recall_cache.lock().await.put(effective_query.clone(), include_archived, docs.clone());
+            server.recall_cache.lock().await.put(cache_key.clone(), include_archived, docs.clone());
             let mut scored: Vec<(GraphNode, f32)> = docs;
             let aid = rec_agent_id.as_deref().unwrap_or("anonymous");
 
@@ -1013,6 +1021,8 @@ if let Some(cached) = cached_docs {
             scored.retain(|(d, _)| d.node_type != "routing_anchor" && d.node_type != "session_digest");
 
             apply_memory_isolation(&mut scored, &rec_agent_id).await;
+            // 4.3: cubre tambien lo que entra por el grafo (modo dual).
+            server.silva.retain_visible(&mut scored, |(n, _)| n.id.as_str()).await;
 
             if let Some(aid_val) = rec_agent_id.as_ref() {
                 let aid_pattern = format!("\"agent_id\":\"{aid_val}\"");
@@ -1049,58 +1059,6 @@ if let Some(cached) = cached_docs {
                 for (node, _) in scored.iter().take(3) {
                     hc.touch(node.id.clone());
                 }
-            }
-
-            // ADR-011 LightReranker: reorder by learned score when model available.
-            // Additive, opt-in — if no trained model exists, scored is unchanged.
-            if let Some(ref reranker) = server.light_reranker
-                && reranker.is_active()
-            {
-                    // Pre-compute agent affinity for each candidate.
-                    // Only queries recall_feedback when reranker is active (model exists).
-                    let mut affinity_map: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
-                    let agent_ref = rec_agent_id.as_deref().unwrap_or("");
-                    for (node, _) in &scored {
-                        if !affinity_map.contains_key(&node.id) {
-                            let affinity = server.silva.agent_affinity_for_memory(&node.id, agent_ref).await.unwrap_or(0.0);
-                            affinity_map.insert(node.id.clone(), affinity);
-                        }
-                    }
-                    let candidates: Vec<(crate::router::light_reranker::RerankFeatures, usize)> = scored.iter()
-                        .enumerate()
-                        .map(|(idx, (node, score))| {
-                            let days = chrono::Utc::now()
-                                .signed_duration_since(
-                                    node.created_at
-                                        .as_deref()
-                                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                                        .map(|dt| dt.naive_utc().and_utc())
-                                        .unwrap_or_else(chrono::Utc::now),
-                                )
-                                .num_days()
-                                .max(0) as f32;
-                            // ADR-011 §Fase 3: real persisted features when available.
-                            // score_graph now carries the node's actual LightRAG RRF
-                            // contribution (0.0 fallback = the old proxy, only while
-                            // pre-fix feedback rows are still in circulation).
-                            let score_graph = *graph_meta.get(&node.id).unwrap_or(&0.0);
-                            let recency_score = crate::memory::silva::SilvaDB::recency_score_from_created_at(node.created_at.as_deref())
-                                .unwrap_or(1.0 / (1.0 + days));
-                            (crate::router::light_reranker::RerankFeatures {
-                                score_rrf: *score,
-                                score_graph,
-                                recency_score,
-                                agent_affinity: *affinity_map.get(&node.id).unwrap_or(&0.0),
-                            }, idx)
-                        })
-                        .collect();
-                    let order = tokio::task::block_in_place(|| reranker.rerank(candidates));
-                    if order.len() == scored.len() {
-                        scored = order.into_iter().filter_map(|i| {
-                            if i < scored.len() { Some(scored[i].clone()) } else { None }
-                        }).collect();
-                        tracing::info!("🎯 LightReranker reordered {} candidates", scored.len());
-                    }
             }
 
             // Always truncate to the requested limit at the very end,

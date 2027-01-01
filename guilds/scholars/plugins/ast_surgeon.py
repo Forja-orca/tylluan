@@ -5,7 +5,6 @@ locates where a symbol is used in a file; ast_rename_symbol renames one symbol i
 file. Editar codigo por simbolo: renombrar, buscar referencias, esquema de un fichero.
 """
 
-import logging
 import re
 from pathlib import Path
 

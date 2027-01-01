@@ -341,7 +341,7 @@ pub async fn handle_tylluan_think(
             .map(|m| m.guild_name);
 
         if let Some(guild_name) = synth_guild
-            && server.registry.write().await.ensure_guild_running(&guild_name).await.is_ok() {
+            && crate::registry::guild_process::ensure_guild_running_shared(&server.registry, &guild_name).await.is_ok() {
                 let think_depth = nodes.len().clamp(2, 5) as i64;
                 let synth_params = CallToolRequestParams::new("think").with_arguments({
                         let mut m = serde_json::Map::new();

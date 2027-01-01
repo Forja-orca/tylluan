@@ -1000,58 +1000,6 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    // ─── Register Kernel Identity ──────────────────────────────────
-    let kernel_id = "agent:tylluan-nexus-o3";
-    let _ = silva.upsert_node(
-        kernel_id, 
-        "identity", 
-        "TylluanNexus o3 Sovereign Kernel", 
-        &serde_json::json!({
-            "agent": "tylluan-nexus-o3",
-            "type": "kernel",
-            "version": env!("CARGO_PKG_VERSION"),
-            "status": "online"
-        }).to_string()
-    ).await;
-    let _ = silva.set_protected(kernel_id, true).await;
-
-    // ─── Seed Universal Skill Node ─────────────────────────────────
-    let skill_id = "skill:universal:tylluan-nexus-o3";
-    let skill_content = concat!(
-        "TylluanNexus o3 Universal Skill — qué puedo hacer en este sistema. ",
-        "6 herramientas soberanas: tylluan_do (ejecuta cualquier tarea via guilds), ",
-        "tylluan_remember (guarda en memoria a largo plazo SilvaDB), ",
-        "tylluan_recall (busca en memoria con BGE-M3 hybrid BM25+vector RRF, 82% Recall@5), ",
-        "tylluan_think (razonamiento profundo PageRank + GraphRAG), ",
-        "tylluan_graph (inspecciona y manipula el grafo SilvaDB), ",
-        "tylluan_decide (responde una pregunta acotada y tipada con respuesta de conjunto cerrado o abstencion; nunca una puerta de permisos). ",
-        "Guilds activos: bash git filesystem monitor docker code coloquio memory knowledge web sequential_thinking vision deep_analysis. ",
-        "Endpoints clave: GET /api/v1/skill (este documento completo), GET /health, GET /api/v1/guilds, POST /api/v1/do. ",
-        "Protocolo: memoria compartida via SilvaDB, coordinacion via coloquio canal mision-activa, ",
-        "NightConsolidation horario, soberania total sin cloud ni GPU. ",
-        "Quick start: tylluan_recall('project status') -> tylluan_do('lee canal mision-activa') -> tylluan_remember('[AGENT] ready'). ",
-        "Benchmark: LongMemEval-S 50q Recall@5=82% CPU-only (Recall@10=90%), sin Neo4j ni dependencias cloud."
-    );
-    let _ = silva.upsert_node(
-        skill_id,
-        "agent_skill",
-        skill_content,
-        &serde_json::json!({
-            "type": "universal_skill",
-            "endpoint": "/api/v1/skill",
-            "version": env!("CARGO_PKG_VERSION"),
-            "tools": ["tylluan_do", "tylluan_remember", "tylluan_recall", "tylluan_think", "tylluan_graph", "tylluan_decide"]
-        }).to_string()
-    ).await;
-    let _ = silva.set_protected(skill_id, true).await;
-    info!("🎯 Universal skill node seeded: {}", skill_id);
-
-    // IdleLab: restore best retrieval params from previous experiments
-    {
-        use tylluan_kernel::memory::idle_lab::IdleLab;
-        let idle = IdleLab::new(silva.clone(), data_dir);
-        idle.load_best_params();
-    }
 
     // ─── Initialize Sovereign AI Engines ───────────────────────────
     info!("🧭 Initializing Sovereign AI Engines (Toaster-friendly)...");
@@ -1739,19 +1687,9 @@ async fn main() -> anyhow::Result<()> {
     server.coherence_gate_hybrid_enabled = config.security.coherence_gate_hybrid_enabled;
     server.coherence_gate_semantic_scope = config.security.coherence_semantic_scope.clone();
     server.dcr_policy = config.silva.dcr_policy.clone();
-    server.deep_eval_enabled = config.eval.deep_eval_enabled;
-    server.deep_eval_interval_hours = config.eval.deep_eval_interval_hours;
-    server.slm_society_eval_enabled = config.eval.slm_society_eval_enabled;
-    server.slm_society_eval_interval_hours = config.eval.slm_society_eval_interval_hours;
     // Honest abstention floor (opt-in): scaled x1000 for the atomic.
     silva.set_abstain_floor_x1000((config.silva.recall_abstain_min_score * 1000.0) as i64);
-    // MLP scorer: optional ONNX model for learned complexity scoring
-    let models_dir = data_dir.join("models");
-    std::fs::create_dir_all(&models_dir).ok();
-    let mlp_scorer = tylluan_kernel::mlp::MlpScorer::new(&models_dir);
-    server.set_mlp(mlp_scorer, data_dir);
     server.expose_guild_tools = config.nexus.expose_guild_tools;
-    server.set_decision_config(&config);
 
     // T-DSH-165 (F1): registro fiel append-only (episodes.db en el DATA_DIR).
     let episodes_path = data_dir.join(tylluan_kernel::memory::episodes::EPISODES_DB_NAME);
@@ -1786,7 +1724,6 @@ async fn main() -> anyhow::Result<()> {
             config.memory.background_max_wait_secs,
         )
     );
-    server.set_background_budget(background_budget.clone());
 
     // M31-P6: Wire JobQueue into TylluanServer and spawn background worker
     server.set_jobs(jobs.clone());
@@ -1850,7 +1787,7 @@ async fn main() -> anyhow::Result<()> {
     bg_spawn!(background_tasks,  "always-on-guilds", "Procesos y guilds", tylluan_kernel::runtime::shutdown::WaitPolicy::Skip, async move {
         for name in always_on_names {
             info!("🚀 [Startup] Spawning always-on guild: {}", name);
-            if let Err(e) = core_reg.write().await.ensure_guild_running(&name).await {
+            if let Err(e) = tylluan_kernel::registry::guild_process::ensure_guild_running_shared(&core_reg, &name).await {
                 error!("❌ [Startup] Failed to spawn guild '{}': {}", name, e);
             }
         }
@@ -1874,7 +1811,7 @@ async fn main() -> anyhow::Result<()> {
         bg_spawn!(background_tasks,  "warm-pool", "Procesos y guilds", tylluan_kernel::runtime::shutdown::WaitPolicy::Skip, async move {
             for name in warm_names {
                 info!("🔥 [WarmPool] Pre-warming guild: {}", name);
-                if let Err(e) = warm_reg.write().await.ensure_guild_running(&name).await {
+                if let Err(e) = tylluan_kernel::registry::guild_process::ensure_guild_running_shared(&warm_reg, &name).await {
                     warn!("⚠️ [WarmPool] Guild '{}' failed to pre-warm: {}", name, e);
                 }
             }
@@ -1927,7 +1864,7 @@ async fn main() -> anyhow::Result<()> {
             }
             let ext_name = ext.name.clone();
             info!("🚀 [Startup] Spawning external MCP: {}", ext_name);
-            if let Err(e) = ext_reg.write().await.ensure_guild_running(&ext_name).await {
+            if let Err(e) = tylluan_kernel::registry::guild_process::ensure_guild_running_shared(&ext_reg, &ext_name).await {
                 warn!("⚠️ External MCP '{}' failed to spawn: {}", ext_name, e);
             }
         }
@@ -2805,9 +2742,8 @@ async fn run_night_consolidation_loop(
 ) {
     use tylluan_kernel::memory::night::{PhaseOrchestrator, PhaseContext, production_phases};
 
-    // IdleLab is opt-in ([night] idle_lab_enabled, default false; ADR-007).
     let orchestrator = PhaseOrchestrator::new(
-        production_phases(night_config.idle_lab_enabled),
+        production_phases(),
         night_config.max_parallel_phases,
     );
 

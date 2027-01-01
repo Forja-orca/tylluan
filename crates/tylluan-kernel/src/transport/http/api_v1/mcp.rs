@@ -483,24 +483,8 @@ pub async fn mcp_handler(
         if let Some(info) = session_resumed_info {
             result["result"]["session"] = info;
         }
-        // E3.1: paquete del puesto ofrecido (no inyectado) desde la
-        // misma fuente que GET /runtime/me. Solo con binding de agente;
-        // si la entrega o su auditoria fallan, sin instructions (el
-        // agente puede tirar de /me). El arnes decide si lo lee.
-        if crate::transport::http::auth::current_bound_agent_id().is_some()
-            && crate::config::TylluanConfig::workflows_or_default().enabled {
-            match super::api_runtime_workflows::resolve_me_delivery(&state, "mcp_initialize") {
-                Ok(delivery) => {
-                    if let Some(text) =
-                        crate::runtime_workflows::delivery::instructions_text(&delivery) {
-                        result["result"]["instructions"] = serde_json::json!(text);
-                    }
-                }
-                Err(e) => tracing::error!("runtime-me initialize delivery error: {e}"),
-            }
-        }
         // Oleada 5-C: aviso de modo menor al conectar (initialize). Se
-        // antepone al paquete del puesto (E3.1) si lo hay: ambos se ven.
+        // antepone a las instructions si las hay: ambas se ven.
         if crate::security::minor_mode::enabled() {
             let previo = result["result"]["instructions"].as_str().map(str::to_owned);
             if let Some(texto) = crate::security::minor_mode::instructions_with_minor_notice(
@@ -799,7 +783,7 @@ pub async fn mcp_handler(
                     "prompts": [
                         {
                             "name": "tylluan_capabilities",
-                            "description": "What TylluanNexus can do ??? read this before your first call to understand the 6 sovereign tools and example intents"
+                            "description": "What TylluanNexus can do ??? read this before your first call to understand the 5 sovereign tools and example intents"
                         },
                         {
                             "name": "tylluan_engineering_constitution",
@@ -829,7 +813,7 @@ pub async fn mcp_handler(
             } else if prompt_name != "tylluan_capabilities" {
                 serde_json::json!({ "jsonrpc": "2.0", "error": { "code": -32602, "message": "unknown prompt" }, "id": id })
             } else {
-                let text = "# TylluanNexus ??? 6 Sovereign Tools\n\n\
+                let text = "# TylluanNexus ??? 5 Sovereign Tools\n\n\
                     ## tylluan_do\n\
                     Execute any task in natural language. The kernel routes to the right guild automatically.\n\
                     Examples:\n\
@@ -858,10 +842,6 @@ pub async fn mcp_handler(
                     - tylluan_graph(command='stats')\n\
                     - tylluan_graph(command='add_triple', subject='auth', predicate='uses', object='JWT')\n\
                     - tylluan_graph(command='list_neighbors', entity='auth')\n\n\
-                    ## tylluan_decide\n\
-                    Ask a bounded, typed question (choice, score or boolean) and get an answer from a closed set, or an explicit abstention. Never a permission gate.\n\
-                    Examples:\n\
-                    - tylluan_decide(state={\"risk\":0.2}, questions={\"route\":{\"kind\":\"choice\",\"options\":[\"local_fast\",\"human\"]}}, contract='scheduler_routing')\n\n\
                     ## Workflow pattern for new sessions\n\
                     1. tylluan_think(query='<topic>') ??? understand what is known\n\
                     2. tylluan_recall(query='<topic>') ??? retrieve relevant memory\n\

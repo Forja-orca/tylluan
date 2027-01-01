@@ -22,6 +22,7 @@
 //! this table only mirrors them. Download sizes are deliberately not listed: they
 //! were never measured here.
 
+use crate::memory::inference_budget::{InferenceBudget, InferenceBudgetError};
 use anyhow::{Result, Context, anyhow};
 use fastembed::{TextEmbedding, TextInitOptions, EmbeddingModel, TextRerank, RerankInitOptions, RerankerModel, ExecutionProviderDispatch, SparseTextEmbedding, SparseInitOptions, SparseModel};
 use lru::LruCache;
@@ -92,7 +93,7 @@ impl EmbedBatcher {
                     let texts: Vec<String> = pending.iter().flat_map(|it| it.texts.clone()).collect();
                     let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
                     let sizes: Vec<usize> = pending.iter().map(|it| it.texts.len()).collect();
-                    let result: Result<Vec<Vec<f32>>, String> = engine.embed_batch_raw(&refs).map_err(|e| e.to_string());
+                    let result: Result<Vec<Vec<f32>>, String> = engine.embed_batch_raw(&refs, true).map_err(|e| e.to_string());
                     // Split failures (model returned the wrong number of
                     // vectors) take the SAME path as inference failures:
                     // every pending request gets the error and the batcher
@@ -125,14 +126,27 @@ impl EmbedBatcher {
         Ok((Self { tx }, handle))
     }
 
+    /// Waits for its batch however long it takes: stored text is never dropped.
     pub fn embed_one(&self, text: String) -> Result<Vec<f32>> {
+        self.embed_one_within(text, None)
+    }
+
+    /// `limit` is for queries, which somebody is waiting on.
+    pub fn embed_one_within(&self, text: String, limit: Option<std::time::Duration>) -> Result<Vec<f32>> {
         let (resp_tx, resp_rx) = std::sync::mpsc::channel();
         self.tx
             .send(BatchItem { texts: vec![text], resp: resp_tx })
             .map_err(|e| anyhow!("embed batcher channel closed: {e}"))?;
-        let mut out = resp_rx
-            .recv()
-            .map_err(|e| anyhow!("embed batcher response channel closed: {e}"))?
+        let answer = match limit {
+            Some(limit) => match resp_rx.recv_timeout(limit) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(InferenceBudgetError::Saturated.into());
+                }
+                other => other.map_err(|e| anyhow!("embed batcher response channel closed: {e}")),
+            },
+            None => resp_rx.recv().map_err(|e| anyhow!("embed batcher response channel closed: {e}")),
+        };
+        let mut out = answer?
             .map_err(|e| anyhow!("embed batcher inference failed: {e}"))?;
         out.pop().context("No embedding returned from batcher")
     }
@@ -195,6 +209,8 @@ fn split_batch_results(sizes: &[usize], merged: Vec<Vec<f32>>) -> Result<Vec<Vec
 enum DenseModel {
     FastEmbed(Box<TextEmbedding>),
     Pinned(Box<PinnedEmbedder>),
+    #[cfg(test)]
+    Fake,
 }
 
 impl DenseModel {
@@ -204,6 +220,8 @@ impl DenseModel {
                 .embed(texts, None)
                 .map_err(|e| anyhow!("Batch inference failed: {e:?}")),
             DenseModel::Pinned(m) => m.embed(texts),
+            #[cfg(test)]
+            DenseModel::Fake => Ok(vec![vec![1.0; 4]; texts.len()]),
         }
     }
 }
@@ -328,6 +346,24 @@ pub struct EmbeddingEngine {
     /// honesto: el engine funciona; las filas quedan marcadas
     /// `unknown-pre-hash` por la migración de boot, nunca falsa procedencia).
     fingerprint: Option<String>,
+    /// The process-wide inference budget (tests use their own).
+    budget: Arc<InferenceBudget>,
+}
+
+#[cfg(test)]
+impl EmbeddingEngine {
+    pub(crate) fn fake(budget: Arc<InferenceBudget>) -> Self {
+        Self {
+            model: Mutex::new(DenseModel::Fake),
+            model_type: "fake".into(),
+            dimension: 4,
+            cache: Mutex::new(LruCache::new(NonZeroUsize::new(64).unwrap())),
+            batcher: Mutex::new(None),
+            routing_batcher: Mutex::new(None),
+            fingerprint: None,
+            budget,
+        }
+    }
 }
 
 
@@ -1475,6 +1511,20 @@ pub fn resolve_onnx_thread_cap(configured: Option<usize>) -> Option<usize> {
     configured.map(|n| n.max(1))
 }
 
+/// Cap used when nothing is configured (CAMINO 3.9): embedding in the
+/// background must leave cores for searches and for the rest of the machine.
+/// A quarter of the logical CPUs, between 1 and 4.
+pub fn default_onnx_thread_cap(logical_cpus: usize) -> usize {
+    (logical_cpus / 4).clamp(1, 4)
+}
+
+/// The cap the kernel applies: env, then configuration, then the default.
+fn effective_onnx_thread_cap(configured: Option<usize>) -> usize {
+    resolve_onnx_thread_cap(configured).unwrap_or_else(|| {
+        default_onnx_thread_cap(std::thread::available_parallelism().map_or(1, |n| n.get()))
+    })
+}
+
 /// Applies the resolved thread cap to the process environment variables and,
 /// if the ONNX Runtime dynamic library is available, initializes the global
 /// ONNX Runtime thread pool with the specified intra-op threads and 1 inter-op thread.
@@ -1494,7 +1544,7 @@ static ONNX_CAP_ALREADY_APPLIED: std::sync::atomic::AtomicBool =
 /// NOT enough — a too-old dylib passes the loadability probe and then aborts
 /// inside `ort::api()`'s version check; 2026-10-12).
 pub fn apply_onnx_thread_cap(cap: Option<usize>) -> Option<usize> {
-    let resolved = resolve_onnx_thread_cap(cap);
+    let resolved = Some(effective_onnx_thread_cap(cap));
     // T-DSH-55: el arranque llama a esto UNA vez en el hilo principal ANTES de
     // lanzar las 3 cargas ONNX en paralelo. Las llamadas internas de cada
     // `load_*` (cap=None) deben ser no-op: `std::env::set_var` concurrente con
@@ -1503,7 +1553,9 @@ pub fn apply_onnx_thread_cap(cap: Option<usize>) -> Option<usize> {
     if cap.is_none() && ONNX_CAP_ALREADY_APPLIED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return resolved;
     }
-    if let Some(threads) = resolved {
+    // Only an explicit cap is exported: child processes (guilds with their own
+    // inference) must not inherit the default meant for the kernel's embedder.
+    if let Some(threads) = resolve_onnx_thread_cap(cap) {
         let threads_str = threads.to_string();
         // Propagate to standard multi-threading env vars for child libraries / OpenMP / Rayon.
         #[allow(unused_unsafe)]
@@ -1512,7 +1564,9 @@ pub fn apply_onnx_thread_cap(cap: Option<usize>) -> Option<usize> {
             std::env::set_var("OMP_NUM_THREADS", &threads_str);
             std::env::set_var("RAYON_NUM_THREADS", &threads_str);
         }
+    }
 
+    if let Some(threads) = resolved {
         if onnx_runtime_ort_compatible() {
             match ort::environment::GlobalThreadPoolOptions::default()
                 .with_intra_threads(threads)
@@ -1658,6 +1712,7 @@ impl EmbeddingEngine {
                 cache: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
                 batcher: Mutex::new(None),
                 routing_batcher: Mutex::new(None),
+                budget: InferenceBudget::global(),
                 // La identidad de pesos ES el hash fijado y verificado.
                 fingerprint: Some(format!("pinned:{}:{}", pinned.id, pinned.onnx_sha256)),
             });
@@ -1709,6 +1764,7 @@ impl EmbeddingEngine {
             batcher: Mutex::new(None),
             routing_batcher: Mutex::new(None),
             fingerprint,
+            budget: InferenceBudget::global(),
         })
     }
 
@@ -1752,7 +1808,27 @@ impl EmbeddingEngine {
         self.embed_role(EmbeddingRole::Query, text)
     }
 
+    /// Passages are stored, so they wait their turn; queries are bounded.
     fn embed_role(&self, role: EmbeddingRole, text: &str) -> Result<Vec<f32>> {
+        self.embed_role_waiting(role, text, matches!(role, EmbeddingRole::Passage))
+    }
+
+    /// Passage prefix with the bounded wait, for a caller that is waiting and
+    /// does not store the vector.
+    pub fn embed_bounded(&self, text: &str) -> Result<Vec<f32>> {
+        // [c-carga EXTRA] bounded: waits at most max_queue_wait then rejects,
+        // never blocks forever. The HTTP handler (api_v1) relies on this so an
+        // embed cannot hang a request; `stored_text_is_never_rejected` expects
+        // rejection under saturation. `true` made it wait forever (hang).
+        self.embed_role_waiting(EmbeddingRole::Passage, text, false)
+    }
+
+    /// A query from a background job: nobody is waiting, so it is not rejected.
+    pub fn embed_query_patient(&self, text: &str) -> Result<Vec<f32>> {
+        self.embed_role_waiting(EmbeddingRole::Query, text, true)
+    }
+
+    fn embed_role_waiting(&self, role: EmbeddingRole, text: &str, patient: bool) -> Result<Vec<f32>> {
         let text = &apply_embedding_prefix(&self.model_type, role, text);
         let cache_key = text.trim().to_lowercase();
         {
@@ -1761,7 +1837,7 @@ impl EmbeddingEngine {
                 return Ok(cached.clone());
             }
         }
-        let mut batch = self.embed_batch_raw(&[text])?;
+        let mut batch = self.embed_batch_raw(&[text], patient)?;
         let embedding = batch.pop().context("No embedding returned")?;
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1787,6 +1863,13 @@ impl EmbeddingEngine {
         self.embed_coalesced_role(EmbeddingRole::Query, text)
     }
 
+    fn query_limit(&self, role: EmbeddingRole) -> Option<std::time::Duration> {
+        match role {
+            EmbeddingRole::Query => self.budget.max_wait(),
+            EmbeddingRole::Passage => None,
+        }
+    }
+
     fn embed_coalesced_role(self: &Arc<Self>, role: EmbeddingRole, text: &str) -> Result<Vec<f32>> {
         if !Self::batching_enabled() {
             return self.embed_role(role, text);
@@ -1794,7 +1877,7 @@ impl EmbeddingEngine {
         // El prefijo viaja con el texto: el batcher mezcla roles sin
         // contaminarlos porque embed_batch_raw no vuelve a prefijar.
         let prefixed = apply_embedding_prefix(&self.model_type, role, text);
-        self.shared_batcher()?.embed_one(prefixed)
+        self.shared_batcher()?.embed_one_within(prefixed, self.query_limit(role))
     }
 
     /// Async-safe coalesced batch entry (reindexer contract, 2026-09-27):
@@ -1866,7 +1949,7 @@ impl EmbeddingEngine {
                 return Ok(cached.clone());
             }
         }
-        match self.routing_shared_batcher().and_then(|b| b.embed_one(text.to_string())) {
+        match self.routing_shared_batcher().and_then(|b| b.embed_one_within(text.to_string(), self.query_limit(role))) {
             Ok(v) => {
                 let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 cache.put(cache_key, v.clone());
@@ -1950,7 +2033,7 @@ impl EmbeddingEngine {
             .map(|t| apply_embedding_prefix(&self.model_type, EmbeddingRole::Passage, t))
             .collect();
         let refs: Vec<&str> = prefixed.iter().map(|s| s.as_str()).collect();
-        self.embed_batch_raw(&refs)
+        self.embed_batch_raw(&refs, true)
     }
 
     /// Lote de consultas (rol query).
@@ -1960,17 +2043,22 @@ impl EmbeddingEngine {
             .map(|t| apply_embedding_prefix(&self.model_type, EmbeddingRole::Query, t))
             .collect();
         let refs: Vec<&str> = prefixed.iter().map(|s| s.as_str()).collect();
-        self.embed_batch_raw(&refs)
+        self.embed_batch_raw(&refs, false)
     }
 
     /// Chokepoint sin prefijo: el texto ya lleva el rol aplicado (o el
     /// modelo no usa prefijos). Solo lo llaman las entradas por rol y el
     /// batcher, que transporta textos ya prefijados.
-    fn embed_batch_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    fn embed_batch_raw(&self, texts: &[&str], patient: bool) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let _budget = crate::memory::inference_budget::InferenceBudget::global().acquire_sync()?;
+        let _budget = if patient { self.budget.acquire_patient() } else { self.budget.acquire_sync()? };
+        self.embed_admitted(texts)
+    }
+
+    /// The inference itself; the caller already holds the budget permit.
+    fn embed_admitted(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         let mut model = self.model.lock().unwrap_or_else(|e| e.into_inner());
         let mut embeddings = model.embed(texts)?;
         // Enforce the 1:1 input/output invariant fastembed does not check
@@ -2015,13 +2103,22 @@ impl EmbeddingEngine {
         self: &Arc<Self>,
         texts: Vec<String>,
     ) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
         let this = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-            this.embed_batch(&refs)
-        })
-        .await
-        .map_err(|e| anyhow!("embed_batch_async join failed: {e}"))?
+        // Admission happens here, before a blocking thread is taken. Stored
+        // text: it waits its turn and is never rejected.
+        Arc::clone(&self.budget)
+            .run_patient(move || {
+                let prefixed: Vec<String> = texts
+                    .iter()
+                    .map(|t| apply_embedding_prefix(&this.model_type, EmbeddingRole::Passage, t))
+                    .collect();
+                let refs: Vec<&str> = prefixed.iter().map(|s| s.as_str()).collect();
+                this.embed_admitted(&refs)
+            })
+            .await?
     }
 
     /// Single-text async wrapper — same rationale as `embed_batch_async`.
@@ -2110,8 +2207,45 @@ pub fn sparse_dot(a_idx: &[u32], a_val: &[f32], b_idx: &[u32], b_val: &[f32]) ->
 /// the T289 spike (tests/sparse_signature_spike.rs, commit dbbf910): overlap
 /// near-dup=0.58 vs unrelated=0.16 → GO as a retrieval fusion signal.
 pub struct SparseEngine {
-    model: Mutex<SparseTextEmbedding>,
+    model: Mutex<SparseModelKind>,
     cache: Mutex<LruCache<String, SparseVec>>,
+    budget: Arc<InferenceBudget>,
+}
+
+enum SparseModelKind {
+    FastEmbed(Box<SparseTextEmbedding>),
+    #[cfg(test)]
+    Fake,
+}
+
+impl SparseModelKind {
+    fn embed(&mut self, texts: Vec<&str>) -> Result<Vec<SparseVec>> {
+        match self {
+            SparseModelKind::FastEmbed(m) => Ok(m
+                .embed(texts, None)
+                .map_err(|e| anyhow!("Sparse inference failed: {e:?}"))?
+                .into_iter()
+                .map(|emb| SparseVec {
+                    // usize → u32: vocabulary dims fit comfortably; clamp defensively.
+                    indices: emb.indices.into_iter().map(|i| u32::try_from(i).unwrap_or(u32::MAX)).collect(),
+                    values: emb.values,
+                })
+                .collect()),
+            #[cfg(test)]
+            SparseModelKind::Fake => Ok(texts.iter().map(|_| SparseVec { indices: vec![1], values: vec![1.0] }).collect()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl SparseEngine {
+    pub(crate) fn fake(budget: Arc<InferenceBudget>) -> Self {
+        Self {
+            model: Mutex::new(SparseModelKind::Fake),
+            cache: Mutex::new(LruCache::new(NonZeroUsize::new(64).unwrap())),
+            budget,
+        }
+    }
 }
 
 impl SparseEngine {
@@ -2152,8 +2286,9 @@ impl SparseEngine {
             .map_err(|e| anyhow!("SparseEngine init failed: {e:?}"))?;
         info!("🧠 BGE-M3 sparse engine ready (ONNX)");
         Ok(Self {
-            model: Mutex::new(model),
+            model: Mutex::new(SparseModelKind::FastEmbed(Box::new(model))),
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
+            budget: InferenceBudget::global(),
         })
     }
 
@@ -2164,7 +2299,18 @@ impl SparseEngine {
     /// mutex (budget → model order everywhere, no deadlock). A cache HIT
     /// returns before the acquire — it must not consume budget (same rule
     /// as `EmbeddingEngine::embed_batch`, Tarea Raíz 1).
+    /// This is the query entry: the wait is bounded. Stored text goes through
+    /// [`SparseEngine::embed_passage`].
     pub fn embed(&self, text: &str) -> Result<SparseVec> {
+        self.embed_one(text, false)
+    }
+
+    /// Text being stored: waits its turn, never rejected.
+    pub fn embed_passage(&self, text: &str) -> Result<SparseVec> {
+        self.embed_one(text, true)
+    }
+
+    fn embed_one(&self, text: &str, patient: bool) -> Result<SparseVec> {
         let key = text.trim().to_lowercase();
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -2172,17 +2318,9 @@ impl SparseEngine {
                 return Ok(hit.clone());
             }
         }
-        let _budget = crate::memory::inference_budget::InferenceBudget::global().acquire_sync()?;
+        let _budget = if patient { self.budget.acquire_patient() } else { self.budget.acquire_sync()? };
         let mut model = self.model.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = model
-            .embed(vec![text], None)
-            .map_err(|e| anyhow!("Sparse inference failed: {e:?}"))?;
-        let emb = out.pop().context("No sparse embedding returned")?;
-        // usize → u32: vocabulary dims fit comfortably; clamp defensively.
-        let sv = SparseVec {
-            indices: emb.indices.into_iter().map(|i| u32::try_from(i).unwrap_or(u32::MAX)).collect(),
-            values: emb.values,
-        };
+        let sv = model.embed(vec![text])?.pop().context("No sparse embedding returned")?;
         drop(model);
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -2197,20 +2335,15 @@ impl SparseEngine {
     /// `EmbeddingEngine::embed_batch` and `RerankEngine::rerank` — after the
     /// empty-input short-circuit (nothing to infer) and before the raw model
     /// mutex. Bounded/rejection behavior identical to the dense path
-    /// (`Err(Saturated)` when `[inference.budget]` opts in).
+    /// (stored text: it waits and is never rejected).
     pub fn embed_batch(&self, texts: &[&str]) -> Result<Vec<SparseVec>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let _budget = crate::memory::inference_budget::InferenceBudget::global().acquire_sync()?;
+        // Batches are backfill of stored text: patient.
+        let _budget = self.budget.acquire_patient();
         let mut model = self.model.lock().unwrap_or_else(|e| e.into_inner());
-        let out = model
-            .embed(texts, None)
-            .map_err(|e| anyhow!("Sparse batch inference failed: {e:?}"))?;
-        Ok(out.into_iter().map(|emb| SparseVec {
-            indices: emb.indices.into_iter().map(|i| u32::try_from(i).unwrap_or(u32::MAX)).collect(),
-            values: emb.values,
-        }).collect())
+        model.embed(texts.to_vec())
     }
 }
 
@@ -2625,8 +2758,18 @@ impl RerankEngine {
     /// acquires once, sequentially — no deadlock). Bounded/rejection behavior
     /// identical to `embed_batch`.
     pub fn rerank(&self, query: &str, documents: &[&str]) -> Result<Vec<(usize, f32)>> {
+        self.rerank_waiting(query, documents, false)
+    }
+
+    /// For background jobs: waits its turn instead of being rejected.
+    pub fn rerank_patient(&self, query: &str, documents: &[&str]) -> Result<Vec<(usize, f32)>> {
+        self.rerank_waiting(query, documents, true)
+    }
+
+    fn rerank_waiting(&self, query: &str, documents: &[&str], patient: bool) -> Result<Vec<(usize, f32)>> {
         if documents.is_empty() { return Ok(vec![]); }
-        let _budget = crate::memory::inference_budget::InferenceBudget::global().acquire_sync()?;
+        let budget = InferenceBudget::global();
+        let _budget = if patient { budget.acquire_patient() } else { budget.acquire_sync()? };
         let mut model = self.model.lock().map_err(|_| anyhow!("reranker mutex poisoned"))?;
         let mut indexed: Vec<(usize, f32)> = match &mut *model {
             RerankModel::FastEmbed(m) => m
@@ -3068,6 +3211,47 @@ mod tests {
     // ROADMAP_O3:60 regression: the unchecked slice index used to panic when
     // the model returned fewer/more vectors than requested — under
     // `panic = "abort"` that killed the whole kernel, not just the request.
+    /// Stored text waits past the limit that rejects a query, on every entry.
+    #[test]
+    fn stored_text_is_never_rejected() {
+        use crate::memory::inference_budget::{InferenceBudget, InferenceBudgetConfig};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let budget = Arc::new(InferenceBudget::new(InferenceBudgetConfig { permits: 1, max_queue_wait_secs: 1 }));
+        let engine = Arc::new(super::EmbeddingEngine::fake(budget.clone()));
+        let sparse = Arc::new(super::SparseEngine::fake(budget.clone()));
+        let (batcher, _thread) = super::EmbedBatcher::spawn(engine.clone(), 4, 1).unwrap();
+        let batcher = Arc::new(batcher);
+        let held = budget.acquire_sync().unwrap();
+
+        let rejected = |e: anyhow::Error| e.to_string().contains("inference budget saturated");
+        assert!(rejected(engine.embed_query("a question").unwrap_err()));
+        assert!(rejected(engine.embed_bounded("returned, not stored").unwrap_err()));
+        assert!(rejected(sparse.embed("a question").unwrap_err()));
+        assert!(rejected(batcher.embed_one_within("q".into(), Some(Duration::from_millis(100))).unwrap_err()));
+
+        type Job = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
+        let (e1, e2, e3, s1, s2, b1) =
+            (engine.clone(), engine.clone(), engine.clone(), sparse.clone(), sparse.clone(), batcher.clone());
+        let handle = rt.handle().clone();
+        let jobs: Vec<Job> = vec![
+            Box::new(move || e1.embed("one").map(drop)),
+            Box::new(move || e2.embed_batch(&["two"]).map(drop)),
+            Box::new(move || handle.block_on(e3.embed_batch_async(vec!["three".into()])).map(drop)),
+            Box::new(move || s1.embed_passage("four").map(drop)),
+            Box::new(move || s2.embed_batch(&["five"]).map(drop)),
+            Box::new(move || b1.embed_one("six".into()).map(drop)),
+        ];
+        let running: Vec<_> = jobs.into_iter().map(std::thread::spawn).collect();
+        std::thread::sleep(Duration::from_millis(1600));
+        assert!(running.iter().all(|t| !t.is_finished()), "stored text gave up");
+        drop(held);
+        for t in running {
+            t.join().unwrap().unwrap();
+        }
+    }
+
     #[test]
     fn split_batch_results_rejects_wrong_model_output_size() {
         let short = vec![vec![1.0], vec![2.0]];
@@ -3261,6 +3445,42 @@ mod tests {
             std::env::remove_var("TYLLUAN_ORT_THREADS");
             std::env::remove_var("ORT_NUM_THREADS");
         }
+    }
+
+    #[test]
+    fn thread_cap_has_a_default_that_is_not_exported_to_children() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        const VARS: [&str; 4] =
+            ["TYLLUAN_ORT_THREADS", "ORT_NUM_THREADS", "OMP_NUM_THREADS", "RAYON_NUM_THREADS"];
+        let clear = || {
+            for name in VARS {
+                #[allow(unused_unsafe)]
+                unsafe {
+                    std::env::remove_var(name);
+                }
+            }
+        };
+        clear();
+        assert_eq!(default_onnx_thread_cap(1), 1);
+        assert_eq!(default_onnx_thread_cap(8), 2);
+        assert_eq!(default_onnx_thread_cap(56), 4);
+        assert!((1..=4).contains(&effective_onnx_thread_cap(None)), "no cap without config");
+        assert_eq!(effective_onnx_thread_cap(Some(6)), 6);
+
+        // Startup order: configured cap first, then the bare call before loading.
+        apply_onnx_thread_cap(Some(7));
+        apply_onnx_thread_cap(None);
+        assert_eq!(std::env::var("ORT_NUM_THREADS").ok(), Some("7".to_string()));
+        clear();
+
+        // Nothing configured: the kernel is capped, its children are not told.
+        ONNX_CAP_ALREADY_APPLIED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let applied = apply_onnx_thread_cap(None).expect("a cap");
+        assert!((1..=4).contains(&applied), "{applied}");
+        for name in VARS {
+            assert_eq!(std::env::var(name).ok(), None, "{name}");
+        }
+        clear();
     }
 
     #[test]

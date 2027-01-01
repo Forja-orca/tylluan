@@ -112,9 +112,9 @@ pub async fn agent_card_handler(State(state): State<Arc<HttpState>>) -> impl Int
 }
 
 pub(crate) fn build_skills_list() -> Vec<AgentSkill> {
-    let sovereign_names: [&str; 6] = [
+    let sovereign_names: [&str; 5] = [
         "tylluan_do", "tylluan_remember", "tylluan_recall",
-        "tylluan_think", "tylluan_graph", "tylluan_decide",
+        "tylluan_think", "tylluan_graph",
     ];
 
     let kernel_tools = TylluanServer::kernel_tools();
@@ -879,10 +879,9 @@ mod tests {
     }
 
     #[test]
-    fn test_agent_card_has_6_skills_plus_guild_dispatch() {
+    fn test_agent_card_has_5_skills_plus_guild_dispatch() {
         let skills = build_skills_list();
-        assert_eq!(skills.len(), 7, "Agent Card must have 6 sovereign skills plus guild_dispatch");
-        assert!(skills.iter().any(|s| s.id == "tylluan_decide"));
+        assert_eq!(skills.len(), 6, "Agent Card must have 5 sovereign skills plus guild_dispatch");
         assert!(skills.iter().any(|s| s.id == "guild_dispatch"));
     }
 

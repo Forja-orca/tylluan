@@ -3,7 +3,7 @@ use super::{Phase, PhaseContext, PhaseReport};
 /// ADR-011 Signal Loop. Resolves pending `recall_feedback` rows against
 /// `guild_audit_log` (was a recalled memory referenced in the agent's next
 /// few actions?), then reports the running total of resolved rows toward
-/// the 5,000-row minimum ADR-011 §3.3 requires before the LightReranker
+/// the 5,000-row minimum ADR-011 §3.3 requires before a learned reranker
 /// spike is even attempted.
 pub struct FeedbackSignalPhase;
 
@@ -37,7 +37,7 @@ impl Phase for FeedbackSignalPhase {
                     duration_ms: 0,
                     ok: true,
                     detail: format!(
-                        "resolved {useful} useful + {not_useful} not-useful this pass ({total}/5000 total toward LightReranker spike)"
+                        "resolved {useful} useful + {not_useful} not-useful this pass ({total}/5000 total toward reranker data)"
                     ),
                 }
             }

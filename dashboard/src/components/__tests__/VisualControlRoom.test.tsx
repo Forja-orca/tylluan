@@ -78,4 +78,22 @@ describe('VisualControlRoom — AG-17 Sala de Control Visual', () => {
     expect(screen.getByText('@antigravity')).toBeInTheDocument();
     expect(screen.getByText(/Total mensajes analizados: 3/i)).toBeInTheDocument();
   });
+
+  it('5b.1-c: el mapa de calor lista agentes desde los datos, no de una lista fija (sin @jose)', () => {
+    const mockMessages = [
+      { author_id: 'alpha', created_at: 1793271585 },
+      { author_id: 'beta', created_at: 1793272512 },
+    ];
+
+    render(<AgentHeatmapView messages={mockMessages} />);
+
+    // Autores reales presentes.
+    expect(screen.getByText('@alpha')).toBeInTheDocument();
+    expect(screen.getByText('@beta')).toBeInTheDocument();
+    // La lista fija anterior (claude-code, dsh, hermes, antigravity, buffy, deep, jose)
+    // no debe pintarse si no hay mensajes de esos agentes.
+    expect(screen.queryByText('@jose')).not.toBeInTheDocument();
+    expect(screen.queryByText('@dsh')).not.toBeInTheDocument();
+    expect(screen.queryByText('@deep')).not.toBeInTheDocument();
+  });
 });

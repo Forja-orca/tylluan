@@ -16,7 +16,6 @@ import argparse
 import json
 import sqlite3
 import time
-import math
 import hashlib
 import re
 import os
@@ -30,7 +29,8 @@ TASKS_FILE = REPO_ROOT / "benchmarks" / "teb" / "tasks_pilot_50.json"
 AUDIT_DB = REPO_ROOT / "data" / "audit.db"
 SILVA_DB = REPO_ROOT / "data" / "silva.db"
 RESULTS_FILE = REPO_ROOT / "benchmarks" / "teb" / "pilot_results.json"
-REPORT_FILE = REPO_ROOT / "benchmarks" / "teb" / "PILOT_HARNESS_REPORT.md"
+# Never a committed report: re-running must not overwrite a published one.
+REPORT_FILE = REPO_ROOT / "benchmarks" / "teb" / "PILOT_HARNESS_REPORT_latest.md"
 
 DPC_SYSTEM_ANCHOR = (
     "Tylluan sovereign kernel: agente de continuidad, memoria y accion. "
@@ -54,7 +54,14 @@ class LlmClient:
         model_name: str = "qwen2.5-1.5b",
         api_key: str = "",
         timeout: float = 30.0,
+        publish: bool = False,
     ):
+        # A run meant to be published measures a real agent or nothing.
+        if publish and provider_type == "heuristic":
+            raise ValueError("--publish needs a real LLM; --provider heuristic is a simulation")
+        self.publish = publish
+        # Who actually answered, per call.
+        self.calls = {"http": 0, "heuristic": 0, "failed": 0}
         self.provider_type = provider_type
         self.endpoint_url = os.environ.get("TEB_LLM_ENDPOINT", endpoint_url)
         self.model_name = os.environ.get("TEB_LLM_MODEL", model_name)
@@ -79,14 +86,38 @@ class LlmClient:
                 text, lat_ms, usage, err = self._call_http(system_prompt, user_prompt, temperature, max_tokens)
                 if err is None:
                     self._http_active = True
+                    self.calls["http"] += 1
                     return text, lat_ms, usage, None
+                if self.publish:
+                    raise RuntimeError(f"LLM call failed, nothing to publish: {err}")
                 if self.provider_type == "http":
+                    self.calls["failed"] += 1
                     return "", lat_ms, {}, err
                 # auto-fallback to heuristic
                 self._http_active = False
+                print(f"WARNING: LLM unreachable ({err}); using the heuristic simulation.", file=sys.stderr)
 
         # Fallback / heuristic provider
+        self.calls["heuristic"] += 1
         return self._generate_heuristic(system_prompt, user_prompt)
+
+    def effective_provider(self) -> str:
+        """"http", "heuristic", "mixed" or "none", from what really answered."""
+        answered = [name for name in ("http", "heuristic") if self.calls[name]]
+        if len(answered) == 2:
+            return "mixed"
+        return answered[0] if answered else "none"
+
+    def evaluation_mode(self) -> str:
+        mode = {
+            "http": "real_agent_evaluation",
+            "heuristic": "heuristic_simulation",
+            "mixed": "mixed_not_publishable",
+            "none": "no_answers",
+        }[self.effective_provider()]
+        if mode == "real_agent_evaluation" and self.calls["failed"]:
+            return "real_agent_incomplete"
+        return mode
 
     def _call_http(
         self,
@@ -487,6 +518,23 @@ def export_traffic_to_recall_feedback(tasks_results: list[dict], db_path: Path =
         return 0
 
 
+def relative_link(target: Path, report: Path) -> str:
+    """Markdown link from the report to another file, valid on any machine."""
+    try:
+        relative = os.path.relpath(Path(target).resolve(), Path(report).resolve().parent)
+    except ValueError:  # another drive on Windows: name only, no broken link
+        return f"`{Path(target).name}`"
+    return f"[`{Path(target).name}`]({Path(relative).as_posix()})"
+
+
+def report_title(mode: str) -> str:
+    kind = {
+        "real_agent_evaluation": "Real Agent Multi-Run Benchmark",
+        "heuristic_simulation": "Heuristic Simulation (NOT a real agent evaluation)",
+    }.get(mode, f"Incomplete or mixed run, not publishable ({mode})")
+    return f"# REPORT: TEB-Pilot-50 {kind}"
+
+
 def run_orchestrator(args):
     print("=" * 76)
     print("TEB-PILOT-50: REAL AGENT BENCHMARK ORCHESTRATOR")
@@ -506,6 +554,7 @@ def run_orchestrator(args):
         endpoint_url=args.endpoint,
         model_name=args.model,
         timeout=args.timeout,
+        publish=args.publish,
     )
 
     run_aggregates = []
@@ -596,8 +645,10 @@ def run_orchestrator(args):
 
     output_payload = {
         "benchmark": "TEB-Pilot-50",
-        "evaluation_mode": "real_agent_evaluation",
-        "provider": args.provider,
+        "evaluation_mode": llm_client.evaluation_mode(),
+        "provider": llm_client.effective_provider(),
+        "provider_requested": args.provider,
+        "llm_calls": dict(llm_client.calls),
         "runs_executed": args.runs,
         "base_seed": args.seed,
         "telemetry": get_real_audit_telemetry(),
@@ -621,14 +672,16 @@ def run_orchestrator(args):
         json.dumps(output_payload, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
+    report_file = Path(args.output_md) if args.output_md else REPORT_FILE
     report_lines = [
-        "# REPORT: TEB-Pilot-50 Real Agent Multi-Run Benchmark",
+        report_title(llm_client.evaluation_mode()),
         "",
         f"**Date:** {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}  ",
         f"**Runs Evaluated:** {args.runs} (Seeds: {args.seed}..{args.seed+args.runs-1})  ",
-        f"**Provider:** `{args.provider}`  ",
-        f"**Dataset:** [`tasks_pilot_50.json`](file:///e:/tylluan/benchmarks/teb/tasks_pilot_50.json) (50 tasks across 8 families)  ",
-        f"**Results Data:** [`pilot_results.json`](file:///e:/tylluan/benchmarks/teb/pilot_results.json)  ",
+        f"**Provider that answered:** `{llm_client.effective_provider()}` (requested: `{args.provider}`, calls: {llm_client.calls})  ",
+        f"**Evaluation mode:** `{llm_client.evaluation_mode()}`  ",
+        f"**Dataset:** {relative_link(tasks_path, report_file)} (50 tasks across 8 families)  ",
+        f"**Results Data:** {relative_link(results_file, report_file)}  ",
         "",
         "---",
         "",
@@ -658,7 +711,6 @@ def run_orchestrator(args):
         "3. **Zero Ground-Truth Leakage:** Task ground-truth and keywords are strictly isolated from the agent reasoning prompts and evaluated solely post-generation by deterministic verifiers.",
     ]
 
-    report_file = Path(args.output_md) if args.output_md else REPORT_FILE
     report_file.write_text("\n".join(report_lines), encoding="utf-8")
     print(f"Summary report written to {report_file}")
 
@@ -673,6 +725,7 @@ def main():
     parser.add_argument("--model", default="qwen2.5-1.5b", help="LLM model identifier")
     parser.add_argument("--timeout", type=float, default=30.0, help="HTTP timeout seconds")
     parser.add_argument("--export-feedback", action="store_true", default=True, help="Export feedback rows to data/silva.db")
+    parser.add_argument("--publish", action="store_true", help="Run to be published: fail instead of falling back to the heuristic")
     parser.add_argument("--tasks-file", default=None, help="Custom tasks JSON path")
     parser.add_argument("--output-json", default=None, help="Custom output JSON path")
     parser.add_argument("--output-md", default=None, help="Custom output MD report path")

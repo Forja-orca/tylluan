@@ -769,7 +769,7 @@ impl super::SilvaDB {
             }
             Err(e) => warn!("🌲 node_decay failed for '{}': {}", id, e),
         }
-        tokio::task::block_in_place(|| {
+        let found = tokio::task::block_in_place(|| {
             let conn = self.conn_timed();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -780,7 +780,11 @@ impl super::SilvaDB {
                 params![now, id],
             );
             self.get_node_sync(id, &conn)
-        })
+        })?;
+        // 4.3: lo privado de otro agente es como si no existiera.
+        let mut visible: Vec<GraphNode> = found.into_iter().collect();
+        self.retain_visible_to_request(&mut visible, |n| n.id.as_str()).await;
+        Ok(visible.pop())
     }
 
     /// M40-P4: read a node's confidence score (default 1.0, fully confident, for
@@ -969,16 +973,22 @@ impl super::SilvaDB {
         // failure must never fail the dense write.
         if let Some(engine) = self.sparse_engine_ref()
             && let Some(Some(node)) = self.get_node(node_id).await.ok()
-            && let Ok(sv) = tokio::task::block_in_place(|| engine.embed(&node.content))
-            && let Err(error) = self.save_sparse_embedding(node_id, &sv).await
         {
-            // T-DSH-94: best-effort, pero un fallo degrada el recall híbrido
-            // de ese nodo y ya no se pierde en silencio.
-            tracing::warn!(
-                error = %error,
-                node_id = %node_id,
-                "sparse embedding: no se pudo persistir la firma dispersa"
-            );
+            // Stored text: `embed_passage` waits its turn, so a busy inference
+            // path cannot cost the node its sparse signature.
+            let saved = match tokio::task::block_in_place(|| engine.embed_passage(&node.content)) {
+                Ok(sv) => self.save_sparse_embedding(node_id, &sv).await,
+                Err(e) => Err(e),
+            };
+            if let Err(error) = saved {
+                // T-DSH-94: best-effort, pero un fallo degrada el recall
+                // híbrido de ese nodo y ya no se pierde en silencio.
+                tracing::warn!(
+                    error = %error,
+                    node_id = %node_id,
+                    "sparse embedding: no se pudo persistir la firma dispersa"
+                );
+            }
         }
         Ok(true)
     }
@@ -1255,7 +1265,7 @@ impl super::SilvaDB {
 
     /// Search nodes by topic_key.
     pub async fn search_by_topic(&self, topic: &str) -> Result<Vec<GraphNode>> {
-        tokio::task::block_in_place(|| {
+        let mut found = tokio::task::block_in_place(|| -> Result<Vec<_>> {
             let conn = self.conn.blocking_lock();
             let mut stmt = conn.prepare(
                 "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, created_at, updated_at, shareable, valid_from, valid_until, provenance
@@ -1278,7 +1288,9 @@ impl super::SilvaDB {
             let mut results = Vec::new();
             for node in rows { results.push(node?); }
             Ok(results)
-        })
+        })?;
+        self.retain_visible_to_request(&mut found, |n| n.id.as_str()).await;
+        Ok(found)
     }
 
     /// Página de nodos con `conflicted = 1`, paginada EN SQL (T1277-B2: el
@@ -2430,7 +2442,7 @@ impl super::SilvaDB {
              created_at, updated_at, shareable, valid_from, valid_until, provenance \
              FROM nodes WHERE type IN ({placeholders}) AND lifecycle_state != 'archived' ORDER BY weight DESC LIMIT {limit}"
         );
-        tokio::task::block_in_place(|| {
+        let mut found = tokio::task::block_in_place(|| -> Result<Vec<GraphNode>> {
             let conn = self.conn.blocking_lock();
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(
@@ -2449,7 +2461,9 @@ impl super::SilvaDB {
                 }),
             )?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-        })
+        })?;
+        self.retain_visible_to_request(&mut found, |n| n.id.as_str()).await;
+        Ok(found)
     }
 
     /// Count nodes that have a non-empty topic_key.
@@ -2544,7 +2558,7 @@ impl super::SilvaDB {
 
     /// Get N most recently updated nodes.
     pub async fn get_recent_nodes(&self, limit: usize) -> Result<Vec<GraphNode>> {
-        tokio::task::block_in_place(|| {
+        let mut found = tokio::task::block_in_place(|| -> Result<Vec<_>> {
             let conn = self.conn.blocking_lock();
             let mut stmt = conn.prepare(
                 "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, created_at, updated_at, shareable, valid_from, valid_until, provenance
@@ -2567,7 +2581,9 @@ impl super::SilvaDB {
             let mut results = Vec::new();
             for row in rows { results.push(row?); }
             Ok(results)
-        })
+        })?;
+        self.retain_visible_to_request(&mut found, |n| n.id.as_str()).await;
+        Ok(found)
     }
 
     /// Get all nodes (for export/visualization).
@@ -2602,7 +2618,7 @@ impl super::SilvaDB {
     /// mantenimiento (dedup/decay/autolink/grafo): ya están fuera de
     /// recall y re-fusionarlos o re-decaerlos sería trabajo fantasma.
     pub async fn get_nodes_limited(&self, limit: usize, min_weight: f64) -> Result<Vec<GraphNode>> {
-        tokio::task::block_in_place(|| {
+        let mut found = tokio::task::block_in_place(|| -> Result<Vec<_>> {
             let conn = self.conn.blocking_lock();
             let mut stmt = conn.prepare(
                 "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, created_at, updated_at, shareable, valid_from, valid_until, provenance \
@@ -2625,7 +2641,9 @@ impl super::SilvaDB {
             let mut results = Vec::new();
             for row in rows { results.push(row?); }
             Ok(results)
-        })
+        })?;
+        self.retain_visible_to_request(&mut found, |n| n.id.as_str()).await;
+        Ok(found)
     }
 
     /// J-8: fetch lightweight (id, type, content, owner_scope) rows whose owner_scope starts
@@ -2637,7 +2655,7 @@ impl super::SilvaDB {
         scope_prefix: &str,
         limit: usize,
     ) -> Result<Vec<(String, String, String, Option<String>)>> {
-        tokio::task::block_in_place(|| {
+        let mut found = tokio::task::block_in_place(|| -> Result<Vec<_>> {
             let conn = self.conn.blocking_lock();
             let mut stmt = conn.prepare(
                 "SELECT id, type, content, owner_scope FROM nodes \
@@ -2655,7 +2673,9 @@ impl super::SilvaDB {
             let mut results = Vec::new();
             for row in rows { results.push(row?); }
             Ok(results)
-        })
+        })?;
+        self.retain_visible_to_request(&mut found, |r| r.0.as_str()).await;
+        Ok(found)
     }
 
     /// Pentest A-11: owner_scope de un nodo (None si no existe o es
@@ -2704,7 +2724,7 @@ impl super::SilvaDB {
 
     /// Paginated node fetch ordered by id for stable export.
     pub async fn get_nodes_paginated(&self, limit: usize, offset: usize) -> Result<Vec<GraphNode>> {
-        tokio::task::block_in_place(|| {
+        let mut found = tokio::task::block_in_place(|| -> Result<Vec<_>> {
             let conn = self.conn.blocking_lock();
             let mut stmt = conn.prepare(
                 "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, created_at, updated_at, shareable, valid_from, valid_until, provenance \
@@ -2727,7 +2747,9 @@ impl super::SilvaDB {
             let mut results = Vec::new();
             for row in rows { results.push(row?); }
             Ok(results)
-        })
+        })?;
+        self.retain_visible_to_request(&mut found, |n| n.id.as_str()).await;
+        Ok(found)
     }
 
     /// Query nodes by exact type and content prefix.
@@ -2760,7 +2782,7 @@ impl super::SilvaDB {
     }
 
     pub async fn get_identity_nodes(&self) -> Result<Vec<GraphNode>> {
-        tokio::task::block_in_place(|| {
+        let mut found = tokio::task::block_in_place(|| -> Result<Vec<GraphNode>> {
             let conn = self.conn.blocking_lock();
             let mut stmt = conn.prepare(
                 "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, created_at, updated_at, shareable, valid_from, valid_until, provenance FROM nodes WHERE type = 'identity'"
@@ -2790,7 +2812,9 @@ impl super::SilvaDB {
                 results.push(node);
             }
             Ok(results)
-        })
+        })?;
+        self.retain_visible_to_request(&mut found, |n| n.id.as_str()).await;
+        Ok(found)
     }
 }
 

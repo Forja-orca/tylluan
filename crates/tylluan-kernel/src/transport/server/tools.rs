@@ -3,13 +3,13 @@ use super::types::{TylluanTool, ToolCategory};
 
 // @CONTRACT: SOVEREIGN-TOOLS (CONTRACT-01)
 // See CONTRACTS.md before modifying this function
-// Invariant: exactly 6 sovereign tools (ADR-021)
-// Guarding test: test_sovereign_count_is_exactly_6
+// Invariant: exactly 5 sovereign tools (ADR-021)
+// Guarding test: test_sovereign_count_is_exactly_5
 // DO NOT ADD tools here without CONTRACT-01 audit
 impl super::TylluanServer {
     /// Build the complete tool list for the current session.
     ///
-    /// Default mode: exactly 6 sovereign tools (tylluan_do, tylluan_remember, tylluan_recall, tylluan_think, tylluan_graph, tylluan_decide).
+    /// Default mode: exactly 5 sovereign tools (tylluan_do, tylluan_remember, tylluan_recall, tylluan_think, tylluan_graph).
     /// Expanded mode (expose_guild_tools=true in tylluan.toml): sovereign + all kernel utility tools + all guild-provided tools.
     /// This gives agents without native tools direct access to
     /// everything without routing through tylluan_do.
@@ -45,7 +45,7 @@ impl super::TylluanServer {
 
     /// CONTRACT-01: nombres de las herramientas soberanas — FUENTE ÚNICA del
     /// filtro de `all_tools()` y del chequeo de `/health` (H2, turno 1234).
-    /// Exactamente 6 (ADR-021). No añadir sin enmienda formal de CONTRACT-01.
+    /// Exactamente 5 (tylluan_decide retirada). No añadir sin enmienda formal de CONTRACT-01.
     pub fn sovereign_tool_names() -> &'static [&'static str] {
         &[
             "tylluan_do",
@@ -53,7 +53,6 @@ impl super::TylluanServer {
             "tylluan_recall",
             "tylluan_think",
             "tylluan_graph",
-            "tylluan_decide",
         ]
     }
 
@@ -184,6 +183,9 @@ impl super::TylluanServer {
                 RiskLevel::Medium,
             ).with_subtools(vec![
                 "tylluan_ingest".into(),
+                "vault_list".into(),
+                "vault_search".into(),
+                "vault_read".into(),
                 "health".into(),
                 "list_available_guilds".into(),
                 "request_guild".into(),
@@ -296,41 +298,6 @@ impl super::TylluanServer {
                 "generate_cluster_summary".into(),
             ]),
             TylluanTool::new(
-                "tylluan_decide",
-                "Evaluate structured semantic decisions over a system state (Choice, Score, Boolean). Evaluates deterministic rules and/or probabilistic decision models without side effects. Invariant: 6th sovereign tool.",
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "state": {
-                            "description": "Arbitrary system state to evaluate against (text or JSON object, max 16 KiB serialized)."
-                        },
-                        "questions": {
-                            "type": "object",
-                            "description": "Map of 1 to 16 typed decision questions (Choice, Score, Boolean)."
-                        },
-                        "contract": {
-                            "type": "string",
-                            "description": "Optional named contract (e.g. 'scheduler_routing', 'human_review')."
-                        },
-                        "max_latency_ms": {
-                            "type": "integer",
-                            "description": "Optional latency budget in milliseconds (default 2000, max 10000)."
-                        },
-                        "sensitivity": {
-                            "type": "string",
-                            "enum": ["public", "private", "clinical"],
-                            "description": "Optional declared data sensitivity. Clinical or unknown blocks cloud decision providers (fail-closed, clinical_requires_hitl)."
-                        }
-                    },
-                    "required": ["state", "questions"]
-                }),
-                ToolCategory::Kernel,
-                RiskLevel::Low,
-            ).with_subtools(vec![
-                "decision_evaluate".into(),
-                "contract_shadow_eval".into(),
-            ]),
-            TylluanTool::new(
                 "tylluan_ingest",
                 "Ingest an external MCP server from a git URL or local path, detect its type, and register it as a live guild.",
                 serde_json::json!({
@@ -341,6 +308,45 @@ impl super::TylluanServer {
                         "remember": { "type": "boolean", "default": false, "description": "Store ingestion episode in memory." }
                     },
                     "required": ["source", "name"]
+                }),
+                ToolCategory::Kernel,
+                RiskLevel::Medium,
+            ),
+            TylluanTool::new(
+                "vault_list",
+                "Operator vault (read-only): without arguments lists the folders the operator shared; with folder lists its files.",
+                serde_json::json!({ "type": "object", "properties": {"folder": { "type": ["integer", "string"], "description": "Folder id or name." }, "prefix": { "type": "string" }, "limit": { "type": "integer" }, "offset": { "type": "integer" }}, "required": [] }),
+                ToolCategory::Kernel,
+                RiskLevel::Low,
+            ),
+            TylluanTool::new(
+                "vault_search",
+                "Full-text search over the files the operator shared (read-only, separate from memory).",
+                serde_json::json!({ "type": "object", "properties": {"folder": { "type": ["integer", "string"], "description": "Folder id or name." }, "query": { "type": "string" }, "limit": { "type": "integer" }}, "required": ["query"] }),
+                ToolCategory::Kernel,
+                RiskLevel::Low,
+            ),
+            TylluanTool::new(
+                "vault_read",
+                "Read a file from the operator vault by lines. Secrets are never served.",
+                serde_json::json!({ "type": "object", "properties": {"folder": { "type": ["integer", "string"], "description": "Folder id or name." }, "path": { "type": "string" }, "start_line": { "type": "integer" }, "max_lines": { "type": "integer" }}, "required": ["folder", "path"] }),
+                ToolCategory::Kernel,
+                RiskLevel::Low,
+            ),
+            TylluanTool::new(
+                "tylluan_sandbox",
+                "Run a shell command in a throwaway Linux microVM (no network, 2 CPUs, 4 GB, time and output limits). With 'folder' it works on a copy and returns the diff; 'apply' writes it to the original. Needs microsandbox installed; never runs on the host.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["run", "apply", "discard"], "default": "run" },
+                        "command": { "type": "string", "description": "Shell command to run inside the machine (action 'run')." },
+                        "folder": { "type": "string", "description": "Host directory to copy into /workspace. Secrets are not copied." },
+                        "network": { "type": "boolean", "default": false },
+                        "image": { "type": "string", "description": "Registry image. Default: python." },
+                        "timeout_secs": { "type": "integer", "default": 60, "maximum": 600 },
+                        "id": { "type": "string", "description": "Result id to 'apply' or 'discard'." }
+                    }
                 }),
                 ToolCategory::Kernel,
                 RiskLevel::Medium,
@@ -562,7 +568,7 @@ mod tests {
 
     #[test]
     fn fractal_sovereign_tools_have_subtools() {
-        let sovereign = ["tylluan_do", "tylluan_remember", "tylluan_recall", "tylluan_think", "tylluan_graph", "tylluan_decide"];
+        let sovereign = ["tylluan_do", "tylluan_remember", "tylluan_recall", "tylluan_think", "tylluan_graph"];
         let tools = TylluanServer::kernel_tools();
         for name in &sovereign {
             let t = tools.iter().find(|t| &t.name.as_str() == name)
@@ -572,15 +578,15 @@ mod tests {
     }
 
     #[test]
-    fn contract_01_exactly_six_sovereign_tools() {
-        let sovereign: &[&str] = &["tylluan_do", "tylluan_remember", "tylluan_recall", "tylluan_think", "tylluan_graph", "tylluan_decide"];
-        assert_eq!(sovereign.len(), 6, "CONTRACT-01: Must have exactly 6 sovereign tools");
+    fn contract_01_exactly_five_sovereign_tools() {
+        let sovereign: &[&str] = &["tylluan_do", "tylluan_remember", "tylluan_recall", "tylluan_think", "tylluan_graph"];
+        assert_eq!(sovereign.len(), 5, "CONTRACT-01: Must have exactly 5 sovereign tools");
         let tools = TylluanServer::kernel_tools();
         let found: Vec<&str> = tools.iter()
             .filter(|t| sovereign.contains(&t.name.as_str()))
             .map(|t| t.name.as_str())
             .collect();
-        assert_eq!(found.len(), 6, "CONTRACT-01: Expected 6 sovereign tools, got {}: {:?}", found.len(), found);
+        assert_eq!(found.len(), 5, "CONTRACT-01: Expected 5 sovereign tools, got {}: {:?}", found.len(), found);
         for name in sovereign {
             assert!(found.contains(name), "CONTRACT-01: Sovereign tool '{name}' not found in kernel_tools()");
         }
@@ -675,7 +681,7 @@ mod d66_tests {
             .collect();
         assert_eq!(
             names, expected,
-            "default all_tools() must expose exactly the six sovereign tools in sovereign_tool_names() order"
+            "default all_tools() must expose exactly the five sovereign tools in sovereign_tool_names() order"
         );
     }
 

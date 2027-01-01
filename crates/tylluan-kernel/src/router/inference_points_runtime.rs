@@ -4,19 +4,17 @@
 //! el dialecto del proveedor, con dos invariantes:
 //! - **Nube opt-in por punto**: si el punto resuelve a nube y
 //!   `cloud_enabled = false`, se devuelve error ANTES de abrir ninguna conexion.
-//! - **Ultimo recurso local**: los llamantes (juez de gramatica, decision) caen
+//! - **Ultimo recurso local**: los llamantes (juez de gramatica) caen
 //!   al camino local (servidor efimero / reglas) cuando esto devuelve error.
 //!
 //! Dialectos de chat soportados aqui: OpenAI compatible
 //! (`/v1/chat/completions`), Anthropic compatible (`/v1/messages`), Ollama
-//! (`/api/chat`) y el llama-server del usuario (OpenAI compatible). El dialecto
-//! de decision SystemOne se resuelve en `router::decision` (wire tipado), no
-//! aqui.
+//! (`/api/chat`) y el llama-server del usuario (OpenAI compatible).
 
 use crate::config::{InferencePointConfig, TylluanConfig};
 
-/// Locality efectiva de un punto (ADR-020 E-2/E-3): `systemone_http` es local
-/// mientras el endpoint sea loopback; solo es nube si el endpoint no lo es.
+/// Locality efectiva de un punto (ADR-020 E-2/E-3): un endpoint loopback es
+/// local; solo es nube si el endpoint no lo es.
 pub fn effective_is_cloud(point: &InferencePointConfig) -> bool {
     point.is_cloud()
 }
@@ -67,7 +65,6 @@ pub async fn complete_for_point(
         lock.read().await.clone()
     };
     let point = match point_name {
-        "decision" => cfg.inference.points.decision.clone(),
         "grammar_judge" => cfg.inference.points.grammar_judge.clone(),
         "sentinel" => cfg.inference.points.sentinel.clone(),
         "chat" => cfg.inference.points.chat.clone(),
@@ -171,9 +168,6 @@ async fn complete_with_config(
                 .map(str::to_string)
                 .ok_or_else(|| "punto: respuesta Ollama sin message.content".to_string())
         }
-        "systemone_http" => Err(
-            "punto: systemone_http es dialecto de decision (wire tipado), no de chat".to_string(),
-        ),
         other => Err(format!("punto: proveedor no soportado en chat: {other}")),
     }
 }
@@ -302,11 +296,4 @@ mod tests {
         assert!(err.contains("local_ephemeral"), "{err}");
     }
 
-    #[tokio::test]
-    async fn systemone_is_decision_dialect_not_chat() {
-        let mut p = point("systemone_http", "http://127.0.0.1:8787");
-        p.cloud_enabled = false; // loopback => local, no requiere opt-in
-        let err = complete_with_config(&base_cfg(), &p, "hola", 8).await.unwrap_err();
-        assert!(err.contains("systemone_http"), "{err}");
-    }
 }

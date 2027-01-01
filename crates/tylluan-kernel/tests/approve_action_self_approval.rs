@@ -142,7 +142,7 @@ fn audit_rows_for_intent(db_path: &std::path::Path, intent: &str) -> Vec<i64> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "D-13"]
+#[ignore = "D-13: cerrado; lo ejecuta el semanal"]
 async fn d13_self_approval_requires_operator_credential() {
     // The one env seam for this binary (process-global): audit writes land in a
     // temp file so the repo's ./data/audit.db is never touched.
@@ -154,6 +154,10 @@ async fn d13_self_approval_requires_operator_credential() {
     // SAFETY (set_var): edition-2024 unsafe op; this test binary contains
     // exactly one #[test], so no concurrent env access is possible.
     unsafe { std::env::set_var("TYLLUAN_AUDIT_DB", &audit_db) };
+    let data = std::env::temp_dir().join(format!("tylluan_d13_data_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    // SAFETY (set_var): same as above, single test in this binary.
+    unsafe { std::env::set_var("TYLLUAN_DATA_DIR", &data) };
 
     grants::init(); // como en el arranque real (main.rs): el registro de grants oneshot
     grants::init_plan_store();
@@ -163,6 +167,9 @@ async fn d13_self_approval_requires_operator_credential() {
     // Authorization header (exactly the production operator class).
     let state = support::test_state_custom("d13", Some(MASTER_TOKEN.to_string()), false).await;
     // Any authenticated non-operator (a fleet agent's OAuth JWT, scope mcp).
+    // The caller is a fleet agent: without an operator-configured role the JWT
+    // is a guest and stops at the access gate, before what this test measures.
+    support::configure_acl(&state, "writer", &["*"]).await;
     let jwt = state.oauth.sign_jwt("d13-jti", 300);
     let app = build_router(state);
 

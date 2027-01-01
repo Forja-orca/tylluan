@@ -11,7 +11,7 @@ Models (3 different families, all GGUF Q4_K_M, MIT/Apache licensed):
 Usage:
   python benchmarks/spikes/slm_society/experiment_v2.py [num_cases]
 """
-import json, os, signal, socket, subprocess, sys, time, urllib.request
+import json, os, socket, subprocess, sys, time, urllib.request
 from pathlib import Path
 
 CASES_FILE = Path(__file__).parent.parent / "coherence_gate_reasoning" / "cases_real_50.json"

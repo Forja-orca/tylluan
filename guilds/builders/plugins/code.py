@@ -17,7 +17,6 @@ import re
 import ast
 import fnmatch
 from pathlib import Path
-from typing import Optional
 from collections import defaultdict
 
 from mcp.server.fastmcp import FastMCP

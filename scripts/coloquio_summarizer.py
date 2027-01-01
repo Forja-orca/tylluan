@@ -21,7 +21,7 @@ Usage:
 Checkpoint DB: data/summarizer_checkpoints.db (auto-created)
 """
 
-import hashlib, json, os, re, sqlite3, time, urllib.request, urllib.error, urllib.parse, sys, argparse
+import hashlib, json, re, sqlite3, time, urllib.request, urllib.error, urllib.parse, sys, argparse
 from datetime import datetime, timezone
 from pathlib import Path
 

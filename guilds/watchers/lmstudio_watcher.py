@@ -8,7 +8,6 @@ Sleeps until a session is activated via POST /api/v1/agents/session/start.
 Responds only when @lmstudio (or configured agent_id) is mentioned.
 """
 import asyncio
-import json
 import logging
 import os
 

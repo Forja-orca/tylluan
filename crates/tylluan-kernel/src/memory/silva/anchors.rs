@@ -22,12 +22,11 @@ impl super::SilvaDB {
     // ── Routing Anchors ───────────────────────────────────────────────────────
 
     /// Store a routing anchor (curated or learned example intent) for a guild.
-    /// ID is deterministic: same guild+intent always maps to the same node.
+    /// Anchors live in `router_anchors`, never in memory `nodes`.
+    /// ID is deterministic: same guild+intent always maps to the same row.
     ///
     /// `embedding` carries BOTH the vector and the id of the engine that
-    /// produced it — a bare vector is not enough, because `save_embedding`
-    /// must record the real model name (hardcoding "bge-m3"/"nomic" here
-    /// recreated permanently-stale rows under every other engine, 2026-09-28).
+    /// produced it, so a model change can be detected and re-embedded.
     pub async fn upsert_routing_anchor(
         &self,
         guild: &str,
@@ -39,16 +38,24 @@ impl super::SilvaDB {
         let hash_bytes = Sha256::digest(intent.as_bytes());
         let hash_str: String = hash_bytes[..6].iter().map(|b| format!("{b:02x}")).collect();
         let id = format!("routing_anchor:{guild}:{hash_str}");
-        let meta = serde_json::json!({"guild": guild, "source": source}).to_string();
-        self.upsert_node(&id, "routing_anchor", intent, &meta).await?;
-        if let Some((emb, model)) = embedding {
-            self.save_embedding(&id, emb, model, None).await
-                .map_err(|e| warn!("🌲 Failed to save anchor embedding for '{}': {}", id, e)).ok();
-        }
+        let blob: Option<Vec<u8>> = embedding
+            .map(|(emb, _)| emb.iter().flat_map(|v| v.to_le_bytes()).collect());
+        let model = embedding.map(|(_, m)| m);
+        tokio::task::block_in_place(|| {
+            let conn = self.conn.blocking_lock();
+            conn.execute(
+                "INSERT INTO router_anchors (id, guild, intent, source, embedding, model_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET source = excluded.source,
+                     embedding = COALESCE(excluded.embedding, router_anchors.embedding),
+                     model_id = COALESCE(excluded.model_id, router_anchors.model_id)",
+                params![id, guild, intent, source, blob, model],
+            )
+        })?;
         Ok(())
     }
 
-    /// Pure vector search over `routing_anchor` nodes only.
+    /// Pure vector search over the router anchors only.
     /// Returns `(guild_name, best_cosine_score)` sorted descending.
     /// Aggregates by guild — the top score per guild wins.
     pub async fn match_by_anchors(
@@ -60,20 +67,14 @@ impl super::SilvaDB {
         let results = tokio::task::block_in_place(|| -> rusqlite::Result<Vec<(String, f32)>> {
             let conn = self.conn.blocking_lock();
             let mut stmt = conn.prepare(
-                "SELECT ne.embedding, n.metadata
-                 FROM node_embeddings ne
-                 JOIN nodes n ON n.id = ne.node_id
-                 WHERE n.type = 'routing_anchor'"
+                "SELECT embedding, guild FROM router_anchors WHERE embedding IS NOT NULL"
             )?;
             let mut guild_best: std::collections::HashMap<String, f32> =
                 std::collections::HashMap::new();
             let rows = stmt.query_map([], |row| {
-                let blob: Vec<u8> = row.get(0)?;
-                let meta: String = row.get(1)?;
-                Ok((blob, meta))
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
             })?;
-            for row in rows.flatten() {
-                let (blob, meta) = row;
+            for (blob, guild) in rows.flatten() {
                 if blob.is_empty() { continue; }
                 let stored: Vec<f32> = blob.chunks_exact(4)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -81,12 +82,9 @@ impl super::SilvaDB {
                 if stored.len() != q_emb.len() { continue; }
                 let sim = crate::memory::cosine::cosine_similarity(&q_emb, &stored);
                 if sim < 0.35 { continue; }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&meta)
-                    && let Some(guild) = v.get("guild").and_then(|g| g.as_str()) {
-                        guild_best.entry(guild.to_string())
-                            .and_modify(|s| if *s < sim { *s = sim })
-                            .or_insert(sim);
-                    }
+                guild_best.entry(guild)
+                    .and_modify(|s| if *s < sim { *s = sim })
+                    .or_insert(sim);
             }
             let mut ranked: Vec<(String, f32)> = guild_best.into_iter().collect();
             ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -101,56 +99,33 @@ impl super::SilvaDB {
         let filter = guild_filter.map(|s| s.to_string());
         tokio::task::block_in_place(move || {
             let conn = self.conn.blocking_lock();
-            let nodes: Vec<GraphNode> = if let Some(ref g) = filter {
-                let mut stmt = conn.prepare(
-                    "SELECT id, type, content, metadata, weight, protected, conflicted,
-                            topic_key, created_at, updated_at, last_touched, valid_from, valid_until, shareable, provenance
-                     FROM nodes WHERE type = 'routing_anchor' AND metadata LIKE ?1 LIMIT ?2"
-                )?;
-                let pattern = format!("%\"guild\":\"{g}\"%");
-                stmt.query_map(params![pattern, limit as i64], |row| Ok(GraphNode {
+            let mut stmt = conn.prepare(
+                "SELECT id, guild, intent, source, created_at FROM router_anchors
+                 WHERE ?1 IS NULL OR guild = ?1 LIMIT ?2"
+            )?;
+            let nodes = stmt.query_map(params![filter, limit as i64], |row| {
+                let guild: String = row.get(1)?;
+                let source: String = row.get(3)?;
+                let created: String = row.get(4)?;
+                Ok(GraphNode {
                     id: row.get(0)?,
-                    node_type: row.get(1)?,
+                    node_type: "routing_anchor".to_string(),
                     content: row.get(2)?,
-                    metadata: row.get(3)?,
-                    weight: row.get(4)?,
-                    protected: row.get::<_, i32>(5)? != 0,
-                    conflicted: row.get::<_, i32>(6)? != 0,
-                    topic_key: row.get(7)?,
-                    created_at: row.get(8)?,
-                    updated_at: row.get(9)?,
-                    last_touched: chrono::Utc::now(),
-                    valid_from: row.get(11)?,
-                    valid_until: row.get(12)?,
-                    shareable: row.get::<_, i32>(13)? != 0,
-                    content_hash: "".to_string(),
-                    provenance: row.get(14)?,
-                }))?.flatten().collect()
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT id, type, content, metadata, weight, protected, conflicted,
-                            topic_key, created_at, updated_at, last_touched, valid_from, valid_until, shareable, provenance
-                     FROM nodes WHERE type = 'routing_anchor' LIMIT ?1"
-                )?;
-                stmt.query_map(params![limit as i64], |row| Ok(GraphNode {
-                    id: row.get(0)?,
-                    node_type: row.get(1)?,
-                    content: row.get(2)?,
-                    metadata: row.get(3)?,
-                    weight: row.get(4)?,
-                    protected: row.get::<_, i32>(5)? != 0,
-                    conflicted: row.get::<_, i32>(6)? != 0,
-                    topic_key: row.get(7)?,
-                    created_at: row.get(8)?,
-                    updated_at: row.get(9)?,
-                    last_touched: chrono::Utc::now(),
-                    valid_from: row.get(11)?,
-                    valid_until: row.get(12)?,
-                    shareable: row.get::<_, i32>(13)? != 0,
-                    content_hash: "".to_string(),
-                    provenance: row.get(14)?,
-                }))?.flatten().collect()
-            };
+                    metadata: serde_json::json!({"guild": guild, "source": source}).to_string(),
+                    weight: 1.0,
+                    protected: false,
+                    conflicted: false,
+                    topic_key: None,
+                    created_at: Some(created.clone()),
+                    updated_at: Some(created),
+                    last_touched: Utc::now(),
+                    valid_from: None,
+                    valid_until: None,
+                    shareable: false,
+                    content_hash: String::new(),
+                    provenance: String::new(),
+                })
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(nodes)
         })
     }
@@ -162,10 +137,13 @@ impl super::SilvaDB {
     pub async fn get_shareable_nodes(&self) -> Result<Vec<GraphNode>> {
         tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
+            // 4.3: lo marcado privado no sale a ningun par, lo pida quien lo pida.
+            Self::ensure_privacy_table(&conn)?;
             let mut stmt = conn.prepare(
                 "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, created_at, updated_at, valid_from, valid_until, shareable, provenance
                  FROM nodes
-                 WHERE shareable = 1 AND federation_source IS NULL AND quarantined = 0"
+                 WHERE shareable = 1 AND federation_source IS NULL AND quarantined = 0
+                   AND id NOT IN (SELECT node_id FROM node_privacy)"
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok(GraphNode {
@@ -244,32 +222,40 @@ impl super::SilvaDB {
         })
     }
 
-    /// Re-generates embeddings for all routing_anchor nodes that have no stored embedding.
-    /// Called at startup after BGE-M3 is confirmed ready. Returns count of nodes re-embedded.
+    /// Embeds the router anchors that have no vector, or one from another
+    /// model. Called at startup once the engine is ready. Returns the count.
     pub async fn reembed_anchors(
         &self,
         engine: &crate::router::embeddings::EmbeddingEngine,
     ) -> Result<usize> {
-        // Collect IDs and contents of anchors missing an embedding
+        let model_id = engine.engine_id();
         let missing: Vec<(String, String)> = tokio::task::block_in_place(|| {
             let conn = self.conn.blocking_lock();
             let mut stmt = conn.prepare(
-                "SELECT n.id, n.content FROM nodes n
-                 LEFT JOIN node_embeddings ne ON ne.node_id = n.id
-                 WHERE n.type = 'routing_anchor' AND ne.node_id IS NULL"
+                "SELECT id, intent FROM router_anchors
+                 WHERE embedding IS NULL OR model_id IS NOT ?1"
             )?;
-            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            let rows = stmt.query_map(params![model_id.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
             Ok::<_, anyhow::Error>(rows.flatten().collect())
         })?;
 
         let total = missing.len();
         let mut done = 0usize;
-        let model_id = engine.engine_id();
-        for (id, content) in missing {
-            if let Ok(emb) = tokio::task::block_in_place(|| engine.embed(&content)) {
-                self.save_embedding(&id, &emb, &model_id, None).await
-                    .map_err(|e| warn!("🌲 Reembed save failed for '{}': {}", id, e)).ok();
-                done += 1;
+        for (id, intent) in missing {
+            if let Ok(emb) = tokio::task::block_in_place(|| engine.embed(&intent)) {
+                let blob: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let saved = tokio::task::block_in_place(|| {
+                    self.conn.blocking_lock().execute(
+                        "UPDATE router_anchors SET embedding = ?2, model_id = ?3 WHERE id = ?1",
+                        params![id, blob, model_id.as_str()],
+                    )
+                });
+                match saved {
+                    Ok(_) => done += 1,
+                    Err(e) => warn!("Reembed save failed for anchor '{}': {}", id, e),
+                }
             }
         }
         if total > 0 {
@@ -313,8 +299,47 @@ mod asi06_shareable_tests {
             .await
             .unwrap();
         let anchors = db.get_routing_anchors(None, 10).await.unwrap();
-        let anchor = anchors.iter().find(|a| a.content.contains("listar archivos")).expect("anchor stored");
-        let stored_model = db.get_node_embedding_model(&anchor.id).await.unwrap();
-        assert_eq!(stored_model.as_deref(), Some("mxbai-embed-large-v2-onnx"));
+        assert!(anchors.iter().any(|a| a.content.contains("listar archivos")), "anchor stored");
+        let model: String = tokio::task::block_in_place(|| {
+            db.conn.blocking_lock()
+                .query_row("SELECT model_id FROM router_anchors", [], |r| r.get(0))
+                .unwrap()
+        });
+        assert_eq!(model, "mxbai-embed-large-v2-onnx");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_anchor_nodes_are_copied_to_router_anchors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("silva.db");
+        let path = path.to_str().unwrap();
+        let db = SilvaDB::open(path).unwrap();
+        db.init().await.unwrap();
+        db.upsert_node("viejo-1", "routing_anchor", "ver cambios", r#"{"guild":"git","source":"seed"}"#)
+            .await
+            .unwrap();
+        drop(db);
+        {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch("DROP TABLE router_anchors; PRAGMA user_version = 33;").unwrap();
+        }
+        let db = SilvaDB::open(path).unwrap();
+        db.init().await.unwrap();
+        let anchors = db.get_routing_anchors(Some("git"), 10).await.unwrap();
+        assert_eq!(anchors.len(), 1, "the legacy anchor must be copied");
+        assert_eq!(anchors[0].content, "ver cambios");
+        assert_eq!(db.node_count().await.unwrap(), 1, "the migration deletes nothing");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn anchors_are_not_memory_nodes() {
+        let db = SilvaDB::in_memory().await.unwrap();
+        let emb = vec![0.5f32; 1024];
+        db.upsert_routing_anchor("bash", "listar ficheros", "seed", Some((&emb, "m"))).await.unwrap();
+        db.upsert_routing_anchor("git", "ver cambios", "seed", None).await.unwrap();
+
+        assert_eq!(db.node_count().await.unwrap(), 0, "an anchor must not create memory nodes");
+        assert_eq!(db.get_routing_anchors(Some("git"), 10).await.unwrap().len(), 1);
+        assert_eq!(db.match_by_anchors(&emb, 3).await.unwrap()[0].0, "bash");
     }
 }

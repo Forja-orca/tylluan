@@ -7,7 +7,6 @@ stdin=DEVNULL inherits the guild process's stdin, so a child that reads it
 """
 import sys
 import pathlib
-import asyncio
 import time
 
 import pytest

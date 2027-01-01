@@ -139,7 +139,10 @@ impl QueryEmbeddingCache {
 
         // Only successes are cached — the old code cached nothing on error
         // either, so transient failures stay retryable, not sticky.
-        if let Ok(embedding) = &result {
+        // An empty vector is a caller's fallback for a failed embed: not kept.
+        if let Ok(embedding) = &result
+            && !embedding.is_empty()
+        {
             let mut cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= MAX_ENTRIES {
                 Self::evict_lru(&mut cache);
@@ -243,6 +246,13 @@ impl Drop for InflightGuard {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn an_empty_fallback_is_not_cached() {
+        let cache = QueryEmbeddingCache::new();
+        assert!(cache.get_or_embed("q", |_| Ok(Vec::new())).unwrap().is_empty());
+        assert_eq!(cache.get_or_embed("q", |_| Ok(vec![1.0])).unwrap(), vec![1.0]);
+    }
 
     #[test]
     fn test_cache_hit_returns_same_vector() {

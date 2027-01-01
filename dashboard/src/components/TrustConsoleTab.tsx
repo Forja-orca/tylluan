@@ -74,7 +74,7 @@ export const TrustConsoleTab: React.FC = () => {
 
   const sovereignTools = health?.components?.sovereign_tools;
   const sovereignCount = sovereignTools?.count ?? null;
-  const sovereignOk = sovereignTools ? (sovereignTools.ok && sovereignTools.count === 6) : null;
+  const sovereignOk = sovereignTools ? (sovereignTools.ok && sovereignTools.count === 5) : null;
 
   // WCAG-A pre-flight 2026-08-12 (dark theme, exact token vars):
   //  emerald-400 on emerald-700/40: 6.31:1 (RUNNING cell/card) · amber-400 on amber-600/40: 5.42:1
@@ -147,7 +147,7 @@ export const TrustConsoleTab: React.FC = () => {
               sovereignOk === false ? 'text-rose-700 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'
             }`}
           >
-            {sovereignCount !== null ? `${sovereignCount} / 6` : '— / 6'}
+            {sovereignCount !== null ? `${sovereignCount} / 5` : '— / 5'}
             <span
               className={cn(
                 'ml-2 px-2 py-0.5 text-xs font-semibold rounded border',
@@ -163,8 +163,8 @@ export const TrustConsoleTab: React.FC = () => {
           </div>
           <div className={`text-xs mt-2 ${sovereignOk === false ? 'text-rose-700 dark:text-rose-300 font-medium' : 'text-muted-foreground'}`}>
             {sovereignOk === false
-              ? `Invariant violation: expected 6 tools (ok=true), got count=${sovereignCount} (ok=${String(sovereignTools?.ok)})`
-              : 'do · remember · recall · think · graph · decide'}
+              ? `Invariant violation: expected 5 tools (ok=true), got count=${sovereignCount} (ok=${String(sovereignTools?.ok)})`
+              : 'do · remember · recall · think · graph'}
           </div>
         </div>
 

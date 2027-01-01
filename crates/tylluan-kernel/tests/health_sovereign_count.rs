@@ -1,8 +1,8 @@
 //! H2 (revisión de Buffy / turno 1234): `/health` debe exponer **y chequear**
 //! el recuento de herramientas soberanas — la promesa del mensaje de 44d5828
 //! ("/health and /monitor expect tool_count == 6") era falsa: no existía
-//! ningún chequeo. CONTRACT-01 fija exactamente 6 herramientas; este test
-//! pina el componente `sovereign_tools` del health (count == 6, ok == true).
+//! ningún chequeo. CONTRACT-01 fija exactamente 5 herramientas; este test
+//! pina el componente `sovereign_tools` del health (count == 5, ok == true).
 
 mod support;
 
@@ -34,8 +34,8 @@ async fn health_reports_and_checks_six_sovereign_tools() {
     let st = &json["components"]["sovereign_tools"];
     assert_eq!(
         st["count"],
-        serde_json::json!(6),
-        "CONTRACT-01: exactamente 6 herramientas soberanas: {json}"
+        serde_json::json!(5),
+        "CONTRACT-01: exactamente 5 herramientas soberanas: {json}"
     );
     assert_eq!(st["ok"], serde_json::json!(true), "el chequeo debe pasar: {json}");
 }

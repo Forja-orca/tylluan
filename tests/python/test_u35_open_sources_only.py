@@ -110,7 +110,7 @@ def test_the_other_three_search_tools_use_the_same_open_sources(calls):
     from guilds.core import deep_web_research as deep
     from guilds.core import scrapling_web as scrapling
 
-    asyncio.run(deep.web_search("buho"))
+    asyncio.run(deep.deep_web_search("buho"))
     asyncio.run(deep.research_topic("buho", depth=1, include_content=False))
     scrapling.scrape_search("buho", engine="google")
     assert _hosts(calls) <= OPEN_HOSTS, _hosts(calls)

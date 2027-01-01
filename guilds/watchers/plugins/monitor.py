@@ -6,7 +6,6 @@ for the local host.
 """
 
 import asyncio
-import os
 import shutil
 import platform
 from mcp.server.fastmcp import FastMCP

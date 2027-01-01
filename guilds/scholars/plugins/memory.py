@@ -10,7 +10,6 @@ but all tools have been migrated to the kernel.
 
 from mcp.server.fastmcp import FastMCP
 from guilds.core import utils
-from guilds.core.silva_utils import compress_for_storage
 
 mcp = FastMCP("tylluan-memory")
 

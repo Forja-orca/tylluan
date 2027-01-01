@@ -24,7 +24,6 @@ import os
 import re
 import shlex
 import sys
-import json
 
 from mcp import ClientSession
 from mcp.client.sse import sse_client

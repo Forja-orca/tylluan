@@ -93,7 +93,7 @@ impl super::SilvaDB {
                 );")?;
 
             let schema_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
-            const SCHEMA_VERSION: i32 = 33;
+            const SCHEMA_VERSION: i32 = 34;
 
             if schema_version < 1 {
                 migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN conflicted INTEGER NOT NULL DEFAULT 0");
@@ -566,11 +566,6 @@ impl super::SilvaDB {
                 tracing::info!("🌲 SilvaDB: bitemporal + tumbas + BM25-es norm_version={} (v33, oleada1-1.6/1.7)",
                     tylluan_common::text_tokenizer::NORM_VERSION);
             }
-            if schema_version < SCHEMA_VERSION {
-                conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
-                tracing::info!("🌲 SilvaDB schema migrado a v{}", SCHEMA_VERSION);
-            }
-
             conn.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_nodes_type ON nodes(type);
                  CREATE INDEX IF NOT EXISTS idx_nodes_weight ON nodes(weight DESC);
@@ -665,6 +660,37 @@ impl super::SilvaDB {
                      built_at TEXT NOT NULL
                  );"
             )?;
+
+            if schema_version < 34 {
+                // 3.7: las anclas del enrutador tienen indice propio; no son
+                // memoria. Las filas antiguas de `nodes` se copian y se dejan
+                // donde estaban (la migracion no borra nada).
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS router_anchors (
+                         id TEXT PRIMARY KEY,
+                         guild TEXT NOT NULL,
+                         intent TEXT NOT NULL,
+                         source TEXT NOT NULL DEFAULT 'seed',
+                         embedding BLOB,
+                         model_id TEXT,
+                         created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                     );
+                     INSERT OR IGNORE INTO router_anchors (id, guild, intent, source, embedding, model_id)
+                     SELECT n.id,
+                            json_extract(n.metadata, '$.guild'),
+                            n.content,
+                            COALESCE(json_extract(n.metadata, '$.source'), 'seed'),
+                            ne.embedding, ne.model_id
+                     FROM nodes n LEFT JOIN node_embeddings ne ON ne.node_id = n.id
+                     WHERE n.type = 'routing_anchor' AND json_valid(n.metadata)
+                       AND json_extract(n.metadata, '$.guild') IS NOT NULL;",
+                )?;
+                tracing::info!("SilvaDB: added router_anchors (v34)");
+            }
+            if schema_version < SCHEMA_VERSION {
+                conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+                tracing::info!("🌲 SilvaDB schema migrado a v{}", SCHEMA_VERSION);
+            }
 
             migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN cluster_id INTEGER");
             migration_execute!(conn, "ALTER TABLE node_embeddings ADD COLUMN model_name TEXT DEFAULT 'bge-m3'");

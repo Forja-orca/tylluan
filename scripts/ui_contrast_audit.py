@@ -23,7 +23,7 @@ import threading
 import subprocess
 import tempfile
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse
 
 # ---------------------------------------------------------------------------
 # 1. Dataset Mock Canónico para Coloquio y Telemetría del Kernel
@@ -224,19 +224,6 @@ class EmbeddedMockHandler(BaseHTTPRequestHandler):
             data = MOCK_MESSAGES
         elif path.startswith('/api/v1/coloquio/unread'):
             data = {"reader": "jose", "total_unread": 0, "channels": [{"channel_id": "general", "unread_count": 0}]}
-        elif path == '/api/v1/decide/shadow':
-            data = {
-                "records": [
-                    {"contract": "recall_gate", "input_summary": "Query context: SilvaDB reindex", "agreed": True, "n_agreed": 22, "n_disagreed": 2, "n_null": 0, "agreement_rate": 0.916, "timestamp": "2026-10-19T14:30:00Z", "latency_ms": 12.4, "mode": "shadow", "model_identity": "amyrmahdy/decima-small"},
-                    {"contract": "write_relevance", "input_summary": "Verify memory node relevance", "agreed": True, "n_agreed": 16, "n_disagreed": 2, "n_null": 0, "agreement_rate": 0.888, "timestamp": "2026-10-19T14:28:10Z", "latency_ms": 15.1, "mode": "shadow", "model_identity": "amyrmahdy/decima-small"}
-                ],
-                "summary": [
-                    {"contract": "recall_gate", "n": 24, "n_agreed": 22, "n_disagreed": 2, "n_null": 0},
-                    {"contract": "write_relevance", "n": 18, "n_agreed": 16, "n_disagreed": 2, "n_null": 0}
-                ],
-                "total": 42,
-                "limit": 50
-            }
         elif path == '/api/v1/silva/conflicted':
             data = {
                 "nodes": [
@@ -331,7 +318,6 @@ import { ColoquioTab } from './components/ColoquioTab';
 import { ColoquioChannel, ColoquioMessage } from './components/coloquio-types';
 import { NexusBridge } from './lib/nexus-bridge';
 import { SystemTab } from './components/SystemTab';
-import { DecisionServicePanel } from './components/DecisionServicePanel';
 import { ContradictionsPanel } from './components/ContradictionsPanel';
 import AuditTrailPanel from './components/AuditTrailPanel';
 import { FederationTab } from './components/FederationTab';
@@ -535,8 +521,6 @@ function TestContainer() {
         return <ColoquioTab bridge={customBridge} initialChannels={MOCK_CHANNELS_DATA} initialMessages={MOCK_MESSAGES_DATA} />;
       case 'system':
         return <SystemTab bridge={bridge} events={events} notify={notify} onClearLogs={() => {}} />;
-      case 'decision':
-        return <DecisionServicePanel bridge={bridge} />;
       case 'contradictions':
         return <ContradictionsPanel bridge={bridge} notify={notify} />;
       case 'audit':
@@ -631,7 +615,6 @@ def run_audit(vite_port=5188, mock_port=48123, output_dir=None):
             ("overview", "OverviewTab"),
             ("coloquio", "ColoquioTab"),
             ("system", "SystemTab"),
-            ("decision", "DecisionService"),
             ("contradictions", "Contradictions"),
             ("audit", "AuditTrail"),
             ("federation", "FederationTab"),

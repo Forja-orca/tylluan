@@ -158,6 +158,19 @@ describe('Ajustes del Sistema — Paneles Unificados A2 (Consumo Mínimo)', () =
   });
 
   describe('InferenceSettingsPanel', () => {
+    it('no muestra cifras inventadas de Concurrencia (Strata) sin datos (5b.1-b)', async () => {
+      mockBridge.fetchRaw.mockImplementation(() => Promise.resolve({}));
+      render(<InferenceSettingsPanel bridge={mockBridge as unknown as NexusBridge} notify={mockNotify} />);
+      // Esperar a que pase el gate de carga (InferenceSettingsPanel.tsx:448)
+      // antes de afirmar: sin esto la prueba pasa en verde por vacuo.
+      await waitFor(() =>
+        expect(screen.queryByText(/Cargando estado de inferencia/)).not.toBeInTheDocument(),
+      );
+      expect(screen.queryByRole('heading', { name: /Concurrencia \(Strata\)/i })).not.toBeInTheDocument();
+      expect(screen.queryByText('@deep')).not.toBeInTheDocument();
+      expect(screen.queryByText(/48\.6 tok\/s/)).not.toBeInTheDocument();
+    });
+
     it('pantalla única de inferencia (SPEC §4): lista densa de proveedores, modelos por uso y drawer lateral Añadir proveedor', async () => {
       mockBridge.fetchRaw.mockImplementation((url: string) => {
         if (url === '/api/v1/config') {
@@ -186,7 +199,6 @@ describe('Ajustes del Sistema — Paneles Unificados A2 (Consumo Mínimo)', () =
             detected_local_models: [
               { id: 'qwen2.5-1.5b', name: 'Local Qwen 1.5B', size_mb: 2944, role: 'chat', chat_capable: true, installed: true },
               { id: 'smollm2-360m', name: 'Local SmolLM2', size_mb: 720, role: 'chat', chat_capable: true, installed: true },
-              { id: 'decima', name: 'decima', size_mb: 500, role: 'decision', chat_capable: false, installed: true },
               { id: 'smolvlm2-256m', name: 'Local SmolVLM2', path: 'models/smolvlm2-256m', size_mb: 256, role: 'vision', chat_capable: false, installed: true },
             ],
           });
@@ -195,7 +207,6 @@ describe('Ajustes del Sistema — Paneles Unificados A2 (Consumo Mínimo)', () =
           return Promise.resolve({
             valid: true,
             points: {
-              decision: { provider: 'local_ephemeral', model: 'decima', cloud_enabled: false },
               grammar_judge: { provider: 'local_ephemeral', model: 'smollm2', cloud_enabled: false },
               sentinel: { provider: 'local_ephemeral', model: 'qwen3guard', cloud_enabled: false },
             },
@@ -245,8 +256,7 @@ describe('Ajustes del Sistema — Paneles Unificados A2 (Consumo Mínimo)', () =
       expect(screen.getByRole('button', { name: /Abrir UI web de llama\.cpp/i })).toBeInTheDocument();
       expect(screen.getByRole('button', { name: /Copiar ruta de carpeta models/i })).toBeInTheDocument();
 
-      // Verificamos las 3 filas de Modelos por uso (SPEC §3 y §4)
-      expect(screen.getByText(/^Decision$/i)).toBeInTheDocument();
+      // Verificamos las 2 filas de Modelos por uso (SPEC §3 y §4)
       expect(screen.getByText(/^Embeddings$/i)).toBeInTheDocument();
       expect(screen.getByText(/^Vision$/i)).toBeInTheDocument();
 
@@ -269,9 +279,6 @@ describe('Ajustes del Sistema — Paneles Unificados A2 (Consumo Mínimo)', () =
             latency_ms: 142,
           });
         }
-        if (url.startsWith('/api/v1/inference/points/decision')) {
-          return Promise.resolve({ ok: true });
-        }
         return Promise.resolve({});
       });
 
@@ -284,20 +291,6 @@ describe('Ajustes del Sistema — Paneles Unificados A2 (Consumo Mínimo)', () =
           expect.objectContaining({ method: 'POST' })
         );
         expect(screen.getByText(/142 ms/i)).toBeInTheDocument();
-      });
-
-      // Guardar punto de decisión
-      const saveDecisionBtn = screen.getByRole('button', { name: /guardar modelo de decisión/i });
-      fireEvent.click(saveDecisionBtn);
-
-      await waitFor(() => {
-        expect(mockBridge.fetchRaw).toHaveBeenCalledWith(
-          '/api/v1/inference/points/decision',
-          expect.objectContaining({
-            method: 'POST',
-            body: expect.stringContaining('"persist":true'),
-          })
-        );
       });
 
       // Botón Añadir proveedor habilitado tras la entrega de D-157 en main (SPEC §6)
@@ -388,7 +381,6 @@ describe('Ajustes del Sistema — Paneles Unificados A2 (Consumo Mínimo)', () =
               vision: 'models/smolvlm2-256m',
             },
             detected_local_models: [
-              { id: 'decima', name: 'decima', role: 'decision', chat_capable: false, installed: true },
               { id: 'smolvlm2-256m', name: 'smolvlm2-256m', role: 'vision', chat_capable: false, installed: true },
             ],
           });

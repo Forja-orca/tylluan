@@ -69,21 +69,14 @@ export function NodesTab({ bridge: _bridgeProp, notify }: { bridge: unknown; not
     }
   };
 
-  const quickAgents = ['claude-code', 'deep', 'antigravity', 'buffy'];
+  // 5b.1-c: seleccion rapida desde los nodos registrados, no de una lista fija.
+  const quickAgents = nodes.map((n) => n.agent_id);
 
   return (
     <div className="flex-1 min-h-0 p-1 flex flex-col space-y-4 font-sans">
       {/* Header - Sovereign Card */}
       <div className="p-4 bg-card border border-border rounded-lg shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-3">
         <div>
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-primary/10 text-primary border border-primary/30">
-              Topología P2P
-            </span>
-            <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30">
-              Pizarra Activa
-            </span>
-          </div>
           <h2 className="text-sm font-bold text-foreground mt-1.5 flex items-center gap-1.5">
             <Radio className="w-4 h-4 text-primary" />
             Nodos del Sustrato y Mensajería Directa

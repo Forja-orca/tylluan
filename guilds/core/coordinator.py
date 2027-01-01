@@ -7,8 +7,6 @@ Execution model:
 """
 import json
 import re
-import urllib.request
-import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from mcp.server.fastmcp import FastMCP
@@ -122,7 +120,7 @@ def _dispatch(sub_intent: str, agent_id: str = "coordinator-worker") -> str:
         data = resp.read()
         body = json.loads(data.decode())
         return body.get("result") or body.get("output") or json.dumps(body)
-    except Exception as e:
+    except Exception:
         # Connection could be closed/stale, reset and retry once
         _THREAD_LOCAL.conn = None
         try:

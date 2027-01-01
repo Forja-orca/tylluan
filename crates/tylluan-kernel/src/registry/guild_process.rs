@@ -9,6 +9,7 @@
 //! - **Linux/macOS/RPi**: Tries `python3` first, then `python`
 
 use crate::registry::proxy::{McpProxy, HttpMcpProxy, SseMcpProxy, ProxyKind, error_result};
+use crate::registry::call_limits::CallLimits;
 use crate::registry::tool_integrity::ToolIntegrity;
 use crate::config::{TimeoutsConfig, GuildTimeoutsConfig};
 use anyhow::{Result, bail};
@@ -371,10 +372,14 @@ pub fn verify_executable_pin(
         return Ok(());
     };
     use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(program).map_err(|e| {
-        format!("mcp-quarantine: no puedo leer el ejecutable {program:?} para verificar su pin: {e}")
-    })?;
-    let digest = Sha256::digest(&bytes);
+    // Streamed: a packaged runtime can be hundreds of MB.
+    let mut hasher = Sha256::new();
+    std::fs::File::open(program)
+        .and_then(|mut file| std::io::copy(&mut file, &mut hasher))
+        .map_err(|e| {
+            format!("mcp-quarantine: no puedo leer el ejecutable {program:?} para verificar su pin: {e}")
+        })?;
+    let digest = hasher.finalize();
     let hex = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
     if hex != pin {
         return Err(format!(
@@ -488,6 +493,33 @@ impl GuildLauncher {
 const MAX_DEATHS: usize = 3;
 const DEATH_WINDOW_SECS: u64 = 600;
 
+/// Lower bound of the total budget. High on purpose: it ends what is stuck and
+/// cuts nothing that worked before.
+pub(crate) const DEADLINE_FLOOR: std::time::Duration = std::time::Duration::from_secs(7200);
+
+/// A guild without a per-call ceiling (builds, transcoding, CPU inference) has
+/// no total budget either.
+pub(crate) const NO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(365 * 86_400);
+
+/// Total budget of one tool call: twice the execution ceiling leaves room to
+/// wait behind a full-length call and still run.
+pub(crate) fn total_budget(timeouts: &TimeoutsConfig, floor: std::time::Duration) -> std::time::Duration {
+    std::time::Duration::from_secs(timeouts.tool_call_secs.saturating_mul(2))
+        .max(floor)
+        .saturating_add(std::time::Duration::from_secs(timeouts.handshake_secs))
+}
+
+fn default_call_budget() -> std::time::Duration {
+    total_budget(&TimeoutsConfig::default(), DEADLINE_FLOOR)
+}
+
+pub(crate) fn deadline_result(guild: &str, total: std::time::Duration) -> CallToolResult {
+    error_result(&format!(
+        "GUILD_DEADLINE|{guild}|the call did not finish within its {}s total budget",
+        total.as_secs()
+    ))
+}
+
 /// Represents a guild (local or external) with an MCP proxy connection.
 pub struct GuildProcess {
     /// Human-readable name (e.g., "bash", "playwright")
@@ -528,6 +560,13 @@ pub struct GuildProcess {
     pub restarts: Vec<Instant>,
     /// Momentos en que se encontro el proceso muerto (freno de relanzados).
     pub deaths: Vec<Instant>,
+    /// See `guild_start::next_incarnation`.
+    incarnation: u64,
+    /// Cap on calls in flight for the direct (non-actor) call paths.
+    pub(crate) call_limits: CallLimits,
+    /// Total budget of one direct call: queue plus execution. Set at spawn
+    /// from the guild ceiling.
+    pub(crate) call_budget: std::time::Duration,
     /// Concurrency limit per guild (max 3 simultaneous calls)
     concurrent_calls: Arc<tokio::sync::Semaphore>,
     /// Gremio ID this guild belongs to (e.g., "builders", "scholars", "wardens")
@@ -1209,6 +1248,9 @@ impl GuildProcess {
             total_calls: 0,
             restarts: Vec::new(),
             deaths: Vec::new(),
+            incarnation: guild_start::next_incarnation(),
+            call_limits: CallLimits::process_wide(),
+            call_budget: default_call_budget(),
             concurrent_calls: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
             guild_id: None,
             agent_roles: Vec::new(),
@@ -1242,6 +1284,9 @@ impl GuildProcess {
             total_calls: 0,
             restarts: Vec::new(),
             deaths: Vec::new(),
+            incarnation: guild_start::next_incarnation(),
+            call_limits: CallLimits::process_wide(),
+            call_budget: default_call_budget(),
             concurrent_calls: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
             guild_id: Some(guild_id.to_string()),
             agent_roles,
@@ -1410,6 +1455,8 @@ impl GuildProcess {
         // is_running (un guild ya en marcha no suma otro intento). Efecto lateral honesto: los
         // éxitos HTTP/SSE ahora también cuentan (antes nunca lo hacían).
         self.restarts.push(Instant::now());
+
+        self.call_budget = total_budget(timeouts, DEADLINE_FLOOR);
 
         // HTTP Streamable MCP: no subprocess — connect via POST /messages
         let http_info = match &self.launcher {
@@ -1984,9 +2031,27 @@ GuildLauncher::Python { module_path } => {
                     }
                 }
 
-        let permit = self.concurrent_calls.acquire()
-            .await
-            .map_err(|_| anyhow::anyhow!("Guild '{}' semaphore closed", self.name));
+        let _slot = match self.call_limits.try_admit(&self.name) {
+            Ok(slot) => slot,
+            Err(e) => {
+                warn!("{e}");
+                return error_result(&e.to_string());
+            }
+        };
+        let received = std::time::Instant::now();
+        // [c-carga ALTO 2] Un gremio de inferención en CPU (tool_timeout = None)
+        // tampoco tiene presupuesto total: una llamada larga de ONNX/bash/docker/
+        // ffmpeg no debe cortarla el techo finito fijado al lanzar. Replica a
+        // GuildRegistry::call_deadline.
+        let budget = if self.tool_timeout.is_none() {
+            NO_DEADLINE
+        } else {
+            self.call_budget
+        };
+        let Ok(permit) = tokio::time::timeout(budget, self.concurrent_calls.acquire()).await else {
+            return deadline_result(&self.name, budget);
+        };
+        let permit = permit.map_err(|_| anyhow::anyhow!("Guild '{}' semaphore closed", self.name));
         
         if let Err(e) = &permit {
             return error_result(&format!("Guild '{}' semaphore error: {}", self.name, e));
@@ -2001,20 +2066,19 @@ GuildLauncher::Python { module_path } => {
                 //   None    → CPU inference guild (vision, ML): no deadline, wait forever.
                 //             Killing and restarting in-progress ONNX inference wastes all
                 //             prior computation. Patience is the correct strategy on CPU.
-                let result: Result<Result<CallToolResult, anyhow::Error>, ()> = if let Some(t) = self.tool_timeout {
-                    let call_fut = proxy.call_tool(params);
-                    tokio::time::timeout(t, call_fut).await.map_err(|_| ())
-                } else {
-                    // No timeout — CPU inference: run until complete, however long it takes.
+                // The per-call ceiling, never past what is left of the total.
+                let left = budget.saturating_sub(received.elapsed());
+                let step = self.tool_timeout.filter(|t| *t < left);
+                if self.tool_timeout.is_none() {
                     tracing::info!(
-                        "⚡ Guild '{}' tool '{}' — CPU inference mode, no timeout",
+                        "⚡ Guild '{}' tool '{}' — CPU inference mode, no per-call timeout",
                         self.name, tool_name
                     );
-                    match proxy.call_tool(params).await {
-                        Ok(r)  => Ok(Ok(r)),
-                        Err(e) => Ok(Err(e)),
-                    }
-                };
+                }
+                let result: Result<Result<CallToolResult, anyhow::Error>, ()> =
+                    tokio::time::timeout(step.unwrap_or(left), proxy.call_tool(params))
+                        .await
+                        .map_err(|_| ());
 
                 let latency = call_start.elapsed().as_millis() as u64;
                 self.perf_total_calls.fetch_add(1, Ordering::Relaxed);
@@ -2056,6 +2120,7 @@ GuildLauncher::Python { module_path } => {
                             ))
                         }
                     }
+                    Err(_) if step.is_none() => deadline_result(&self.name, budget),
                     Err(_) => {
                         let timeout_ms = self.tool_timeout
                             .map(|d| d.as_millis())
@@ -2079,6 +2144,8 @@ GuildLauncher::Python { module_path } => {
     }
 
     pub async fn kill(&mut self) -> Result<()> {
+        // A start in flight belongs to the previous life: it is not published.
+        self.incarnation = guild_start::next_incarnation();
         self.en_sandbox = false;
         if let Some(proxy) = self.proxy.take() {
             info!("🛑 Killing guild '{}'", self.name);
@@ -2189,6 +2256,10 @@ pub struct ToolCollision {
     pub shadowed_servers: Vec<String>,
 }
 
+#[path = "guild_start.rs"]
+mod guild_start;
+pub use guild_start::ensure_guild_running_shared;
+
 pub struct GuildRegistry {
     /// All known guilds, keyed by name
     pub guilds: HashMap<String, GuildProcess>,
@@ -2220,6 +2291,8 @@ pub struct GuildRegistry {
     pub max_concurrent: usize,
     /// Optional metrics database connection for persisting guild metrics
     db_conn: Option<Arc<tokio::sync::Mutex<Connection>>>,
+    /// Starts running outside the registry lock, by guild.
+    pending_starts: HashMap<String, Arc<guild_start::PendingStart>>,
 }
 
 /// Outcome of `GuildRegistry::kill_guild_if_idle` (registry/actor.rs retry
@@ -2260,6 +2333,7 @@ impl GuildRegistry {
             guild_timeouts: None,
             max_concurrent,
             db_conn: None,
+            pending_starts: HashMap::new(),
         }
     }
 
@@ -2450,6 +2524,14 @@ impl GuildRegistry {
             GuildTimeoutCategory::Analysis => gt.analysis_guild_ms / 1000,
             GuildTimeoutCategory::Heavy => gt.heavy_guild_ms / 1000,
         }
+    }
+
+    /// Total budget of one tool call: queue, start, execution and retries.
+    pub(crate) fn call_deadline(&self, guild_name: &str, floor: std::time::Duration) -> std::time::Duration {
+        if self.guilds.get(guild_name).is_none_or(|g| g.tool_timeout.is_none()) {
+            return NO_DEADLINE;
+        }
+        total_budget(&self.timeouts_for(guild_name), floor)
     }
 
     /// `self.timeouts`, but with `tool_call_secs` swapped for this specific
@@ -3029,70 +3111,6 @@ impl GuildRegistry {
         // Rebuild tool index after spawning
         self.rebuild_tool_index();
         Ok(())
-    }
-
-    /// Spawn a guild by name (on-demand loading).
-    /// Includes exponential backoff: if a guild crashed N times consecutively,
-    /// it must wait 2^N seconds (max 300s) before retrying.
-    pub async fn ensure_guild_running(&mut self, guild_name: &str) -> Result<()> {
-        if let Some(guild) = self.guilds.get_mut(guild_name)
-            && guild.collect_dead().await
-        {
-            self.rebuild_tool_index();
-        }
-        if self.guilds.get(guild_name).is_some_and(|g| !g.is_running() && g.dies_in_a_loop()) {
-            bail!(
-                "Guild '{guild_name}' keeps dying right after start. Check data/logs/guilds/{guild_name}.err; it will be retried later."
-            );
-        }
-        if let Some(guild) = self.guilds.get(guild_name) {
-            if guild.is_running() {
-                return Ok(());
-            }
-            
-            // T13: Crash backoff — prevent crash-loop storms
-            if guild.crash_count > 0 {
-                let backoff_secs = GuildProcess::backoff_secs(guild.crash_count);
-                if let Some(last_crash) = guild.last_crash_at {
-                    let elapsed = last_crash.elapsed().as_secs();
-                    if elapsed < backoff_secs {
-                        bail!(
-                            "Guild '{}' is in crash backoff ({}/{} failures). Retry in {}s.",
-                            guild_name, guild.crash_count, 5, backoff_secs - elapsed
-                        );
-                    }
-                }
-            }
-        }
-
-        let guilds_dir = self.guilds_dir.clone();
-        let timeouts = self.timeouts_for(guild_name);
-        if let Some(guild) = self.guilds.get_mut(guild_name) {
-            match guild.spawn(&guilds_dir, &timeouts).await {
-                Ok(_) => {
-                    // Reset crash counter on success
-                    guild.crash_count = 0;
-                    guild.last_crash_at = None;
-                    self.rebuild_tool_index();
-                    let _ = self.save();
-                    Ok(())
-                }
-                Err(e) => {
-                    // Increment crash counter
-                    guild.crash_count += 1;
-                    guild.last_crash_at = Some(Instant::now());
-                    let backoff = GuildProcess::backoff_secs(guild.crash_count);
-                    warn!(
-                        "⚠️ Guild '{}' crash #{} — backoff {}s before next retry",
-                        guild_name, guild.crash_count, backoff
-                    );
-                    let _ = self.save();
-                    Err(e)
-                }
-            }
-        } else {
-            bail!("Unknown guild: '{guild_name}'");
-        }
     }
 
     /// Kill idle non-core guilds that exceeded the timeout.

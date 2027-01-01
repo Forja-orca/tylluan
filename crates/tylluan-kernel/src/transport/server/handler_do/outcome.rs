@@ -10,7 +10,6 @@ use tracing::{info, warn};
 use super::TylluanServer;
 use super::audit::{audit_or_warn_with_args, routing_failure_id};
 use super::distill_for_embedding;
-use super::handle_tylluan_do;
 use super::routing::{maybe_auto_extract_triples, record_activity_trace, run_agent_handshake};
 use crate::transport::server::utils::extract_path_from_intent;
 
@@ -92,85 +91,15 @@ pub(super) async fn post_process_outcome(
     guild_name: &str,
     tool_name: &str,
     agent_id: &Option<String>,
-    remember: bool,
-    // WS3: the Scheduler's verdict carried unused from Stage 1 (`None` on
-    // the plan path — plans never execute, nothing to pair). Consumed only
-    // by the observation-only confusion collector below; never by dispatch.
-    scheduler_decision: Option<crate::router::scheduler::types::SchedulingDecision>,
     mut result: CallToolResult,
     latency_ms: u64,
     // Oleada 5-A (G-04): argumentos reales ya resueltos de la llamada;
     // el diario guarda solo su resumen redactado.
     tool_args: &serde_json::Value,
 ) -> (CallToolResult, bool) {
-    let mut is_success = result.is_error != Some(true)
+    let is_success = result.is_error != Some(true)
         && !result.content.iter().filter_map(|c| c.as_text())
             .any(|t| t.text.contains("Exit code:") && !t.text.contains("Exit code: 0"));
-
-    let mut cascade_fired = false;
-    if !is_success && guild_name != "coordinator" {
-        let c_score = crate::router::complexity::score_complexity(intent);
-        let registry_has_coordinator = server.registry.read().await.guilds.contains_key("coordinator");
-        // WS2 delegation gate: same rule as the Proactive Cascade — a failed
-        // complex intent only escalates to coordinator if it actually asked
-        // for delegation/orchestration (or the caller is a coordinator worker).
-        let is_coordinator_worker = agent_id.as_deref().is_some_and(|a| a.starts_with("coordinator"));
-        let cascade_eligible = crate::router::complexity::coordinator_eligible(
-            c_score,
-            intent,
-            false,
-            is_coordinator_worker,
-        );
-        if cascade_eligible && registry_has_coordinator {
-            info!("🔄 Reactive Cascade (score={:.2}): '{}' failed on '{}' → fallback to coordinator", c_score, intent, guild_name);
-            let mut new_args = serde_json::Map::new();
-            new_args.insert("intent".to_string(), serde_json::Value::String(intent.to_string()));
-            new_args.insert("guild".to_string(), serde_json::Value::String("coordinator".to_string()));
-            if let Some(aid) = agent_id {
-                new_args.insert("agent_id".to_string(), serde_json::Value::String(aid.clone()));
-            }
-            new_args.insert("remember".to_string(), serde_json::Value::Bool(remember));
-
-            match Box::pin(handle_tylluan_do(server, Some(new_args))).await {
-                Ok(cascade_res) => {
-                    info!("🔄 Reactive Cascade successful for '{}'", intent);
-                    result = cascade_res;
-                    cascade_fired = true;
-                    is_success = result.is_error != Some(true)
-                        && !result.content.iter().filter_map(|c| c.as_text())
-                            .any(|t| t.text.contains("Exit code:") && !t.text.contains("Exit code: 0"));
-                }
-                Err(e) => {
-                    warn!("🔄 Reactive Cascade failed to execute for '{}': {:?}", intent, e);
-                }
-            }
-        }
-    }
-
-    // WS3 confusion collector — OBSERVATION ONLY. Pairs the Scheduler's
-    // verdict (carried unused from Stage 1; None on the plan path and on
-    // cascade re-entry, where the inner dispatch records its own row) with
-    // what actually happened here: routed guild/tool, final guild after any
-    // reactive cascade, cascade flag, success. One complete row per
-    // completed dispatch, fire-and-forget; failures are logged and never
-    // propagate. NOTHING reads the store back into dispatch — cutover is a
-    // separate Tech Lead decision on accumulated tallies, not this code.
-    if let Some(decision) = scheduler_decision {
-        let final_guild_str: &str = if cascade_fired { "coordinator" } else { guild_name };
-        let rec = crate::router::scheduler::confusion::ConfusionRecord {
-            intent,
-            agent_id: agent_id.as_deref(),
-            decision: &decision,
-            routed_guild: guild_name,
-            routed_tool: tool_name,
-            final_guild: final_guild_str,
-            cascade_fired,
-            success: is_success,
-        };
-        if let Err(e) = crate::router::scheduler::confusion::record_dispatch_pair(&rec) {
-            warn!("scheduler confusion record failed (non-fatal): {e}");
-        }
-    }
 
     server.matcher.record_outcome(intent, guild_name, is_success, latency_ms);
 

@@ -14,7 +14,6 @@ usuario volvía a intentarlo con otra redacción: de ahí la correlación con «
 largos» (los largos se escriben con la forma inglesa o sin «:», no por la longitud).
 """
 import os
-import re
 import sys
 
 import pytest

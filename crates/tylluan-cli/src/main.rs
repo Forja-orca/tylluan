@@ -12,11 +12,13 @@ mod backup;
 mod db_key;
 mod recovery;
 mod repair_fts;
+mod requisitos;
 // Todos sus llamadores están bajo #[cfg(not(windows))]; sin este gate el
 // módulo compila muerto en Windows y clippy -D warnings (--all-targets,
 // pre-push) lo rechaza por dead_code. En Linux no cambia nada.
 #[cfg(not(windows))]
 mod service_install;
+mod update_guilds;
 mod update_manifest;
 #[cfg(windows)]
 mod windows_service_impl;
@@ -852,6 +854,10 @@ async fn main() -> Result<()> {
                 std::process::exit(occupied.exit_code);
             }
 
+            // CAMINO 6.4/6.5: con el puerto libre (no hay kernel usando el
+            // venv) se ponen al día las versiones fijadas y se dice qué falta.
+            requisitos::on_start(exe_path.parent().unwrap_or(Path::new("")));
+
             // D-169 (decisión del TL, 2026-11-10): el kernel hereda el cwd del
             // operador y su raíz de modelos cae a `<cwd>/models` cuando
             // `TYLLUAN_MODELS_DIR` no está fijada, así que dos arranques desde
@@ -977,36 +983,23 @@ async fn main() -> Result<()> {
                 println!("       Run 'tylluan install --profile portable' to create one.");
             }
 
-            // ── 3. Python version ──
-            let python_check = || -> Option<String> {
-                for bin in &["python3", "python"] {
-                    if let Ok(out) = Command::new(bin).arg("--version").output()
-                        && out.status.success() {
-                            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                            return Some(v);
-                        }
-                }
-                None
-            };
-            match python_check() {
-                Some(v) => {
-                    // Check major.minor >= 3.12 (matches README/guilds/requirements.txt's
-                    // published requirement -- was stale at 3.11, found during audit
-                    // finding scope "unify Python version requirement", 2026-10-09).
-                    let major_minor = v.split_whitespace().nth(1).unwrap_or("0.0")
-                        .split('.').take(2).map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
-                    if major_minor.len() == 2 && major_minor[0] >= 3 && major_minor[1] >= 12 {
-                        println!("[3/8] Python: {v} ... ✅");
-                    } else {
-                        println!("[3/8] Python: {v} ... ❌ (need 3.12+)");
-                        all_ok = false;
-                    }
-                }
-                None => {
-                    println!("[3/8] Python: not found ... ❌");
-                    println!("       Install Python 3.12+: https://python.org/downloads");
-                    all_ok = false;
-                }
+            // ── 3. Python, dependencias y programas (misma comprobación que
+            // en cada inicio; rango 3.11-3.14 como los instaladores) ──
+            println!("[3/8] Requisitos:");
+            let exe_dir_req = find_kernel_exe()
+                .ok()
+                .or_else(|| std::env::current_exe().ok())
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .unwrap_or_default();
+            let home_req = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from);
+            let faltan = requisitos::missing(&requisitos::probe(&exe_dir_req, home_req.as_deref()));
+            if faltan.is_empty() {
+                println!("       Python, dependencias y git ... ✅");
+            }
+            if !requisitos::report(&faltan) {
+                all_ok = false;
             }
 
             // ── 4. Guilds installed ──
@@ -1379,6 +1372,9 @@ async fn main() -> Result<()> {
             std::env::set_current_dir(&install_dir)?;
 
             let exe_path = find_kernel_exe()?;
+            if start_preflight_guard(install_port).is_ok() {
+                requisitos::on_start(exe_path.parent().unwrap_or(Path::new("")));
+            }
             let child = match preflight_then_spawn(install_port, || {
                 println!("🚀 Starting Tylluan kernel...");
                 Command::new(&exe_path).spawn()
@@ -1644,6 +1640,21 @@ async fn main() -> Result<()> {
             }
             for path in &installed {
                 println!("✅ Installed {}", path.display());
+            }
+            // Guilds and their pinned versions travel in the same verified archive.
+            match update_guilds::refresh(&bytes, parent, current_ver) {
+                Ok(update_guilds::Refresh::Updated { previous }) => {
+                    println!("✅ Guilds refreshed; the next start applies their pinned dependencies.");
+                    if let Some(previous) = previous {
+                        println!("   Previous copy kept at {}", previous.display());
+                    }
+                }
+                Ok(update_guilds::Refresh::NotShipped) => {
+                    println!("⚠️ This release ships no guilds/: the installed ones stay.");
+                }
+                Err(error) => anyhow::bail!(
+                    "The binaries were updated but the guilds were not ({error:#}). Stop the kernel and run the installer of v{latest_ver}."
+                ),
             }
             println!("✅ Updated to Tylluan v{latest_ver}");
             println!("   Restart the kernel with 'tylluan start' for changes to take effect.");

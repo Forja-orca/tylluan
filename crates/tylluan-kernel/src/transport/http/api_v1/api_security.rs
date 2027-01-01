@@ -45,7 +45,7 @@ pub async fn coherence_gate_stats() -> impl axum::response::IntoResponse {
 }
 
 /// ADR-011 §2 observability: Signal Loop progress toward the 5,000-row
-/// LightReranker training threshold.
+/// Resolved-feedback threshold (ADR-011).
 pub async fn recall_feedback_stats(State(state): State<Arc<HttpState>>) -> impl axum::response::IntoResponse {
     const THRESHOLD: i64 = 5000;
     let (resolved, pending) = feedback_counts(

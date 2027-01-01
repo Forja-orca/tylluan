@@ -14,7 +14,6 @@ import requests
 import sqlite3
 import json
 import uuid
-import sys
 from pathlib import Path
 
 

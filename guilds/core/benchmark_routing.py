@@ -8,7 +8,7 @@ Baseline discipline:
 ALL three measured on the SAME held-out intents from guild_audit_log.
 Guild description embeddings are cached: 1 call per guild, not per intent.
 """
-import json, sys, urllib.request, urllib.error, sqlite3, re, math, time
+import json, sys, urllib.request, urllib.error, sqlite3, math, time
 from pathlib import Path
 from collections import Counter
 

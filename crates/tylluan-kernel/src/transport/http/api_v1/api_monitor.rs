@@ -6,148 +6,6 @@ use axum::{
 use std::sync::Arc;
 use crate::transport::http::HttpState;
 
-/// GET /api/v1/dream/status
-/// Returns live graph health + NightConsolidation observability metrics.
-pub async fn dream_status_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
-    use std::collections::HashMap;
-
-    let stats = state.silva.get_detailed_stats().await.unwrap_or_else(|_| serde_json::json!({}));
-    let total_nodes = stats.get("node_count").and_then(|v| v.as_i64()).unwrap_or(0) as usize;
-    let nodes_by_type = stats.get("by_type").cloned().unwrap_or(serde_json::json!({}));
-
-    let all_edges = state.silva.get_all_edges().await.unwrap_or_default();
-    let total_edges = all_edges.len();
-    let mut edges_by_type: HashMap<String, usize> = HashMap::new();
-    let mut edge_node_ids: std::collections::HashSet<String> =
-        std::collections::HashSet::with_capacity(total_edges * 2);
-    let mut contradictions: usize = 0;
-    for e in &all_edges {
-        let etype = e.get("type").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-        if etype == "contradicts" || etype == "contradiction" { contradictions += 1; }
-        *edges_by_type.entry(etype).or_insert(0) += 1;
-        if let Some(s) = e.get("source").and_then(|v| v.as_str()) { edge_node_ids.insert(s.to_string()); }
-        if let Some(t) = e.get("target").and_then(|v| v.as_str()) { edge_node_ids.insert(t.to_string()); }
-    }
-
-    let connected = edge_node_ids.len();
-    let orphans = total_nodes.saturating_sub(connected);
-    // Terminal node types: legitimately isolated by design, never expected to
-    // carry edges. Counting them as "orphans" made the canary fail with 36%
-    // while real drift was hidden underneath (evidence 2026-08-30, live DB:
-    // of 2284 knowledge orphans, 95.8% were code_entity 965 + coloquio_memory
-    // 650 + agent_summary 574).
-    //   - routing_anchor: structural routing entries (already excluded before)
-    //   - code_entity: symbol-catalog entries; they get a 'references' edge
-    //     only when some memory node actually references them — unreferenced
-    //     catalog entries are terminals, not drift
-    //   - coloquio_memory: archival chat-log records of team channels
-    //   - agent_summary: durable end-of-session summaries (same rationale as
-    //     DURABLE_SUMMARY_EXCLUSION for deletion)
-    // auto_link's retrolink_orphans already tries to connect everything else
-    // (500/run, sim 0.15); what remains orphaned AFTER this exclusion is the
-    // real signal the canary must track.
-    const TERMINAL_TYPES: [&str; 4] = ["routing_anchor", "code_entity", "coloquio_memory", "agent_summary"];
-    let terminal_total: usize = TERMINAL_TYPES.iter()
-        .map(|t| nodes_by_type.get(*t).and_then(|v| v.as_i64()).unwrap_or(0) as usize)
-        .sum();
-    let orphan_terminal: usize = tokio::task::block_in_place(|| {
-        let conn = state.silva.conn.blocking_lock();
-        conn.query_row(
-            "SELECT COUNT(*) FROM nodes n
-             WHERE n.type IN ('routing_anchor','code_entity','coloquio_memory','agent_summary')
-               AND NOT EXISTS(SELECT 1 FROM edges e WHERE e.source=n.id OR e.target=n.id)",
-            [],
-            |r| r.get::<_, i64>(0),
-        ).unwrap_or(0) as usize
-    });
-    let knowledge_nodes = total_nodes.saturating_sub(terminal_total);
-    let knowledge_orphans = orphans.saturating_sub(orphan_terminal);
-    let orphan_pct = (100 * knowledge_orphans).checked_div(knowledge_nodes).unwrap_or(0);
-
-    let nodes_with_embedding = state.silva.count_nodes_with_embedding().await.unwrap_or(0);
-    let nodes_with_topic = state.silva.count_nodes_with_topic_key().await.unwrap_or(0);
-
-    let contradiction_pct = (100 * contradictions).checked_div(total_edges).unwrap_or(0);
-    // REEMBED-ARCHIVADOS (TL 29-dic, segunda pasada): la cobertura dividia por
-    // TODOS los nodos, archivados incluidos; el mantenimiento purga sus
-    // vectores en cada ciclo, asi que el porcentaje salia mas bajo que el del
-    // endpoint de re-embed y los dos numeros no cuadran. Ahora es la misma
-    // funcion embedding_coverage (excluye archivados): cuadran por
-    // construccion, igual que el endpoint D3 de mod.rs.
-    let skip_types = state
-        .config
-        .try_read()
-        .map(|c| c.memory.reindex_skip_types.clone())
-        .unwrap_or_default();
-    let embedding_coverage = state
-        .silva
-        .embedding_coverage(&skip_types)
-        .await
-        .map(|c| (100 * c.con_vector).checked_div(c.total).unwrap_or(0))
-        .unwrap_or(0);
-    let topic_key_coverage = (100 * nodes_with_topic).checked_div(total_nodes).unwrap_or(0);
-
-    let canary_assertions = serde_json::json!({
-        "orphan_pct_ok": orphan_pct < 35,
-        "contradiction_pct_ok": contradiction_pct < 15,
-        "embedding_coverage_ok": embedding_coverage > 50,
-        "overall_health": orphan_pct < 35 && contradiction_pct < 15 && embedding_coverage > 50
-    });
-
-    let summaries_created_24h = tokio::task::block_in_place(|| {
-        let conn = state.silva.conn.blocking_lock();
-        conn.query_row(
-            "SELECT COUNT(*) FROM cluster_summaries WHERE created_at > strftime('%s','now','-1 day')",
-            [],
-            |r| r.get::<_, i64>(0),
-        ).unwrap_or(0) as usize
-    });
-
-    let uptime_secs = state.start_time.elapsed().as_secs();
-    let next_run_in_secs = 3600u64.saturating_sub(uptime_secs % 3600);
-    let runs_completed = uptime_secs / 3600;
-
-    Json(serde_json::json!({
-        "status": "ok",
-        "graph": {
-            "nodes": total_nodes,
-            "edges": total_edges,
-            "orphans": orphans,
-            "orphan_pct": orphan_pct,
-            "orphans_terminal_excluded": orphan_terminal,
-            "orphans_knowledge": knowledge_orphans,
-            "knowledge_nodes": knowledge_nodes,
-            "contradiction_pct": contradiction_pct,
-            "embedding_coverage": embedding_coverage,
-            "nodes_with_embedding": nodes_with_embedding,
-            "topic_key_coverage": topic_key_coverage,
-            "nodes_with_topic_key": nodes_with_topic,
-            "nodes_by_type": nodes_by_type,
-            "edges_by_type": edges_by_type,
-        },
-        "canary_assertions": canary_assertions,
-        "summaries_created_24h": summaries_created_24h,
-        "canary_summary_inflation": {
-            "summaries_24h": summaries_created_24h,
-            "threshold": 100,
-            "alert": summaries_created_24h > 100
-        },
-        "night_consolidation": {
-            "schedule_secs": 3600,
-            "uptime_secs": uptime_secs,
-            "runs_completed": runs_completed,
-            "next_run_in_secs": next_run_in_secs,
-            "components": [
-                "dream_cycle (dedup cosine>0.92, decay 30d idle, flag contradictions)",
-                "auto_link (file_ref, tool_ref, same_topic, orphan_links, semantic_similarity)",
-                "graph_rag (cluster summaries via deep_analysis)",
-                "selective_decay",
-                "agent_consolidation"
-            ]
-        }
-    }))
-}
-
 /// GET /api/v1/dashboard/summary
 /// Returns consolidated system telemetry, interoception, hormones, and silva stats in a single call.
 pub async fn dashboard_summary_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
@@ -374,11 +232,6 @@ pub(crate) fn build_skill_sovereign_tools() -> serde_json::Value {
             "name": "tylluan_graph",
             "description": "Inspect and manipulate the SilvaDB knowledge graph directly.",
             "when_to_use": "Graph visualization, node inspection, edge queries, community detection."
-        },
-        {
-            "name": "tylluan_decide",
-            "description": "Answer a bounded, typed question (choice, score or boolean) from a closed set, or return an explicit abstention. Never a permission gate.",
-            "when_to_use": "Structured routing, risk-tier classification, or bounded semantic decisions over a system state without side effects."
         }
     ])
 }
@@ -430,14 +283,13 @@ pub async fn skill_handler(State(state): State<Arc<HttpState>>) -> impl IntoResp
             "coloquio_channels": "GET /api/v1/coloquio/channels",
             "system_status": "GET /api/v1/system/status",
             "do": "POST /api/v1/do  {intent, guild?, agent_id?, remember?}",
-            "decide": "POST /api/v1/decide  {state, questions, contract?, max_latency_ms?}",
             "memory_search": "POST /api/v1/memory/search  {query, limit?}"
         },
         "collaboration_protocol": {
             "shared_memory": "SilvaDB (silva.db) is shared across all agents. Write with tylluan_remember, read with tylluan_recall.",
             "coloquio": "Multi-agent mailbox at data/mailbox.db. Channel 'mision-activa' is the main coordination channel. Post decisions, progress, and blockers there.",
             "agent_identity": "Set agent_id on every tylluan_remember/tylluan_recall call so your contributions are attributable.",
-            "night_consolidation": "NightConsolidation runs hourly: DreamCycle (dedup+decay) + AutoLinker + GraphRAG + Leiden clustering.",
+            "night_consolidation": "NightConsolidation runs hourly: dedup+decay + AutoLinker + GraphRAG + Leiden clustering.",
             "sovereignty": "Never call external APIs. All embeddings are BGE-M3 local (ONNX). All reranking is Jina local."
         },
         "benchmarks": {
@@ -483,19 +335,19 @@ pub async fn canary_handler(State(state): State<Arc<HttpState>>) -> impl IntoRes
         }));
     }
 
-    // 2. MCP tools probe: exactly 6 sovereign tools
+    // 2. MCP tools probe: exactly 5 sovereign tools
     {
         total += 1;
         let tool_count = if let Some(ref srv_arc) = state.server {
             let srv = srv_arc.read().await;
             srv.all_tools().await.len()
         } else { 0 };
-        let ok = tool_count == 6;
+        let ok = tool_count == 5;
         if ok { passed += 1; }
         probe_results.push(serde_json::json!({
             "name": "mcp_tools",
             "pass": ok,
-            "detail": format!("{} sovereign tools registered (expected 6)", tool_count)
+            "detail": format!("{} sovereign tools registered (expected 5)", tool_count)
         }));
     }
 
@@ -861,107 +713,6 @@ pub async fn graphrag_trigger_handler(State(state): State<Arc<HttpState>>) -> im
     }))).into_response()
 }
 
-/// GET /api/v1/autoresearch/summary
-/// Returns the current state of the AutoResearch background loops, including active mutations, metrics, and calibration lineage.
-pub async fn autoresearch_summary_handler(State(_state): State<Arc<HttpState>>) -> impl IntoResponse {
-    use std::sync::atomic::Ordering;
-    use crate::memory::idle_lab::{CANDIDATE_POOL_MULT, RERANK_WINDOW, SEMANTIC_WEIGHT, DEDUP_COSINE};
-
-    let active = crate::memory::autoresearch::AUTORESEARCH_ACTIVE.load(Ordering::Relaxed);
-
-    let pool_mult = CANDIDATE_POOL_MULT.load(Ordering::Relaxed);
-    let rerank_win = RERANK_WINDOW.load(Ordering::Relaxed);
-    let sem_weight = SEMANTIC_WEIGHT.load(Ordering::Relaxed);
-    let dedup_cos = DEDUP_COSINE.load(Ordering::Relaxed);
-
-    // Parse TSV history to build lineage and current metrics
-    // D4980: sigue al DATA_DIR efectivo, no al cwd.
-    let tsv = std::fs::read_to_string(crate::config::data_file("idle_lab_results.tsv")).unwrap_or_default();
-    let mut lineage: Vec<serde_json::Value> = Vec::new();
-    let mut best_r1 = 0.65f64;
-    let mut best_r5 = 0.90f64;
-    for (step, line) in tsv.lines().filter(|l| !l.starts_with("timestamp")).enumerate() {
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() >= 8 {
-            let r1: f64 = cols[5].parse().unwrap_or(0.0);
-            let r5: f64 = cols[6].parse().unwrap_or(0.0);
-            let kept = cols[7] == "KEPT";
-            if kept { best_r1 = r1; best_r5 = r5; }
-            lineage.push(serde_json::json!({
-                "step": step + 1,
-                "target": format!("pool_mult={} rerank_win={}", cols[1], cols[2]),
-                "val": cols[1].parse::<f64>().unwrap_or(0.0),
-                "recall_1": r1,
-                "status": if kept { "Committed" } else { "Reverted" }
-            }));
-        }
-    }
-    lineage.reverse(); // most recent first
-    lineage.truncate(8);
-
-    let summary = serde_json::json!({
-        "status": if active { "Running" } else { "Idle" },
-        "current_mutation": serde_json::Value::Null,
-        "progress": {
-            "current_step": lineage.len(),
-            "total_steps": 100,
-            "last_improvement_at": 0
-        },
-        "metrics": {
-            "baseline": { "recall_1": 0.65, "recall_5": 0.90, "latency_ms": 202.0 },
-            "current": { "recall_1": best_r1, "recall_5": best_r5, "latency_ms": 202.0 }
-        },
-        "lineage": lineage,
-        "active": active,
-        "current_params": {
-            "candidate_pool_mult": pool_mult,
-            "rerank_window": rerank_win,
-            "semantic_weight": sem_weight,
-            "dedup_cosine": dedup_cos,
-        },
-        "note": "IdleLab runs during NightConsolidation (hourly). Activate via POST /api/v1/autoresearch/start"
-    });
-    Json(summary)
-}
-
-/// POST /api/v1/autoresearch/start
-/// Enables the AutoResearch daemon.
-pub async fn autoresearch_start_handler(State(_state): State<Arc<HttpState>>) -> impl IntoResponse {
-    use std::sync::atomic::Ordering;
-    crate::memory::autoresearch::AUTORESEARCH_ACTIVE.store(true, Ordering::Relaxed);
-    Json(serde_json::json!({ "status": "Started", "active": true }))
-}
-
-/// POST /api/v1/autoresearch/stop
-/// Disables the AutoResearch daemon.
-pub async fn autoresearch_stop_handler(State(_state): State<Arc<HttpState>>) -> impl IntoResponse {
-    use std::sync::atomic::Ordering;
-    crate::memory::autoresearch::AUTORESEARCH_ACTIVE.store(false, Ordering::Relaxed);
-    Json(serde_json::json!({ "status": "Stopped", "active": false }))
-}
-
-/// POST /api/v1/autoresearch/evaluate
-/// Runs a single organic optimization experiment on demand and returns the status.
-pub async fn autoresearch_evaluate_handler(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
-    let data_dir = std::path::PathBuf::from("data");
-    let idle_lab = crate::memory::idle_lab::IdleLab::new(state.silva.clone(), &data_dir);
-    let engine = state.matcher.engine();
-    let reranker_arc = if let Some(ref s) = state.server {
-        let s_read = s.read().await;
-        s_read.reranker.get()
-    } else {
-        None
-    };
-
-    // Run exactly 1 experiment. It will mutate the atomic parameters and log to the TSV file.
-    idle_lab.run_experiments(engine.as_deref(), reranker_arc.as_deref(), 1).await;
-
-    Json(serde_json::json!({
-        "status": "Success",
-        "experiment_run": true
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,7 +728,6 @@ mod tests {
             "tylluan_recall",
             "tylluan_think",
             "tylluan_graph",
-            "tylluan_decide",
         ]
         .into_iter()
         .collect();
@@ -989,8 +739,8 @@ mod tests {
             .collect();
         assert_eq!(
             kernel_set.len(),
-            6,
-            "TylluanServer::kernel_tools() must contain all 6 sovereign tools"
+            5,
+            "TylluanServer::kernel_tools() must contain all 5 sovereign tools"
         );
 
         let skill_tools = build_skill_sovereign_tools();

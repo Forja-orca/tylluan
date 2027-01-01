@@ -7,7 +7,6 @@ Programar una tarea repetida cada N minutos, listarlas o cancelarlas.
 
 import asyncio
 import json
-import logging
 import os
 import time
 from pathlib import Path

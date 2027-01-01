@@ -86,7 +86,6 @@ const OPERATOR_SWEEP: &[(&str, &str)] = &[
     ("POST", "/api/v1/memory/quarantine"),
     ("DELETE", "/api/v1/silva/nodes/n1"),
     ("POST", "/api/v1/silva/consolidate"),
-    ("GET", "/api/v1/decide/shadow"),
     ("GET", "/api/v1/silva/conflicted"),
     ("POST", "/api/v1/mcp/external/discover"),
     ("PUT", "/api/v1/federation/peers/p/permissions"),
