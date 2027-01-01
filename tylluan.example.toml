@@ -559,6 +559,16 @@ shutdown_force_exit = false
 # groups = ["tylluan-familia"]
 # revoked = false
 
+# Invitado desde otro equipo por un enlace cifrado (iroh), sin abrir puertos.
+# Apagado por defecto. Solo entran las claves de `allow` (la da el visitante con
+# `tylluan-cli link --my-id`) y solo llegan a su canal de invitado. Quitar una
+# clave corta la conexion sin reiniciar. El identificador de este nodo sale en el
+# registro al arrancar; el visitante conecta con `tylluan-cli link <id>`.
+# [guest_link]
+# enabled = true
+# relay = "default"   # "disabled" (solo ruta directa) o la URL de un rele propio
+# allow = []
+
 [defense]
 # Oleada 4 (E/F/G): la lechuza vigila tu territorio sin atar a tu agente.
 # Todo interruptor es tuyo, en lenguaje llano, y apagarlo no rompe nada.
