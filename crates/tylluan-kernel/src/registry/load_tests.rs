@@ -281,7 +281,7 @@ async fn one_deadline_covers_queue_and_execution() {
         tokio::spawn(async move { h.call_tool("g", params()).await })
     };
     let t0 = Instant::now();
-    let mut tasks: Vec<_> = (0..3).map(|_| call()).collect();
+    let tasks: Vec<_> = (0..3).map(|_| call()).collect();
     while fake.calls.load(Ordering::SeqCst) < 3 {
         assert!(t0.elapsed() < Duration::from_secs(2), "the three slots never filled");
         tokio::time::sleep(Duration::from_millis(5)).await;
