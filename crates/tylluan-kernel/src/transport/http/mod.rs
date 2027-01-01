@@ -752,7 +752,16 @@ pub async fn start_http_server(
     // H-17: credencial para el shutdown del kernel anterior (clase Operador).
     let master_token = state.auth_token.clone();
     let pairing_state = state.clone();
+    let link_config = state.config.clone();
     let app = build_router(state);
+    let link = link_config.read().await.guest_link.clone();
+    if link.enabled {
+        match start_guest_link(&link, app.clone(), link_config.clone(), shutdown_token.clone()).await
+        {
+            Ok(id) => info!("\u{1F517} Guest link on, this node is {id}"),
+            Err(e) => warn!("\u{1F517} Guest link not started: {e}"),
+        }
+    }
     
     // D-94: `active_port.json` belongs to the instance DATA_DIR (same root as
     // the PID file), never to `./data` of whatever the cwd happens to be.
@@ -829,6 +838,20 @@ pub async fn start_http_server(
     Ok(())
 }
 
+
+async fn start_guest_link(
+    link: &crate::config::GuestLinkConfig,
+    app: Router,
+    config: Arc<tokio::sync::RwLock<crate::config::TylluanConfig>>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<String> {
+    use crate::transport::guest_link;
+    let key = guest_link::load_or_create_key(&crate::config::data_dir())?;
+    let endpoint = guest_link::bind(key, &link.relay, vec![guest_link::ALPN.to_vec()]).await?;
+    let id = endpoint.id().to_string();
+    tokio::spawn(guest_link::serve(endpoint, app, config, shutdown));
+    Ok(id)
+}
 
 /// Compatibility entry point \u{2014} called by main.rs.
 /// Constructs the full HttpState (broadcast channels, heartbeat, metrics broadcaster)
