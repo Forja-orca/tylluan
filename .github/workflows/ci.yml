@@ -69,6 +69,7 @@ jobs:
       - run: cargo test -p tylluan-kernel --test search_bank
       - run: cargo test -p tylluan-kernel --test invitados_y_privacidad
       - run: cargo test -p tylluan-kernel --test vault_http_test
+      - run: cargo test -p tylluan-kernel --test invitado_remoto_sin_maestro
       - run: cargo test -p tylluan-cli
       # Oleada4 (higiene CI): los tests de tylluan-link no los corria ningun
       # workflow (solo `cargo check --features mainline-dht` abajo), y la

@@ -1694,6 +1694,11 @@ pub async fn bearer_auth_middleware(
                 (false, AclAuthKind::MasterToken)
             }
         }
+        // Sin token maestro (dev_mode) el invitado remoto sigue entrando: su
+        // credencial la emitio el operador y solo abre su canal.
+        else if presents_guest_token && extract_token(&headers, "").is_some() {
+            (true, AclAuthKind::AgentToken)
+        }
         else {
             warn!(
                 "🚫 AUTH_FAILURE: no Master Token configured, and the dev_mode bypass only covers a loopback peer."
