@@ -7,7 +7,6 @@ use axum::{
 use std::sync::Arc;
 use serde::Deserialize;
 use crate::transport::http::HttpState;
-use crate::federation::nebula::{authorize_peer, authorize_peer_member, CircleAction};
 use crate::federation::permissions;
 use crate::security::limits;
 
@@ -111,16 +110,6 @@ async fn reload_peers_cache(state: &Arc<HttpState>) {
     }
 }
 
-/// Oleada3-D: circulo Nebula configurado por el operador (clon pequeno;
-/// `None`/apagado = la puerta no manda y la ruta sigue como siempre).
-async fn circle_config(state: &Arc<HttpState>) -> Option<tylluan_common::nebula_circle::Circle> {
-    state.config.read().await.federation.circle.clone()
-}
-
-fn now_unix() -> u64 {
-    now_secs().max(0) as u64
-}
-
 // ── ADR-019 step 2: shared peer gates ────────────────────────────────────────
 //
 // THE single ingestion helper (used by receive / pull manual / sync_both /
@@ -208,28 +197,10 @@ pub async fn ingest_from_peer(
     }
     let topic_key = envelope.node.get("topic_key").and_then(|v| v.as_str());
     let space = permissions::resolve_space(topic_key, raw_meta);
-    // Oleada3-D: con el circulo encendido manda authorize() (miembro ligado
-    // al par autenticado + shared_spaces + permiso del par); apagado/ausente
-    // sigue el permiso por par de siempre. Denegado auditado en llano.
-    let circle = circle_config(state).await;
-    match authorize_peer(
-        circle.as_ref(),
-        peer,
-        &CircleAction::ReceiveSpace(space.clone()),
-        now_unix(),
-    ) {
-        Some(decision) if !decision.allowed => {
-            let reason = decision.reasons.join("; ");
-            permissions::audit_permission_denied(&peer.name, flow, "federation", "sync", &reason);
-            return IngestOutcome::Denied(reason);
-        }
-        Some(_) => {}
-        None if !peer.permissions.may_receive_space(&space) => {
-            let reason = format!("space '{space}' not allowed (direction receive)");
-            permissions::audit_permission_denied(&peer.name, flow, "federation", "sync", &reason);
-            return IngestOutcome::Denied(reason);
-        }
-        None => {}
+    if !peer.permissions.may_receive_space(&space) {
+        let reason = format!("space '{space}' not allowed (direction receive)");
+        permissions::audit_permission_denied(&peer.name, flow, "federation", "sync", &reason);
+        return IngestOutcome::Denied(reason);
     }
 
     let mut meta: serde_json::Value = serde_json::from_str(raw_meta).unwrap_or_else(|_| serde_json::json!({}));
@@ -280,21 +251,6 @@ pub async fn push_body_for_peer(
     state: &Arc<HttpState>,
     peer: &crate::federation::FederationPeer,
 ) -> Vec<tylluan_link::identity::SignedEnvelope> {
-    // Oleada3-D: circulo encendido y par no miembro/revocado/caducado ->
-    // no se envia nada y se audita una vez por par (no por nodo).
-    let circle = circle_config(state).await;
-    if let Some(decision) = authorize_peer_member(circle.as_ref(), peer, now_unix())
-        && !decision.allowed
-    {
-        permissions::audit_permission_denied(
-            &peer.name,
-            "push",
-            "federation",
-            "sync",
-            &decision.reasons.join("; "),
-        );
-        return Vec::new();
-    }
     let Ok(nodes) = state.silva.get_shareable_nodes().await else {
         return Vec::new();
     };
@@ -306,18 +262,7 @@ pub async fn push_body_for_peer(
             continue; // echo-loop prevention (unchanged)
         }
         let space = permissions::resolve_space(node.topic_key.as_deref(), &node.metadata);
-        // Con circulo encendido: shared_spaces Y permiso del par (authorize).
-        // La exclusion por espacio en envio es filtro de politica (trace),
-        // como antes; el denegado de miembro ya se audito arriba.
-        let allowed = match authorize_peer(
-            circle.as_ref(),
-            peer,
-            &CircleAction::SendSpace(space.clone()),
-            now_unix(),
-        ) {
-            Some(decision) => decision.allowed,
-            None => peer.permissions.may_send_space(&space),
-        };
+        let allowed = peer.permissions.may_send_space(&space);
         if !allowed {
             excluded_by_policy += 1;
             continue;
@@ -793,17 +738,6 @@ pub async fn federation_sync_export(
         None => return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Unauthorized"}))).into_response(),
     };
 
-    // Oleada3-D: circulo encendido y par autenticado no miembro/revocado/
-    // caducado -> 403 en llano y auditado, antes de mirar ningun nodo.
-    let circle = circle_config(&state).await;
-    if let Some(decision) = authorize_peer_member(circle.as_ref(), &peer, now_unix())
-        && !decision.allowed
-    {
-        let reason = decision.reasons.join("; ");
-        permissions::audit_permission_denied(&peer.name, "export", "federation", "sync", &reason);
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": reason}))).into_response();
-    }
-
     let requested_include_received =
         params.get("include_received").map(|v| v == "true").unwrap_or(false);
     let operator_allows_transitive =
@@ -841,16 +775,7 @@ pub async fn federation_sync_export(
         .into_iter()
         .filter(|n| {
             let space = permissions::resolve_space(n.topic_key.as_deref(), &n.metadata);
-            // Con circulo encendido manda authorize (shared_spaces + par).
-            let allowed = match authorize_peer(
-                circle.as_ref(),
-                &peer,
-                &CircleAction::SendSpace(space.clone()),
-                now_unix(),
-            ) {
-                Some(decision) => decision.allowed,
-                None => peer.permissions.may_send_space(&space),
-            };
+            let allowed = peer.permissions.may_send_space(&space);
             if !allowed { excluded_by_policy += 1; }
             allowed
         })

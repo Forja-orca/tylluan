@@ -272,7 +272,7 @@
       "sources": [
         {
           "path": "crates/tylluan-kernel/src/federation/mod.rs",
-          "line": 63,
+          "line": 62,
           "symbol": "PeerDb",
           "label": "PeerDb"
         }

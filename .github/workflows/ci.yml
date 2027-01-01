@@ -77,8 +77,8 @@ jobs:
       # puerta local sobre 1fa103da: 115 tests, 19 s. Mismo comando que
       # scripts/verify.sh ya exige en local.
       - run: cargo test -p tylluan-link --tests
-      # Oleada4 (higiene CI): tylluan-common cambia en la oleada (circulo
-      # Nebula) y tampoco lo corria ningun workflow; tylluan-fsrs solo lo
+      # Oleada4 (higiene CI): tylluan-common cambia en la oleada y tampoco
+      # lo corria ningun workflow; tylluan-fsrs solo lo
       # corria verify.sh en local pese a que su conteo va en README/AGENTS.
       # Medido en verde en la puerta local sobre 1fa103da: common 15 tests,
       # fsrs 12 tests. tylluan-evals no cambia en la oleada4 y sigue sin

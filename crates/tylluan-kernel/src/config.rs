@@ -555,28 +555,12 @@ pub struct FederationConfig {
     /// convergence on a beefy deployment.
     #[serde(default = "default_sync_interval")]
     pub sync_interval_ms: u64,
-    /// Circulo Nebula entre hogares (oleada3-D): puerta de autorizacion de
-    /// la replicacion/dispatch entre hogares. Interruptores del operador
-    /// en llano, en `tylluan.toml`:
-    ///
-    /// ```toml
-    /// [federation.circle]
-    /// enabled = true              # defecto: sin seccion o false = no manda
-    /// shared_spaces = ["familia"] # que puede replicarse; vacio = nada
-    /// # allow_dangerous_dispatch = false  # puerta dura bash/filesystem/code
-    /// [[federation.circle.members]]
-    /// name = "casa-b"             # miembro; groups/revoked/cert_not_after_unix opcionales
-    /// peer = "casa-b"             # par de federacion autenticado ligado (defecto: name)
-    /// ```
-    ///
-    /// Sin seccion o con `enabled = false` la federacion sigue como
-    /// siempre (permisos por par, sin friccion). Encendido, solo replican
-    /// los miembros ligados a un par autenticado, solo los
-    /// `shared_spaces` tambien concedidos a ese par, y el dispatch remoto
-    /// exige la lista del par (peligroso: ademas
-    /// `allow_dangerous_dispatch`). La lectura/escritura local no se toca.
+    /// [federation.circle] (circulo entre hogares, oleada3-D): se retiro
+    /// con el CAMINO_AL_CIERRE 5.3. Se acepta y no se usa, para que una
+    /// config vieja con esa seccion no impida arrancar (la seccion queda
+    /// ignorada; los permisos por par mandan como siempre).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub circle: Option<tylluan_common::nebula_circle::Circle>,
+    pub circle: Option<Value>,
     /// B28 (pentest oleada 3) — interruptor del operador «permitir
     /// replicación transitiva». El circulo de pares aprobados es el
     /// territorio; reenviar lo recibido a otro par es cruzar de un
@@ -5380,6 +5364,13 @@ impl TylluanConfig {
         if cfg.proxy.is_some() {
             warn!("seccion heredada [proxy] ignorada: quitala de tylluan.toml");
         }
+        if cfg.federation.circle.is_some() {
+            warn!(
+                "seccion heredada [federation.circle] ignorada: el circulo Nebula se retiro y sus \
+                 restricciones (revocados, caducados, shared_spaces, dispatch peligroso) ya NO se aplican; \
+                 revisa los permisos por par y quita la seccion"
+            );
+        }
         if cfg.tui.is_some() {
             warn!("seccion heredada [tui] ignorada: quitala de tylluan.toml");
         }
@@ -6295,8 +6286,6 @@ mod tests {
             ("[security.sentinel]\nenabledd = true\n", "enabledd"),
             ("[security.guardian_cedar]\nmodee = \"off\"\n", "modee"),
             ("[federation]\nallow_transitive_replicationn = true\n", "allow_transitive_replicationn"),
-            ("[federation.circle]\nenabledd = true\n", "enabledd"),
-            ("[[federation.circle.members]]\nname = \"casa-b\"\nrevokedd = true\n", "revokedd"),
             ("[securty]\nencrypt_at_rest = true\n", "securty"),
             ("[performance]\nreindex_interval_sec = 600\n", "reindex_interval_sec"),
         ] {
@@ -6385,14 +6374,17 @@ mod tests {
         assert!(on.federation.allow_transitive_replication);
     }
 
-    /// Oleada3-D: el circulo Nebula nace ausente (no manda); el operador lo
-    /// enciende en llano con miembros ligados a pares y espacios a replicar.
+    /// El circulo (oleada3-D) se retiro con el CAMINO_AL_CIERRE 5.3: la
+    /// seccion [federation.circle] es legada. Una config vieja con ella
+    /// debe seguir parseando (no impedir el arranque); su contenido ya no
+    /// lo lee nadie.
     #[test]
-    fn federation_circle_defaults_off_and_parses_minimal_toml() {
+    fn federation_circle_legacy_section_parses_and_is_ignored() {
         let omitted: TylluanConfig = toml::from_str("").expect("empty config parses");
         assert!(omitted.federation.circle.is_none(), "sin seccion no hay circulo");
         assert!(FederationConfig::default().circle.is_none());
 
+        // Config vieja con la seccion completa: parsea y no bloquea.
         let cfg: TylluanConfig = toml::from_str(
             "[federation.circle]\n\
              enabled = true\n\
@@ -6400,22 +6392,10 @@ mod tests {
              [[federation.circle.members]]\n\
              name = \"casa-b\"\n\
              peer = \"hogar-b\"\n\
-             groups = [\"tylluan-familia\"]\n\
-             [[federation.circle.members]]\n\
-             name = \"casa-a\"\n",
+             groups = [\"tylluan-familia\"]\n",
         )
-        .expect("minimal [federation.circle] parses");
-        let circle = cfg.federation.circle.expect("circulo presente");
-        assert!(circle.enabled);
-        assert_eq!(circle.shared_spaces, vec!["familia".to_string()]);
-        assert!(!circle.allow_dangerous_dispatch, "peligroso apagado por defecto");
-        assert_eq!(circle.members[0].peer_name(), "hogar-b");
-        assert_eq!(circle.members[1].peer_name(), "casa-a", "sin peer, el nombre");
-
-        // Presente pero apagado: el interruptor es del operador.
-        let off: TylluanConfig = toml::from_str("[federation.circle]\n")
-            .expect("circle section without enabled parses");
-        assert!(!off.federation.circle.expect("presente").enabled);
+        .expect("legacy [federation.circle] parses");
+        assert!(cfg.federation.circle.is_some(), "la seccion heredada se acepta");
     }
 
     #[test]

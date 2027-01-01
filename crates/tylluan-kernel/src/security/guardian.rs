@@ -250,25 +250,6 @@ pub struct PeerFact {
     pub dispatch_allow: Vec<String>,
 }
 
-/// G-11: miembro del circulo Nebula tal como lo configuro el operador.
-/// La foto lleva el circulo entero: sin el, un miembro revocado con el
-/// par aprobado y replica configurada pasaba en verde en el doctor
-/// aunque la puerta viva denegara (falso verde frente al claim 12/12).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CircleMemberFact {
-    pub name: String,
-    pub peer: String,
-    pub revoked: bool,
-    pub expired: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CircleFact {
-    pub enabled: bool,
-    pub shared_spaces: Vec<String>,
-    pub members: Vec<CircleMemberFact>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GuardianSnapshot {
     pub routes: Vec<RouteFact>,
@@ -282,9 +263,6 @@ pub struct GuardianSnapshot {
     pub egress: Vec<EgressFact>,
     pub destructions: Vec<DestructionFact>,
     pub peers: Vec<PeerFact>,
-    /// Circulo Nebula de la config (`None` = sin seccion). Solo juzga
-    /// G-11 cuando el operador lo encendio.
-    pub circle: Option<CircleFact>,
     /// Fuentes reales que no se pudieron leer al construir la foto
     /// (nombre + motivo). Entran como G-07: estado malformado tratado
     /// como sospechoso, nunca tragado en silencio.
@@ -596,10 +574,8 @@ fn evaluate_rust(snapshot: &GuardianSnapshot) -> GuardianReport {
         }
     }
 
-    // G-11: par no aprobado con replica (envio o recepcion)/dispatch,
-    // espacio prohibido en cualquier direccion, y circulo Nebula:
-    // miembro revocado/caducado, vinculo ambiguo o miembro sin par
-    // aprobado con replica efectiva configurada.
+    // G-11: par no aprobado con replica (envio o recepcion)/dispatch y
+    // espacio prohibido en cualquier direccion.
     for peer in &snapshot.peers {
         let all_spaces: Vec<&String> =
             peer.send_spaces.iter().chain(peer.receive_spaces.iter()).collect();
@@ -629,62 +605,6 @@ fn evaluate_rust(snapshot: &GuardianSnapshot) -> GuardianReport {
             ));
         }
     }
-    if let Some(circle) = &snapshot.circle
-        && circle.enabled
-    {
-        for member in &circle.members {
-            let bound: Vec<&CircleMemberFact> = circle
-                .members
-                .iter()
-                .filter(|m| m.peer == member.peer)
-                .collect();
-            let first_of_binding = bound.first().is_some_and(|m| m.name == member.name);
-            let peer = snapshot.peers.iter().find(|p| p.name == member.peer);
-            let effective_spaces: Vec<String> = peer
-                .map(|p| {
-                    p.send_spaces
-                        .iter()
-                        .chain(p.receive_spaces.iter())
-                        .filter(|s| circle.shared_spaces.iter().any(|shared| shared == *s))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            let dispatch_configured =
-                peer.is_some_and(|p| !p.dispatch_allow.is_empty());
-            let replica_effective =
-                !effective_spaces.is_empty() || dispatch_configured;
-            if (member.revoked || member.expired) && replica_effective {
-                findings.push(finding(
-                    "G-11", "alta", member.name.clone(),
-                    format!(
-                        "miembro del circulo {} con replica efectiva configurada (espacios: {}; dispatch: {})",
-                        if member.revoked { "revocado" } else { "con certificado caducado" },
-                        effective_spaces.join(", "),
-                        if dispatch_configured { "si" } else { "no" }
-                    ),
-                    format!("El miembro {} del circulo esta {} y aun tiene replica o dispatch configurado hacia su par {}: la puerta viva lo deniega, pero la configuracion sigue apuntando a el. Retira esa replica o vuelve a aprobarlo si es legitimo.", member.name, if member.revoked { "revocado" } else { "caducado" }, member.peer),
-                ));
-            }
-            if first_of_binding && bound.len() > 1 && replica_effective {
-                findings.push(finding(
-                    "G-11", "alta", member.peer.clone(),
-                    format!("vinculo ambiguo del circulo: {} miembros ligados al mismo par con replica efectiva", bound.len()),
-                    format!("Hay {} miembros del circulo ligados al par {} y replica configurada: la puerta viva deniega por ambiguo. Deja un solo miembro por par.", bound.len(), member.peer),
-                ));
-            }
-            if first_of_binding
-                && !circle.shared_spaces.is_empty()
-                && peer.is_none_or(|p| !p.approved)
-            {
-                findings.push(finding(
-                    "G-11", "alta", member.name.clone(),
-                    format!("miembro del circulo sin par aprobado ({}) con espacios compartidos configurados: {}", member.peer, circle.shared_spaces.join(", ")),
-                    format!("El miembro {} del circulo no tiene un par de federacion aprobado ({}) y el circulo tiene espacios compartidos: nada deberia replicar hacia el hasta aprobar el par.", member.name, member.peer),
-                ));
-            }
-        }
-}
 
     findings.sort_by(|a, b| (&a.rule, &a.subject, &a.detail).cmp(&(&b.rule, &b.subject, &b.detail)));
     findings.dedup();
@@ -881,25 +801,6 @@ pub fn kernel_snapshot_at(
         }
         _ => data_dir.join("silva.db"),
     };
-    let circle = config.and_then(|cfg| cfg.federation.circle.as_ref()).map(|circle| {
-        let now = chrono::Utc::now().timestamp();
-        CircleFact {
-            enabled: circle.enabled,
-            shared_spaces: circle.shared_spaces.clone(),
-            members: circle
-                .members
-                .iter()
-                .map(|m| CircleMemberFact {
-                    name: m.name.clone(),
-                    peer: m.peer_name().to_string(),
-                    revoked: m.revoked,
-                    expired: m
-                        .cert_not_after_unix
-                        .is_some_and(|until| (until as i64) <= now),
-                })
-                .collect(),
-        }
-    });
     let config = match config {
         Some(cfg) => ConfigFacts {
             readable: true,
@@ -921,7 +822,6 @@ pub fn kernel_snapshot_at(
     let mut snapshot = GuardianSnapshot {
         routes,
         config,
-        circle,
         now_unix: Some(chrono::Utc::now().timestamp()),
         ..Default::default()
     };
@@ -2071,52 +1971,6 @@ mod tests {
             PeerFact { name: "amigo".into(), approved: true, send_spaces: vec![], receive_spaces: vec!["proyecto".into()], dispatch_allow: vec![] },
         ];
         assert_eq!(reglas_disparadas(&s), ["G-11", "G-11"]);
-
-        // G-11 circulo: miembro revocado/caducado con par aprobado y
-        // replica efectiva dispara; circulo apagado no juzga; miembro
-        // sin par aprobado con espacios compartidos dispara.
-        let peer_ok = PeerFact {
-            name: "casa-b".into(), approved: true,
-            send_spaces: vec!["familia".into()], receive_spaces: vec![],
-            dispatch_allow: vec![],
-        };
-        let mut s = foto_con_hechos();
-        s.peers = vec![peer_ok.clone()];
-        s.circle = Some(CircleFact {
-            enabled: true,
-            shared_spaces: vec!["familia".into()],
-            members: vec![CircleMemberFact {
-                name: "casa-b".into(), peer: "casa-b".into(),
-                revoked: true, expired: false,
-            }],
-        });
-        assert_eq!(reglas_disparadas(&s), ["G-11"], "revocado con replica efectiva");
-        s.circle.as_mut().unwrap().members[0].revoked = false;
-        s.circle.as_mut().unwrap().members[0].expired = true;
-        assert_eq!(reglas_disparadas(&s), ["G-11"], "caducado con replica efectiva");
-        s.circle.as_mut().unwrap().enabled = false;
-        assert!(reglas_disparadas(&s).is_empty(), "circulo apagado no juzga");
-        let mut s = foto_con_hechos();
-        s.circle = Some(CircleFact {
-            enabled: true,
-            shared_spaces: vec!["familia".into()],
-            members: vec![CircleMemberFact {
-                name: "casa-c".into(), peer: "casa-c".into(),
-                revoked: false, expired: false,
-            }],
-        });
-        assert_eq!(reglas_disparadas(&s), ["G-11"], "miembro sin par aprobado");
-        let mut s = foto_con_hechos();
-        s.peers = vec![peer_ok];
-        s.circle = Some(CircleFact {
-            enabled: true,
-            shared_spaces: vec!["familia".into()],
-            members: vec![CircleMemberFact {
-                name: "casa-b".into(), peer: "casa-b".into(),
-                revoked: false, expired: false,
-            }],
-        });
-        assert!(reglas_disparadas(&s).is_empty(), "control circulo limpio");
 
         // G-07 fuente ilegible nombrada, no tragada.
         let mut s = foto_con_hechos();
