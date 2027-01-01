@@ -8,9 +8,9 @@
 use tylluan_kernel::memory::silva::SilvaDB;
 
 /// Queries whose expected document must be in the first five results.
-const FLOOR_TOP5: usize = 26;
+const FLOOR_TOP5: usize = 62;
 /// Queries whose expected document must come first.
-const FLOOR_TOP1: usize = 26;
+const FLOOR_TOP1: usize = 61;
 
 const BANK: &str = include_str!("../../../scripts/bench/search_bank.json");
 
