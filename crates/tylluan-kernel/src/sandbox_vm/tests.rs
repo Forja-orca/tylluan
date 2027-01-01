@@ -17,6 +17,7 @@ type Guest = Box<dyn Fn(&Path, &str) -> Output + Send + Sync>;
 struct FakeMsb {
     version: &'static str,
     missing: bool,
+    listing: &'static str,
     calls: Mutex<Vec<Vec<String>>>,
     mounts: Mutex<std::collections::HashMap<String, PathBuf>>,
     guest: Guest,
@@ -35,6 +36,7 @@ impl FakeMsb {
         Self {
             version: "msb 0.8.7",
             missing: false,
+            listing: "",
             calls: Mutex::new(Vec::new()),
             mounts: Mutex::default(),
             guest: Box::new(guest),
@@ -69,6 +71,7 @@ impl MsbRunner for FakeMsb {
         self.calls.lock().unwrap().push(args.to_vec());
         Ok(match args[0].as_str() {
             "--version" => ok(self.version),
+            "list" => ok(self.listing),
             "create" => {
                 let spec = value_of(args, "--mount-dir");
                 let host = spec.strip_suffix(":/workspace").expect("guest dir");
@@ -212,7 +215,7 @@ async fn defaults_are_no_network_two_cores_4g_and_a_time_limit() {
     let exec = &r.msb.calls_of("exec")[0];
     assert_eq!(value_of(exec, "--timeout"), "60s");
     assert_eq!(&exec[exec.len() - 4..], ["--", "sh", "-c", "echo hi"]);
-    assert_eq!(r.msb.verbs(), ["--version", "create", "exec", "rm"]);
+    assert_eq!(r.msb.verbs(), ["--version", "list", "create", "exec", "rm"]);
 }
 
 #[tokio::test]
@@ -489,6 +492,30 @@ async fn a_restricted_caller_stays_inside_its_root() {
 }
 
 #[tokio::test]
+async fn dead_machines_of_an_earlier_kernel_are_removed_once() {
+    let mut msb = FakeMsb::new(|_, _| ok(""));
+    msb.listing = "NAME IMAGE STATUS CREATED\n\
+        tylluan-sbx-aaa python crashed 2027-01-01 05:35:42\n\
+        tylluan-sbx-bbb python stopped 2027-01-01 05:35:42\n\
+        tylluan-sbx-ccc python running 2027-01-01 05:35:42\n\
+        somebody-else python crashed 2027-01-01 05:35:42\n";
+    let r = rig_with(msb, false);
+    call(&r, own(), json!({"command": "x"})).await.unwrap();
+    call(&r, own(), json!({"command": "x"})).await.unwrap();
+    let removed: Vec<String> = r
+        .msb
+        .calls_of("rm")
+        .iter()
+        .map(|c| c.last().unwrap().clone())
+        .collect();
+    assert_eq!(r.msb.calls_of("list").len(), 1);
+    assert_eq!(removed.iter().filter(|n| *n == "tylluan-sbx-aaa").count(), 1);
+    assert_eq!(removed.iter().filter(|n| *n == "tylluan-sbx-bbb").count(), 1);
+    assert!(!removed.iter().any(|n| n == "tylluan-sbx-ccc"), "in use");
+    assert!(!removed.iter().any(|n| n == "somebody-else"), "not ours");
+}
+
+#[tokio::test]
 async fn the_spare_is_used_once_and_replaced() {
     let r = rig_with(FakeMsb::new(|_, _| ok("")), true);
     r.service.refill().await.unwrap();
@@ -542,7 +569,7 @@ async fn a_machine_that_does_not_boot_runs_nothing_and_is_removed() {
         .await
         .unwrap_err();
     assert!(e.to_string().contains("no hypervisor"), "{e}");
-    assert_eq!(msb.0.verbs(), ["--version", "create", "rm"]);
+    assert_eq!(msb.0.verbs(), ["--version", "list", "create", "rm"]);
 }
 
 fn shell(script: &str) -> (PathBuf, Vec<String>) {
