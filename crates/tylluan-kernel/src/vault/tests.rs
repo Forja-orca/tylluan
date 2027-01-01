@@ -144,7 +144,7 @@ fn secretos_sembrados_no_aparecen_en_ningun_sitio() {
     let hits = lab.store.search("zanahoria", None, 50).unwrap();
     assert_eq!(hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), vec!["app.py"]);
     for q in [secreto, "abcd1234efgh5678"] {
-        assert!(lab.store.search(q, None, 50).unwrap().is_empty(), "{q} no debe indexarse");
+        assert!(lab.store.search(q, None, 50).unwrap().is_empty(), "un secreto quedo indexado");
     }
     let code = lab.store.read(id, "app.py", 1, 10).unwrap().text;
     assert!(!code.contains("abcd1234efgh5678"), "{code}");
