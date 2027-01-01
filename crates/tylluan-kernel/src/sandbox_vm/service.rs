@@ -17,6 +17,7 @@ const SPARE_LIFE_SECS: u64 = 1800;
 /// A spare older than this could expire in the middle of a command.
 const SPARE_MAX_AGE: Duration = Duration::from_secs(SPARE_LIFE_SECS - MAX_TIMEOUT_SECS - 60);
 const MAX_RUNNING: usize = 2;
+const NAME_PREFIX: &str = "tylluan-sbx-";
 const MAX_PENDING_PER_OWNER: usize = 8;
 const MAX_PENDING: usize = 32;
 
@@ -92,6 +93,7 @@ pub struct SandboxService {
     prewarm: bool,
     spare: Mutex<Option<Machine>>,
     warming: tokio::sync::Mutex<()>,
+    swept: tokio::sync::OnceCell<()>,
     running: tokio::sync::Semaphore,
     pending: Mutex<Vec<Pending>>,
 }
@@ -112,6 +114,7 @@ impl SandboxService {
             prewarm,
             spare: Mutex::new(None),
             warming: tokio::sync::Mutex::new(()),
+            swept: tokio::sync::OnceCell::new(),
             running: tokio::sync::Semaphore::new(MAX_RUNNING),
             pending: Mutex::new(Vec::new()),
         }
@@ -145,10 +148,29 @@ impl SandboxService {
         }
     }
 
+    /// Removes the dead machines a killed kernel left behind. Running ones
+    /// stay: they may belong to another instance and expire by themselves.
+    async fn sweep(&self) {
+        let Ok(out) = self.msb(vec!["list".into()], CONTROL_LIMIT).await else {
+            return;
+        };
+        for line in out.stdout.lines() {
+            let mut cols = line.split_whitespace();
+            let (Some(name), Some(_image), Some(status)) = (cols.next(), cols.next(), cols.next())
+            else {
+                continue;
+            };
+            if name.starts_with(NAME_PREFIX) && matches!(status, "crashed" | "stopped") {
+                self.destroy(name).await;
+            }
+        }
+    }
+
     async fn boot(&self, image: &str, network: bool) -> Result<Machine, SandboxError> {
+        self.swept.get_or_init(|| self.sweep()).await;
         let staging = Staging::new(&self.base)?;
         let name = format!(
-            "tylluan-sbx-{}",
+            "{NAME_PREFIX}{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         );
         let mount = plain_path(&staging.work())?;
