@@ -8,7 +8,6 @@ use rusqlite::params;
 use std::sync::Arc;
 use tylluan_link::identity::NodeIdentity;
 
-pub mod nebula;
 pub mod permissions;
 
 pub use permissions::PeerPermissions;

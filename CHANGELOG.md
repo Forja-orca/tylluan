@@ -6,6 +6,12 @@ All notable changes to Tylluan are documented here.
 
 ## [Unreleased]
 
+### Removed
+- Nebula circles (`[federation.circle]`, `tylluan-cli nebula check|emit`): the link between machines is now
+  `[guest_link]`. An old config with the section still starts, with a warning. **If you had a circle enabled,
+  its restrictions (revocation, expiry, `shared_spaces`, dangerous dispatch) no longer apply**: review the
+  per-peer permissions, which remain deny-by-default.
+
 ### Installation
 - A clean install now registers the 20 catalog guilds it never reached (`781fa18e`, U16), and the Linux one-liner uses
   `bash` as documented (`2b09085d`).

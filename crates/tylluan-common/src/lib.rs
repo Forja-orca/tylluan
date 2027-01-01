@@ -10,4 +10,3 @@ pub mod types;
 pub mod constants;
 pub mod error;
 pub mod text_tokenizer;
-pub mod nebula_circle;

@@ -75,8 +75,8 @@ snapshot yields the same report byte for byte. Since oleada 3 all 12
 rules evaluate real sources: route inventory and loaded config
 (G-01, G-02, G-06, G-07, G-12), pending plans (G-03), journal tool
 uses and hash chain (G-04, G-05), tool consents (G-08), egress
-(G-09), recent destructions (G-10) and federation peers plus the
-Nebula circle, including receive spaces and revoked/expired members
+(G-09), recent destructions (G-10) and federation peers, including
+receive spaces and unapproved peers with replication configured
 (G-11). An unreadable source is a named G-07 finding, never silently
 green; a rule that cannot run (Cedar error) is listed in
 `not_evaluated_rules` by name. Findings appear in `doctor_diagnose` /

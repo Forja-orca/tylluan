@@ -541,23 +541,6 @@ shutdown_force_exit = false
 # tu nodo hace de puente entre tus pares (siempre dentro de los permisos
 # por espacio de cada par). Es tu decision, no la del par que pide.
 # allow_transitive_replication = false
-#
-# [federation.circle]
-# Circulo Nebula entre hogares (oleada3-D): puerta de autorizacion de la
-# replicacion/dispatch entre hogares. Sin esta seccion, o con
-# enabled = false, la federacion sigue como siempre (permisos por par,
-# sin friccion). Encendido, solo replican los miembros ligados a un par
-# autenticado y solo los shared_spaces tambien concedidos a ese par; un
-# par aprobado no miembro deja de replicar. La lectura local no se toca.
-# enabled = true               # defecto: apagado
-# name = "familia"
-# shared_spaces = ["familia"]  # que puede replicarse; vacio = nada
-# allow_dangerous_dispatch = false  # puerta dura bash/filesystem/code
-# [[federation.circle.members]]
-# name = "casa-b"
-# peer = "casa-b"              # par autenticado ligado (defecto: name)
-# groups = ["tylluan-familia"]
-# revoked = false
 
 # Invitado desde otro equipo por un enlace cifrado (iroh), sin abrir puertos.
 # Apagado por defecto. Solo entran las claves de `allow` (la da el visitante con

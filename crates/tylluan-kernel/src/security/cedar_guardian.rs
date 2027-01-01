@@ -339,7 +339,7 @@ fn context_pairs(snapshot: &GuardianSnapshot) -> Vec<(String, RestrictedExpressi
         })
         .map(|d| d.subject.clone())
         .collect();
-    let mut pares_indebidos: Vec<String> = snapshot
+    let pares_indebidos: Vec<String> = snapshot
         .peers
         .iter()
         .filter(|p| {
@@ -354,32 +354,6 @@ fn context_pairs(snapshot: &GuardianSnapshot) -> Vec<(String, RestrictedExpressi
         })
         .map(|p| p.name.clone())
         .collect();
-    if let Some(circle) = &snapshot.circle
-        && circle.enabled
-    {
-        for member in &circle.members {
-            let peer = snapshot.peers.iter().find(|p| p.name == member.peer);
-            let effective = peer.is_some_and(|p| {
-                p.send_spaces
-                    .iter()
-                    .chain(p.receive_spaces.iter())
-                    .any(|s| circle.shared_spaces.contains(s))
-                    || !p.dispatch_allow.is_empty()
-            });
-            let bindings = circle
-                .members
-                .iter()
-                .filter(|m| m.peer == member.peer)
-                .count();
-            if ((member.revoked || member.expired) && effective)
-                || (bindings > 1 && effective)
-                || (!circle.shared_spaces.is_empty()
-                    && peer.is_none_or(|p| !p.approved))
-            {
-                pares_indebidos.push(member.name.clone());
-            }
-        }
-}
 
     let bool_pair = |name: &str, value: bool| (name.to_string(), RestrictedExpression::new_bool(value));
     let set_pair = |name: &str, values: Vec<String>| {

@@ -1724,7 +1724,6 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
         let handler = build_p2p_dispatch_gate_handler(
             p2p_state.registry.clone(),
             p2p_state.peer_db.clone(),
-            p2p_state.config.clone(),
         );
         let approved_x25519 = build_p2p_approved_peers(p2p_state.peer_db.clone());
         match start_p2p_listener_noise(addr, identity, handler, approved_x25519).await {
@@ -1780,52 +1779,25 @@ let capability_registry: Arc<std::sync::Mutex<tylluan_link::capability::Capabili
 /// end-to-end del dispatch P2P") wires THE SAME closure the kernel runs.
 /// The handler receives the caller's X25519 static key (revealed by the Noise
 /// handshake and already approval-checked in tylluan-link) and enforces the
-/// peer's dispatch allow-list (deny-by-default; denials are audited).
-/// Oleada3-D: with the operator's Nebula circle enabled, `authorize_peer`
-/// also decides (member bound to the authenticated peer; dangerous
-/// families need `allow_dangerous_dispatch`). Circle absent/off keeps the
-/// allow-list behaviour unchanged. The denial reason audited for the
-/// operator is plain language; the requester still gets the generic error.
+/// peer's dispatch allow-list (deny-by-default; denials are audited). The
+/// denial reason audited for the operator is plain language; the requester
+/// still gets the generic error.
 pub fn build_p2p_dispatch_gate_handler(
     registry: RegistryHandle,
     gate_peers: std::sync::Arc<crate::federation::PeerDb>,
-    config: Arc<RwLock<crate::config::TylluanConfig>>,
 ) -> P2pHandlerFn {
     Arc::new(move |req: tylluan_link::dispatch::GuildDispatchRequest, caller_x25519: String| {
         let reg = registry.clone();
         let gate_peers = gate_peers.clone();
-        let config = config.clone();
         Box::pin(async move {
-            let circle = config.read().await.federation.circle.clone();
             let (peer_label, allowed, deny_reason) = {
                 let peers = gate_peers.load_all().unwrap_or_default();
                 match crate::federation::permissions::peer_by_x25519(&peers, &caller_x25519) {
-                    Some(peer) => {
-                        let now_unix = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        match crate::federation::nebula::authorize_peer(
-                            circle.as_ref(),
-                            peer,
-                            &crate::federation::nebula::CircleAction::Dispatch {
-                                guild: req.guild.clone(),
-                                tool: req.tool.clone(),
-                            },
-                            now_unix,
-                        ) {
-                            Some(decision) => (
-                                peer.name.clone(),
-                                decision.allowed,
-                                decision.reasons.join("; "),
-                            ),
-                            None => (
-                                peer.name.clone(),
-                                peer.permissions.may_dispatch(&req.guild, &req.tool),
-                                "tool not allowed by peer policy".to_string(),
-                            ),
-                        }
-                    }
+                    Some(peer) => (
+                        peer.name.clone(),
+                        peer.permissions.may_dispatch(&req.guild, &req.tool),
+                        "tool not allowed by peer policy".to_string(),
+                    ),
                     None => (
                         format!("x25519:{caller_x25519}"),
                         false,
