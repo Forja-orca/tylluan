@@ -771,6 +771,11 @@ async fn main() -> Result<()> {
     };
     let inst_port = inst.port;
 
+    // Medio TL 30-dic 02:41 (2): un restore/drill muerto de golpe
+    // (Ctrl+C/kill) deja claro descifrado en temporal porque Drop
+    // no corre; al arrancar se barren las carpetas huerfanas.
+    backup::barrer_temporales_huerfanos();
+
     match cli.command {
         Commands::Start { headless, port, setup } => {
             if setup {

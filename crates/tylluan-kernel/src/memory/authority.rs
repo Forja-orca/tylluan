@@ -194,27 +194,16 @@ pub struct AuthorityKey {
 /// contenido; si no puede, avisa en el log y la clave sigue valiendo
 /// (el arranque no se cae por esto, como identity).
 pub fn endurecer_clave_existente(path: &std::path::Path) {
-    // Media TL 29-dic 20:20 (4): solo si el dueno es el usuario
-    // actual. Si la clave la creo un administrador o un servicio,
-    // reescribir su ACL para quien ejecuta + SYSTEM sin herencia
-    // puede dejar fuera al usuario normal que arranca el kernel
-    // cada dia: no se toca y se avisa. Sin dueno/SID legible,
-    // tampoco se toca a ciegas.
+    // Medio TL 30-dic 02:41 (5): en Windows endurecer cuesta
+    // PowerShell x2 (SDDL y SID) + whoami + icacls, y
+    // `defense_shell::resolve_key` lo llamaba en cada handler sin
+    // token. Una sola vez por proceso y ruta basta: la ACL no
+    // cambia sola entre llamadas del mismo proceso, y un reinicio
+    // vuelve a endurecer. En Unix el chmod es barato y se hace
+    // siempre, como hasta ahora.
     #[cfg(windows)]
     {
-        let propietario = crate::config::sddl_of(path)
-            .as_deref()
-            .and_then(propietario_sddl);
-        let sid = sid_usuario_actual_windows();
-        if !debe_endurecer_existente(propietario.as_deref(), sid.as_deref()) {
-            tracing::warn!(
-                "no reescribo la ACL de {}: su dueno ({}) no es el usuario \
-                 actual o no se pudo saber; queda como estaba",
-                path.display(),
-                propietario.as_deref().unwrap_or("desconocido")
-            );
-            return;
-        }
+        endurecer_una_vez_por_proceso(path, || endurecer_existente_windows(path));
     }
     #[cfg(unix)]
     {
@@ -229,6 +218,55 @@ pub fn endurecer_clave_existente(path: &std::path::Path) {
                 path.display()
             );
         }
+        crate::config::harden_new_secret(path);
+    }
+    #[cfg(not(any(unix, windows)))]
+    crate::config::harden_new_secret(path);
+}
+
+/// Ejecuta `f` solo la primera vez que se pide endurecer `path` en
+/// este proceso. La ruta canonica es la clave de la cache, para que
+/// escrituras equivalentes de la misma clave no repitan el trabajo.
+#[allow(dead_code)] // en Unix solo lo ejercita la prueba; en Windows es el camino real
+fn endurecer_una_vez_por_proceso(path: &std::path::Path, f: impl FnOnce()) -> bool {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static HECHAS: OnceLock<Mutex<HashSet<std::path::PathBuf>>> = OnceLock::new();
+    let clave = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut hechas = HECHAS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if hechas.contains(&clave) {
+        return false;
+    }
+    // El bloqueo se mantiene durante `f`: una llamada concurrente
+    // espera y luego salta, en vez de leer la clave a medio cerrar.
+    f();
+    hechas.insert(clave);
+    true
+}
+
+/// Camino Windows de `endurecer_clave_existente`: guarda de dueno
+/// (media TL 29-dic 20:20 (4)) y cierre ACL. Solo si el dueno es el
+/// usuario actual; si la clave la creo un administrador o un
+/// servicio, reescribir su ACL puede dejar fuera al usuario normal
+/// que arranca el kernel cada dia: no se toca y se avisa. Sin
+/// dueno/SID legible, tampoco se toca a ciegas.
+#[cfg(windows)]
+fn endurecer_existente_windows(path: &std::path::Path) {
+    let propietario = crate::config::sddl_of(path)
+        .as_deref()
+        .and_then(propietario_sddl);
+    let sid = sid_usuario_actual_windows();
+    if !debe_endurecer_existente(propietario.as_deref(), sid.as_deref()) {
+        tracing::warn!(
+            "no reescribo la ACL de {}: su dueno ({}) no es el usuario \
+             actual o no se pudo saber; queda como estaba",
+            path.display(),
+            propietario.as_deref().unwrap_or("desconocido")
+        );
+        return;
     }
     crate::config::harden_new_secret(path);
 }
@@ -854,6 +892,32 @@ mod tests {
         SilvaDB::in_memory().await.unwrap()
     }
 
+    /// Medio TL 30-dic 02:41 (5): en Windows sin token, cada
+    /// `resolve_key` de defensa lanzaba PowerShell x2 + whoami +
+    /// icacls en handlers async. Endurecer una clave existente se
+    /// hace una sola vez por proceso y ruta; en Unix el chmod es
+    /// barato y se sigue haciendo siempre.
+    #[test]
+    fn paso1_cinco_medios_endurecer_una_vez_por_proceso() {
+        let dir = tempfile::tempdir().unwrap();
+        let clave = dir.path().join(".tylluan-defense-key");
+        std::fs::write(&clave, "ab".repeat(32)).unwrap();
+        let otra = dir.path().join("identity.key");
+        std::fs::write(&otra, "cd".repeat(32)).unwrap();
+        let veces = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..3 {
+            endurecer_una_vez_por_proceso(&clave, || {
+                veces.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        assert_eq!(veces.load(std::sync::atomic::Ordering::SeqCst), 1, "una vez por ruta");
+        // Otra ruta si se endurece: la cache es por clave, no global.
+        endurecer_una_vez_por_proceso(&otra, || {
+            veces.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(veces.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lavado_web_resumen_eco_federacion_sigue_no_confiable() {
         let db = db().await;
@@ -1254,11 +1318,21 @@ mod tests {
             propietario_sddl("O:BAG:S-1-5-21-1-2-3-513D:PAI(A;;FA;;;SY)").as_deref(),
             Some("BA")
         );
-        // Cableado: endurecer pasa por la guarda de dueno antes de
-        // harden_new_secret (en Linux el camino Windows no corre).
+        // Cableado: en el camino Windows la guarda de dueno va
+        // antes de harden_new_secret (en Linux no corre). Se mira
+        // dentro de endurecer_existente_windows: el primer
+        // harden_new_secret del fichero es el del camino Unix.
         let src = include_str!("authority.rs");
-        let guarda = src.find(concat!("debe_endurecer_", "existente(propietario")).unwrap();
-        let cierre = src.find(concat!("harden_new_", "secret(path)")).unwrap();
+        let inicio = src.find(concat!("fn endurecer_existente_", "windows")).unwrap();
+        let camino = &src[inicio..];
+        let guarda = camino.find(concat!("debe_endurecer_", "existente(propietario")).unwrap();
+        let cierre = camino.find(concat!("harden_new_", "secret(path)")).unwrap();
         assert!(guarda < cierre, "la guarda de dueno va antes del cierre");
+        // Y el camino Windows pasa por la cache de una vez por
+        // proceso (medio TL 30-dic 02:41 (5)).
+        assert!(
+            src.contains(concat!("endurecer_una_vez_por_proceso(path, || endurecer_existente_", "windows(path))")),
+            "Windows endurece una vez por proceso"
+        );
     }
 }
