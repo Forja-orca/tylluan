@@ -2592,7 +2592,7 @@ fn reranker_choice_from_config() -> RerankerChoice {
 
 /// Cross-encoder reranker. Takes (query, document) pairs and scores relevance directly.
 /// More accurate than bi-encoder similarity — use on top-N RRF candidates
-/// (ventana top-50 por defecto, `RERANK_WINDOW`; bajo demanda: se carga al
+/// (ventana top-30, `RERANK_WINDOW`; bajo demanda: se carga al
 /// primer recall y se libera por TTL si el operador lo configura).
 enum RerankModel {
     FastEmbed(Box<TextRerank>),
