@@ -516,6 +516,16 @@ impl super::SilvaDB {
             } else {
                 "nodes.reactivation_count"
             };
+            // Medio TL 30-dic 02:41 (4): revivir conservaba el
+            // last_agent_access viejo y el mantenimiento podia
+            // volver a archivar lo revivido en el siguiente ciclo,
+            // deshaciendo el guardar del operador. Revivir cuenta
+            // como acceso de ahora (nunca hacia atras).
+            let acceso_set = if contenido_nuevo {
+                "MAX(nodes.last_agent_access, CAST(strftime('%s', 'now') AS INTEGER))"
+            } else {
+                "nodes.last_agent_access"
+            };
             let (weight_set, protected_set) = if federation_ingest || preserve_weight {
                 ("nodes.weight", "nodes.protected")
             } else {
@@ -544,7 +554,7 @@ impl super::SilvaDB {
                     author = COALESCE(excluded.author, nodes.author),
                     evidence_url = COALESCE(excluded.evidence_url, nodes.evidence_url),
                     lifecycle_state = {lifecycle_set},
-                    last_agent_access = nodes.last_agent_access,
+                    last_agent_access = {acceso_set},
                     reactivation_count = {reactivation_set},
                     authority = excluded.authority,
                     origin = excluded.origin,

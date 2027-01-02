@@ -1075,6 +1075,77 @@ async fn paso1_media_skill_archivada_get_list_save_coherentes() {
     assert!(server.silva.get_node(&node.id).await.unwrap().is_some(), "el nodo nunca se borro");
 }
 
+/// Medio TL 30-dic 02:41 (4): una skill revivida conservaba su
+/// `last_agent_access` viejo y el mantenimiento podia volver a
+/// archivarla en el siguiente ciclo, deshaciendo el guardar del
+/// operador. Revivir cuenta como acceso de ahora.
+#[tokio::test(flavor = "multi_thread")]
+async fn paso1_cinco_medios_skill_revivida_no_se_rearchiva() {
+    let server = test_server().await;
+    let texto = |r: &rmcp::model::CallToolResult| {
+        r.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<String>()
+    };
+    let save = skill_trusted(&server, "@skill:save:revivida: contenido dormido").await.unwrap().unwrap();
+    assert_eq!(save.is_error, Some(false), "guardar: {}", texto(&save));
+    let nodes = server.silva.get_nodes_by_types(&["project_skill"], 100).await.unwrap();
+    let node = nodes.iter().find(|n| n.id.ends_with(":revivida")).expect("nodo skill");
+    let hace_100d = chrono::Utc::now().timestamp() - 100 * 86_400;
+    {
+        let conn = server.silva.conn.lock().await;
+        conn.execute(
+            "UPDATE nodes SET lifecycle_state = 'archived', last_agent_access = ?1 WHERE id = ?2",
+            rusqlite::params![hace_100d, node.id],
+        ).unwrap();
+    }
+    let antes = chrono::Utc::now().timestamp();
+    let save2 = skill_trusted(&server, "@skill:save:revivida: contenido dormido").await.unwrap().unwrap();
+    assert_eq!(save2.is_error, Some(false), "revivir: {}", texto(&save2));
+    let (estado, acceso): (String, i64) = {
+        let conn = server.silva.conn.lock().await;
+        conn.query_row(
+            "SELECT lifecycle_state, last_agent_access FROM nodes WHERE id = ?1",
+            rusqlite::params![node.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap()
+    };
+    assert_eq!(estado, "active", "revivida activa");
+    assert!(acceso >= antes, "revivir actualiza last_agent_access: {acceso} >= {antes}");
+    // El mantenimiento no la vuelve a archivar en el ciclo siguiente.
+    server.silva.apply_lifecycle_transitions().await.unwrap();
+    let estado: String = {
+        let conn = server.silva.conn.lock().await;
+        conn.query_row(
+            "SELECT lifecycle_state FROM nodes WHERE id = ?1",
+            rusqlite::params![node.id],
+            |r| r.get(0),
+        ).unwrap()
+    };
+    assert_eq!(estado, "active", "el mantenimiento no deshace el revive");
+
+    // Vecino: reescribir con contenido nuevo una skill quiet
+    // tambien cuenta como acceso; si no, el mantenimiento la
+    // degrada por la fecha vieja pese al guardar reciente.
+    {
+        let conn = server.silva.conn.lock().await;
+        conn.execute(
+            "UPDATE nodes SET lifecycle_state = 'quiet', last_agent_access = ?1 WHERE id = ?2",
+            rusqlite::params![hace_100d, node.id],
+        ).unwrap();
+    }
+    let antes2 = chrono::Utc::now().timestamp();
+    let save3 = skill_trusted(&server, "@skill:save:revivida: contenido nuevo").await.unwrap().unwrap();
+    assert_eq!(save3.is_error, Some(false), "reescribir: {}", texto(&save3));
+    let acceso2: i64 = {
+        let conn = server.silva.conn.lock().await;
+        conn.query_row(
+            "SELECT last_agent_access FROM nodes WHERE id = ?1",
+            rusqlite::params![node.id],
+            |r| r.get(0),
+        ).unwrap()
+    };
+    assert!(acceso2 >= antes2, "reescribir actualiza last_agent_access: {acceso2} >= {antes2}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_skill_get_nonexistent_returns_clear_message() {
     let server = test_server().await;

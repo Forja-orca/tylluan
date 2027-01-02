@@ -27,6 +27,7 @@ const DATA_DBS: &[&str] = &[
     "silva.db",
     "task_context.db",
     "tylluan.db",
+    "vault.db",
     "workspace.db",
 ];
 
@@ -458,6 +459,7 @@ fn data_dbs_inventory_is_complete_or_the_drill_fails() {
         "silva.db",
         "task_context.db",
         "tylluan.db",
+        "vault.db",
         "workspace.db",
     ];
     for name in REQUIRED {
@@ -568,7 +570,7 @@ fn backup_covers_every_db_file_in_data_dir() {
     assert_eq!(restored, expected, "U56: el restore debe devolver todas las .db");
 }
 
-/// D6/B20: manifiesto v3 firmado con SHA-256 de las 15 bases y drill verificable:
+/// D6/B20: manifiesto v3 firmado con SHA-256 de las 16 bases y drill verificable:
 /// íntegro pasa; un byte alterado (mismo tamaño) lo hace fallar.
 #[test]
 fn manifest_sha256_y_drill_byte_alterado_falla() {
@@ -581,7 +583,7 @@ fn manifest_sha256_y_drill_byte_alterado_falla() {
     assert!(manifest["signature"].as_str().is_some_and(|v| v.len() == 64), "B20: manifiesto firmado");
     assert_eq!(manifest["missing"].as_array().unwrap().len(), 0);
     let entries = manifest["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), DATA_DBS.len(), "15/15 bases");
+    assert_eq!(entries.len(), DATA_DBS.len(), "16/16 bases");
     for e in entries {
         let sha = e["sha256"].as_str().expect("sha256 en cada entrada");
         assert_eq!(sha.len(), 64, "sha256 hex de {}", e["name"]);

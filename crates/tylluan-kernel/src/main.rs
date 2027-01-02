@@ -666,6 +666,29 @@ async fn main() -> anyhow::Result<()> {
         eprintln!();
     }
 
+    // Allow TYLLUAN_DATA_DIR env var to override db paths (useful for Docker/WSL)
+    if let Ok(data_override) = std::env::var("TYLLUAN_DATA_DIR") {
+        let base = PathBuf::from(&data_override);
+        config.memory.db_path = base.join("tylluan.db").to_string_lossy().into_owned();
+        config.silva.db_path = base.join("silva.db").to_string_lossy().into_owned();
+    }
+    // Con una restauracion a medias no se abre ninguna base: arrancar trabajaria sobre una
+    // mezcla y la recuperacion posterior pisaria lo escrito desde entonces.
+    {
+        let carpetas: Vec<&Path> = [&config.memory.db_path, &config.silva.db_path]
+            .into_iter()
+            .map(|p| Path::new(p).parent().unwrap_or_else(|| Path::new("data")))
+            .collect();
+        if let Some(diario) = tylluan_kernel::config::restauracion_pendiente(&carpetas) {
+            anyhow::bail!(
+                "hay una restauracion a medias ({}). No arranco sobre ficheros mezclados: repite \
+                 `tylluan-cli restore`, o recupera el estado anterior con `tylluan-cli backup \
+                 <carpeta>` (anada --encrypt si su configuracion cifra las copias)",
+                diario.display()
+            );
+        }
+    }
+
     // 0. Startup Integrity Check (T10)
     if let Err(e) = tylluan_kernel::memory::backup::run_startup_integrity_check().await {
         warn!("⚠️ [Integrity] Startup check failed (continuing anyway): {}", e);
@@ -705,12 +728,6 @@ async fn main() -> anyhow::Result<()> {
         config.nexus.port,
     ));
     // ─── Initialize Core Subsystems ────────────────────────────────
-    // Allow TYLLUAN_DATA_DIR env var to override db paths (useful for Docker/WSL)
-    if let Ok(data_override) = std::env::var("TYLLUAN_DATA_DIR") {
-        let base = PathBuf::from(&data_override);
-        config.memory.db_path = base.join("tylluan.db").to_string_lossy().into_owned();
-        config.silva.db_path = base.join("silva.db").to_string_lossy().into_owned();
-    }
     let db_path = Path::new(&config.memory.db_path);
     let data_dir = db_path.parent().unwrap_or_else(|| Path::new("data"));
     // D5012 (H-HER-AB-05, T5266): si el DATA_DIR es nuevo nace cerrado y heredable, para que las

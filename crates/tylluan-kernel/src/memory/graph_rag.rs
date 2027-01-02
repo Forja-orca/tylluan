@@ -240,9 +240,13 @@ impl GraphRagManager {
                     source = COALESCE(excluded.source, nodes.source),
                     author = COALESCE(excluded.author, nodes.author),
                     evidence_url = COALESCE(excluded.evidence_url, nodes.evidence_url),
-                    lifecycle_state = COALESCE(excluded.lifecycle_state, nodes.lifecycle_state),
-                    last_agent_access = COALESCE(excluded.last_agent_access, nodes.last_agent_access),
-                    reactivation_count = COALESCE(excluded.reactivation_count, nodes.reactivation_count),
+                    -- Vecino del medio TL 30-dic 02:41 (4): excluded trae
+                    -- los DEFAULT ('active'/0); COALESCE resucitaba un
+                    -- resumen archivado y borraba su acceso. El
+                    -- housekeeping interno conserva el ciclo de vida.
+                    lifecycle_state = nodes.lifecycle_state,
+                    last_agent_access = nodes.last_agent_access,
+                    reactivation_count = nodes.reactivation_count,
                     authority = excluded.authority,
                     origin = excluded.origin,
                     channel = excluded.channel,
@@ -410,6 +414,46 @@ mod tests {
              'graphrag_summary:' -- accepting it is exactly the bug that \
              produced 20+ levels of nesting in production"
         );
+    }
+
+    /// Vecino del medio TL 30-dic 02:41 (4): el upsert interno de
+    /// GraphRAG usaba COALESCE(excluded...) y `excluded` trae los
+    /// DEFAULT ('active'/0), asi que regenerar un resumen archivado
+    /// lo resucitaba en silencio y borraba su last_agent_access.
+    /// Housekeeping interno conserva el ciclo de vida.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paso1_cinco_medios_graphrag_no_resucita_archivado() {
+        let db = Arc::new(SilvaDB::in_memory().await.unwrap());
+        let manager = GraphRagManager::new(db.clone());
+        db.upsert_node("member-1", "concept", "Concept 1", "{}").await.unwrap();
+        db.upsert_node("member-2", "concept", "Concept 2", "{}").await.unwrap();
+        let id = manager
+            .save_summary("cluster:member-1", "resumen v1", vec!["member-1".to_string()])
+            .await
+            .unwrap();
+        let acceso = chrono::Utc::now().timestamp() - 100 * 86_400;
+        {
+            let conn = db.conn.lock().await;
+            conn.execute(
+                "UPDATE nodes SET lifecycle_state = 'archived', last_agent_access = ?1, reactivation_count = 3 WHERE id = ?2",
+                rusqlite::params![acceso, id],
+            ).unwrap();
+        }
+        manager
+            .save_summary("cluster:member-1", "resumen v2 distinto", vec!["member-1".to_string(), "member-2".to_string()])
+            .await
+            .unwrap();
+        let (estado, acceso_despues, reactivaciones): (String, i64, i64) = {
+            let conn = db.conn.lock().await;
+            conn.query_row(
+                "SELECT lifecycle_state, last_agent_access, reactivation_count FROM nodes WHERE id = ?1",
+                rusqlite::params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap()
+        };
+        assert_eq!(estado, "archived", "regenerar no resucita en silencio");
+        assert_eq!(acceso_despues, acceso, "last_agent_access se conserva");
+        assert_eq!(reactivaciones, 3, "reactivation_count se conserva");
     }
 
     #[tokio::test(flavor = "multi_thread")]

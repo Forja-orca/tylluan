@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use sysinfo::{ProcessesToUpdate, System};
 
@@ -51,8 +51,11 @@ const ENC_NONCE_LEN: usize = 19;
 const ENC_CHUNK: usize = 64 * 1024;
 const ENC_TAG: usize = 16;
 
-/// T-DSH-156 (H-60): the 12 databases the kernel keeps in DATA_DIR. The list
-/// mirrors the inventory measured in T-DSH-133 ("12/12 bases").
+/// T-DSH-156 (H-60): las bases canonicas que el kernel guarda en
+/// DATA_DIR (inventario T-DSH-133). TL 31-dic: entra `vault.db`
+/// (lista de carpetas de la boveda del operador) en la copia y en
+/// la restauracion; si una instalacion aun no la tiene queda
+/// declarada faltante en el manifiesto, nunca saltada en silencio.
 pub(crate) const DATA_DBS: &[&str] = &[
     "agent_profiles.db",
     "audit.db",
@@ -68,6 +71,7 @@ pub(crate) const DATA_DBS: &[&str] = &[
     "silva.db",
     "task_context.db",
     "tylluan.db",
+    "vault.db",
     "workspace.db",
 ];
 
@@ -306,7 +310,12 @@ fn local_signing_key_signer(dir: &Path) -> Option<ManifestSigner> {
                 // Media TL 18:11 (1): una clave que no se pudo cerrar
                 // no se deja abierta en disco ni se firma con ella;
                 // el backup sale sin firma y con su aviso.
-                let _ = fs::remove_file(&path);
+                if let Err(e) = fs::remove_file(&path) {
+                    eprintln!(
+                        "⚠️ no pude retirar la clave de firma no cerrable {} ({e});                          retirala tu mismo",
+                        path.display()
+                    );
+                }
                 return None;
             }
             Some(signer_from_secret("backup-signing-key", &secret, &secret))
@@ -406,6 +415,16 @@ fn concesion_para_icacls(sid: Option<&str>) -> Option<String> {
     Some(format!("*{sid}:F"))
 }
 
+
+/// Medio TL 30-dic 02:41 (3): concesion a SYSTEM por su SID fijo
+/// (`*S-1-5-18:F`), no por nombre (`SYSTEM:F`): el nombre tiene que
+/// resolver en el equipo y puede no hacerlo o hacerlo a otra
+/// cuenta; el SID es la misma identidad que el filtrado de ACE
+/// reconoce como alias SY. Pura para probarla en Linux.
+#[allow(dead_code)]
+fn concesion_system() -> &'static str {
+    "*S-1-5-18:F"
+}
 
 /// Paso 1, mejora media TL 28-dic (3): principales con ACE de PERMITIR
 /// en la DACL que no son ni SYSTEM ni los permitidos (usuario actual /
@@ -680,7 +699,7 @@ fn restrict_permissions(path: &Path) -> Result<()> {
             .arg(path)
             .args(["/inheritance:r", "/grant:r"])
             .arg(&usuario)
-            .arg("SYSTEM:F")
+            .arg(concesion_system())
             .output()
             .with_context(|| {
                 format!(
@@ -829,6 +848,165 @@ fn enc_aad(name: &str) -> Vec<u8> {
     format!("tylluan-backup-v1:{name}").into_bytes()
 }
 
+/// Revision adversaria copia/restauracion: crea `dst` ya cerrado
+/// (create_new, 0600 en Unix, ACL cerrada en Windows) ANTES de que
+/// entre contenido sensible. Antes se creaba con el modo/ACL
+/// heredado y se cerraba despues: ventana legible entre crear y
+/// cerrar. Un destino preexistente se retira como enlace/fichero,
+/// nunca se sigue un symlink plantado.
+fn crear_cerrado(dst: &Path) -> Result<fs::File> {
+    crear_cerrado_con(dst, &restrict_permissions)
+}
+
+fn crear_cerrado_con(dst: &Path, cierre: &dyn Fn(&Path) -> Result<()>) -> Result<fs::File> {
+    retirar_temporal_previo(dst)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let fichero = opts
+        .open(dst)
+        .with_context(|| format!("creando {}", dst.display()))?;
+    if let Err(e) = cierre(dst) {
+        drop(fichero);
+        return Err(con_limpieza(e, dst));
+    }
+    Ok(fichero)
+}
+
+/// Copia `src` a `dst` naciendo cerrada (ver `crear_cerrado`).
+fn copiar_cerrado(src: &Path, dst: &Path) -> Result<()> {
+    copiar_cerrado_con(src, dst, &restrict_permissions)
+}
+
+fn copiar_cerrado_con(src: &Path, dst: &Path, cierre: &dyn Fn(&Path) -> Result<()>) -> Result<()> {
+    let mut input = fs::File::open(src)
+        .with_context(|| format!("abriendo {} para copiarlo cerrado", src.display()))?;
+    let mut output = crear_cerrado_con(dst, cierre)?;
+    let resultado = std::io::copy(&mut input, &mut output)
+        .map(|_| ())
+        .and_then(|()| output.sync_all())
+        .with_context(|| format!("copiando {} a {}", src.display(), dst.display()));
+    match resultado {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            drop(output);
+            Err(con_limpieza(e, dst))
+        }
+    }
+}
+
+
+/// TL 30-dic 11:48 alto 3: copiar SOBRE un destino existente (la
+/// vuelta atras del restore) no puede borrar el destino si el
+/// cierre de permisos o la copia fallan: `copiar_cerrado` retira
+/// primero el destino y limpia el fichero si el cierre falla, y
+/// asi la vuelta atras podia eliminar identity.key, la clave de
+/// autoridad o el -wal restaurado. Aqui se copia cerrado a un
+/// temporal hermano y solo con la copia completa y cerrada se
+/// sustituye el destino; si algo falla antes, el destino actual
+/// queda intacto y la copia previa sigue en `pre_dir`. Si el
+/// rename final falla, el error nombra el temporal con la copia.
+fn copiar_sobre_existente_con(
+    src: &Path,
+    dst: &Path,
+    cierre: &dyn Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = parent.join(format!(".restore-vuelta-{name}"));
+    // Bloqueante TL 31-dic (2) / R3: cierre obligatorio SOLO si el
+    // destino es secreto. Una base (y su -wal) en exFAT/SMB sin
+    // ACL tiene que volver igual, avisando, o la vuelta atras no
+    // devuelve ninguna y queda lo nuevo a medias; el secreto sin
+    // cierre no se pone (fail-closed, destino intacto).
+    let copia = if is_secret_file(&name) {
+        copiar_cerrado_con(src, &tmp, cierre)
+    } else {
+        copiar_snapshot_con(src, &tmp, cierre)
+    };
+    copia.with_context(|| {
+        format!(
+            "copiando {} a temporal para devolver {}; el destino actual no se toco",
+            src.display(),
+            dst.display()
+        )
+    })?;
+    // R4: sin borrado previo del destino; el rename de std
+    // reemplaza el fichero existente y un corte no deja el hueco
+    // sin destino (en Windows lo verifica el TL).
+    fs::rename(&tmp, dst).map_err(|e| {
+        anyhow::anyhow!(
+            "no pude poner la copia anterior en {} ({e}); queda en {} para \
+             ponerla tu mismo",
+            dst.display(),
+            tmp.display()
+        )
+    })
+}
+
+fn copiar_sobre_existente(src: &Path, dst: &Path) -> Result<()> {
+    copiar_sobre_existente_con(src, dst, &restrict_permissions)
+}
+
+/// TL 30-dic 11:48 medio 8: la copia previa (`pre_restore_*`) en
+/// un volumen sin ACL/modo (exFAT, SMB) rechazaba todo el restore
+/// con ficheros existentes porque el cierre fallaba antes de
+/// copiar. La copia previa es copia de lo que ya estaba en el
+/// destino: nace cerrada si el volumen lo permite y, si el
+/// cierre no es posible, avisa en voz alta y sigue; nunca en
+/// silencio. El secreto restaurado en su destino sigue
+/// fail-closed (`copiar_cerrado`): ahi no se avisa-y-sigue.
+fn copiar_snapshot_con(
+    src: &Path,
+    dst: &Path,
+    cierre: &dyn Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    let mut input = fs::File::open(src)
+        .with_context(|| format!("abriendo {} para la copia previa", src.display()))?;
+    retirar_temporal_previo(dst)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut output = opts
+        .open(dst)
+        .with_context(|| format!("creando la copia previa {}", dst.display()))?;
+    if let Err(e) = cierre(dst) {
+        eprintln!(
+            "⚠️ no pude cerrar los permisos de la copia previa {} ({e:#}); en \
+             este volumen (exFAT/SMB sin ACL) puede quedar legible para quien \
+             tenga acceso a la carpeta destino. Retirala en cuanto verifiques \
+             la restauracion",
+            dst.display()
+        );
+    }
+    let resultado = std::io::copy(&mut input, &mut output)
+        .map(|_| ())
+        .and_then(|()| output.sync_all())
+        .with_context(|| format!("copiando {} a {}", src.display(), dst.display()));
+    match resultado {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            drop(output);
+            Err(con_limpieza(e, dst))
+        }
+    }
+}
+
+fn copiar_snapshot(src: &Path, dst: &Path) -> Result<()> {
+    copiar_snapshot_con(src, dst, &restrict_permissions)
+}
+
 /// Cifra `src` (en claro) a `dst` por trozos STREAM-BE32 (detecta
 /// reordenación y truncado) con el nombre ligado como AAD (impide
 /// intercambiar ficheros entre entradas del manifiesto).
@@ -841,8 +1019,7 @@ fn encrypt_file(src: &Path, dst: &Path, name: &str, key: &[u8; 32]) -> Result<()
     let aad = enc_aad(name);
 
     let mut input = fs::File::open(src).with_context(|| format!("opening {}", src.display()))?;
-    let mut output =
-        fs::File::create(dst).with_context(|| format!("creating {}", dst.display()))?;
+    let mut output = crear_cerrado(dst)?;
     output.write_all(ENC_MAGIC)?;
     output.write_all(&nonce)?;
 
@@ -892,8 +1069,8 @@ fn decrypt_file(src: &Path, dst: &Path, name: &str, key: &[u8; 32]) -> Result<()
     let mut decryptor = Some(DecryptorBE32::from_aead(cipher, nonce.into()));
     let aad = enc_aad(name);
 
-    let mut output =
-        fs::File::create(dst).with_context(|| format!("creating {}", dst.display()))?;
+    // El claro nace cerrado: cierre antes del primer byte descifrado.
+    let mut output = crear_cerrado(dst)?;
     let ct_chunk = ENC_CHUNK + ENC_TAG;
     let mut current = vec![0u8; ct_chunk];
     let mut current_len = read_full(&mut input, &mut current)?;
@@ -1085,6 +1262,20 @@ fn resolve_data_dir(toml_path: &Path) -> Result<PathBuf> {
 /// (fallbacks `./data/silva.db` / `./data/tylluan.db`) plus the 12 canonical
 /// databases of the data dir (T-DSH-156). Extras (`--db`) are names relative
 /// to that data dir, or full paths. `--with-secrets` appends `SECRET_FILES`.
+/// Rutas dentro de `dir`; `None` si no existe. Cualquier otro fallo al listar es un error:
+/// quien recorre la carpeta para copiar o cerrar ficheros no puede dar por vacio lo que no ve.
+fn entradas_de(dir: &Path) -> Result<Option<Vec<PathBuf>>> {
+    let entradas = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => anyhow::bail!("no se puede listar {}: {e}", dir.display()),
+    };
+    entradas
+        .map(|e| e.map(|e| e.path()).map_err(|e| anyhow::anyhow!("no se puede listar {}: {e}", dir.display())))
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
 fn resolve_sources_from(
     toml_path: &Path,
     extras: &[String],
@@ -1127,10 +1318,11 @@ fn resolve_sources_from(
     // Enumeramos el directorio para que cualquier .db presente se copie; los
     // sidecars (-wal/-shm) y los no-.db quedan fuera, y `backup_files` ya salta
     // con aviso lo que no sea SQLite plano. Las de DATA_DBS se deduplican.
-    if let Ok(rd) = std::fs::read_dir(&data_dir) {
-        let mut db_files: Vec<PathBuf> = rd
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
+    // Una carpeta que no existe es una instalacion nueva; una que no se puede listar
+    // daria una copia incompleta sin avisar.
+    if let Some(entradas) = entradas_de(&data_dir)? {
+        let mut db_files: Vec<PathBuf> = entradas
+            .into_iter()
             .filter(|p| {
                 p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("db"))
             })
@@ -1243,10 +1435,10 @@ fn es_resto_de_backup(name: &str) -> bool {
 }
 
 /// Medio TL 29-dic 23:47 (3): validar la ranura reutilizada SIN
-/// borrar nada. El vaciado (`vaciar_ranura`) corre solo cuando el
-/// backup nuevo ya esta preparado y cerrado en temporales: si la ACL
-/// (o la copia, o el cifrado) falla preparando, la copia buena
-/// anterior sigue intacta en la ranura.
+/// borrar nada. Lo viejo se aparta solo en la confirmacion con
+/// diario, cuando el backup nuevo ya esta preparado y cerrado en
+/// temporales: si la ACL (o la copia, o el cifrado) falla
+/// preparando, la copia buena anterior sigue intacta.
 fn validar_ranura(dir: &Path, new_stored_names: &[String]) -> Result<Option<Manifest>> {
     let manifest_path = dir.join(MANIFEST_NAME);
     if manifest_path.exists() {
@@ -1264,7 +1456,10 @@ fn validar_ranura(dir: &Path, new_stored_names: &[String]) -> Result<Option<Mani
         })?;
         for entry in &old.entries {
             let stored = entry.stored_name();
-            if Path::new(&stored).components().count() != 1 || stored.contains("..") {
+            // No bloqueante TL 31-dic: el nombre se valida aqui y
+            // ningun nombre inseguro llega antes a un borrado
+            // (retirar_temporales_preparacion filtra igual).
+            if !nombre_plano_seguro(&entry.name) || !nombre_plano_seguro(&stored) {
                 bail!(
                     "el manifiesto anterior en {} declara un nombre inseguro ({stored:?}): \
                      no toco nada; revisa esa carpeta tu mismo",
@@ -1346,38 +1541,823 @@ fn validar_ranura(dir: &Path, new_stored_names: &[String]) -> Result<Option<Mani
     Ok(None)
 }
 
-/// Vaciado de la ranura ya validada: retira lo que el manifiesto
-/// anterior declara y el backup nuevo no sobrescribe (y los sidecars
-/// de lo sobrescrito). Solo se llama con el backup nuevo preparado.
-fn vaciar_ranura(dir: &Path, new_stored_names: &[String], old: Option<&Manifest>) -> Result<()> {
-    let Some(old) = old else { return Ok(()) };
-    for entry in &old.entries {
-        let stored = entry.stored_name();
-        let sobrescrito = new_stored_names
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(&stored));
-        // Si el nuevo sobrescribe el fichero, sus sidecars viejos
-        // se retiran igual: un -wal huerfano junto al slot nuevo
-        // es claro que no forma parte del backup.
-        let sufijos: &[&str] = if sobrescrito {
-            &["-wal", "-shm", "-journal"]
+/// Medio TL 30-dic 02:41 (1), corregido tras la revision TL
+/// 30-dic 11:48 (3 altos): la confirmacion del backup no era
+/// atomica, pero intercambiar la carpeta entera con una hermana
+/// reconstruia lo ajeno y borraba el arbol original (alto 1), el
+/// bloqueo de la hermana se soltaba antes de confirmar y un
+/// segundo backup borraba el trabajo del primero (alto 2), y
+/// rechazaba copias normales (raiz de disco/USB, ".", punto de
+/// montaje, terminal dentro). Vuelta al enfoque de la base sin
+/// mover la carpeta: confirmacion EN SITIO con diario.
+///
+/// El backup nuevo se prepara entero en temporales dentro de la
+/// ranura (como la base) y la confirmacion es: escribir y
+/// sincronizar un diario (`.tylluan-confirmacion.json`) con cada
+/// destino, su temporal y el nombre `anterior` al que se aparta
+/// lo viejo; apartar lo viejo a su `anterior`; renombrar los
+/// temporales a su destino y el manifiesto AL FINAL (ese rename
+/// es el punto de confirmacion); retirar anteriores y diario.
+/// Si el proceso muere en cualquier punto, el siguiente backup o
+/// restore recupera desde el diario: con el manifiesto nuevo ya
+/// en su sitio (su SHA-256 casa con el diario) solo limpia
+/// anteriores; sin el, deshace hasta la copia anterior completa.
+/// Nunca se presenta una mezcla como valida: sin recuperar, el
+/// manifiesto viejo no casa con bases nuevas y el restore lo
+/// rechaza por SHA-256; y la recuperacion corre antes de leerlo.
+///
+/// La carpeta no se mueve: mismo inodo y ACL/modo del operador,
+/// lo ajeno no se enumera ni se toca (symlinks/junctions
+/// incluidos), un proceso con cwd dentro sigue en su carpeta, y
+/// raiz/USB/"."/montaje funcionan como en la base. La ranura se
+/// bloquea en exclusiva (`.tylluan-en-uso`, fichero vacio que
+/// queda en la ranura) durante todo el backup: un segundo backup
+/// o un restore al mismo sitio se niega en vez de borrar el
+/// trabajo del primero. Una hermana residual del enfoque
+/// anterior o un `anterior` sin diario no se borran a ciegas
+/// (pueden ser la unica copia): el backup se niega nombrándolos.
+pub(crate) const DIARIO_CONFIRMACION: &str = ".tylluan-confirmacion.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiarioConfirmacion {
+    version: u32,
+    manifiesto_nuevo_sha256: String,
+    entradas: Vec<EntradaDiario>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EntradaDiario {
+    destino: String,
+    temporal: Option<String>,
+    anterior: String,
+    existia: bool,
+}
+
+fn sufijo_aleatorio() -> String {
+    use chacha20poly1305::aead::rand_core::RngCore;
+    let mut raw = [0u8; 16];
+    OsRng.fill_bytes(&mut raw);
+    raw.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Nombre plano seguro dentro de la ranura (sin separadores ni
+/// `..`): el diario puede venir de una carpeta manipulada y la
+/// recuperacion renombra/borra por estos nombres.
+fn nombre_plano_seguro(name: &str) -> bool {
+    // Ojo: un temporal de `.tylluan-db-key` se llama
+    // `..tylluan-db-key.plain.tmp`; lo inseguro es el componente
+    // `..` entero, no la subcadena.
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        // No bloqueante TL 31-dic: Windows recorta punto/espacio
+        // finales al abrir; ese nombre apuntaria a otro fichero.
+        && !name.ends_with('.')
+        && !name.ends_with(' ')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && Path::new(name).components().count() == 1
+}
+
+/// Bloquea la ranura en exclusiva mientras dura el backup. El
+/// fichero de bloqueo queda en la ranura (vacio): retirarlo tras
+/// soltar abriria una ventana en la que dos procesos creen tener
+/// el bloqueo sobre inodos distintos.
+fn bloquear_ranura(dir: &Path) -> Result<fs::File> {
+    bloquear(dir, TEMPORAL_EN_USO)
+}
+
+/// Cerrojo propio de restaurar y recuperar: el simulacro ya tiene tomada la ranura de su carpeta.
+const CERROJO_RESTAURACION: &str = ".tylluan-restaurando";
+
+fn bloquear(dir: &Path, fichero: &str) -> Result<fs::File> {
+    let ruta = dir.join(fichero);
+    if fs::symlink_metadata(&ruta)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        bail!(
+            "el bloqueo de la ranura {} es un enlace; no lo sigo. Retiralo tu mismo y repite",
+            ruta.display()
+        );
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let bloqueo = opts
+        .open(&ruta)
+        .with_context(|| format!("creando el bloqueo de la ranura {}", ruta.display()))?;
+    match bloqueo.try_lock() {
+        Ok(()) => Ok(bloqueo),
+        Err(std::fs::TryLockError::WouldBlock) => bail!(
+            "la ranura {} esta en uso por otro proceso de Tylluan; no toco \
+             nada. Espera a que termine y repite",
+            dir.display()
+        ),
+        // Volumen sin bloqueo de fichero (algun exFAT/SMB): avisar
+        // y seguir sin bloqueo antes que rechazar una copia normal;
+        // el diario sigue protegiendo la confirmacion.
+        Err(std::fs::TryLockError::Error(e)) => {
+            eprintln!(
+                "⚠️ no pude bloquear la ranura {} en este volumen ({e}); sigo sin \
+                 bloqueo: no ejecutes otro backup/restore al mismo sitio a la vez",
+                dir.display()
+            );
+            Ok(bloqueo)
+        }
+    }
+}
+
+/// Como `bloquear_ranura` pero sin crear el fichero: para leer la
+/// ranura (restore/drill). Si un backup la tiene bloqueada, el
+/// restore se niega en vez de leer una confirmacion a medias.
+fn intentar_bloquear_ranura_existente(dir: &Path) -> Result<Option<fs::File>> {
+    let ruta = dir.join(TEMPORAL_EN_USO);
+    match fs::symlink_metadata(&ruta) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("mirando el bloqueo {}", ruta.display()));
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "el bloqueo de la ranura {} es un enlace; no lo sigo. Retiralo tu mismo y repite",
+                ruta.display()
+            );
+        }
+        Ok(_) => {}
+    }
+    let bloqueo = match fs::OpenOptions::new().write(true).open(&ruta) {
+        Ok(b) => b,
+        // Ranura de solo lectura (USB/SMB ro) sin diario: leer el
+        // manifiesto no necesita bloqueo ni escritura.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::ReadOnlyFilesystem
+            ) && !dir.join(DIARIO_CONFIRMACION).exists() =>
+        {
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("abriendo el bloqueo de la ranura {}", ruta.display()));
+        }
+    };
+    match bloqueo.try_lock() {
+        Ok(()) => Ok(Some(bloqueo)),
+        Err(std::fs::TryLockError::WouldBlock) => bail!(
+            "la ranura {} esta en uso por otro proceso de Tylluan; no leo \
+             una confirmacion a medias. Espera a que termine y repite",
+            dir.display()
+        ),
+        Err(std::fs::TryLockError::Error(e)) => {
+            eprintln!(
+                "⚠️ no pude bloquear la ranura {} en este volumen ({e}); leo sin \
+                 bloqueo: no ejecutes un backup al mismo sitio a la vez",
+                dir.display()
+            );
+            Ok(Some(bloqueo))
+        }
+    }
+}
+
+/// Hermanas residuales del enfoque de intercambio ya retirado:
+/// no se borran ni se promueven a ciegas (pueden contener la
+/// unica copia o claro); el backup se niega nombrándolas. Sin
+/// nombre propio (raiz, ".", "..") no hay hermana que buscar y
+/// la copia sigue como en la base.
+fn comprobar_sin_hermanas_residuales(dir: &Path) -> Result<()> {
+    let Some(nombre) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return Ok(());
+    };
+    let padre = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let Ok(entradas) = fs::read_dir(&padre) else {
+        return Ok(());
+    };
+    let mut residuales: Vec<String> = Vec::new();
+    for entrada in entradas.flatten() {
+        let name = entrada.file_name().to_string_lossy().into_owned();
+        for tipo in ["nuevo", "anterior"] {
+            let prefijo = format!(".{nombre}.tylluan-{tipo}-");
+            if let Some(sufijo) = name.strip_prefix(&prefijo)
+                && sufijo.len() == 32
+                && sufijo.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                residuales.push(entrada.path().display().to_string());
+            }
+        }
+    }
+    if !residuales.is_empty() {
+        residuales.sort();
+        bail!(
+            "quedan carpetas hermanas de un backup interrumpido con el enfoque \
+             anterior ({}): no las borro a ciegas porque pueden contener la \
+             unica copia o temporales en claro. Revisalas, mueve fuera lo que \
+             necesites y repite el backup",
+            residuales.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// `anterior` sin diario (diario borrado a mano o limpieza que no
+/// pudo): puede ser la copia vieja con secretos; el backup se
+/// niega nombrándolos en vez de dejarlos conviviendo con la
+/// ranura nueva para siempre.
+fn comprobar_sin_anteriores_residuales(dir: &Path) -> Result<()> {
+    let Ok(entradas) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    let mut residuales: Vec<String> = Vec::new();
+    for entrada in entradas.flatten() {
+        let name = entrada.file_name().to_string_lossy().into_owned();
+        if let Some((_, sufijo)) = name.rsplit_once(".tylluan-anterior-")
+            && sufijo.len() == 16
+            && sufijo.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            residuales.push(entrada.path().display().to_string());
+        }
+    }
+    if !residuales.is_empty() {
+        residuales.sort();
+        bail!(
+            "quedan ficheros `anterior` de una confirmacion interrumpida sin \
+             diario ({}): no los borro a ciegas porque pueden contener la \
+             copia vieja con secretos. Revisalos, muevelos fuera o borralos \
+             tu mismo y repite el backup",
+            residuales.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn sincronizar_carpeta(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(carpeta) = fs::File::open(dir)
+            && let Err(e) = carpeta.sync_all()
+        {
+            eprintln!(
+                "⚠️ no pude sincronizar la carpeta {} ({e}); un corte de luz \
+                 podria perder el ultimo renombre",
+                dir.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+fn escribir_diario(dir: &Path, diario: &DiarioConfirmacion) -> Result<()> {
+    // No bloqueante TL 31-dic: tmp + sync + rename. Escribir el
+    // diario directo dejaba, con un corte a mitad, un diario
+    // ilegible que bloquea la ranura hasta que el operador lo
+    // retira a mano; ahora o esta entero o no esta (el tmp
+    // residual lo retira el siguiente backup, sin secretos: solo
+    // nombres). Si ya hay diario sin recuperar se niega igual.
+    let ruta = dir.join(DIARIO_CONFIRMACION);
+    if fs::symlink_metadata(&ruta).is_ok() {
+        bail!(
+            "ya existe el diario de confirmacion {} (hay una confirmacion \
+             interrumpida sin recuperar); no escribo encima",
+            ruta.display()
+        );
+    }
+    let tmp = dir.join(format!(
+        "{DIARIO_CONFIRMACION}.tmp-{}",
+        &sufijo_aleatorio()[..16]
+    ));
+    let escribir = (|| -> Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut fichero = opts
+            .open(&tmp)
+            .with_context(|| format!("creando el diario temporal {}", tmp.display()))?;
+        let texto = serde_json::to_string_pretty(diario).context("serializando el diario")?;
+        fichero
+            .write_all(texto.as_bytes())
+            .with_context(|| format!("escribiendo el diario {}", tmp.display()))?;
+        fichero
+            .sync_all()
+            .with_context(|| format!("sincronizando el diario {}", tmp.display()))?;
+        drop(fichero);
+        // Recomprobar antes del rename: no pisar un diario que
+        // aparecio entre medias (la ranura esta bloqueada, pero
+        // en volumen sin bloqueo el rename pisaria el ajeno).
+        if fs::symlink_metadata(&ruta).is_ok() {
+            bail!(
+                "ya existe el diario de confirmacion {}; no escribo encima",
+                ruta.display()
+            );
+        }
+        fs::rename(&tmp, &ruta).with_context(|| {
+            format!("poniendo el diario {} en su sitio", ruta.display())
+        })?;
+        sincronizar_carpeta(dir);
+        Ok(())
+    })();
+    match escribir {
+        Ok(()) => Ok(()),
+        Err(e) => Err(con_limpieza(e, &tmp)),
+    }
+}
+
+fn leer_diario(dir: &Path) -> Result<Option<DiarioConfirmacion>> {
+    let ruta = dir.join(DIARIO_CONFIRMACION);
+    let texto = match fs::read_to_string(&ruta) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("leyendo el diario {}", ruta.display()));
+        }
+    };
+    let diario: DiarioConfirmacion = serde_json::from_str(&texto).map_err(|e| {
+        anyhow::anyhow!(
+            "el diario de confirmacion {} es ilegible ({e}): no toco la ranura \
+             sin saber en que punto quedo la confirmacion. Revisa la carpeta \
+             y, si la copia esta completa, retira el diario tu mismo",
+            ruta.display()
+        )
+    })?;
+    let valido = diario.version == 1
+        && diario.manifiesto_nuevo_sha256.len() == 64
+        && diario
+            .manifiesto_nuevo_sha256
+            .chars()
+            .all(|c| c.is_ascii_hexdigit())
+        && !diario.entradas.is_empty()
+        && {
+            let mut destinos: Vec<String> = Vec::new();
+            let mut anteriores: Vec<String> = Vec::new();
+            diario.entradas.iter().all(|e| {
+                let d = e.destino.to_ascii_lowercase();
+                let a = e.anterior.to_ascii_lowercase();
+                let nuevo = !destinos.contains(&d) && !anteriores.contains(&a);
+                destinos.push(d);
+                anteriores.push(a);
+                nuevo
+            })
+        }
+        && diario.entradas.iter().all(|e| {
+            nombre_plano_seguro(&e.destino)
+                && e.destino != DIARIO_CONFIRMACION
+                && e.destino != TEMPORAL_EN_USO
+                && nombre_plano_seguro(&e.anterior)
+                && e.anterior.contains(".tylluan-anterior-")
+                && e.temporal
+                    .as_deref()
+                    .is_none_or(|t| nombre_plano_seguro(t) && t.starts_with('.'))
+        });
+    if !valido {
+        bail!(
+            "el diario de confirmacion {} declara nombres inseguros o una \
+             version desconocida: no toco la ranura. Revisa la carpeta tu mismo",
+            ruta.display()
+        );
+    }
+    Ok(Some(diario))
+}
+
+/// Retira un `anterior` ya confirmado sin seguir symlinks: un
+/// enlace se retira como enlace, nunca se borra su destino.
+/// Bloqueante TL 31-dic (1): un `anterior` legitimo siempre es
+/// fichero regular o enlace (el destino se comprueba antes del
+/// diario); si es una carpeta es ajena o el diario esta
+/// manipulado y NO se borra entera: se nombra y el diario queda.
+fn retirar_anterior(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("mirando {}", path.display()))?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        bail!(
+            "{} es una carpeta donde debia haber un fichero anterior; \
+             no la borro entera. Revisala tu mismo y repite",
+            path.display()
+        );
+    }
+    fs::remove_file(path).with_context(|| format!("retirando {}", path.display()))?;
+    Ok(())
+}
+
+/// Recupera una confirmacion interrumpida desde el diario. El
+/// llamador tiene la ranura bloqueada (o no hay bloqueo creado).
+/// Confirmada (manifiesto nuevo en su sitio y su SHA-256 casa
+/// con el diario): limpia anteriores, temporales y diario. Sin
+/// confirmar: deshace hasta la copia anterior completa y retira
+/// los temporales del backup nuevo. Idempotente: si la propia
+/// recuperacion muere, el diario sigue y se repite. Si algo no
+/// se puede deshacer/limpiar, el diario queda y el error nombra
+/// cada ruta; nada se da por recuperado a medias.
+fn recuperar_diario(dir: &Path) -> Result<()> {
+    let Some(diario) = leer_diario(dir)? else {
+        return Ok(());
+    };
+    let manifiesto = dir.join(MANIFEST_NAME);
+    let confirmada = manifiesto.exists()
+        && sha256_file(&manifiesto)
+            .map(|sha| sha == diario.manifiesto_nuevo_sha256)
+            .unwrap_or(false);
+    let mut fallos: Vec<String> = Vec::new();
+    if confirmada {
+        for entrada in &diario.entradas {
+            let anterior = dir.join(&entrada.anterior);
+            if fs::symlink_metadata(&anterior).is_ok()
+                && let Err(e) = retirar_anterior(&anterior)
+            {
+                fallos.push(format!("{e:#}"));
+            }
+            if let Some(temporal) = &entrada.temporal {
+                let tmp = dir.join(temporal);
+                if fs::symlink_metadata(&tmp).is_ok()
+                    && let Err(e) = retirar_anterior(&tmp)
+                {
+                    fallos.push(format!("{e:#}"));
+                }
+            }
+        }
+    } else {
+        for entrada in diario.entradas.iter().rev() {
+            let destino = dir.join(&entrada.destino);
+            let anterior = dir.join(&entrada.anterior);
+            if let Ok(meta_ant) = fs::symlink_metadata(&anterior) {
+                // Revision adversaria: un `anterior` legitimo es
+                // fichero regular o enlace; una carpeta es ajena
+                // (diario manipulado) y no se renombra sobre el
+                // destino ni se toca el destino presente.
+                if meta_ant.is_dir() && !meta_ant.file_type().is_symlink() {
+                    fallos.push(format!(
+                        "{} es una carpeta donde debia estar el anterior de {}; \
+                         no la muevo ni la borro",
+                        anterior.display(),
+                        destino.display()
+                    ));
+                    continue;
+                }
+                // Lo viejo esta apartado: el destino, si existe, es
+                // lo nuevo a medias y se retira antes de devolver.
+                if let Ok(meta) = fs::symlink_metadata(&destino) {
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        fallos.push(format!(
+                            "{} es una carpeta donde debia volver {}; no la borro",
+                            destino.display(),
+                            anterior.display()
+                        ));
+                        continue;
+                    }
+                    if let Err(e) = fs::remove_file(&destino) {
+                        fallos.push(format!("retirando {}: {e}", destino.display()));
+                        continue;
+                    }
+                }
+                if let Err(e) = fs::rename(&anterior, &destino) {
+                    fallos.push(format!(
+                        "devolviendo {} -> {}: {e}",
+                        anterior.display(),
+                        destino.display()
+                    ));
+                }
+            } else if !entrada.existia {
+                // No habia destino antes: si existe, es lo nuevo.
+                if let Ok(meta) = fs::symlink_metadata(&destino) {
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        fallos.push(format!(
+                            "{} es una carpeta donde no habia nada antes; no la borro",
+                            destino.display()
+                        ));
+                    } else if let Err(e) = fs::remove_file(&destino) {
+                        fallos.push(format!("retirando {}: {e}", destino.display()));
+                    }
+                }
+            } else if fs::symlink_metadata(&destino).is_err() {
+                fallos.push(format!(
+                    "faltan {} y su anterior {}; la copia anterior no esta completa",
+                    destino.display(),
+                    anterior.display()
+                ));
+            }
+            // existia + destino presente + sin anterior: lo viejo
+            // nunca se aparto; queda intacto.
+            if let Some(temporal) = &entrada.temporal {
+                let tmp = dir.join(temporal);
+                if fs::symlink_metadata(&tmp).is_ok()
+                    && let Err(e) = retirar_anterior(&tmp)
+                {
+                    fallos.push(format!("{e:#}"));
+                }
+            }
+        }
+    }
+    if !fallos.is_empty() {
+        bail!(
+            "no pude {} la confirmacion interrumpida en {}: {}. El diario {} \
+             queda para reintentarlo; no se da la ranura por buena a medias",
+            if confirmada { "limpiar" } else { "deshacer" },
+            dir.display(),
+            fallos.join("; "),
+            dir.join(DIARIO_CONFIRMACION).display()
+        );
+    }
+    fs::remove_file(dir.join(DIARIO_CONFIRMACION)).with_context(|| {
+        format!(
+            "retirando el diario {} ya recuperado",
+            dir.join(DIARIO_CONFIRMACION).display()
+        )
+    })?;
+    sincronizar_carpeta(dir);
+    println!(
+        "  🧹 confirmacion de backup interrumpida {} en {}",
+        if confirmada {
+            "ya estaba aplicada; anteriores limpiados"
         } else {
-            &["", "-wal", "-shm", "-journal"]
+            "deshecha; la copia anterior vuelve a estar completa"
+        },
+        dir.display()
+    );
+    Ok(())
+}
+
+/// Confirmacion en sitio: diario sincronizado, apartar lo viejo,
+/// renombrar lo nuevo con el manifiesto al final y limpiar. Un
+/// fallo a mitad deshace desde el propio diario y lo dice; si el
+/// manifiesto nuevo ya entro, el backup esta confirmado y solo
+/// queda limpiar (lo hace la recuperacion, aqui o en la
+/// siguiente ejecucion, diciéndolo).
+fn confirmar_en_sitio(
+    dir: &Path,
+    preparados: &[(PathBuf, String)],
+    manifest_tmp: &Path,
+    manifiesto_viejo: Option<&Manifest>,
+    new_stored_names: &[String],
+) -> Result<()> {
+    let id = &sufijo_aleatorio()[..16];
+    let mut entradas: Vec<EntradaDiario> = Vec::new();
+    for (stored_tmp, stored_name) in preparados {
+        entradas.push(EntradaDiario {
+            destino: stored_name.clone(),
+            temporal: Some(
+                stored_tmp
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("temporal sin nombre: {}", stored_tmp.display())
+                    })?,
+            ),
+            anterior: format!(".{stored_name}.tylluan-anterior-{id}"),
+            existia: fs::symlink_metadata(dir.join(stored_name)).is_ok(),
+        });
+    }
+    // Lo que el manifiesto viejo declara y el nuevo no trae (y
+    // los sidecars de todo lo declarado) se aparta igual: si la
+    // confirmacion muere, vuelve; si confirma, se retira.
+    if let Some(old) = manifiesto_viejo {
+        for entry in &old.entries {
+            let stored = entry.stored_name();
+            let sobrescrito = new_stored_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&stored));
+            let mut nombres: Vec<String> = Vec::new();
+            if !sobrescrito {
+                nombres.push(stored.clone());
+            }
+            for sufijo in ["-wal", "-shm", "-journal"] {
+                nombres.push(format!("{stored}{sufijo}"));
+            }
+            for nombre in nombres {
+                if entradas
+                    .iter()
+                    .any(|e| e.destino.eq_ignore_ascii_case(&nombre))
+                {
+                    continue;
+                }
+                if fs::symlink_metadata(dir.join(&nombre)).is_err() {
+                    continue;
+                }
+                entradas.push(EntradaDiario {
+                    anterior: format!(".{nombre}.tylluan-anterior-{id}"),
+                    destino: nombre,
+                    temporal: None,
+                    existia: true,
+                });
+            }
+        }
+    }
+    entradas.push(EntradaDiario {
+        destino: MANIFEST_NAME.to_string(),
+        temporal: Some(
+            manifest_tmp
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("manifiesto temporal sin nombre: {}", manifest_tmp.display())
+                })?,
+        ),
+        anterior: format!(".{MANIFEST_NAME}.tylluan-anterior-{id}"),
+        existia: fs::symlink_metadata(dir.join(MANIFEST_NAME)).is_ok(),
+    });
+    for entrada in &entradas {
+        if fs::symlink_metadata(dir.join(&entrada.anterior)).is_ok() {
+            bail!(
+                "el nombre anterior {} ya existe en la ranura; no confirmo \
+                 encima de algo ajeno. Revisa la carpeta y repite",
+                dir.join(&entrada.anterior).display()
+            );
+        }
+        // Bloqueante TL 31-dic (1) / R2: una carpeta (o junction,
+        // symlink a carpeta, fifo) del usuario con nombre de
+        // destino o sidecar se apartaba como `anterior` y luego se
+        // borraba entera, peor que la base. Antes del diario: todo
+        // destino existente tiene que ser fichero regular; si no,
+        // se rechaza sin tocar nada y el operador decide.
+        let destino = dir.join(&entrada.destino);
+        if let Ok(meta) = fs::symlink_metadata(&destino)
+            && !meta.file_type().is_file()
+        {
+            bail!(
+                "el destino {} ya existe y no es un fichero regular \
+                 (carpeta, junction/enlace o especial): no lo aparto ni \
+                 lo borro. Muevelo fuera de la ranura tu mismo y repite \
+                 el backup; la copia anterior queda intacta",
+                destino.display()
+            );
+        }
+    }
+    let diario = DiarioConfirmacion {
+        version: 1,
+        manifiesto_nuevo_sha256: sha256_file(manifest_tmp)?,
+        entradas,
+    };
+    escribir_diario(dir, &diario)?;
+    let confirmar = (|| -> Result<()> {
+        for entrada in &diario.entradas {
+            if entrada.existia {
+                fs::rename(dir.join(&entrada.destino), dir.join(&entrada.anterior))
+                    .with_context(|| {
+                        format!(
+                            "apartando {} a {}",
+                            dir.join(&entrada.destino).display(),
+                            dir.join(&entrada.anterior).display()
+                        )
+                    })?;
+            }
+        }
+        for entrada in &diario.entradas {
+            if let Some(temporal) = &entrada.temporal {
+                fs::rename(dir.join(temporal), dir.join(&entrada.destino)).with_context(
+                    || {
+                        format!(
+                            "renombrando {} a su sitio {}",
+                            dir.join(temporal).display(),
+                            dir.join(&entrada.destino).display()
+                        )
+                    },
+                )?;
+            }
+        }
+        sincronizar_carpeta(dir);
+        Ok(())
+    })();
+    if let Err(e) = confirmar {
+        // Deshacer (o limpiar, si el manifiesto ya entro) desde el
+        // diario; el mensaje distingue confirmado de revertido.
+        return match recuperar_diario(dir) {
+            Ok(()) => {
+                let confirmada = sha256_file(&dir.join(MANIFEST_NAME))
+                    .map(|sha| sha == diario.manifiesto_nuevo_sha256)
+                    .unwrap_or(false);
+                if confirmada {
+                    eprintln!(
+                        "⚠️ backup confirmado en {} pese al fallo posterior ({e:#})",
+                        dir.display()
+                    );
+                    Ok(())
+                } else {
+                    Err(e.context(
+                        "confirmacion no aplicada: la copia anterior volvio a su sitio",
+                    ))
+                }
+            }
+            Err(recuperacion) => Err(e.context(format!(
+                "confirmacion interrumpida y la recuperacion tambien fallo: \
+                 {recuperacion:#}"
+            ))),
         };
-        for suffix in sufijos {
-            let resto = dir.join(format!("{stored}{suffix}"));
-            if fs::symlink_metadata(&resto).is_ok() {
-                fs::remove_file(&resto).with_context(|| {
-                    format!("retirando resto del backup anterior {}", resto.display())
-                })?;
-                println!(
-                    "  🧹 resto del backup anterior retirado del slot: {stored}{suffix} \
-                     (no forma parte del backup nuevo)"
-                );
+    }
+    recuperar_diario(dir).map_err(|e| {
+        anyhow::anyhow!(
+            "el backup nuevo ya esta confirmado y valido en {}, pero no pude \
+             limpiar los anteriores/diario ({e:#}); la siguiente ejecucion lo \
+             limpia desde el diario",
+            dir.display()
+        )
+    })
+}
+
+/// Temporales propios de preparacion que un backup muerto pudo
+/// dejar en la ranura (claro incluido): con la ranura bloqueada
+/// por nosotros, su dueno ya no vive y se retiran antes de
+/// validar, en vez de exigir al operador vaciar la carpeta.
+fn retirar_temporales_preparacion(
+    dir: &Path,
+    present: &[(String, PathBuf, bool, bool, bool)],
+) -> Result<()> {
+    let mut nombres: Vec<String> = vec![format!(".{MANIFEST_NAME}.tmp")];
+    for (name, _, _, _, _) in present {
+        nombres.push(format!(".{name}.plain.tmp"));
+        nombres.push(format!(".{name}.enc.tmp"));
+    }
+    // Tambien los de entradas del manifiesto anterior que el
+    // backup nuevo ya no trae (lectura tolerante: si el manifiesto
+    // es ilegible, validar_ranura lo dira con su mensaje).
+    if let Ok(texto) = fs::read_to_string(dir.join(MANIFEST_NAME))
+        && let Ok(old) = serde_json::from_str::<Manifest>(&texto)
+    {
+        for entry in &old.entries {
+            // Solo nombres planos seguros: un manifiesto
+            // manipulado (`/../victima`) no borra fuera de la
+            // ranura; validar_ranura lo rechazara despues.
+            if nombre_plano_seguro(&entry.name) {
+                nombres.push(format!(".{}.plain.tmp", entry.name));
+                nombres.push(format!(".{}.enc.tmp", entry.name));
+            }
+        }
+    }
+    for nombre in nombres {
+        retirar_temporal_previo(&dir.join(nombre))?;
+    }
+    // Tmp de un diario muerto antes del rename (solo nombres, sin
+    // claro): con la ranura bloqueada su dueno ya no vive. Solo
+    // fichero/enlace, nunca una carpeta ajena con ese patron.
+    if let Ok(entradas) = fs::read_dir(dir) {
+        for entrada in entradas.flatten() {
+            let name = entrada.file_name().to_string_lossy().into_owned();
+            if let Some(sufijo) =
+                name.strip_prefix(&format!("{DIARIO_CONFIRMACION}.tmp-"))
+                && sufijo.len() == 16
+                && sufijo.chars().all(|c| c.is_ascii_hexdigit())
+                && fs::symlink_metadata(entrada.path())
+                    .map(|m| !m.is_dir() || m.file_type().is_symlink())
+                    .unwrap_or(false)
+            {
+                retirar_temporal_previo(&entrada.path())?;
             }
         }
     }
     Ok(())
+}
+
+/// Retira un temporal previo o falla: copiar encima de un symlink
+/// pre-plantado lo seguiria y escribiria el claro fuera.
+fn retirar_temporal_previo(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| {
+            format!("retirando el temporal previo {}", path.display())
+        }),
+    }
+}
+
+/// Adjunta al error el fallo de retirar su temporal en claro, si lo hay.
+fn con_limpieza(e: anyhow::Error, tmp: &Path) -> anyhow::Error {
+    let fallos = retirar_temporales(std::slice::from_ref(&tmp.to_path_buf()));
+    if fallos.is_empty() {
+        e
+    } else {
+        e.context(format!(
+            "ademas no pude retirar el temporal en claro: {}",
+            fallos.join("; ")
+        ))
+    }
+}
+
+/// Retira temporales y devuelve los fallos en vez de callarlos: un
+/// temporal en claro que no se pudo borrar es un secreto residual
+/// y el error tiene que nombrarlo.
+fn retirar_temporales(temporales: &[PathBuf]) -> Vec<String> {
+    let mut fallos = Vec::new();
+    for tmp in temporales {
+        match fs::remove_file(tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => fallos.push(format!("{}: {e}", tmp.display())),
+        }
+    }
+    fallos
 }
 
 /// Back up `sources` into `dir` and write the manifest (D6).
@@ -1504,8 +2484,18 @@ fn backup_files_con_cierre(
         }
     }
 
+    // Medio TL 30-dic (1) corregido 11:48: confirmacion en sitio
+    // con diario, sin mover la carpeta. La ranura se bloquea en
+    // exclusiva durante todo el backup (alto 2: un segundo backup
+    // no borra el trabajo del primero), se recupera cualquier
+    // diario interrumpido y se retiran los temporales propios de
+    // una preparacion muerta antes de validar.
     fs::create_dir_all(dir)
         .with_context(|| format!("creating backup dir {}", dir.display()))?;
+    comprobar_sin_hermanas_residuales(dir)?;
+    let _bloqueo_ranura = bloquear_ranura(dir)?;
+    recuperar_diario(dir)?;
+    comprobar_sin_anteriores_residuales(dir)?;
     // B21: slot reutilizado sin restos en claro del backup anterior.
     let new_stored_names: Vec<String> = present
         .iter()
@@ -1513,37 +2503,55 @@ fn backup_files_con_cierre(
             if key.is_some() { format!("{name}.enc") } else { name.clone() }
         })
         .collect();
+    retirar_temporales_preparacion(dir, &present)?;
     // Medio TL 29-dic (3): primero validar sin borrar; el backup
-    // nuevo se prepara y se cierra entero en temporales y solo
-    // entonces se vacia la ranura y se renombra a su sitio. Un fallo
-    // de ACL/copia/cifrado preparando deja la copia buena anterior.
+    // nuevo se prepara y se cierra entero en temporales dentro de
+    // la ranura y la confirmacion con diario lo pone en su sitio.
+    // Un fallo de ACL/copia/cifrado preparando deja la copia
+    // buena anterior intacta.
     let manifiesto_viejo = validar_ranura(dir, &new_stored_names)?;
     let mut temporales: Vec<PathBuf> = Vec::new();
-    let preparado = preparar_backup(dir, &present, key, missing, cierre_copia, &mut temporales);
+    let preparado =
+        preparar_backup(dir, &present, key, missing, cierre_copia, &mut temporales);
     let (manifest, preparados, manifest_tmp) = match preparado {
         Ok(v) => v,
         Err(e) => {
-            for tmp in &temporales {
-                let _ = fs::remove_file(tmp);
+            let fallos = retirar_temporales(&temporales);
+            if fallos.is_empty() {
+                return Err(e);
             }
-            return Err(e);
+            return Err(e.context(format!(
+                "ademas no pude retirar temporales en claro: {}",
+                fallos.join("; ")
+            )));
         }
     };
-    vaciar_ranura(dir, &new_stored_names, manifiesto_viejo.as_ref())?;
-    for (stored_tmp, stored_name) in &preparados {
-        let dest = dir.join(stored_name);
-        if dest.exists() {
-            fs::remove_file(&dest)
-                .with_context(|| format!("replacing existing {}", dest.display()))?;
+    if let Err(e) = confirmar_en_sitio(
+        dir,
+        &preparados,
+        &manifest_tmp,
+        manifiesto_viejo.as_ref(),
+        &new_stored_names,
+    ) {
+        // No bloqueante TL 31-dic: las salidas de error de la
+        // confirmacion (diario, anterior ajeno, destino no
+        // regular) dejaban los temporales en claro en la ranura.
+        // Sin diario pendiente se retiran aqui; con diario, la
+        // recuperacion los necesita y manda ella.
+        if fs::symlink_metadata(dir.join(DIARIO_CONFIRMACION)).is_err() {
+            let mut todos: Vec<PathBuf> =
+                preparados.iter().map(|(tmp, _)| tmp.clone()).collect();
+            todos.push(manifest_tmp.clone());
+            let fallos = retirar_temporales(&todos);
+            if !fallos.is_empty() {
+                return Err(e.context(format!(
+                    "ademas no pude retirar temporales en claro: {}",
+                    fallos.join("; ")
+                )));
+            }
         }
-        fs::rename(stored_tmp, &dest)
-            .with_context(|| format!("renaming {} into place", stored_tmp.display()))?;
+        return Err(e);
     }
-    let manifest_path = dir.join(MANIFEST_NAME);
-    if manifest_path.exists() {
-        fs::remove_file(&manifest_path)?;
-    }
-    fs::rename(&manifest_tmp, &manifest_path)?;
     Ok(manifest)
 }
 
@@ -1576,11 +2584,14 @@ fn preparar_backup(
         // Copia en claro a temporal; si hay clave, se cifra y el temporal
         // en claro se borra inmediatamente.
         let plain_tmp = dir.join(format!(".{name}.plain.tmp"));
-        let _ = fs::remove_file(&plain_tmp);
+        // Un temporal pre-plantado (symlink incluido) se retira o
+        // se falla: copiar encima seguiria el enlace.
+        retirar_temporal_previo(&plain_tmp)?;
         temporales.push(plain_tmp.clone());
         let copy_result = (|| -> Result<()> {
             if *verbatim {
-                fs::copy(src, &plain_tmp).with_context(|| {
+                // Secreto/identidad: nace cerrado, sin ventana legible.
+                copiar_cerrado_con(src, &plain_tmp, cierre_copia).with_context(|| {
                     format!("copying sensitive file {}", src.display())
                 })?;
             } else {
@@ -1592,12 +2603,12 @@ fn preparar_backup(
             Ok(())
         })();
         if let Err(e) = copy_result {
-            let _ = fs::remove_file(&plain_tmp);
-            return Err(e);
+            return Err(con_limpieza(e, &plain_tmp));
         }
-        if let Err(e) = cierre_copia(&plain_tmp) {
-            let _ = fs::remove_file(&plain_tmp);
-            return Err(e);
+        if !*verbatim
+            && let Err(e) = cierre_copia(&plain_tmp)
+        {
+            return Err(con_limpieza(e, &plain_tmp));
         }
         let plain_size = fs::metadata(&plain_tmp)?.len();
         let plain_sha256 = sha256_file(&plain_tmp)?;
@@ -1605,12 +2616,26 @@ fn preparar_backup(
         let (stored_tmp, stored_name) = match key {
             Some(k) => {
                 let enc_tmp = dir.join(format!(".{name}.enc.tmp"));
-                let _ = fs::remove_file(&enc_tmp);
+                retirar_temporal_previo(&enc_tmp)?;
                 temporales.push(enc_tmp.clone());
                 let enc_result = encrypt_file(&plain_tmp, &enc_tmp, name, k);
-                // El claro no sobrevive al cifrado, salga bien o mal.
-                let _ = fs::remove_file(&plain_tmp);
-                enc_result?;
+                // El claro no sobrevive al cifrado, salga bien o mal;
+                // si no se puede retirar se dice, no se calla.
+                let limpieza = retirar_temporales(std::slice::from_ref(&plain_tmp));
+                match (enc_result, limpieza.is_empty()) {
+                    (Ok(()), true) => {}
+                    (Ok(()), false) => bail!(
+                        "backup cifrado pero no pude retirar el temporal en claro: {}",
+                        limpieza.join("; ")
+                    ),
+                    (Err(e), true) => return Err(e),
+                    (Err(e), false) => {
+                        return Err(e.context(format!(
+                            "ademas no pude retirar el temporal en claro: {}",
+                            limpieza.join("; ")
+                        )));
+                    }
+                }
                 (enc_tmp, format!("{name}.enc"))
             }
             None => (plain_tmp, name.clone()),
@@ -1680,7 +2705,7 @@ fn preparar_backup(
     let manifest_tmp = dir.join(format!(".{MANIFEST_NAME}.tmp"));
     temporales.push(manifest_tmp.clone());
     // Un symlink pre-plantado no debe redirigir la escritura del manifiesto.
-    let _ = fs::remove_file(&manifest_tmp);
+    retirar_temporal_previo(&manifest_tmp)?;
     {
         let mut f = fs::File::create(&manifest_tmp)
             .with_context(|| format!("writing manifest in {}", dir.display()))?;
@@ -1692,8 +2717,7 @@ fn preparar_backup(
         f.sync_all()?;
     }
     if let Err(e) = cierre_copia(&manifest_tmp) {
-        let _ = fs::remove_file(&manifest_tmp);
-        return Err(e);
+        return Err(con_limpieza(e, &manifest_tmp));
     }
     Ok((manifest, preparados, manifest_tmp))
 }
@@ -1740,6 +2764,11 @@ pub(crate) fn run_backup(
              recuperar todo necesitas --with-secrets (mejor con --encrypt)."
         );
     }
+    // H1 (diario de restauracion): si una restauracion in situ quedo
+    // interrumpida en este DATA_DIR, recuperarla antes de copiar: el
+    // backup no puede capturar una mezcla de versiones.
+    let data_dir = resolve_data_dir(Path::new("tylluan.toml"))?;
+    recuperar_antes_de_copiar(&data_dir)?;
     let sources = resolve_sources(extras, with_secrets)?;
     println!("🗄️  Backing up {} database source(s) → {}", sources.len(), dir.display());
     let manifest = backup_files(dir, &sources, key.as_ref(), require_all)?;
@@ -1763,20 +2792,198 @@ pub(crate) fn run_backup(
     Ok(())
 }
 
-/// Alto TL 29-dic 23:47 (2) + bajo: carpeta temporal que no sobrevive
-/// a su guarda, salga la operacion bien, mal o por un `bail!` previo a
-/// ejecutar (drill legacy/incompleto, error del drill). Antes la guarda
-/// solo existia dentro de `execute_restore` y esos caminos dejaban el
-/// claro descifrado en `%TEMP%/tylluan-restore-staging-*` y el scratch
-/// del drill sin limpiar.
+/// Medio TL 30-dic 02:41 (2): Drop no corre con panic=abort,
+/// Ctrl+C o kill, y el claro descifrado quedaba en
+/// `%TEMP%/tylluan-restore-staging-*` para siempre. Cada carpeta
+/// temporal lleva un fichero de bloqueo (`.tylluan-en-uso`)
+/// bloqueado en exclusiva mientras el proceso vive: al morir, el
+/// sistema suelta el bloqueo y el barrido de arranque
+/// (`barrer_temporales_huerfanos`) retira la carpeta. La que sigue
+/// en uso por otro proceso no se toca. Y la limpieza ya no calla
+/// errores: Drop imprime el fallo con la ruta.
+pub(crate) const TEMPORAL_EN_USO: &str = ".tylluan-en-uso";
+/// Marca de carpeta conservada a peticion del operador
+/// (`verify-backup --keep` o destino dado): el barrido de
+/// arranque no la retira nunca (medio TL 30-dic 11:48 (9)).
+pub(crate) const MARCA_CONSERVAR: &str = ".tylluan-conservar";
+
 #[derive(Debug)]
-pub(crate) struct CarpetaTemporalGuard(Option<PathBuf>);
+pub(crate) struct CarpetaTemporalGuard {
+    carpeta: Option<PathBuf>,
+    bloqueo: Option<fs::File>,
+}
+
+impl CarpetaTemporalGuard {
+    /// Guarda con bloqueo: crea el fichero de bloqueo dentro de la
+    /// carpeta (que ya existe) y lo bloquea en exclusiva hasta que
+    /// la guarda cae o el proceso muere.
+    pub(crate) fn proteger(carpeta: PathBuf) -> Result<Self> {
+        let ruta_bloqueo = carpeta.join(TEMPORAL_EN_USO);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let bloqueo = opts.open(&ruta_bloqueo).with_context(|| {
+            format!("creando el bloqueo de la carpeta temporal {}", carpeta.display())
+        })?;
+        bloqueo.try_lock().map_err(|e| {
+            anyhow::anyhow!(
+                "no pude bloquear la carpeta temporal {} ({e}); no descifro nada en ella",
+                carpeta.display()
+            )
+        })?;
+        Ok(Self { carpeta: Some(carpeta), bloqueo: Some(bloqueo) })
+    }
+
+    /// Guarda sin bloqueo, solo para pruebas que montan el plan a mano.
+    #[cfg(test)]
+    pub(crate) fn sin_bloqueo(carpeta: PathBuf) -> Self {
+        Self { carpeta: Some(carpeta), bloqueo: None }
+    }
+
+    pub(crate) fn carpeta(&self) -> &Path {
+        self.carpeta.as_deref().expect("guarda con carpeta")
+    }
+
+}
 
 impl Drop for CarpetaTemporalGuard {
     fn drop(&mut self) {
-        if let Some(carpeta) = &self.0 {
-            let _ = fs::remove_dir_all(carpeta);
+        // Soltar el bloqueo antes de borrar: en Windows un fichero
+        // abierto dentro impide retirar la carpeta.
+        self.bloqueo.take();
+        if let Some(carpeta) = &self.carpeta
+            && let Err(e) = limpiar_carpeta_temporal(carpeta)
+        {
+            eprintln!(
+                "⚠️ no pude retirar la carpeta temporal {} ({e:#}); puede contener \
+                 claro descifrado, retirala tu mismo",
+                carpeta.display()
+            );
         }
+    }
+}
+
+/// Retira la carpeta temporal devolviendo el error en vez de
+/// callarlo. Ya ausente no es error.
+fn limpiar_carpeta_temporal(carpeta: &Path) -> Result<()> {
+    match fs::remove_dir_all(carpeta) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| {
+            format!("retirando la carpeta temporal {}", carpeta.display())
+        }),
+    }
+}
+
+/// ¿Es `name` una carpeta temporal nuestra (staging de restore con
+/// 32 hex, o scratch del drill con pid y marca)? Solo el patron
+/// exacto: lo parecido del operador no se toca.
+fn es_temporal_nuestro(name: &str) -> bool {
+    if let Some(sufijo) = name.strip_prefix("tylluan-restore-staging-") {
+        return sufijo.len() == 32 && sufijo.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    if let Some(resto) = name.strip_prefix("tylluan-drill-")
+        && let Some((pid, marca)) = resto.split_once('-')
+    {
+        return !pid.is_empty()
+            && pid.chars().all(|c| c.is_ascii_digit())
+            && marca.len() >= 14
+            && marca.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+/// Barrido al arrancar: retira carpetas temporales huerfanas de
+/// `temp`. Con bloqueo presente y libre, el dueno murio (Ctrl+C,
+/// kill, panic=abort) y se retira; con bloqueo tomado esta en uso
+/// y se respeta; sin bloqueo NO se retira nunca (no bloqueante
+/// TL 31-dic: un --keep de la version anterior, sin marca, se
+/// borraba a las 24 h; sin bloqueo no hay prueba de que sea
+/// nuestro ni de que su dueno murio). Un symlink con nuestro patron se retira
+/// como enlace, nunca se sigue. Devuelve (retiradas, fallos): los
+/// fallos se dicen, no se callan.
+fn barrer_temporales_huerfanos_en(
+    temp: &Path,
+    ahora: std::time::SystemTime,
+) -> (usize, Vec<String>) {
+    let mut retiradas = 0usize;
+    let mut fallos: Vec<String> = Vec::new();
+    let Ok(entradas) = fs::read_dir(temp) else {
+        return (0, fallos);
+    };
+    for entrada in entradas.flatten() {
+        let name = entrada.file_name().to_string_lossy().into_owned();
+        if !es_temporal_nuestro(&name) {
+            continue;
+        }
+        let path = entrada.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() {
+            match fs::remove_file(&path) {
+                Ok(()) => retiradas += 1,
+                Err(e) => fallos.push(format!("{}: {e}", path.display())),
+            }
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        // Conservada con --keep/destino dado: no es huerfana aunque
+        // el bloqueo ya no tenga dueno ni pasen 24 h.
+        if path.join(MARCA_CONSERVAR).exists() {
+            continue;
+        }
+        let bloqueo = path.join(TEMPORAL_EN_USO);
+        let retirar = if bloqueo.exists() {
+            // Si no se puede abrir (de otro usuario) o esta tomado,
+            // no es nuestro para retirar.
+            match fs::OpenOptions::new().write(true).open(&bloqueo) {
+                Ok(fichero) => match fichero.try_lock() {
+                    Ok(()) => {
+                        drop(fichero);
+                        true
+                    }
+                    Err(_) => false,
+                },
+                Err(_) => false,
+            }
+        } else {
+            // Sin bloqueo: puede ser un --keep anterior sin marca
+            // o trabajo del operador con nuestro patron. No se
+            // borra lo no marcado (TL 31-dic), a ninguna edad.
+            let _ = ahora;
+            false
+        };
+        if retirar {
+            match limpiar_carpeta_temporal(&path) {
+                Ok(()) => retiradas += 1,
+                Err(e) => fallos.push(format!("{e:#}")),
+            }
+        }
+    }
+    (retiradas, fallos)
+}
+
+/// Barrido de arranque sobre la carpeta temporal del sistema.
+pub(crate) fn barrer_temporales_huerfanos() {
+    let (retiradas, fallos) =
+        barrer_temporales_huerfanos_en(&std::env::temp_dir(), std::time::SystemTime::now());
+    if retiradas > 0 {
+        println!(
+            "🧹 {retiradas} carpeta(s) temporal(es) de restore/drill interrumpido \
+             retirada(s) de {}",
+            std::env::temp_dir().display()
+        );
+    }
+    for fallo in fallos {
+        eprintln!(
+            "⚠️ no pude retirar una carpeta temporal huerfana ({fallo}); puede \
+             contener claro descifrado, retirala tu mismo"
+        );
     }
 }
 
@@ -1801,6 +3008,13 @@ pub(crate) struct RestorePlan {
     // Nunca se lee: su trabajo es el Drop.
     #[allow(dead_code)]
     staging: Option<CarpetaTemporalGuard>,
+    /// R1 (TL 31-dic): bloqueo de lectura de la ranura. Vive en
+    /// el plan (antes se soltaba al salir de `load_manifest` y un
+    /// backup podia confirmar mientras el restore/drill leia o
+    /// descifraba de la ranura). `None` si la ranura no tenia
+    /// fichero de bloqueo o es de solo lectura sin diario.
+    #[allow(dead_code)]
+    bloqueo_ranura: Option<fs::File>,
     /// B20: preview en llano (cada fichero y su destino exacto) que el
     /// operador ve antes de que se escriba nada.
     pub preview: Vec<String>,
@@ -1842,12 +3056,21 @@ impl RestoreOptions {
     }
 }
 
-fn load_manifest(dir: &Path) -> Result<Manifest> {
+fn load_manifest(dir: &Path) -> Result<(Manifest, Option<fs::File>)> {
+    // Confirmacion en sitio: si un backup tiene la ranura
+    // bloqueada no se lee a medias; si quedo un diario de una
+    // confirmacion interrumpida se recupera (vuelta a la copia
+    // anterior completa o limpieza de la ya confirmada) antes de
+    // leer el manifiesto. Nunca se restaura una mezcla.
+    let bloqueo_ranura = intentar_bloquear_ranura_existente(dir)?;
+    recuperar_diario(dir)?;
     let mpath = dir.join(MANIFEST_NAME);
     let mtext = fs::read_to_string(&mpath).with_context(|| {
         format!("{} is not a tylluan backup (missing {MANIFEST_NAME})", dir.display())
     })?;
-    serde_json::from_str(&mtext).context("parsing backup manifest")
+    let manifest: Manifest =
+        serde_json::from_str(&mtext).context("parsing backup manifest")?;
+    Ok((manifest, bloqueo_ranura))
 }
 
 /// B20: validacion de nombres ANTES de mirar la firma: un secreto solo
@@ -1861,6 +3084,8 @@ fn validate_manifest_entries(manifest: &Manifest) -> Result<()> {
     for entry in &manifest.entries {
         let name_path = Path::new(&entry.name);
         if entry.name.is_empty()
+            || entry.name.ends_with('.')
+            || entry.name.ends_with(' ')
             || entry.name.contains("..")
             || entry.name.contains('/')
             || entry.name.contains('\\')
@@ -2063,6 +3288,21 @@ pub(crate) fn plan_restore(dir: &Path, target_dir: Option<&Path>) -> Result<Rest
 /// nunca se sigue. En Unix nace 0700 (contiene claro, secretos incluidos).
 /// Creacion exclusiva de un staging concreto: `None` si ya existia
 /// (symlink pre-plantado incluido: nunca se sigue), error si no se pudo.
+/// Crea la carpeta temporal del drill en exclusiva y 0700 en Unix
+/// (contiene la restauracion, secretos incluidos).
+fn crear_carpeta_temporal(path: &Path) -> Result<()> {
+    #[allow(unused_mut)] // mode() solo existe en Unix
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .with_context(|| format!("creando la carpeta temporal {}", path.display()))
+}
+
 fn create_staging_at(staging: &Path) -> Result<Option<PathBuf>> {
     #[allow(unused_mut)] // mode() solo existe en Unix
     let mut builder = fs::DirBuilder::new();
@@ -2109,7 +3349,7 @@ pub(crate) fn plan_restore_with_options(
     target_dir: Option<&Path>,
     options: &RestoreOptions,
 ) -> Result<RestorePlan> {
-    let manifest = load_manifest(dir)?;
+    let (manifest, bloqueo_ranura) = load_manifest(dir)?;
     if manifest.entries.is_empty() {
         bail!("backup manifest lists no databases");
     }
@@ -2183,18 +3423,17 @@ pub(crate) fn plan_restore_with_options(
             // en staging (nunca se descifra encima del destino).
             let plain = if entry.encrypted {
                 let staging_path = match &staging {
-                    Some(g) => g.0.clone().expect("guarda con carpeta"),
+                    Some(g) => g.carpeta().to_path_buf(),
                     None => {
                         let s = create_restore_staging()?;
-                        staging = Some(CarpetaTemporalGuard(Some(s.clone())));
+                        staging = Some(CarpetaTemporalGuard::proteger(s.clone())?);
                         s
                     }
                 };
                 let out = staging_path.join(&entry.name);
                 decrypt_file(&stored, &out, &entry.name, key.as_ref().unwrap())?;
                 if let Err(e) = restrict_permissions(&out) {
-                    let _ = fs::remove_file(&out);
-                    return Err(e);
+                    return Err(con_limpieza(e, &out));
                 }
                 out
             } else {
@@ -2296,6 +3535,7 @@ pub(crate) fn plan_restore_with_options(
         missing: manifest.missing.clone(),
         legacy_without_hash,
         staging,
+        bloqueo_ranura,
         preview,
         manifest_sha256,
         signature_status,
@@ -2347,10 +3587,28 @@ pub(crate) fn run_verify_backup_in(
     // sale por error (legacy, incompleto, execute_restore...), no solo
     // al final del camino feliz. Con destino dado o --keep se conserva.
     let _scratch_guard = if target_dir.is_none() && !keep {
-        Some(CarpetaTemporalGuard(Some(target.to_path_buf())))
+        // El scratch nace ya creado y bloqueado: si el proceso
+        // muere en el drill, el barrido de arranque lo retira.
+        crear_carpeta_temporal(target)?;
+        Some(CarpetaTemporalGuard::proteger(target.to_path_buf())?)
     } else {
         None
     };
+    if target_dir.is_some() || keep {
+        // La carpeta conservada lleva marca para que el barrido de
+        // arranque no la borre a las 24 h (medio TL 30-dic (9)).
+        fs::create_dir_all(target)
+            .with_context(|| format!("creando el destino del drill {}", target.display()))?;
+        let marca = target.join(MARCA_CONSERVAR);
+        if !marca.exists() {
+            fs::write(
+                &marca,
+                "Carpeta conservada por verify-backup (--keep o destino dado).\n\
+                 El barrido de temporales de Tylluan no la retira; borrala tu mismo.\n",
+            )
+            .with_context(|| format!("marcando la carpeta conservada {}", marca.display()))?;
+        }
+    }
     println!("🧪 Drill de restauración: {} → {}", dir.display(), target.display());
     // El drill tambien verifica la firma contra el ancla local: dar por
     // bueno un manifiesto manipulado seria el falso verde de B20.
@@ -2497,18 +3755,17 @@ pub(crate) async fn kernel_running(port: u16) -> Result<Option<String>> {
 /// toca. Si una no se puede cerrar, error: el restore no se da por
 /// bueno dejando una clave abierta en el destino.
 fn endurecer_claves_existentes_en(dir: &Path) -> Result<()> {
-    let Ok(entradas) = fs::read_dir(dir) else {
+    let Some(entradas) = entradas_de(dir)? else {
         return Ok(());
     };
-    for entrada in entradas.flatten() {
-        let name = entrada.file_name().to_string_lossy().into_owned();
+    for path in entradas {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let es_clave = is_secret_file(&name)
             || name.eq_ignore_ascii_case(BACKUP_SIGNING_KEY_FILE)
             || name.eq_ignore_ascii_case(".tylluan-token");
         if !es_clave {
             continue;
         }
-        let path = entrada.path();
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_file() => restrict_existing_secret(&path)?,
             _ => continue,
@@ -2529,18 +3786,19 @@ fn revertir_sustituidos(plan: &RestorePlan, sustituidos: &[usize]) -> Vec<String
         let snapshot = plan.pre_dir.join(name);
         let resultado = (|| -> Result<()> {
             if snapshot.exists() {
-                fs::copy(&snapshot, target).with_context(|| {
+                // Alto TL 30-dic 11:48 (3): la vuelta atras copia a
+                // temporal cerrado y solo sustituye con la copia
+                // completa; un fallo de cierre/copia no borra el
+                // destino actual (clave o -wal restaurado).
+                copiar_sobre_existente(&snapshot, target).with_context(|| {
                     format!("devolviendo {} desde la copia previa", target.display())
                 })?;
-                if is_secret_file(&name.to_string_lossy()) {
-                    restrict_permissions(target)?;
-                }
                 let mut wal = target.as_os_str().to_owned();
                 wal.push("-wal");
                 let wal = PathBuf::from(wal);
                 let wal_snapshot = plan.pre_dir.join(wal.file_name().unwrap_or_default());
                 if wal_snapshot.exists() {
-                    fs::copy(&wal_snapshot, &wal)?;
+                    copiar_sobre_existente(&wal_snapshot, &wal)?;
                 }
             } else if target.exists() {
                 fs::remove_file(target)?;
@@ -2552,6 +3810,330 @@ fn revertir_sustituidos(plan: &RestorePlan, sustituidos: &[usize]) -> Vec<String
         }
     }
     fallos
+}
+
+/// H1 (diario de restauracion): el restore sustituye destino a destino
+/// en la fase 2. Un corte del proceso a mitad deja una mezcla de
+/// versiones (unos destinos nuevos, otros viejos) y la vuelta atras
+/// dentro del proceso no la alcanza: solo corre si `sustituir`
+/// devuelve Err. Antes no habia diario de restore, asi que ninguna
+/// ejecucion posterior detectaba la mezcla (H1 de
+/// revision-backup-strata1).
+///
+/// El arreglo: antes del primer reemplazo se escribe y sincroniza un
+/// diario (`.tylluan-restauracion.json`) con la copia previa
+/// (`pre_restore_<ts>`) y los destinos del plan; al terminar se
+/// borra. En el siguiente arranque de la orden de restaurar o de
+/// copia, si el diario existe, se revierte la mezcla desde la copia
+/// previa (o se niega a seguir diciendo exactamente que hacer).
+pub(crate) const DIARIO_RESTAURACION: &str = ".tylluan-restauracion.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiarioRestauracion {
+    version: u32,
+    /// Copia previa del estado anterior a la restauracion interrumpida.
+    pre_dir: String,
+    /// Destinos que el plan iba a sustituir, con el estado que cada uno
+    /// tenia antes del restore (revision): si existia y si tenia -wal.
+    /// La recuperacion valida todo esto ANTES de tocar nada y solo borra
+    /// un destino que el diario marca como inexistente antes.
+    destinos: Vec<DiarioDestino>,
+}
+
+/// Estado que tenia un destino antes de una restauracion interrumpida.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiarioDestino {
+    /// Ruta completa del destino.
+    ruta: String,
+    /// Si el destino existia antes del restore. Si no existia, la
+    /// recuperacion lo borra (lo creo el restore); si existia, lo
+    /// devuelve desde la copia previa y nunca lo borra.
+    existia: bool,
+    /// Si el destino tenia -wal antes del restore. Sin el anterior, un
+    /// -wal nuevo sobre la base vieja la corrompe, asi que la
+    /// recuperacion retira tambien el -wal y el -shm nuevos.
+    tenia_wal: bool,
+}
+
+/// Escribe y sincroniza el diario de restauracion ANTES del primer
+/// reemplazo (tmp + sync + rename: atomico, o esta entero o no esta).
+fn escribir_diario_restauracion(dir: &Path, diario: &DiarioRestauracion) -> Result<()> {
+    let ruta = dir.join(DIARIO_RESTAURACION);
+    let tmp = dir.join(format!(
+        "{DIARIO_RESTAURACION}.tmp-{}",
+        &sufijo_aleatorio()[..16]
+    ));
+    let escribir = (|| -> Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut fichero = opts
+            .open(&tmp)
+            .with_context(|| format!("creando el diario temporal {}", tmp.display()))?;
+        let texto = serde_json::to_string_pretty(diario)
+            .context("serializando el diario de restauracion")?;
+        fichero
+            .write_all(texto.as_bytes())
+            .with_context(|| format!("escribiendo el diario {}", tmp.display()))?;
+        fichero
+            .sync_all()
+            .with_context(|| format!("sincronizando el diario {}", tmp.display()))?;
+        drop(fichero);
+        fs::rename(&tmp, &ruta).with_context(|| {
+            format!("poniendo el diario de restauracion {} en su sitio", ruta.display())
+        })?;
+        sincronizar_carpeta(dir);
+        Ok(())
+    })();
+    match escribir {
+        Ok(()) => Ok(()),
+        Err(e) => Err(con_limpieza(e, &tmp)),
+    }
+}
+
+/// Borra el diario de restauracion al terminar (ya no protege nada).
+fn retirar_diario_restauracion(dir: &Path) -> Result<()> {
+    let ruta = dir.join(DIARIO_RESTAURACION);
+    fs::remove_file(&ruta).with_context(|| {
+        format!("retirando el diario de restauracion {}", ruta.display())
+    })?;
+    sincronizar_carpeta(dir);
+    Ok(())
+}
+
+/// Recupera una restauracion interrumpida: si el diario existe, valida
+/// TODO antes de tocar nada y solo entonces revierte la mezcla desde
+/// la copia previa. La validacion exige: la copia previa existe, cada
+/// destino que existia antes tiene su snapshot (y su -wal si lo
+/// tenia), y cada destino esta dentro de la carpeta del diario. Si
+/// algo falta, se niega: conserva el diario y no modifica ni borra
+/// nada. Solo borra un destino que el diario marca como inexistente
+/// antes del restore (lo creo el restore interrumpido). Un destino
+/// que existia se devuelve desde su snapshot; si no tenia -wal, se
+/// quita tambien el -wal y el -shm nuevos (un -wal nuevo sobre la
+/// base vieja la corromperia). Sin diario, no hace nada. Se llama al
+/// arrancar la orden de restaurar (dentro de `execute_restore_inner`)
+/// y la de copia (`run_backup`).
+fn recuperar_diario_restauracion(dir: &Path) -> Result<()> {
+    let ruta = dir.join(DIARIO_RESTAURACION);
+    if !hay_diario(&ruta)? {
+        return Ok(());
+    }
+    let texto = fs::read_to_string(&ruta)
+        .with_context(|| format!("leyendo el diario de restauracion {}", ruta.display()))?;
+    let diario: DiarioRestauracion = serde_json::from_str(&texto).map_err(|e| {
+        anyhow::anyhow!(
+            "el diario de restauracion {} es ilegible ({e}): hay una mezcla \
+             de versiones de una restauracion interrumpida y no se sabe en \
+             que punto quedo. Revisa la carpeta {} y, si la copia previa \
+             esta completa, retira el diario tu mismo",
+            ruta.display(),
+            dir.display()
+        )
+    })?;
+    if diario.version != 1 || diario.pre_dir.is_empty() || diario.destinos.is_empty() {
+        bail!(
+            "el diario de restauracion {} es invalido (version {}, {} \
+             destino(s)): no revierto a ciegas. Revisa la carpeta {} y, si \
+             la copia previa esta completa, retira el diario tu mismo",
+            ruta.display(),
+            diario.version,
+            diario.destinos.len(),
+            dir.display()
+        );
+    }
+    let pre_dir = Path::new(&diario.pre_dir);
+    // Revision (1) y (3): validar TODO antes de tocar nada. El diario
+    // guarda por destino si existia y si tenia -wal antes del restore.
+    // Un destino que existia se devuelve desde su snapshot (nunca se
+    // borra); uno que no existia se borra (lo creo el restore); uno
+    // fuera de la carpeta del diario se rechaza. Si algo falta, se
+    // conserva el diario intacto.
+    let mut problemas: Vec<String> = Vec::new();
+    if !pre_dir.is_dir() {
+        problemas.push(format!("la copia previa {} no existe", pre_dir.display()));
+    }
+    for destino in diario.destinos.iter() {
+        let ruta_destino = Path::new(&destino.ruta);
+        if !esta_dentro(dir, ruta_destino) {
+            problemas.push(format!(
+                "el destino {} esta fuera de la carpeta del diario {}",
+                ruta_destino.display(),
+                dir.display()
+            ));
+            continue;
+        }
+        if !destino.existia {
+            continue;
+        }
+        let nombre = match ruta_destino.file_name() {
+            Some(n) => n,
+            None => {
+                problemas.push(format!(
+                    "el destino {} no tiene nombre de fichero",
+                    ruta_destino.display()
+                ));
+                continue;
+            }
+        };
+        let snapshot = pre_dir.join(nombre);
+        if !snapshot.exists() {
+            problemas.push(format!(
+                "falta la copia previa de {} en {}",
+                ruta_destino.display(),
+                snapshot.display()
+            ));
+            continue;
+        }
+        if destino.tenia_wal {
+            let mut wal = ruta_destino.as_os_str().to_owned();
+            wal.push("-wal");
+            let wal_snapshot = pre_dir.join(PathBuf::from(wal).file_name().unwrap_or_default());
+            if !wal_snapshot.exists() {
+                problemas.push(format!(
+                    "falta la copia previa del -wal de {} en {}",
+                    ruta_destino.display(),
+                    wal_snapshot.display()
+                ));
+            }
+        }
+    }
+    if !problemas.is_empty() {
+        bail!(
+            "no puedo recuperar la restauracion interrumpida de {}: {}. El \
+             diario {} queda intacto: no se ha modificado ni borrado nada. \
+             Repara lo que falta y repite la orden de restaurar o de copia \
+             (o retira el diario a mano si la copia previa {} no esta \
+             completa)",
+            dir.display(),
+            problemas.join("; "),
+            ruta.display(),
+            pre_dir.display()
+        );
+    }
+    // Accion: revertir cada destino desde la copia previa, en orden
+    // inverso (el plan sustituyo en orden). Cada fallo se recoge y al
+    // final se conserva el diario para reintentar.
+    let mut fallos: Vec<String> = Vec::new();
+    for destino in diario.destinos.iter().rev() {
+        let ruta_destino = Path::new(&destino.ruta);
+        let nombre = ruta_destino.file_name().unwrap_or_default();
+        let resultado = (|| -> Result<()> {
+            if destino.existia {
+                let snapshot = pre_dir.join(nombre);
+                if snapshot.exists() {
+                    copiar_sobre_existente(&snapshot, ruta_destino).with_context(|| {
+                        format!("devolviendo {} desde la copia previa", ruta_destino.display())
+                    })?;
+                    let mut wal = ruta_destino.as_os_str().to_owned();
+                    wal.push("-wal");
+                    let wal = PathBuf::from(wal);
+                    let mut shm = ruta_destino.as_os_str().to_owned();
+                    shm.push("-shm");
+                    let shm = PathBuf::from(shm);
+                    if destino.tenia_wal {
+                        let wal_snapshot = pre_dir.join(wal.file_name().unwrap_or_default());
+                        copiar_sobre_existente(&wal_snapshot, &wal).with_context(|| {
+                            format!(
+                                "devolviendo el -wal de {} desde la copia previa",
+                                ruta_destino.display()
+                            )
+                        })?;
+                        if shm.exists() {
+                            fs::remove_file(&shm)?;
+                        }
+                    } else {
+                        // No tenia -wal antes: un -wal nuevo sobre la base
+                        // vieja la corromperia, asi que se quita el -wal y
+                        // el -shm que dejo el restore interrumpido.
+                        if wal.exists() {
+                            fs::remove_file(&wal)?;
+                        }
+                        if shm.exists() {
+                            fs::remove_file(&shm)?;
+                        }
+                    }
+                } else if ruta_destino.exists() {
+                    // Ultimo recurso: sin snapshot no hay nada que
+                    // devolver. En produccion la validacion ya garanta
+                    // que esto no ocurre (todo se valido antes de tocar
+                    // nada); se mantiene para no dejar el destino a medias.
+                    fs::remove_file(ruta_destino)?;
+                }
+            } else if ruta_destino.exists() {
+                // El destino no existia antes: lo creo el restore
+                // interrumpido, asi que se borra con su -wal y -shm.
+                fs::remove_file(ruta_destino)?;
+                let mut wal = ruta_destino.as_os_str().to_owned();
+                wal.push("-wal");
+                let wal = PathBuf::from(wal);
+                if wal.exists() {
+                    fs::remove_file(&wal)?;
+                }
+                let mut shm = ruta_destino.as_os_str().to_owned();
+                shm.push("-shm");
+                let shm = PathBuf::from(shm);
+                if shm.exists() {
+                    fs::remove_file(&shm)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = resultado {
+            fallos.push(format!("{}: {e:#}", ruta_destino.display()));
+        }
+    }
+    if !fallos.is_empty() {
+        bail!(
+            "no pude deshacer la restauracion interrumpida en {}: {}. El \
+             diario {} queda para reintentarlo; repite la orden de \
+             restaurar o retira el diario a mano si la copia previa {} no \
+             esta completa",
+            dir.display(),
+            fallos.join("; "),
+            ruta.display(),
+            pre_dir.display()
+        );
+    }
+    fs::remove_file(&ruta).with_context(|| {
+        format!("retirando el diario de restauracion {} ya recuperado", ruta.display())
+    })?;
+    sincronizar_carpeta(dir);
+    println!(
+        "  🧹 restauracion interrumpida deshecha en {}: la copia previa {} \
+         vuelve a estar completa ({} destino(s))",
+        dir.display(),
+        pre_dir.display(),
+        diario.destinos.len()
+    );
+    Ok(())
+}
+
+/// true si `ruta` esta dentro de `dir`: comparacion lexica de los
+/// componentes normalizados (se ignoran los `.` y se resuelven los
+/// `..`). No resuelve enlaces symbolicos: basta para el diario, que
+/// guarda rutas absolutas de la misma carpeta de datos.
+fn esta_dentro(dir: &Path, ruta: &Path) -> bool {
+    fn normaliza(p: &Path) -> Vec<Component<'_>> {
+        let mut acc: Vec<Component> = Vec::new();
+        for c in p.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    acc.pop();
+                }
+                other => acc.push(other),
+            }
+        }
+        acc
+    }
+    let d = normaliza(dir);
+    let r = normaliza(ruta);
+    r.len() > d.len() && r.starts_with(&d)
 }
 
 /// Execute a validated plan: snapshot every existing target (database +
@@ -2587,10 +4169,55 @@ fn execute_restore_con_gancho(
     })
 }
 
+/// `false` solo si el diario no existe; si no se puede saber, error.
+fn hay_diario(ruta: &Path) -> Result<bool> {
+    match fs::symlink_metadata(ruta) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => bail!("no se puede comprobar {}: {e}", ruta.display()),
+    }
+}
+
+/// La orden de copia solo recupera una restauracion interrumpida si nadie esta usando la
+/// carpeta: ni un kernel vivo ni otra restauracion en marcha.
+fn recuperar_antes_de_copiar(data_dir: &Path) -> Result<()> {
+    if !hay_diario(&data_dir.join(DIARIO_RESTAURACION))? {
+        return Ok(());
+    }
+    if let Some(pid) = read_kernel_pid(data_dir)
+        && pid_alive(pid)
+    {
+        bail!(
+            "hay una restauracion interrumpida en {} y el kernel sigue vivo (PID {pid}). \
+             Paralo y repite",
+            data_dir.display()
+        );
+    }
+    let _bloqueo = bloquear(data_dir, CERROJO_RESTAURACION)?;
+    recuperar_diario_restauracion(data_dir)
+}
+
 fn execute_restore_inner(
     plan: &RestorePlan,
     gancho_antes_de_renombrar: &dyn Fn(usize) -> Result<()>,
 ) -> Result<PathBuf> {
+    // H1 (diario de restauracion): la carpeta de destinos (la de datos
+    // in situ, `--target-dir` con destino) es la misma donde vive la
+    // copia previa. Si una restauracion anterior quedo alli
+    // interrumpida, recuperarla antes de tocar nada: nunca se
+    // trabaja sobre una mezcla de versiones.
+    let dir_destinos: PathBuf = plan
+        .pre_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    // Una sola restauracion (o recuperacion) a la vez sobre la misma carpeta.
+    fs::create_dir_all(&dir_destinos)
+        .with_context(|| format!("creating target dir {}", dir_destinos.display()))?;
+    let _bloqueo = bloquear(&dir_destinos, CERROJO_RESTAURACION)?;
+    recuperar_diario_restauracion(&dir_destinos)?;
+
     let existing: Vec<&(PathBuf, PathBuf)> =
         plan.steps.iter().filter(|(_, target)| target.exists()).collect();
     if !existing.is_empty() {
@@ -2600,22 +4227,18 @@ fn execute_restore_inner(
         for (_, target) in &existing {
             let name = target.file_name().unwrap_or_default();
             let snapshot = plan.pre_dir.join(name);
-            fs::copy(target, &snapshot).with_context(|| {
+            // La copia previa nace cerrada (base, secreto y WAL):
+            // contiene el estado anterior completo. En volumen sin
+            // ACL (exFAT/SMB) avisa y sigue (medio TL 30-dic (8)).
+            copiar_snapshot(target, &snapshot).with_context(|| {
                 format!("snapshotting current {}", target.display())
             })?;
-            // B20 ciclo2: el snapshot de un secreto tambien queda 0600.
-            if is_secret_file(&name.to_string_lossy())
-                && let Err(e) = restrict_permissions(&snapshot)
-            {
-                let _ = fs::remove_file(&snapshot);
-                return Err(e);
-            }
             let mut wal = target.as_os_str().to_owned();
             wal.push("-wal");
             let wal = PathBuf::from(wal);
             if wal.exists() {
                 let wal_name = wal.file_name().unwrap_or_default();
-                fs::copy(&wal, plan.pre_dir.join(wal_name)).with_context(|| {
+                copiar_snapshot(&wal, &plan.pre_dir.join(wal_name)).with_context(|| {
                     format!("snapshotting WAL {}", wal.display())
                 })?;
             }
@@ -2643,24 +4266,30 @@ fn execute_restore_inner(
                     .with_context(|| format!("removing stale {}", tmp.display()))?;
             }
             temporales.push(tmp.clone());
-            fs::copy(src, &tmp)
-                .with_context(|| format!("copying {} into place", src.display()))?;
-            // B20 ciclo2: secreto restaurado cerrado ANTES del
-            // rename; nunca existe el destino legible por otros.
             if is_secret_file(&name.to_string_lossy()) {
-                restrict_permissions(&tmp)?;
+                // Secreto restaurado cerrado desde que nace el
+                // temporal, no solo antes del rename.
+                copiar_cerrado(src, &tmp)
+                    .with_context(|| format!("copying {} into place", src.display()))?;
+            } else {
+                fs::copy(src, &tmp)
+                    .with_context(|| format!("copying {} into place", src.display()))?;
             }
         }
         Ok(())
     };
     if let Err(e) = preparar(&mut temporales) {
-        for tmp in &temporales {
-            let _ = fs::remove_file(tmp);
+        let fallos = retirar_temporales(&temporales);
+        let mut msg = "restauracion no aplicada: fallo preparando los temporales, \
+             ningun destino fue sustituido"
+            .to_string();
+        if !fallos.is_empty() {
+            msg.push_str(&format!(
+                "; ademas no pude retirar temporales (pueden contener secretos): {}",
+                fallos.join("; ")
+            ));
         }
-        return Err(e.context(
-            "restauracion no aplicada: fallo preparando los temporales, \
-             ningun destino fue sustituido",
-        ));
+        return Err(e.context(msg));
     }
 
     // Fase 2: sustituir. Si algo falla a medias, se revierte lo ya
@@ -2684,10 +4313,10 @@ fn execute_restore_inner(
                     })?;
                 }
             }
-            if target.exists() {
-                fs::remove_file(target)
-                    .with_context(|| format!("removing current {}", target.display()))?;
-            }
+            // R4 (misma guarda): sin borrar el destino antes del
+            // rename; std reemplaza y un corte/rename fallido no
+            // deja el hueco sin fichero (la vuelta atras sigue
+            // apuntada desde antes de tocar sidecars).
             gancho_antes_de_renombrar(i)?;
             fs::rename(tmp, target)
                 .with_context(|| format!("renaming {} into place", target.display()))?;
@@ -2702,23 +4331,68 @@ fn execute_restore_inner(
         }
         Ok(())
     };
+    // H1: diario de restauracion escrito y sincronizado ANTES del
+    // primer reemplazo. Si el proceso muere en la fase 2, el siguiente
+    // arranque (orden de restaurar o de copia) recupera la mezcla
+    // desde esta copia previa.
+    if let Err(e) = escribir_diario_restauracion(
+        &dir_destinos,
+        &DiarioRestauracion {
+            version: 1,
+            pre_dir: plan.pre_dir.display().to_string(),
+            destinos: plan
+                .steps
+                .iter()
+                .map(|(_, target)| {
+                    let mut wal = target.as_os_str().to_owned();
+                    wal.push("-wal");
+                    DiarioDestino {
+                        ruta: target.display().to_string(),
+                        existia: target.exists(),
+                        tenia_wal: PathBuf::from(wal).exists(),
+                    }
+                })
+                .collect(),
+        },
+    ) {
+        // Los temporales son copias descifradas: no se dejan atras.
+        let fallos = retirar_temporales(&temporales);
+        return Err(if fallos.is_empty() {
+            e
+        } else {
+            e.context(format!("temporales no retirados (pueden contener secretos): {}", fallos.join("; ")))
+        });
+    }
     if let Err(e) = sustituir(&mut sustituidos) {
-        for tmp in &temporales {
-            let _ = fs::remove_file(tmp);
-        }
+        let fallos_limpieza = retirar_temporales(&temporales);
         let fallos = revertir_sustituidos(plan, &sustituidos);
-        if fallos.is_empty() {
+        if fallos.is_empty() && fallos_limpieza.is_empty() {
+            // H1: vuelta atras completa; el diario ya no protege nada.
+            let _ = retirar_diario_restauracion(&dir_destinos);
             return Err(e.context(
                 "restauracion fallida a medias y revertida: los destinos \
                  vuelven a su estado anterior",
             ));
         }
+        let fallos = if fallos_limpieza.is_empty() {
+            fallos
+        } else {
+            let mut todos = fallos;
+            todos.push(format!(
+                "temporales no retirados (pueden contener secretos): {}",
+                fallos_limpieza.join("; ")
+            ));
+            todos
+        };
         return Err(e.context(format!(
             "restauracion fallida a medias y la vuelta atras tambien \
              fallo en: {}",
             fallos.join("; ")
         )));
     }
+
+    // H1: restauracion completa; el diario ya no protege nada.
+    retirar_diario_restauracion(&dir_destinos)?;
 
     // Media TL 18:11 (3): las claves que YA estaban en la carpeta
     // destino y el backup no trae tambien quedan cerradas; las
@@ -3169,6 +4843,16 @@ mod tests {
     }
 
     #[test]
+    fn una_carpeta_que_no_se_puede_listar_es_un_error_y_la_ausente_no() {
+        let dir = tempfile::tempdir().unwrap();
+        let fichero = dir.path().join("no-es-carpeta");
+        fs::write(&fichero, "x").unwrap();
+        assert!(entradas_de(&dir.path().join("ausente")).unwrap().is_none());
+        assert!(entradas_de(&fichero).is_err());
+        assert!(endurecer_claves_existentes_en(&fichero).is_err());
+    }
+
+    #[test]
     fn resolve_sources_covers_all_twelve_databases() {
         let dir = tempfile::tempdir().unwrap();
         write_toml(dir.path());
@@ -3257,13 +4941,22 @@ mod tests {
         restrict_permissions(&copia).expect("cerrar una copia real funciona");
         // Cableado: ningun llamador ignora el resultado.
         let src = include_str!("backup.rs");
+        // Actualizado en la revision adversaria de los cinco
+        // medios: secreto/descifrado nacen cerrados via
+        // copiar_cerrado/crear_cerrado y la vuelta atras copia
+        // sobre existente sin borrar el destino si el cierre
+        // falla (alto TL 30-dic 11:48 (3)). La copia previa
+        // (snapshot) avisa-y-sigue solo si el volumen no tiene
+        // ACL (medio (8)); su prueba es la de copiar_snapshot.
         for needle in [
-            concat!("if let Err(e) = cierre_copia(&plain_", "tmp)"),
+            concat!("&& let Err(e) = cierre_copia(&plain_", "tmp)"),
             concat!("cierre_copia(&stored_", "tmp)?"),
             concat!("if let Err(e) = cierre_copia(&manifest_", "tmp)"),
-            concat!("if let Err(e) = restrict_permissions(&o", "ut)"),
-            concat!("&& let Err(e) = restrict_permissions(&snap", "shot)"),
-            concat!("restrict_permissions(&t", "mp)?"),
+            concat!("copiar_cerrado_con(src, &plain_", "tmp, cierre_copia)"),
+            concat!("let mut output = crear_cerrado(d", "st)?;"),
+            concat!("copiar_snapshot(target, &snap", "shot)"),
+            concat!("copiar_cerrado(src, &t", "mp)"),
+            concat!("copiar_sobre_existente(&snapshot, tar", "get)"),
             concat!("restrict_permissions(target)", "?"),
         ] {
             assert!(src.contains(needle), "llamador sin propagar el fallo: falta {needle}");
@@ -3919,6 +5612,9 @@ mod tests {
         let plan = plan_en(&out, None, dir.path()).unwrap();
         assert!(plan.signature_status.contains("verificada"), "{}", plan.signature_status);
         assert_eq!(plan.steps[0].1, dir.path().join("silva.db"));
+        // R1: el plan vivo bloquea la ranura; soltarlo antes de
+        // simular el ataque y volver a planificar.
+        drop(plan);
 
         // Ataque: otra base valida, hashes recalculados en el manifiesto.
         let otra = dir.path().join("otra.db");
@@ -4348,7 +6044,8 @@ mod tests {
             verified: Vec::new(),
             missing: Vec::new(),
             legacy_without_hash: false,
-            staging: Some(CarpetaTemporalGuard(Some(staging.clone()))),
+            staging: Some(CarpetaTemporalGuard::sin_bloqueo(staging.clone())),
+            bloqueo_ranura: None,
             preview: Vec::new(),
             manifest_sha256: String::new(),
             signature_status: String::new(),
@@ -4384,7 +6081,8 @@ mod tests {
             verified: Vec::new(),
             missing: Vec::new(),
             legacy_without_hash: false,
-            staging: Some(CarpetaTemporalGuard(Some(staging2.clone()))),
+            staging: Some(CarpetaTemporalGuard::sin_bloqueo(staging2.clone())),
+            bloqueo_ranura: None,
             preview: Vec::new(),
             manifest_sha256: String::new(),
             signature_status: String::new(),
@@ -4419,6 +6117,7 @@ mod tests {
             missing: Vec::new(),
             legacy_without_hash: false,
             staging: None,
+            bloqueo_ranura: None,
             preview: Vec::new(),
             manifest_sha256: String::new(),
             signature_status: String::new(),
@@ -4433,7 +6132,298 @@ mod tests {
         );
     }
 
+    /// Revision (1): si falta la copia previa de un destino que existia,
+    /// la recuperacion se niega y NO toca nada: conserva el diario y la
+    /// base viva no se borra. Antes de la revision, el codigo hacia
+    /// remove_file del destino y borraba las bases vivas.
+    #[test]
+    fn diario_restauracion_copia_previa_borrada_no_toca_nada() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("silva.db"), b"base-viva").unwrap();
+        // Copia previa existente pero sin el snapshot (borrado).
+        let pre_dir = dir.path().join("pre_restore_VACIO");
+        fs::create_dir_all(&pre_dir).unwrap();
 
+        let diario = DiarioRestauracion {
+            version: 1,
+            pre_dir: pre_dir.display().to_string(),
+            destinos: vec![DiarioDestino {
+                ruta: dir.path().join("silva.db").display().to_string(),
+                existia: true,
+                tenia_wal: false,
+            }],
+        };
+        escribir_diario_restauracion(dir.path(), &diario).unwrap();
+
+        let resultado = recuperar_diario_restauracion(dir.path());
+        assert!(
+            dir.path().join("silva.db").exists(),
+            "la base viva no se borra cuando falta su copia previa"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("silva.db")).unwrap(),
+            b"base-viva",
+            "la base viva queda intacta"
+        );
+        assert!(
+            dir.path().join(DIARIO_RESTAURACION).exists(),
+            "el diario se conserva para reintentar"
+        );
+        let err = resultado.unwrap_err();
+        assert!(
+            err.to_string().contains("copia previa"),
+            "el error dice que falta la copia previa: {err:#}"
+        );
+    }
+
+    /// Revision (2): un destino que el diario marca como inexistente
+    /// antes del restore es lo que creo el restore interrumpido: la
+    /// recuperacion lo borra (con su -wal y su -shm) y termina bien.
+    #[test]
+    fn diario_restauracion_destino_que_no_existia_se_borra() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("silva.db"), b"post-restore").unwrap();
+        fs::write(dir.path().join("silva.db-wal"), b"wal-post-restore").unwrap();
+        fs::write(dir.path().join("silva.db-shm"), b"shm-post-restore").unwrap();
+        // Copia previa existente (no se necesita snapshot: el destino
+        // no existia antes).
+        let pre_dir = dir.path().join("pre_restore_X");
+        fs::create_dir_all(&pre_dir).unwrap();
+
+        let diario = DiarioRestauracion {
+            version: 1,
+            pre_dir: pre_dir.display().to_string(),
+            destinos: vec![DiarioDestino {
+                ruta: dir.path().join("silva.db").display().to_string(),
+                existia: false,
+                tenia_wal: false,
+            }],
+        };
+        escribir_diario_restauracion(dir.path(), &diario).unwrap();
+
+        recuperar_diario_restauracion(dir.path()).unwrap();
+
+        assert!(
+            !dir.path().join("silva.db").exists(),
+            "el destino que no existia antes se borra al recuperarse"
+        );
+        assert!(
+            !dir.path().join("silva.db-wal").exists(),
+            "su -wal se borra junto con el destino"
+        );
+        assert!(
+            !dir.path().join("silva.db-shm").exists(),
+            "su -shm se borra junto con el destino"
+        );
+        assert!(
+            !dir.path().join(DIARIO_RESTAURACION).exists(),
+            "el diario se borra al terminar"
+        );
+    }
+
+    /// Revision (2): si el destino existia y no tenia -wal, la
+    /// recuperacion devuelve la base desde la copia previa y quita el
+    /// -wal y el -shm nuevos (un -wal nuevo sobre la base vieja la
+    /// corromperia).
+    #[test]
+    fn diario_restauracion_wal_nuevo_desaparece_al_revertir() {
+        let dir = tempfile::tempdir().unwrap();
+        let pre_dir = dir.path().join("pre_restore_VIEJO");
+        fs::create_dir_all(&pre_dir).unwrap();
+        fs::write(pre_dir.join("silva.db"), b"base-original").unwrap();
+        // Mezcla: base sustituida mas un -wal y -shm nuevos.
+        fs::write(dir.path().join("silva.db"), b"base-nueva").unwrap();
+        fs::write(dir.path().join("silva.db-wal"), b"wal-nuevo").unwrap();
+        fs::write(dir.path().join("silva.db-shm"), b"shm-nuevo").unwrap();
+
+        let diario = DiarioRestauracion {
+            version: 1,
+            pre_dir: pre_dir.display().to_string(),
+            destinos: vec![DiarioDestino {
+                ruta: dir.path().join("silva.db").display().to_string(),
+                existia: true,
+                tenia_wal: false,
+            }],
+        };
+        escribir_diario_restauracion(dir.path(), &diario).unwrap();
+
+        recuperar_diario_restauracion(dir.path()).unwrap();
+
+        assert_eq!(
+            fs::read(dir.path().join("silva.db")).unwrap(),
+            b"base-original",
+            "la base vuelve a su contenido de la copia previa"
+        );
+        assert!(
+            !dir.path().join("silva.db-wal").exists(),
+            "el -wal nuevo se quita al revertir una base que no tenia -wal"
+        );
+        assert!(
+            !dir.path().join("silva.db-shm").exists(),
+            "el -shm nuevo se quita al revertir una base que no tenia -wal"
+        );
+    }
+
+    /// Una base que si tenia -wal (apagado brusco): la recuperacion
+    /// devuelve tambien su -wal, aunque el restore ya lo hubiera quitado.
+    #[test]
+    fn diario_restauracion_devuelve_el_wal_que_habia() {
+        let dir = tempfile::tempdir().unwrap();
+        let pre_dir = dir.path().join("pre_restore_VIEJO");
+        fs::create_dir_all(&pre_dir).unwrap();
+        fs::write(pre_dir.join("silva.db"), b"base-original").unwrap();
+        fs::write(pre_dir.join("silva.db-wal"), b"wal-original").unwrap();
+        fs::write(dir.path().join("silva.db"), b"base-nueva").unwrap();
+
+        let diario = DiarioRestauracion {
+            version: 1,
+            pre_dir: pre_dir.display().to_string(),
+            destinos: vec![DiarioDestino {
+                ruta: dir.path().join("silva.db").display().to_string(),
+                existia: true,
+                tenia_wal: true,
+            }],
+        };
+        escribir_diario_restauracion(dir.path(), &diario).unwrap();
+
+        recuperar_diario_restauracion(dir.path()).unwrap();
+
+        assert_eq!(fs::read(dir.path().join("silva.db")).unwrap(), b"base-original");
+        assert_eq!(fs::read(dir.path().join("silva.db-wal")).unwrap(), b"wal-original");
+    }
+
+    /// Revision (3): un destino del diario que no esta dentro de la
+    /// carpeta del diario se rechaza: la recuperacion se niega,
+    /// conserva el diario y no toca el destino de fuera.
+    #[test]
+    fn diario_restauracion_destino_fuera_de_la_carpeta_se_niega() {
+        let dir = tempfile::tempdir().unwrap();
+        let pre_dir = dir.path().join("pre_restore_X");
+        fs::create_dir_all(&pre_dir).unwrap();
+        fs::write(pre_dir.join("silva-fuera.db"), b"base-original").unwrap();
+        // Destino fuera de la carpeta del diario: en la carpeta padre.
+        let fuera = dir.path().parent().unwrap().join("silva-fuera.db");
+        fs::write(&fuera, b"base-fuera").unwrap();
+
+        let diario = DiarioRestauracion {
+            version: 1,
+            pre_dir: pre_dir.display().to_string(),
+            destinos: vec![DiarioDestino {
+                ruta: fuera.display().to_string(),
+                existia: true,
+                tenia_wal: false,
+            }],
+        };
+        escribir_diario_restauracion(dir.path(), &diario).unwrap();
+
+        let resultado = recuperar_diario_restauracion(dir.path());
+        assert!(
+            dir.path().join(DIARIO_RESTAURACION).exists(),
+            "el diario se conserva cuando un destino esta fuera"
+        );
+        assert_eq!(
+            fs::read(&fuera).unwrap(),
+            b"base-fuera",
+            "el destino de fuera no se toca"
+        );
+        let err = resultado.unwrap_err();
+        assert!(
+            err.to_string().contains("fuera"),
+            "el error dice que el destino esta fuera de la carpeta: {err:#}"
+        );
+    }
+
+    /// H1 (diario de restauracion): un corte del proceso en la fase 2
+    /// deja el diario y una mezcla de versiones. El siguiente restore
+    /// (esta orden) recupera desde la copia previa: los destinos que el
+    /// plan NO toca vuelven a su estado previo y el diario se borra.
+    /// Sin recuperacion, el destino no tocado queda en la mezcla.
+    #[test]
+    fn la_copia_no_recupera_un_diario_mientras_otro_usa_la_carpeta() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(recuperar_antes_de_copiar(dir.path()).is_ok(), "sin diario no bloquea nada");
+        fs::write(dir.path().join(DIARIO_RESTAURACION), "x").unwrap();
+        let otro = bloquear(dir.path(), CERROJO_RESTAURACION).unwrap();
+        let err = recuperar_antes_de_copiar(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("en uso"), "{err}");
+        drop(otro);
+        let err = recuperar_antes_de_copiar(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("ilegible"), "libre ya lo intenta: {err}");
+    }
+
+    #[test]
+    fn diario_restauracion_el_restore_siguiente_revuelve_la_mezcla() {
+        let dir = tempfile::tempdir().unwrap();
+        let destino = dir.path().join("destino");
+        fs::create_dir_all(&destino).unwrap();
+
+        // Corte simulado: mezcla en destino + diario de una restauracion
+        // anterior interrumpida. La copia previa (pre_restore_OLD) tiene
+        // el estado anterior completo.
+        let pre_old = destino.join("pre_restore_OLD");
+        fs::create_dir_all(&pre_old).unwrap();
+        fs::write(pre_old.join("silva.db"), b"base-original").unwrap();
+        fs::write(pre_old.join("jobs.db"), b"jobs-original").unwrap();
+        // Mezcla: silva ya sustituida por el restore anterior, jobs a medias.
+        fs::write(destino.join("silva.db"), b"base-mezclada").unwrap();
+        fs::write(destino.join("jobs.db"), b"jobs-mezclada").unwrap();
+        let diario = DiarioRestauracion {
+            version: 1,
+            pre_dir: pre_old.display().to_string(),
+            destinos: vec![
+                DiarioDestino {
+                    ruta: destino.join("silva.db").display().to_string(),
+                    existia: true,
+                    tenia_wal: false,
+                },
+                DiarioDestino {
+                    ruta: destino.join("jobs.db").display().to_string(),
+                    existia: true,
+                    tenia_wal: false,
+                },
+            ],
+        };
+        escribir_diario_restauracion(&destino, &diario).unwrap();
+        assert!(
+            destino.join(DIARIO_RESTAURACION).exists(),
+            "el diario del corte existe antes del restore siguiente"
+        );
+
+        // El restore siguiente SOLO toca silva.db (jobs.db queda fuera
+        // del plan): la unica forma de ver la recuperacion es jobs.db.
+        let src_silva = dir.path().join("silva-nueva.db");
+        fs::write(&src_silva, b"base-nueva").unwrap();
+        let plan = RestorePlan {
+            steps: vec![(src_silva, destino.join("silva.db"))],
+            pre_dir: destino.join("pre_restore_NUEVO"),
+            has_secrets: false,
+            verified: Vec::new(),
+            missing: Vec::new(),
+            legacy_without_hash: false,
+            staging: None,
+            bloqueo_ranura: None,
+            preview: Vec::new(),
+            manifest_sha256: String::new(),
+            signature_status: String::new(),
+            warnings: Vec::new(),
+        };
+        execute_restore(&plan).unwrap();
+
+        assert_eq!(
+            fs::read(destino.join("jobs.db")).unwrap(),
+            b"jobs-original",
+            "la recuperacion revierte el destino no tocado desde la copia previa"
+        );
+        assert_eq!(
+            fs::read(destino.join("silva.db")).unwrap(),
+            b"base-nueva",
+            "el plan nuevo aplica su restauracion sobre el destino que si toca"
+        );
+        assert!(
+            !destino.join(DIARIO_RESTAURACION).exists(),
+            "el diario se borra al terminar el restore"
+        );
+    }
 
     /// Alto TL 29-dic 23:47 (1): si el rename de una entrada falla
     /// despues de borrar sidecars y destino, esa entrada tambien se
@@ -4462,6 +6452,7 @@ mod tests {
             missing: Vec::new(),
             legacy_without_hash: false,
             staging: None,
+            bloqueo_ranura: None,
             preview: Vec::new(),
             manifest_sha256: String::new(),
             signature_status: String::new(),
@@ -4505,7 +6496,8 @@ mod tests {
             verified: Vec::new(),
             missing: vec!["audit.db".to_string()],
             legacy_without_hash: true,
-            staging: Some(CarpetaTemporalGuard(Some(staging.clone()))),
+            staging: Some(CarpetaTemporalGuard::sin_bloqueo(staging.clone())),
+            bloqueo_ranura: None,
             preview: Vec::new(),
             manifest_sha256: String::new(),
             signature_status: String::new(),
@@ -4521,7 +6513,7 @@ mod tests {
         fs::create_dir_all(&scratch).unwrap();
         fs::write(scratch.join("silva.db"), b"restaurado").unwrap();
         {
-            let _guard = CarpetaTemporalGuard(Some(scratch.clone()));
+            let _guard = CarpetaTemporalGuard::sin_bloqueo(scratch.clone());
             // Salida por error del drill: la guarda cae igual.
         }
         assert!(!scratch.exists(), "scratch del drill limpio en el error");
@@ -4696,6 +6688,919 @@ mod tests {
         let con_da = "O:S-1-5-21-1-2-3-1001D:PAI(A;;FA;;;SY)(A;;FR;;;DA)";
         let err = extras_a_retirar(con_da, Some("S-1-5-21-1-2-3-1001")).unwrap_err();
         assert!(format!("{err:#}").contains("DA"), "{err:#}");
+    }
+
+    /// Medio TL 30-dic 02:41 (1) corregido 11:48: la confirmacion
+    /// en sitio conserva lo ajeno sin enumerarlo ni mover la
+    /// carpeta, retira lo que el backup nuevo ya no trae y no
+    /// deja diario, anteriores ni hermanas residuales.
+    #[test]
+    fn paso1_cinco_medios_confirmacion_en_sitio_conserva_lo_ajeno() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let clave = dir.path().join("identity.key");
+        fs::write(&clave, b"SECRETO-SINTETICO").unwrap();
+        let slot = dir.path().join("slot");
+        backup_files(&slot, &[src.clone(), clave], None, false).unwrap();
+        fs::write(slot.join("notas-del-operador.txt"), b"no borrar").unwrap();
+        fs::create_dir(slot.join("fotos")).unwrap();
+        fs::write(slot.join("fotos").join("a.bin"), b"foto").unwrap();
+
+        make_db(&src, "nueva");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        assert_eq!(
+            fs::read(slot.join("notas-del-operador.txt")).unwrap(),
+            b"no borrar",
+            "lo ajeno al backup sobrevive a la confirmacion"
+        );
+        assert_eq!(fs::read(slot.join("fotos").join("a.bin")).unwrap(), b"foto");
+        assert!(
+            !slot.join("identity.key").exists(),
+            "lo que el backup nuevo no trae no queda en la ranura"
+        );
+        assert!(!slot.join(DIARIO_CONFIRMACION).exists(), "sin diario residual");
+        let residuales: Vec<String> = fs::read_dir(&slot)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("tylluan-anterior") || n.ends_with(".tmp"))
+            .collect();
+        assert!(residuales.is_empty(), "sin residuales: {residuales:?}");
+        let hermanas: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("tylluan-nuevo") || n.contains("tylluan-anterior"))
+            .collect();
+        assert!(hermanas.is_empty(), "sin hermanas: {hermanas:?}");
+    }
+
+    /// Medio TL 30-dic (1): muerte en cada punto de la
+    /// confirmacion (diario solo; viejo apartado sin nuevo en su
+    /// sitio; nuevo en su sitio sin manifiesto nuevo) y la
+    /// siguiente lectura vuelve a la copia anterior completa.
+    #[test]
+    fn paso1_cinco_medios_recupera_diario_en_cada_punto() {
+        for punto in ["diario", "apartado", "nuevo-sin-manifiesto"] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("silva.db");
+            make_db(&src, "buena");
+            let slot = dir.path().join("slot");
+            backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+            let manifiesto_viejo = fs::read(slot.join(MANIFEST_NAME)).unwrap();
+            let base_vieja = fs::read(slot.join("silva.db")).unwrap();
+            let ant_base = ".silva.db.tylluan-anterior-0123456789abcdef";
+            let ant_manifiesto = ".backup-manifest.json.tylluan-anterior-0123456789abcdef";
+            fs::write(slot.join(".silva.db.plain.tmp"), b"temporal-nuevo").unwrap();
+            if punto != "diario" {
+                fs::rename(slot.join("silva.db"), slot.join(ant_base)).unwrap();
+                fs::rename(slot.join(MANIFEST_NAME), slot.join(ant_manifiesto)).unwrap();
+            }
+            if punto == "nuevo-sin-manifiesto" {
+                make_db(&slot.join("silva.db"), "nueva-a-medias");
+            }
+            fs::write(
+                slot.join(DIARIO_CONFIRMACION),
+                format!(
+                    "{{\"version\":1,\"manifiesto_nuevo_sha256\":\"{}\",\"entradas\":[\
+                     {{\"destino\":\"silva.db\",\"temporal\":\".silva.db.plain.tmp\",\"anterior\":\"{ant_base}\",\"existia\":true}},\
+                     {{\"destino\":\"{MANIFEST_NAME}\",\"temporal\":\".{MANIFEST_NAME}.tmp\",\"anterior\":\"{ant_manifiesto}\",\"existia\":true}}]}}",
+                    "0".repeat(64)
+                ),
+            )
+            .unwrap();
+            let destino = dir.path().join("destino");
+            let options = RestoreOptions::strict(dir.path().to_path_buf());
+            let _plan = plan_restore_with_options(&slot, Some(&destino), &options)
+                .unwrap_or_else(|e| panic!("punto {punto}: {e:#}"));
+            assert_eq!(fs::read(slot.join(MANIFEST_NAME)).unwrap(), manifiesto_viejo, "{punto}");
+            assert_eq!(fs::read(slot.join("silva.db")).unwrap(), base_vieja, "{punto}");
+            assert!(!slot.join(DIARIO_CONFIRMACION).exists(), "{punto}");
+            assert!(!slot.join(".silva.db.plain.tmp").exists(), "{punto}: temporal retirado");
+        }
+    }
+
+    /// Medio TL 30-dic 02:41 (2): Drop no corre con Ctrl+C/kill y
+    /// quedan claves en temporal. El barrido al arrancar retira el
+    /// staging/drill cuyo bloqueo ya no tiene dueno (el proceso
+    /// murio), respeta el que esta en uso y el legado reciente sin
+    /// bloqueo, retira el legado viejo y nunca sigue un symlink.
+    #[test]
+    fn paso1_cinco_medios_barrido_de_temporales_huerfanos() {
+        let dir = tempfile::tempdir().unwrap();
+        let raiz = dir.path();
+        let muerto = raiz.join("tylluan-restore-staging-0123456789abcdef0123456789abcdef");
+        fs::create_dir(&muerto).unwrap();
+        fs::write(muerto.join(".tylluan-en-uso"), b"").unwrap();
+        fs::write(muerto.join("identity.key"), b"SECRETO-SINTETICO").unwrap();
+        let drill_muerto = raiz.join("tylluan-drill-4242-20261230024100000000");
+        fs::create_dir(&drill_muerto).unwrap();
+        fs::write(drill_muerto.join(".tylluan-en-uso"), b"").unwrap();
+        fs::write(drill_muerto.join("identity.key"), b"SECRETO-SINTETICO").unwrap();
+
+        let en_uso = raiz.join("tylluan-restore-staging-fedcba9876543210fedcba9876543210");
+        fs::create_dir(&en_uso).unwrap();
+        let guarda = CarpetaTemporalGuard::proteger(en_uso.clone()).unwrap();
+        fs::write(en_uso.join("identity.key"), b"SECRETO-SINTETICO").unwrap();
+
+        let legado = raiz.join("tylluan-restore-staging-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        fs::create_dir(&legado).unwrap();
+        fs::write(legado.join("identity.key"), b"SECRETO-SINTETICO").unwrap();
+
+        let parecido = raiz.join("tylluan-restore-staging-no-es-nuestro");
+        fs::create_dir(&parecido).unwrap();
+
+        let ahora = std::time::SystemTime::now();
+        let (borradas, fallos) = barrer_temporales_huerfanos_en(raiz, ahora);
+        assert!(fallos.is_empty(), "{fallos:?}");
+        assert_eq!(borradas, 2, "staging y drill muertos");
+        assert!(!muerto.exists() && !drill_muerto.exists());
+        assert!(en_uso.exists(), "en uso no se toca");
+        assert!(legado.exists(), "legado reciente sin bloqueo se respeta");
+        assert!(parecido.exists(), "nombre fuera del patron no se toca");
+
+        // No bloqueante TL 31-dic: un --keep de la version
+        // anterior no lleva marca ni bloqueo y se borraba a las
+        // 24 h. Sin bloqueo que pruebe que es nuestro y murio, no
+        // se borra lo no marcado, tenga la edad que tenga.
+        let keep_viejo = raiz.join("tylluan-drill-7777-20261228024100000000");
+        fs::create_dir(&keep_viejo).unwrap();
+        fs::write(keep_viejo.join("silva.db"), b"conservado sin marca").unwrap();
+        let manana = ahora + Duration::from_secs(25 * 3600);
+        let (borradas, fallos) = barrer_temporales_huerfanos_en(raiz, manana);
+        assert!(fallos.is_empty(), "{fallos:?}");
+        assert_eq!(borradas, 0, "sin bloqueo no se barre nada");
+        assert!(legado.exists(), "legado sin bloqueo se respeta siempre");
+        assert!(keep_viejo.exists(), "--keep anterior sin marca no se borra");
+        assert!(en_uso.exists(), "el bloqueo manda sobre la edad");
+        drop(guarda);
+        assert!(!en_uso.exists(), "la guarda limpia al caer");
+    }
+
+    /// Medio TL 30-dic 02:41 (2): no callar errores al borrar la
+    /// carpeta temporal. La limpieza devuelve el error (Drop lo
+    /// imprime) en vez de un `let _ =` silencioso.
+    #[test]
+    fn paso1_cinco_medios_limpieza_temporal_no_calla_errores() {
+        let dir = tempfile::tempdir().unwrap();
+        let carpeta = dir.path().join("tylluan-restore-staging-test");
+        fs::create_dir(&carpeta).unwrap();
+        fs::write(carpeta.join("identity.key"), b"SECRETO-SINTETICO").unwrap();
+        // Un fichero donde se espera carpeta: remove_dir_all falla
+        // y el error sale con la ruta, no se traga.
+        let no_carpeta = dir.path().join("tylluan-restore-staging-fichero");
+        fs::write(&no_carpeta, b"SECRETO-SINTETICO").unwrap();
+        let err = limpiar_carpeta_temporal(&no_carpeta).unwrap_err();
+        assert!(format!("{err:#}").contains("staging-fichero"), "{err:#}");
+        limpiar_carpeta_temporal(&carpeta).unwrap();
+        assert!(!carpeta.exists());
+        // Ya ausente no es error.
+        limpiar_carpeta_temporal(&carpeta).unwrap();
+    }
+
+    /// Medio TL 30-dic 02:41 (3): SYSTEM se concedia por nombre
+    /// (`SYSTEM:F`), que depende de que el nombre resuelva en ese
+    /// equipo/idioma; por identificador fijo `*S-1-5-18:F` es la
+    /// misma identidad que el filtrado de ACE reconoce como SY.
+    #[test]
+    fn paso1_cinco_medios_system_por_sid_fijo() {
+        assert_eq!(concesion_system(), "*S-1-5-18:F");
+        assert_eq!(sid_de_alias_sddl("SY"), Some("S-1-5-18"));
+        // La concesion no lleva ningun nombre que resolver.
+        assert!(!concesion_system().contains("SYSTEM"));
+    }
+
+    /// Revision adversaria copia/restauracion: el claro descifrado
+    /// y las copias de secretos nacian con el modo/ACL heredado y
+    /// se cerraban despues; entre crear y cerrar habia una ventana
+    /// legible. Ahora nacen cerrados (create_new + cierre antes de
+    /// escribir el contenido) y un symlink plantado no se sigue.
+    #[test]
+    fn paso1_cinco_medios_copias_secretas_nacen_cerradas() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("identity.key");
+        fs::write(&src, b"SECRETO-SINTETICO").unwrap();
+        let enc = dir.path().join("identity.key.enc");
+        let key = [7u8; 32];
+        encrypt_file(&src, &enc, "identity.key", &key).unwrap();
+        let dec = dir.path().join("descifrada.key");
+        decrypt_file(&enc, &dec, "identity.key", &key).unwrap();
+        assert_eq!(fs::read(&dec).unwrap(), b"SECRETO-SINTETICO");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in [&enc, &dec] {
+                let mode = fs::metadata(f).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{} nace cerrada, no {mode:o}", f.display());
+            }
+        }
+        // Copia cerrada sobre destino preexistente abierto y sobre
+        // symlink plantado: el destino del enlace no se toca.
+        let destino = dir.path().join("copia.key");
+        fs::write(&destino, b"viejo").unwrap();
+        copiar_cerrado(&src, &destino).unwrap();
+        assert_eq!(fs::read(&destino).unwrap(), b"SECRETO-SINTETICO");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&destino).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "copia cerrada, no {mode:o}");
+            let victima = dir.path().join("victima.txt");
+            fs::write(&victima, b"intacto").unwrap();
+            let enlace = dir.path().join("enlace.key");
+            std::os::unix::fs::symlink(&victima, &enlace).unwrap();
+            copiar_cerrado(&src, &enlace).unwrap();
+            assert_eq!(fs::read(&victima).unwrap(), b"intacto", "symlink no seguido");
+            assert_eq!(fs::read(&enlace).unwrap(), b"SECRETO-SINTETICO");
+            assert!(!fs::symlink_metadata(&enlace).unwrap().file_type().is_symlink());
+        }
+    }
+
+    /// Revision adversaria + alto TL 30-dic 11:48 (2): con la
+    /// ranura bloqueada por un backup vivo, un restore se niega
+    /// en vez de leer una confirmacion a medias; al soltarse el
+    /// bloqueo, el mismo restore planifica sin traba (local libre).
+    #[test]
+    fn paso1_cinco_medios_ranura_en_uso_restore_se_niega() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        let bloqueo = fs::OpenOptions::new()
+            .write(true)
+            .open(slot.join(TEMPORAL_EN_USO))
+            .unwrap();
+        bloqueo.try_lock().unwrap();
+        let destino = dir.path().join("destino");
+        let options = RestoreOptions::strict(dir.path().to_path_buf());
+        let err = plan_restore_with_options(&slot, Some(&destino), &options).unwrap_err();
+        assert!(format!("{err:#}").contains("en uso"), "{err:#}");
+        drop(bloqueo);
+        let _plan = plan_restore_with_options(&slot, Some(&destino), &options).unwrap();
+    }
+
+
+    /// TL 30-dic 11:48 alto 1: el intercambio reconstruia lo ajeno
+    /// y borraba el arbol original (cwd dentro quedaba en carpeta
+    /// borrada, lo creado/escrito tras enumerar se perdia). La
+    /// confirmacion en sitio no mueve la carpeta: mismo inodo,
+    /// mismo modo, lo ajeno (symlink incluido) intacto.
+    #[test]
+    fn paso1_medios_fix_confirmacion_en_sitio_no_mueve_la_carpeta() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let clave = dir.path().join("identity.key");
+        fs::write(&clave, b"SECRETO-SINTETICO").unwrap();
+        let slot = dir.path().join("slot");
+        backup_files(&slot, &[src.clone(), clave], None, false).unwrap();
+        fs::write(slot.join("notas.txt"), b"no borrar").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&slot, fs::Permissions::from_mode(0o750)).unwrap();
+            std::os::unix::fs::symlink(dir.path(), slot.join("atajo-al-padre")).unwrap();
+        }
+        #[cfg(unix)]
+        let inodo_antes = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&slot).unwrap().ino()
+        };
+        make_db(&src, "nueva");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            assert_eq!(fs::metadata(&slot).unwrap().ino(), inodo_antes, "la carpeta no se mueve");
+            assert_eq!(fs::metadata(&slot).unwrap().permissions().mode() & 0o777, 0o750);
+            assert!(
+                fs::symlink_metadata(slot.join("atajo-al-padre")).unwrap().file_type().is_symlink(),
+                "el symlink ajeno sigue siendo enlace, no copia"
+            );
+        }
+        assert_eq!(fs::read(slot.join("notas.txt")).unwrap(), b"no borrar");
+        assert!(!slot.join("identity.key").exists(), "lo que el nuevo no trae se retira");
+        assert!(!slot.join(".tylluan-confirmacion.json").exists(), "sin diario residual");
+        let anteriores: Vec<String> = fs::read_dir(&slot)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("tylluan-anterior"))
+            .collect();
+        assert!(anteriores.is_empty(), "sin anteriores residuales: {anteriores:?}");
+    }
+
+    /// TL 30-dic 11:48 medio 1 sin mover la carpeta: diario de
+    /// confirmacion interrumpida antes del manifiesto nuevo; al
+    /// planificar el restore se vuelve a la copia anterior
+    /// completa (manifiesto y base viejos), sin diario ni anterior.
+    #[test]
+    fn paso1_medios_fix_diario_interrumpido_vuelve_a_la_copia_anterior() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        let manifiesto_viejo = fs::read(slot.join(MANIFEST_NAME)).unwrap();
+        let base_vieja = fs::read(slot.join("silva.db")).unwrap();
+        // Muerte a mitad de confirmacion: base nueva ya en su sitio,
+        // manifiesto nuevo aun no; viejos apartados como anterior.
+        let ant_base = ".silva.db.tylluan-anterior-0123456789abcdef";
+        let ant_manifiesto = ".backup-manifest.json.tylluan-anterior-0123456789abcdef";
+        fs::rename(slot.join("silva.db"), slot.join(ant_base)).unwrap();
+        fs::rename(slot.join(MANIFEST_NAME), slot.join(ant_manifiesto)).unwrap();
+        make_db(&slot.join("silva.db"), "nueva-a-medias");
+        fs::write(
+            slot.join(".tylluan-confirmacion.json"),
+            format!(
+                "{{\"version\":1,\"manifiesto_nuevo_sha256\":\"{}\",\"entradas\":[\
+                 {{\"destino\":\"silva.db\",\"temporal\":\".silva.db.plain.tmp\",\"anterior\":\"{ant_base}\",\"existia\":true}},\
+                 {{\"destino\":\"{MANIFEST_NAME}\",\"temporal\":\".{MANIFEST_NAME}.tmp\",\"anterior\":\"{ant_manifiesto}\",\"existia\":true}}]}}",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        let destino = dir.path().join("destino");
+        let options = RestoreOptions::strict(dir.path().to_path_buf());
+        let _plan = plan_restore_with_options(&slot, Some(&destino), &options).unwrap();
+        assert_eq!(fs::read(slot.join(MANIFEST_NAME)).unwrap(), manifiesto_viejo);
+        assert_eq!(fs::read(slot.join("silva.db")).unwrap(), base_vieja);
+        assert!(!slot.join(".tylluan-confirmacion.json").exists());
+        assert!(!slot.join(ant_base).exists() && !slot.join(ant_manifiesto).exists());
+    }
+
+    /// Diario con el manifiesto nuevo ya confirmado (muerte al
+    /// limpiar): se retiran anterior y diario, la copia nueva queda.
+    #[test]
+    fn paso1_medios_fix_diario_confirmado_limpia_anteriores() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        let ant_base = ".silva.db.tylluan-anterior-0123456789abcdef";
+        fs::write(slot.join(ant_base), b"copia-vieja").unwrap();
+        let sha = sha256_file(&slot.join(MANIFEST_NAME)).unwrap();
+        fs::write(
+            slot.join(".tylluan-confirmacion.json"),
+            format!(
+                "{{\"version\":1,\"manifiesto_nuevo_sha256\":\"{sha}\",\"entradas\":[\
+                 {{\"destino\":\"silva.db\",\"temporal\":\".silva.db.plain.tmp\",\"anterior\":\"{ant_base}\",\"existia\":true}}]}}"
+            ),
+        )
+        .unwrap();
+        let destino = dir.path().join("destino");
+        let options = RestoreOptions::strict(dir.path().to_path_buf());
+        let _plan = plan_restore_with_options(&slot, Some(&destino), &options).unwrap();
+        assert!(!slot.join(ant_base).exists(), "anterior limpiado tras confirmar");
+        assert!(!slot.join(".tylluan-confirmacion.json").exists());
+        assert_ne!(
+            fs::read(slot.join("silva.db")).unwrap(),
+            b"copia-vieja",
+            "la copia confirmada no se deshace"
+        );
+    }
+
+
+    /// El manifiesto se renombra el ultimo: si un temporal falta a
+    /// mitad de la confirmacion, el manifiesto nuevo no ha entrado
+    /// y la vuelta atras deja la copia anterior completa. Si el
+    /// manifiesto entrara primero, la recuperacion daria la
+    /// confirmacion por aplicada con la base vieja apartada.
+    #[test]
+    fn paso1_medios_fix_manifiesto_se_renombra_el_ultimo() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        let manifiesto_viejo = fs::read(slot.join(MANIFEST_NAME)).unwrap();
+        let base_vieja = fs::read(slot.join("silva.db")).unwrap();
+        let manifiesto_viejo_obj: Manifest =
+            serde_json::from_slice(&manifiesto_viejo).unwrap();
+        // Temporal de base ausente (muerte/perdida a mitad) y
+        // manifiesto temporal presente con contenido distinto.
+        let manifest_tmp = slot.join(format!(".{MANIFEST_NAME}.tmp"));
+        fs::write(&manifest_tmp, b"{\"manifiesto\":\"nuevo\"}").unwrap();
+        let preparados = vec![(slot.join(".silva.db.plain.tmp"), "silva.db".to_string())];
+        let err = confirmar_en_sitio(
+            &slot,
+            &preparados,
+            &manifest_tmp,
+            Some(&manifiesto_viejo_obj),
+            &["silva.db".to_string()],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("copia anterior"), "{err:#}");
+        assert_eq!(fs::read(slot.join(MANIFEST_NAME)).unwrap(), manifiesto_viejo);
+        assert_eq!(fs::read(slot.join("silva.db")).unwrap(), base_vieja);
+        assert!(!slot.join(DIARIO_CONFIRMACION).exists());
+    }
+
+    /// TL 30-dic 11:48 alto 2: un segundo backup al mismo sitio no
+    /// borra el trabajo del primero; con la ranura bloqueada se
+    /// niega y la copia anterior queda intacta.
+    #[test]
+    fn paso1_medios_fix_ranura_bloqueada_no_se_toca() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        let manifiesto = fs::read(slot.join(MANIFEST_NAME)).unwrap();
+        let bloqueo = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(slot.join(".tylluan-en-uso"))
+            .unwrap();
+        bloqueo.try_lock().unwrap();
+        make_db(&src, "nueva");
+        let err = backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap_err();
+        assert!(format!("{err:#}").contains("en uso"), "{err:#}");
+        assert_eq!(fs::read(slot.join(MANIFEST_NAME)).unwrap(), manifiesto);
+        drop(bloqueo);
+    }
+
+    /// TL 30-dic 11:48 medios 5/6: una hermana residual del enfoque
+    /// anterior no se borra a ciegas (puede ser la unica copia);
+    /// el backup se niega nombrándola y queda intacta.
+    #[test]
+    fn paso1_medios_fix_hermana_residual_no_se_borra() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        let hermana = dir.path().join(".slot.tylluan-anterior-0123456789abcdef0123456789abcdef");
+        fs::create_dir(&hermana).unwrap();
+        fs::write(hermana.join("identity.key"), b"SECRETO-SINTETICO").unwrap();
+        let err = backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap_err();
+        assert!(format!("{err:#}").contains("tylluan-anterior"), "{err:#}");
+        assert_eq!(fs::read(hermana.join("identity.key")).unwrap(), b"SECRETO-SINTETICO");
+    }
+
+
+    /// Un `anterior` sin diario no se borra ni convive en silencio
+    /// con la ranura nueva: el backup se niega nombrándolo.
+    #[test]
+    fn paso1_medios_fix_anterior_sin_diario_no_se_borra() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        let anterior = slot.join(".identity.key.tylluan-anterior-0123456789abcdef");
+        fs::write(&anterior, b"SECRETO-SINTETICO").unwrap();
+        let err = backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap_err();
+        assert!(format!("{err:#}").contains("tylluan-anterior"), "{err:#}");
+        assert_eq!(fs::read(&anterior).unwrap(), b"SECRETO-SINTETICO");
+    }
+
+    /// Muerte preparando (temporal en claro en la ranura): el
+    /// siguiente backup, con la ranura bloqueada por el, retira su
+    /// temporal propio y sigue; no exige vaciar la carpeta a mano.
+    #[test]
+    fn paso1_medios_fix_temporal_de_preparacion_se_retira() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        fs::write(slot.join(".silva.db.plain.tmp"), b"SECRETO-SINTETICO").unwrap();
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        assert!(!slot.join(".silva.db.plain.tmp").exists());
+    }
+
+    /// TL 30-dic 11:48 alto 3: la vuelta atras no puede borrar el
+    /// destino si el cierre de permisos falla; el destino actual
+    /// queda y el error lo dice (la copia previa sigue en pre_dir).
+    #[test]
+    fn paso1_medios_fix_vuelta_atras_no_borra_destino_si_falla_cierre() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("pre_identity.key");
+        fs::write(&snapshot, b"vieja").unwrap();
+        let destino = dir.path().join("identity.key");
+        fs::write(&destino, b"nueva-restaurada").unwrap();
+        let cierre_falla = |_: &Path| -> Result<()> { bail!("ACL no disponible (simulado)") };
+        let err = copiar_sobre_existente_con(&snapshot, &destino, &cierre_falla).unwrap_err();
+        assert!(format!("{err:#}").contains("ACL"), "{err:#}");
+        assert_eq!(
+            fs::read(&destino).unwrap(),
+            b"nueva-restaurada",
+            "el destino no se borra si la vuelta atras no puede cerrar"
+        );
+        assert_eq!(fs::read(&snapshot).unwrap(), b"vieja");
+    }
+
+    /// TL 30-dic 11:48 medio 8: restaurar en exFAT/SMB con
+    /// ficheros existentes se rechazaba porque la copia previa no
+    /// podia cerrar permisos; la copia previa avisa y sigue (es
+    /// copia de lo que ya estaba en el destino).
+    #[test]
+    fn paso1_medios_fix_copia_previa_sin_cierre_avisa_y_sigue() {
+        let dir = tempfile::tempdir().unwrap();
+        let origen = dir.path().join("silva.db");
+        fs::write(&origen, b"contenido").unwrap();
+        let snapshot = dir.path().join("pre_silva.db");
+        let cierre_falla = |_: &Path| -> Result<()> { bail!("sin ACL en este volumen") };
+        copiar_snapshot_con(&origen, &snapshot, &cierre_falla).unwrap();
+        assert_eq!(fs::read(&snapshot).unwrap(), b"contenido");
+    }
+
+    /// TL 30-dic 11:48 medio 9: verify-backup --keep en TEMP se
+    /// borraba a las 24 h por el barrido; la carpeta conservada
+    /// lleva marca y el barrido la respeta siempre.
+    #[test]
+    fn paso1_medios_fix_drill_conservado_no_se_barre() {
+        let dir = tempfile::tempdir().unwrap();
+        let raiz = dir.path();
+        let conservado = raiz.join("tylluan-drill-4242-20261230024100000000");
+        fs::create_dir(&conservado).unwrap();
+        fs::write(conservado.join(".tylluan-en-uso"), b"").unwrap();
+        fs::write(conservado.join(".tylluan-conservar"), b"verify-backup --keep").unwrap();
+        fs::write(conservado.join("silva.db"), b"drill").unwrap();
+        let manana = std::time::SystemTime::now() + Duration::from_secs(25 * 3600);
+        let (borradas, fallos) = barrer_temporales_huerfanos_en(raiz, manana);
+        assert!(fallos.is_empty(), "{fallos:?}");
+        assert_eq!(borradas, 0);
+        assert!(conservado.join("silva.db").exists(), "lo conservado con --keep no se barre");
+    }
+
+
+    /// Bloqueante TL 31-dic (1) / R2: una carpeta del usuario con
+    /// nombre de destino o sidecar (`silva.db/`, `silva.db-wal/`)
+    /// se apartaba como `anterior` y `remove_dir_all` la borraba
+    /// entera: peor que la base, que no la tocaba. Antes del diario
+    /// se rechaza si algun destino existente no es fichero regular
+    /// (carpeta, junction/symlink a carpeta, fifo), sin tocar nada.
+    #[test]
+    fn paso1_bloqueante1_carpeta_con_nombre_de_destino_no_se_borra() {
+        for nombre in ["silva.db", "silva.db-wal"] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("silva.db");
+            make_db(&src, "buena");
+            let slot = dir.path().join("slot");
+            backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+            let manifiesto = fs::read(slot.join(MANIFEST_NAME)).unwrap();
+            // La carpeta ajena sustituye al destino/sidecar.
+            let ajena = slot.join(nombre);
+            if ajena.is_file() {
+                fs::remove_file(&ajena).unwrap();
+            }
+            fs::create_dir(&ajena).unwrap();
+            fs::write(ajena.join("fotos.txt"), b"del operador").unwrap();
+            make_db(&src, "nueva");
+            let err = backup_files(&slot, std::slice::from_ref(&src), None, false)
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("no es un fichero regular"),
+                "{nombre}: {err:#}"
+            );
+            assert_eq!(
+                fs::read(ajena.join("fotos.txt")).unwrap(),
+                b"del operador",
+                "{nombre}: la carpeta ajena queda entera"
+            );
+            assert_eq!(fs::read(slot.join(MANIFEST_NAME)).unwrap(), manifiesto);
+            assert!(!slot.join(DIARIO_CONFIRMACION).exists(), "{nombre}: sin diario");
+        }
+        // Symlink a carpeta con nombre de destino: tampoco se aparta.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("silva.db");
+            make_db(&src, "buena");
+            let slot = dir.path().join("slot");
+            backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+            fs::remove_file(slot.join("silva.db")).unwrap();
+            let ajena = dir.path().join("ajena");
+            fs::create_dir(&ajena).unwrap();
+            fs::write(ajena.join("fotos.txt"), b"del operador").unwrap();
+            std::os::unix::fs::symlink(&ajena, slot.join("silva.db")).unwrap();
+            let err = backup_files(&slot, std::slice::from_ref(&src), None, false)
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("no es un fichero regular"), "{err:#}");
+            assert_eq!(fs::read(ajena.join("fotos.txt")).unwrap(), b"del operador");
+        }
+        // Un `anterior` que es carpeta (diario manipulado o resto
+        // ajeno) tampoco se borra entero al recuperar.
+        let dir = tempfile::tempdir().unwrap();
+        let anterior = dir.path().join(".silva.db.tylluan-anterior-0123456789abcdef");
+        fs::create_dir(&anterior).unwrap();
+        fs::write(anterior.join("fotos.txt"), b"del operador").unwrap();
+        let err = retirar_anterior(&anterior).unwrap_err();
+        assert!(format!("{err:#}").contains("carpeta"), "{err:#}");
+        assert_eq!(fs::read(anterior.join("fotos.txt")).unwrap(), b"del operador");
+    }
+
+
+    /// Bloqueante TL 31-dic (2) / R3 + R4: en exFAT/SMB la vuelta
+    /// atras exigia cerrar permisos tambien a las bases y, si
+    /// icacls fallaba, no devolvia ninguna (quedaba lo nuevo a
+    /// medias). Cierre obligatorio solo para secretos; una base
+    /// vuelve aunque el volumen no tenga ACL (avisando). Y sin
+    /// `remove_file` previo al rename: un corte entre ambos
+    /// dejaba el destino sin fichero (std reemplaza al renombrar;
+    /// en Windows lo verifica el TL).
+    #[test]
+    fn paso1_bloqueante2_vuelta_atras_base_sin_cierre_y_sin_borrado_previo() {
+        let dir = tempfile::tempdir().unwrap();
+        let cierre_falla = |_: &Path| -> Result<()> { bail!("sin ACL en este volumen") };
+        // Base: vuelve pese a que el cierre no es posible.
+        let snapshot = dir.path().join("pre_silva.db");
+        fs::write(&snapshot, b"base-vieja").unwrap();
+        let destino = dir.path().join("silva.db");
+        fs::write(&destino, b"base-nueva-a-medias").unwrap();
+        copiar_sobre_existente_con(&snapshot, &destino, &cierre_falla).unwrap();
+        assert_eq!(fs::read(&destino).unwrap(), b"base-vieja");
+        // Su -wal igual (no es secreto).
+        let wal_snap = dir.path().join("pre_silva.db-wal");
+        fs::write(&wal_snap, b"wal-viejo").unwrap();
+        let wal = dir.path().join("silva.db-wal");
+        fs::write(&wal, b"wal-nuevo").unwrap();
+        copiar_sobre_existente_con(&wal_snap, &wal, &cierre_falla).unwrap();
+        assert_eq!(fs::read(&wal).unwrap(), b"wal-viejo");
+        // Secreto: el cierre sigue siendo obligatorio y el destino
+        // actual no se borra si falla.
+        let snap_clave = dir.path().join("pre_identity.key");
+        fs::write(&snap_clave, b"clave-vieja").unwrap();
+        let clave = dir.path().join("identity.key");
+        fs::write(&clave, b"clave-nueva").unwrap();
+        let err = copiar_sobre_existente_con(&snap_clave, &clave, &cierre_falla)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("sin ACL"), "{err:#}");
+        assert_eq!(fs::read(&clave).unwrap(), b"clave-nueva");
+        // R4 tripwire: ningun borrado del destino antes del rename
+        // en la vuelta atras (el hueco sin fichero si hay corte).
+        let src = include_str!("backup.rs");
+        let inicio = src.find(concat!("fn copiar_sobre_existente", "_con(")).unwrap();
+        let fin = src[inicio..].find("\nfn copiar_sobre_existente(").unwrap() + inicio;
+        assert!(
+            !src[inicio..fin].contains("remove_file(dst)"),
+            "R4: sin remove_file(dst) antes del rename"
+        );
+    }
+
+
+    /// No bloqueante TL 31-dic: el diario se escribia directo
+    /// (un corte dejaba un diario ilegible que bloquea la ranura)
+    /// y las salidas de error de la confirmacion dejaban los
+    /// temporales en claro (secretos incluidos) en la ranura.
+    /// Diario con tmp+sync+rename y limpieza de temporales en
+    /// toda salida sin diario pendiente de recuperar.
+    #[test]
+    fn paso1_nb_diario_atomico_y_salidas_sin_temporales_en_claro() {
+        let dir = tempfile::tempdir().unwrap();
+        let diario = DiarioConfirmacion {
+            version: 1,
+            manifiesto_nuevo_sha256: "0".repeat(64),
+            entradas: vec![EntradaDiario {
+                destino: "silva.db".to_string(),
+                temporal: Some(".silva.db.plain.tmp".to_string()),
+                anterior: ".silva.db.tylluan-anterior-0123456789abcdef".to_string(),
+                existia: true,
+            }],
+        };
+        escribir_diario(dir.path(), &diario).unwrap();
+        let leido = leer_diario(dir.path()).unwrap().expect("diario legible");
+        assert_eq!(leido.entradas.len(), 1);
+        // Segundo diario sin recuperar: se niega y el primero queda.
+        let antes = fs::read(dir.path().join(DIARIO_CONFIRMACION)).unwrap();
+        assert!(escribir_diario(dir.path(), &diario).is_err());
+        assert_eq!(fs::read(dir.path().join(DIARIO_CONFIRMACION)).unwrap(), antes);
+        let residuales: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(residuales.is_empty(), "sin tmp del diario: {residuales:?}");
+
+        // Salida de error confirmando (carpeta ajena en destino):
+        // ningun temporal en claro queda en la ranura.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let clave = dir.path().join("identity.key");
+        fs::write(&clave, b"SECRETO-SINTETICO").unwrap();
+        let slot = dir.path().join("slot");
+        backup_files(&slot, &[src.clone(), clave.clone()], None, false).unwrap();
+        fs::remove_file(slot.join("silva.db")).unwrap();
+        fs::create_dir(slot.join("silva.db")).unwrap();
+        fs::write(slot.join("silva.db").join("fotos.txt"), b"del operador").unwrap();
+        make_db(&src, "nueva");
+        assert!(backup_files(&slot, &[src, clave], None, false).is_err());
+        let temporales: Vec<String> = fs::read_dir(&slot)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(temporales.is_empty(), "sin temporales en claro: {temporales:?}");
+        assert_eq!(
+            fs::read(slot.join("silva.db").join("fotos.txt")).unwrap(),
+            b"del operador"
+        );
+    }
+
+
+    /// No bloqueante TL 31-dic: el nombre de una entrada del
+    /// manifiesto viejo llegaba a `remove_file` (temporales de
+    /// preparacion) antes de validar la ranura: un manifiesto
+    /// manipulado con `/../victima` borraba `victima.plain.tmp`
+    /// FUERA de la ranura. Ningun nombre del manifiesto viejo se
+    /// usa para borrar sin ser nombre plano seguro, y validar la
+    /// ranura rechaza la entrada insegura sin tocar nada.
+    #[test]
+    fn paso1_nb_manifiesto_viejo_no_borra_fuera_de_la_ranura() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        // Manifiesto manipulado: la entrada apunta fuera.
+        let manifiesto = fs::read_to_string(slot.join(MANIFEST_NAME)).unwrap();
+        let manipulado = manifiesto.replace(
+            "\"name\": \"silva.db\"",
+            "\"name\": \"/../victima\"",
+        );
+        assert_ne!(manipulado, manifiesto, "el manifiesto de prueba cambio");
+        fs::write(slot.join(MANIFEST_NAME), manipulado).unwrap();
+        let victima = dir.path().join("victima.plain.tmp");
+        fs::write(&victima, b"fuera de la ranura").unwrap();
+        let err = backup_files(&slot, std::slice::from_ref(&src), None, false)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("inseguro"), "{err:#}");
+        assert_eq!(
+            fs::read(&victima).unwrap(),
+            b"fuera de la ranura",
+            "nada fuera de la ranura se borra por un manifiesto manipulado"
+        );
+    }
+
+
+    /// No bloqueante TL 31-dic: nombres acabados en punto o
+    /// espacio. Windows los recorta al abrir (`silva.db.` y
+    /// `silva.db ` son `silva.db`), asi que un diario/manifiesto
+    /// con ese nombre apuntaria a otro fichero del declarado.
+    /// Se rechazan en nombre plano seguro y en las entradas del
+    /// manifiesto de restauracion.
+    #[test]
+    fn paso1_nb_nombres_acabados_en_punto_o_espacio_se_rechazan() {
+        for malo in ["silva.db.", "silva.db ", "identity.key.", ".silva.db.plain.tmp "] {
+            assert!(!nombre_plano_seguro(malo), "{malo:?}");
+        }
+        for bueno in ["silva.db", ".tylluan-db-key", "..tylluan-db-key.plain.tmp"] {
+            assert!(nombre_plano_seguro(bueno), "{bueno:?}");
+        }
+        // Diario con destino acabado en punto: no se recupera ni
+        // se toca el fichero real.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        let base = fs::read(slot.join("silva.db")).unwrap();
+        fs::write(
+            slot.join(DIARIO_CONFIRMACION),
+            format!(
+                "{{\"version\":1,\"manifiesto_nuevo_sha256\":\"{}\",\"entradas\":[\
+                 {{\"destino\":\"silva.db.\",\"temporal\":null,\
+                  \"anterior\":\".silva.db.tylluan-anterior-0123456789abcdef\",\
+                  \"existia\":true}}]}}",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        let destino = dir.path().join("destino");
+        let options = RestoreOptions::strict(dir.path().to_path_buf());
+        assert!(plan_restore_with_options(&slot, Some(&destino), &options).is_err());
+        assert_eq!(fs::read(slot.join("silva.db")).unwrap(), base);
+        // Entrada de manifiesto acabada en espacio: rechazada.
+        let mut manifest: Manifest =
+            serde_json::from_str(&fs::read_to_string(slot.join(MANIFEST_NAME)).unwrap())
+                .unwrap();
+        manifest.entries[0].name = "silva.db ".to_string();
+        assert!(validate_manifest_entries(&manifest).is_err());
+    }
+
+
+    /// R1 (TL 31-dic): el bloqueo de lectura se soltaba al salir
+    /// de `load_manifest`; un backup podia correr mientras un
+    /// restore/drill leia la ranura (y descifraba de ella). El
+    /// guard vive en el plan hasta que este cae.
+    #[test]
+    fn paso1_r1_bloqueo_de_lectura_vive_en_el_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        let destino = dir.path().join("destino");
+        let options = RestoreOptions::strict(dir.path().to_path_buf());
+        let plan = plan_restore_with_options(&slot, Some(&destino), &options).unwrap();
+        // Con el plan vivo, un backup a la misma ranura se niega.
+        make_db(&src, "nueva");
+        let err = backup_files(&slot, std::slice::from_ref(&src), None, false)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("en uso"), "{err:#}");
+        // Al caer el plan el bloqueo se suelta y el backup sigue
+        // (local libre: sin traba permanente).
+        drop(plan);
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+    }
+
+
+    #[test]
+    fn paso1_nb_manifiesto_con_nombre_acabado_en_punto_o_espacio_no_restaura() {
+        for sufijo in [".", " "] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("silva.db");
+            make_db(&src, "buena");
+            let slot = dir.path().join("slot");
+            backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+            let ruta = slot.join(MANIFEST_NAME);
+            let mut manifiesto: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&ruta).unwrap()).unwrap();
+            manifiesto["entries"][0]["name"] = format!("silva.db{sufijo}").into();
+            fs::write(&ruta, manifiesto.to_string()).unwrap();
+            let destino = dir.path().join("destino");
+            let options = RestoreOptions::strict(dir.path().to_path_buf());
+            let err = plan_restore_with_options(&slot, Some(&destino), &options)
+                .expect_err("el nombre recortable por Windows se rechaza");
+            assert!(format!("{err:#}").contains("unsafe name"), "{err:#}");
+        }
+    }
+
+    /// TL 31-dic: la base nueva `vault.db` (lista de carpetas de
+    /// la boveda del operador, en el DATA_DIR) va en la copia y
+    /// en la restauracion como base canonica: si existe se copia
+    /// y vuelve con su contenido; si falta queda declarada
+    /// faltante (nunca se salta en silencio).
+    #[test]
+    fn paso1_vault_db_en_copia_y_restauracion() {
+        assert!(DATA_DBS.contains(&"vault.db"), "vault.db canonica: {DATA_DBS:?}");
+        let dir = tempfile::tempdir().unwrap();
+        write_toml(dir.path());
+        let toml = dir.path().join("tylluan.toml");
+        let sources = resolve_sources_from(&toml, &[], false).unwrap();
+        assert!(
+            sources.iter().any(|p| p.file_name().is_some_and(|n| n == "vault.db")),
+            "vault.db en las fuentes por defecto: {sources:?}"
+        );
+        // Copia y restauracion con contenido.
+        let vault = dir.path().join("vault.db");
+        make_db(&vault, "carpetas-boveda");
+        let slot = dir.path().join("slot");
+        let manifest = backup_files(&slot, std::slice::from_ref(&vault), None, false)
+            .unwrap();
+        assert!(manifest.entries.iter().any(|e| e.name == "vault.db"));
+        assert!(slot.join("vault.db").is_file());
+        let destino = dir.path().join("destino");
+        let options = RestoreOptions::strict(dir.path().to_path_buf());
+        let plan = plan_restore_with_options(&slot, Some(&destino), &options).unwrap();
+        execute_restore(&plan).unwrap();
+        assert_eq!(read_marker(&destino.join("vault.db")), "carpetas-boveda");
+    }
+
+
+    /// Revision adversaria (matriz de salidas): al deshacer desde
+    /// el diario, un `anterior` que es carpeta ajena (diario
+    /// manipulado) no se renombra sobre el destino ni se borra
+    /// antes el destino presente: fallo nombrado, diario queda.
+    #[test]
+    fn paso1_adversaria_anterior_carpeta_no_se_renombra_sobre_destino() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("silva.db");
+        make_db(&src, "buena");
+        let slot = dir.path().join("slot");
+        backup_files(&slot, std::slice::from_ref(&src), None, false).unwrap();
+        let base = fs::read(slot.join("silva.db")).unwrap();
+        let anterior = slot.join(".silva.db.tylluan-anterior-0123456789abcdef");
+        fs::create_dir(&anterior).unwrap();
+        fs::write(anterior.join("fotos.txt"), b"del operador").unwrap();
+        fs::write(
+            slot.join(DIARIO_CONFIRMACION),
+            format!(
+                "{{\"version\":1,\"manifiesto_nuevo_sha256\":\"{}\",\"entradas\":[\
+                 {{\"destino\":\"silva.db\",\"temporal\":null,\
+                  \"anterior\":\".silva.db.tylluan-anterior-0123456789abcdef\",\
+                  \"existia\":true}}]}}",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        let destino = dir.path().join("destino");
+        let options = RestoreOptions::strict(dir.path().to_path_buf());
+        let err = plan_restore_with_options(&slot, Some(&destino), &options)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("carpeta"), "{err:#}");
+        assert_eq!(fs::read(slot.join("silva.db")).unwrap(), base, "destino intacto");
+        assert_eq!(fs::read(anterior.join("fotos.txt")).unwrap(), b"del operador");
+        assert!(slot.join(DIARIO_CONFIRMACION).exists(), "el diario queda");
     }
 
     /// Baja TL 29-dic: prueba en Windows que mira la ACL real de

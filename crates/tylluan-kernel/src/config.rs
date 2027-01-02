@@ -5741,6 +5741,32 @@ fn verificar_dacl_cerrada(path: &Path, que: &str) -> std::io::Result<String> {
     }
 }
 
+/// Diario que deja `tylluan-cli restore` mientras sustituye ficheros (mismo nombre que alli).
+pub const DIARIO_RESTAURACION: &str = ".tylluan-restauracion.json";
+
+/// El diario pendiente en alguna de estas carpetas: hay una mezcla de versiones y no se debe
+/// abrir ninguna base encima.
+pub fn restauracion_pendiente(carpetas: &[&std::path::Path]) -> Option<std::path::PathBuf> {
+    carpetas
+        .iter()
+        .map(|d| d.join(DIARIO_RESTAURACION))
+        .find(|r| !matches!(std::fs::symlink_metadata(r), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+}
+
+#[cfg(test)]
+mod restauracion_pendiente_tests {
+    use super::*;
+
+    #[test]
+    fn solo_avisa_cuando_el_diario_esta() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        assert!(restauracion_pendiente(&[a.path(), b.path()]).is_none());
+        std::fs::write(b.path().join(DIARIO_RESTAURACION), "{}").unwrap();
+        assert_eq!(restauracion_pendiente(&[a.path(), b.path()]), Some(b.path().join(DIARIO_RESTAURACION)));
+    }
+}
+
 /// D5012 / H-HER-AB-05 (P0, T5266): crea el DATA_DIR con ACL cerrada **y heredable**.
 ///
 /// Por que: el directorio de datos se creaba con `create_dir_all`, que arrastra la ACL del padre.
