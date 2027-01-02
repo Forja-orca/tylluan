@@ -197,6 +197,18 @@ reader = ["knowledge", "coloquio"]
     assert!(todo.contains(quien), "control: el operador ve quien toco: {todo}");
     let (_, ajeno) = call(&state, Method::GET, "/api/v1/silva/graph?limit=500", &b, "").await;
     assert!(!ajeno.contains(quien), "quien busca A, por el grafo: {ajeno}");
+    state.silva.upsert_node("cred-de-b", "credential", "sensible: llave ocre", r#"{"agent_id":"agente-b"}"#).await.expect("nodo");
+    let (_, op) = call(&state, Method::GET, "/api/v1/silva/recent?limit=50", MASTER, "").await;
+    assert!(op.contains("llave ocre"), "control: {op}");
+    let (_, propio) = call(&state, Method::GET, "/api/v1/silva/recent?limit=50", &b, "").await;
+    assert!(!propio.contains("llave ocre"), "sensible por recientes: {propio}");
+    // Trazas y línea de tiempo: mismas reglas.
+    for (ruta, marca) in [("/api/v1/silva/traces?node_id=visto-por-a", "agente-a"), ("/api/v1/silva/traces?node_id=cred-suelta", "agente-b"), ("/api/v1/collective/timeline", "visto-por-a"), ("/api/v1/collective/timeline", "cred-suelta")] {
+        let (_, op) = call(&state, Method::GET, ruta, MASTER, "").await;
+        assert!(op.contains(marca), "control, operador en {ruta}: {op}");
+        let (_, out) = call(&state, Method::GET, ruta, &b, "").await;
+        assert!(!out.contains(marca), "{marca} por {ruta}: {out}");
+    }
     let (_, graph) = tool(&state, &b, "tylluan_graph",
         serde_json::json!({ "action": "expand", "node_id": note })).await;
     assert!(!graph.contains("es azul"), "B por el grafo: {graph}");
