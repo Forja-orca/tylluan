@@ -151,14 +151,52 @@ reader = ["knowledge", "coloquio"]
     assert!(own.contains("es azul"), "A sigue leyendo lo suyo: {own}");
     let node_path = format!("/api/v1/silva/node/{note}");
     for (path, method, body) in [
+        ("/api/v1/silva/graph?recalls=true", Method::GET, ""),
         (node_path.as_str(), Method::GET, ""),
         ("/api/v1/silva/recent", Method::GET, ""),
         ("/api/v1/silva/graph", Method::GET, ""),
+        ("/api/v1/silva/graph?mix=true", Method::GET, ""),
         ("/api/v1/memory/search", Method::POST, r#"{"query":"zarcillo plan reservado"}"#),
     ] {
         let (_, out) = call(&state, method, path, &b, body).await;
         assert!(!out.contains("es azul"), "B por {path}: {out}");
     }
+    let (_, moved) = call(&state, Method::GET, "/api/v1/silva/graph?recalls=true", &a, "").await;
+    assert!(moved.contains("es azul") && moved.contains("agente-a"), "A ve su propia busqueda: {moved}");
+    // Sensible sin dueño y scope ajeno: ni grafo, ni muestra variada, ni búsquedas.
+    state.silva.upsert_node("cred-suelta", "credential", "sensible: llave morada", r#"{"agent_id":"agente-a"}"#).await.expect("nodo");
+    let con_dueno = tylluan_kernel::memory::silva::NodeWriteOptions::new("test").owner_scope(Some("agent:agente-a"));
+    state.silva.upsert_node_with_validity("con-scope", "memory", "scope: llave gris", "{}", con_dueno).await.expect("nodo");
+    state.silva.upsert_node("lienzo", "canvas_state", "lienzo: llave azulada", "{}").await.expect("nodo");
+    for id in ["cred-suelta", "con-scope", "lienzo"] {
+        state.silva.touch_node(id, "agente-b", "recall").await.expect("traza");
+    }
+    for path in ["/api/v1/silva/graph?limit=500", "/api/v1/silva/graph?limit=500&mix=true", "/api/v1/silva/graph?recalls=true"] {
+        let (_, mine) = call(&state, Method::GET, path, MASTER, "").await;
+        assert!(mine.contains("llave morada") && mine.contains("llave gris"), "control, operador en {path}: {mine}");
+        let (_, out) = call(&state, Method::GET, path, &b, "").await;
+        assert!(!out.contains("llave morada"), "sensible por {path}: {out}");
+        assert!(!out.contains("llave gris"), "scope ajeno por {path}: {out}");
+        assert!(!out.contains("llave azulada"), "lienzo por {path}: {out}");
+    }
+    // Sin «flota visible», B no ve qué busca A.
+    state.silva.upsert_node("visto-por-a", "memory", "nota comun", "{}").await.expect("nodo");
+    state.silva.touch_node("visto-por-a", "agente-a", "recall").await.expect("traza visible de A");
+    let (_, ajenas) = call(&state, Method::GET, "/api/v1/silva/graph?recalls=true", &b, "").await;
+    let (_, todas) = call(&state, Method::GET, "/api/v1/silva/graph?recalls=true", MASTER, "").await;
+    assert!(json(&todas)["recalls"].to_string().contains("visto-por-a"), "control: la busqueda existe: {todas}");
+    assert!(!json(&ajenas)["recalls"].to_string().contains("visto-por-a"), "busqueda de A: {ajenas}");
+    let largo = format!("{}COLA-DEL-TEXTO", "x".repeat(5000));
+    state.silva.upsert_node("muy-largo", "memory", &largo, "{}").await.expect("nodo");
+    let (_, entero) = call(&state, Method::GET, "/api/v1/silva/graph?limit=500", MASTER, "").await;
+    assert!(entero.contains("COLA-DEL-TEXTO"), "control: el grafo normal va entero");
+    let (_, corto) = call(&state, Method::GET, "/api/v1/silva/graph?limit=500&mix=true", MASTER, "").await;
+    assert!(corto.contains("muy-largo") && !corto.contains("COLA-DEL-TEXTO"), "la muestra va recortada");
+    let quien = r#""last_agent":"agente-a""#;
+    let (_, todo) = call(&state, Method::GET, "/api/v1/silva/graph?limit=500", MASTER, "").await;
+    assert!(todo.contains(quien), "control: el operador ve quien toco: {todo}");
+    let (_, ajeno) = call(&state, Method::GET, "/api/v1/silva/graph?limit=500", &b, "").await;
+    assert!(!ajeno.contains(quien), "quien busca A, por el grafo: {ajeno}");
     let (_, graph) = tool(&state, &b, "tylluan_graph",
         serde_json::json!({ "action": "expand", "node_id": note })).await;
     assert!(!graph.contains("es azul"), "B por el grafo: {graph}");

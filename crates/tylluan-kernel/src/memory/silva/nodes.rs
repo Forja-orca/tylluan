@@ -2618,13 +2618,46 @@ impl super::SilvaDB {
     /// mantenimiento (dedup/decay/autolink/grafo): ya están fuera de
     /// recall y re-fusionarlos o re-decaerlos sería trabajo fantasma.
     pub async fn get_nodes_limited(&self, limit: usize, min_weight: f64) -> Result<Vec<GraphNode>> {
+        self.select_nodes(
+            "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, created_at, updated_at, shareable, valid_from, valid_until, provenance \
+             FROM nodes WHERE weight >= ?1 AND lifecycle_state != 'archived' ORDER BY weight DESC, id DESC LIMIT ?2",
+            vec![min_weight.into(), (limit as i64).into()],
+        )
+        .await
+    }
+
+    /// Muestra variada para el panel: lo mas reciente de cada tipo, por turnos.
+    /// Por peso salen casi solo sintesis automaticas.
+    pub async fn get_nodes_varied(&self, limit: usize, min_weight: f64) -> Result<Vec<GraphNode>> {
+        self.select_nodes(
+            "SELECT n.id, n.type, n.content, n.metadata, n.weight, n.protected, n.conflicted, n.topic_key, n.created_at, n.updated_at, n.shareable, n.valid_from, n.valid_until, n.provenance \
+             FROM (SELECT id, type, ROW_NUMBER() OVER (PARTITION BY type ORDER BY updated_at DESC, id) AS turno FROM nodes \
+                   WHERE weight >= ?1 AND lifecycle_state != 'archived' \
+                   AND type NOT IN ('routing_anchor', 'routing_anchor_archived', 'agent_reputation', 'system', 'test', 'canvas_state') AND quarantined = 0 AND auth_revoked = 0) t \
+             JOIN nodes n ON n.id = t.id ORDER BY t.turno, t.type LIMIT ?2",
+            vec![min_weight.into(), (limit as i64).into()],
+        )
+        .await
+    }
+
+    /// Los nodos pedidos, sin decaimiento ni contar acceso: para vistas que sondean.
+    pub async fn peek_nodes(&self, ids: &[String]) -> Result<Vec<GraphNode>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let huecos = vec!["?"; ids.len()].join(",");
+        let sql = format!(
+            "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, created_at, updated_at, shareable, valid_from, valid_until, provenance \
+             FROM nodes WHERE id IN ({huecos}) AND lifecycle_state != 'archived' AND quarantined = 0 AND auth_revoked = 0"
+        );
+        self.select_nodes(&sql, ids.iter().map(|i| i.clone().into()).collect()).await
+    }
+
+    async fn select_nodes(&self, sql: &str, args: Vec<rusqlite::types::Value>) -> Result<Vec<GraphNode>> {
         let mut found = tokio::task::block_in_place(|| -> Result<Vec<_>> {
             let conn = self.conn.blocking_lock();
-            let mut stmt = conn.prepare(
-                "SELECT id, type, content, metadata, weight, protected, conflicted, topic_key, created_at, updated_at, shareable, valid_from, valid_until, provenance \
-                 FROM nodes WHERE weight >= ?1 AND lifecycle_state != 'archived' ORDER BY weight DESC, id DESC LIMIT ?2"
-            )?;
-            let rows = stmt.query_map(rusqlite::params![min_weight, limit as i64], |row| {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| {
                 Ok(GraphNode {
                     id: row.get(0)?, node_type: row.get(1)?, content: row.get(2)?,
                     metadata: row.get(3)?, weight: row.get(4)?,
@@ -2843,6 +2876,37 @@ pub fn build_contextual_text(metadata_json: &str, content: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// La vista de raices: la muestra variada trae de cada tipo, y mirar no cuenta como acceso.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn muestra_variada_y_lectura_sin_efectos() {
+        let db = crate::memory::silva::SilvaDB::in_memory().await.unwrap();
+        for i in 0..5 {
+            db.upsert_node(&format!("c{i}"), "coloquio_memory", &format!("charla {i}"), "{}").await.unwrap();
+        }
+        db.upsert_node("l1", "lesson", "una leccion", "{}").await.unwrap();
+        db.upsert_node("r1", "routing_anchor", "ancla interna", "{}").await.unwrap();
+
+        let ids: Vec<String> = db.get_nodes_varied(2, 0.0).await.unwrap().into_iter().map(|n| n.id).collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert!(ids.contains(&"l1".to_string()), "la leccion entra aunque haya mas charlas: {ids:?}");
+        let todos = db.get_nodes_varied(50, 0.0).await.unwrap();
+        assert!(todos.iter().all(|n| n.id != "r1"), "las anclas internas no se dibujan");
+
+        let accesos = || async {
+            db.conn.lock().await
+                .query_row("SELECT access_count FROM nodes WHERE id = 'l1'", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let antes = accesos().await;
+        let vistos = db.peek_nodes(&["l1".to_string()]).await.unwrap();
+        assert_eq!(vistos.len(), 1);
+        assert_eq!(accesos().await, antes, "el panel mira sin tocar la memoria");
+
+        db.conn.lock().await.execute("UPDATE nodes SET quarantined = 1 WHERE id = 'l1'", []).unwrap();
+        assert!(db.peek_nodes(&["l1".to_string()]).await.unwrap().is_empty(), "en cuarentena no se mira");
+        assert!(db.get_nodes_varied(50, 0.0).await.unwrap().iter().all(|n| n.id != "l1"), "ni se dibuja");
+    }
 
     /// MEM-3 v2 (T3031): sustituir una nota de estado NO puede destruir la anterior.
     ///

@@ -144,7 +144,7 @@ describe('RaicesTylluan3D', () => {
     await waitFor(() => expect(screen.getByText(/2 recuerdos · 1 relaciones/)).toBeInTheDocument());
     const rutas = fetchRaw.mock.calls.map((c) => c[0] as string);
     expect(rutas).toEqual(expect.arrayContaining([
-      '/api/v1/system/status', '/api/v1/health/golden-signals', '/api/v1/guilds/utilization', '/api/v1/silva/graph?limit=60',
+      '/api/v1/system/status', '/api/v1/health/golden-signals', '/api/v1/guilds/utilization', '/api/v1/silva/graph?limit=120&mix=true', '/api/v1/silva/graph?recalls=true',
     ]));
     expect(screen.getByRole('region', { name: /Raíces vivas de Tylluan/ })).toBeInTheDocument();
   });

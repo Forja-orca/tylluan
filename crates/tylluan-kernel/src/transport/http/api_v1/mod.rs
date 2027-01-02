@@ -1143,36 +1143,95 @@ async fn silva_create_node_handler(State(state): State<Arc<HttpState>>, Json(p):
     }
 }
 
+/// Lo que esta credencial puede dibujar: scope visible y, sin dueño anotado, nada sensible.
+async fn solo_visibles(state: &HttpState, nodes: &mut Vec<crate::memory::silva::GraphNode>) {
+    use crate::transport::http::auth::principal::{owner_scope_visible, sensitive_node_type};
+    let principal = crate::transport::http::auth::Principal::capture();
+    if principal.is_operator() {
+        return;
+    }
+    let own_id = principal.bound_agent_id.clone().unwrap_or_else(|| principal.canonical_agent_id());
+    let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    let scopes = state.silva.node_owner_scopes(&ids).await;
+    nodes.retain(|n| {
+        let scope = scopes.get(&n.id).and_then(|s| s.as_deref());
+        owner_scope_visible(scope, &principal, &own_id) && !(sensitive_node_type(&n.node_type) && scope.is_none())
+    });
+}
+
+fn autor_de(metadata: &str) -> Option<String> {
+    let m: serde_json::Value = serde_json::from_str(metadata).ok()?;
+    ["agent_id", "author_id", "agent"].iter().find_map(|k| m.get(k)?.as_str().map(str::to_string))
+}
+
+/// `?recalls=true`: lo que los agentes acaban de recuperar (última hora como mucho). No cuenta
+/// como acceso. Sin «flota visible», un agente solo ve sus propias búsquedas.
+async fn silva_recent_recalls(state: &HttpState, since: Option<i64>) -> serde_json::Value {
+    use crate::transport::http::auth::principal::{can_see_fleet_detail, same_agent_id};
+    let ahora = chrono::Utc::now().timestamp();
+    let since = since.unwrap_or(ahora - 600).max(ahora - 3600);
+    let principal = crate::transport::http::auth::Principal::capture();
+    let fleet = state.config.read().await.security.fleet_visible_to_agents;
+    let own_id = principal.bound_canonical().unwrap_or_else(|| principal.canonical_agent_id());
+    let mut traces = state.silva.recent_recalls(since, 300).await.unwrap_or_default();
+    if !can_see_fleet_detail(&principal, fleet) {
+        traces.retain(|(_, agent, _)| same_agent_id(agent, &own_id));
+    }
+    let ids: Vec<String> = traces.iter().map(|t| t.0.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let mut found = state.silva.peek_nodes(&ids).await.unwrap_or_default();
+    solo_visibles(state, &mut found).await;
+    let visibles: std::collections::HashSet<&str> = found.iter().map(|n| n.id.as_str()).collect();
+    // Se recorta a 30 después de filtrar: lo ajeno no desplaza lo propio.
+    traces.retain(|(node_id, _, _)| visibles.contains(node_id.as_str()));
+    traces.truncate(30);
+    let servidos: std::collections::HashSet<&str> = traces.iter().map(|t| t.0.as_str()).collect();
+    let recalls: Vec<serde_json::Value> = traces
+        .iter()
+        .map(|(node_id, agent_id, at)| serde_json::json!({ "node_id": node_id, "agent_id": agent_id, "at": at }))
+        .collect();
+    let nodes: Vec<serde_json::Value> = found
+        .iter()
+        .filter(|n| servidos.contains(n.id.as_str()))
+        .map(|n| {
+            let content: String = n.content.chars().take(400).collect();
+            serde_json::json!({ "id": n.id, "type": n.node_type, "content": content,
+                "metadata": { "agent_id": autor_de(&n.metadata) }, "created_at": n.created_at })
+        })
+        .collect();
+    serde_json::json!({ "recalls": recalls, "nodes": nodes })
+}
+
 async fn silva_graph_handler(State(state): State<Arc<HttpState>>, Query(p): Query<SilvaQueryParams>) -> impl IntoResponse {
+    if p.recalls.unwrap_or(false) {
+        return Json(silva_recent_recalls(&state, p.since).await).into_response();
+    }
     if p.cluster.unwrap_or(false) {
         let _ = state.silva.detect_communities().await;
     }
     
-    let mut nodes = state.silva.get_nodes_limited(p.limit.unwrap_or(300), p.min_weight.unwrap_or(0.0)).await.unwrap_or_default();
-    // A-11: el grafo no expone nodos con owner_scope ajeno.
-    {
-        let principal = crate::transport::http::auth::Principal::capture();
-        if !principal.is_operator() {
-            let own_id = principal
-                .bound_agent_id
-                .clone()
-                .unwrap_or_else(|| principal.canonical_agent_id());
-            let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
-            let scopes = state.silva.node_owner_scopes(&ids).await;
-            nodes.retain(|n| {
-                crate::transport::http::auth::principal::owner_scope_visible(
-                    scopes.get(&n.id).and_then(|s| s.as_deref()),
-                    &principal,
-                    &own_id,
-                )
-            });
-        }
-    }
+    let limit = p.limit.unwrap_or(300).min(2000);
+    let min_weight = p.min_weight.unwrap_or(0.0);
+    let mut nodes = if p.mix.unwrap_or(false) {
+        state.silva.get_nodes_varied(limit, min_weight).await.unwrap_or_default()
+    } else {
+        state.silva.get_nodes_limited(limit, min_weight).await.unwrap_or_default()
+    };
+    // A-11: el grafo no expone nodos ajenos ni sensibles sin dueño.
+    solo_visibles(&state, &mut nodes).await;
     
     // Batch fetch stigmergy heat for all returned nodes (24-hour window)
     let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
     let heats = state.silva.get_heat_batch(&node_ids, 24).await.unwrap_or_default();
-    let active_agents = state.silva.get_active_agents_batch(&node_ids, 24).await.unwrap_or_default();
+    let mut active_agents = state.silva.get_active_agents_batch(&node_ids, 24).await.unwrap_or_default();
+    {
+        use crate::transport::http::auth::principal::{can_see_fleet_detail, same_agent_id};
+        let principal = crate::transport::http::auth::Principal::capture();
+        let fleet = state.config.read().await.security.fleet_visible_to_agents;
+        if !can_see_fleet_detail(&principal, fleet) {
+            let own_id = principal.bound_canonical().unwrap_or_else(|| principal.canonical_agent_id());
+            active_agents.retain(|_, agent| same_agent_id(agent, &own_id));
+        }
+    }
 
     // Batch-serialize nodes without per-node DB calls (N+1 was causing silent empty response above ~100 nodes)
     let node_list: Vec<serde_json::Value> = nodes.iter().map(|node| {
@@ -1184,6 +1243,11 @@ async fn silva_graph_handler(State(state): State<Arc<HttpState>>, Query(p): Quer
             obj.insert("stigmergy_heat".to_string(), serde_json::json!(heat));
             obj.insert("diffuse_heat_traces".to_string(), serde_json::json!(0));
             obj.insert("last_agent".to_string(), serde_json::json!(last_agent));
+            // La vista de raíces solo enseña un fragmento: hay resúmenes de cientos de miles de letras.
+            if p.mix.unwrap_or(false) {
+                let corto: String = node.content.chars().take(1200).collect();
+                obj.insert("content".to_string(), serde_json::json!(corto));
+            }
         }
         node_json
     }).collect();
@@ -1201,7 +1265,7 @@ async fn silva_graph_handler(State(state): State<Arc<HttpState>>, Query(p): Quer
         let target = e.get("target").and_then(|v| v.as_str()).unwrap_or_default();
         node_id_set.contains(source) && node_id_set.contains(target)
     }).collect();
-    Json(serde_json::json!({ "nodes": node_list, "links": edges }))
+    Json(serde_json::json!({ "nodes": node_list, "links": edges })).into_response()
 }
 
 async fn silva_traces_handler(

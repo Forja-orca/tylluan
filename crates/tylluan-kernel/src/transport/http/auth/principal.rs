@@ -760,6 +760,14 @@ pub fn force_identity_fields(
     }
 }
 
+/// Tipos que un agente no ve salvo que el nodo diga de quién es.
+pub fn sensitive_node_type(node_type: &str) -> bool {
+    matches!(
+        node_type,
+        "identity" | "agent_identity" | "canvas" | "whiteboard" | "contract" | "work_contract" | "credential" | "canvas_state"
+    )
+}
+
 /// ¿Es visible un nodo con este `owner_scope` para el principal?
 /// Sin scope = memoria colectiva. Scope con `agent:<otro>` o `user:<x>`
 /// sin el agente propio = privado ajeno (A-11). Scopes compartidos
