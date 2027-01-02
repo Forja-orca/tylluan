@@ -661,6 +661,25 @@ impl super::SilvaDB {
                  );"
             )?;
 
+            migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN cluster_id INTEGER");
+            migration_execute!(conn, "ALTER TABLE node_embeddings ADD COLUMN model_name TEXT DEFAULT 'bge-m3'");
+            migration_execute!(conn, "ALTER TABLE node_embeddings ADD COLUMN model_hash TEXT");
+            migration_execute!(conn, "ALTER TABLE node_embeddings ADD COLUMN dimensions INTEGER DEFAULT 1024");
+            // Pre-traceability vectors (TL decision 2026-10-05): mark them
+            // explicitly instead of inventing provenance. Idempotent — only
+            // still-NULL rows are stamped; everything written after this fix
+            // carries the real engine fingerprint. get_stale_embeddings
+            // deliberately does NOT count this sentinel as a hash mismatch,
+            // so the reindexer never re-processes history because of this
+            // migration (see the stale_embeddings regression test).
+            migration_execute_params!(
+                conn,
+                "UPDATE node_embeddings SET model_hash = ?1 WHERE model_hash IS NULL",
+                rusqlite::params![crate::memory::silva::nodes::MODEL_HASH_UNKNOWN],
+            );
+
+            // After the column migrations: databases from earlier releases
+            // get `model_name` just above and may never have had `model_id`.
             if schema_version < 34 {
                 // 3.7: las anclas del enrutador tienen indice propio; no son
                 // memoria. Las filas antiguas de `nodes` se copian y se dejan
@@ -680,7 +699,7 @@ impl super::SilvaDB {
                             json_extract(n.metadata, '$.guild'),
                             n.content,
                             COALESCE(json_extract(n.metadata, '$.source'), 'seed'),
-                            ne.embedding, ne.model_id
+                            ne.embedding, ne.model_name
                      FROM nodes n LEFT JOIN node_embeddings ne ON ne.node_id = n.id
                      WHERE n.type = 'routing_anchor' AND json_valid(n.metadata)
                        AND json_extract(n.metadata, '$.guild') IS NOT NULL;",
@@ -691,23 +710,6 @@ impl super::SilvaDB {
                 conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
                 tracing::info!("🌲 SilvaDB schema migrado a v{}", SCHEMA_VERSION);
             }
-
-            migration_execute!(conn, "ALTER TABLE nodes ADD COLUMN cluster_id INTEGER");
-            migration_execute!(conn, "ALTER TABLE node_embeddings ADD COLUMN model_name TEXT DEFAULT 'bge-m3'");
-            migration_execute!(conn, "ALTER TABLE node_embeddings ADD COLUMN model_hash TEXT");
-            migration_execute!(conn, "ALTER TABLE node_embeddings ADD COLUMN dimensions INTEGER DEFAULT 1024");
-            // Pre-traceability vectors (TL decision 2026-10-05): mark them
-            // explicitly instead of inventing provenance. Idempotent — only
-            // still-NULL rows are stamped; everything written after this fix
-            // carries the real engine fingerprint. get_stale_embeddings
-            // deliberately does NOT count this sentinel as a hash mismatch,
-            // so the reindexer never re-processes history because of this
-            // migration (see the stale_embeddings regression test).
-            migration_execute_params!(
-                conn,
-                "UPDATE node_embeddings SET model_hash = ?1 WHERE model_hash IS NULL",
-                rusqlite::params![crate::memory::silva::nodes::MODEL_HASH_UNKNOWN],
-            );
 
             Ok::<(), anyhow::Error>(())
         })?;

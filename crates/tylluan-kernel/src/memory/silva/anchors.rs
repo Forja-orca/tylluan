@@ -331,6 +331,40 @@ mod asi06_shareable_tests {
         assert_eq!(db.node_count().await.unwrap(), 1, "the migration deletes nothing");
     }
 
+    /// A database from an earlier release has no `model_id` column (and the
+    /// oldest ones no `model_name` either): upgrading must still start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn anchor_migration_runs_on_databases_from_earlier_releases() {
+        for drop_columns in [&["model_id"][..], &["model_id", "model_name"][..]] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("silva.db");
+            let path = path.to_str().unwrap();
+            let db = SilvaDB::open(path).unwrap();
+            db.init().await.unwrap();
+            db.upsert_node("viejo-1", "routing_anchor", "ver cambios", r#"{"guild":"git"}"#)
+                .await
+                .unwrap();
+            drop(db);
+            {
+                let conn = rusqlite::Connection::open(path).unwrap();
+                conn.execute_batch("DROP TABLE router_anchors; PRAGMA user_version = 33;").unwrap();
+                for column in drop_columns {
+                    conn.execute_batch(&format!("ALTER TABLE node_embeddings DROP COLUMN {column};"))
+                        .unwrap();
+                }
+                conn.execute(
+                    "INSERT OR REPLACE INTO node_embeddings (node_id, embedding) VALUES ('viejo-1', X'0000803F')",
+                    [],
+                )
+                .unwrap();
+            }
+            let db = SilvaDB::open(path).unwrap();
+            db.init().await.expect("an old database must upgrade");
+            let anchors = db.get_routing_anchors(Some("git"), 10).await.unwrap();
+            assert_eq!(anchors.len(), 1, "without {drop_columns:?}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn anchors_are_not_memory_nodes() {
         let db = SilvaDB::in_memory().await.unwrap();
