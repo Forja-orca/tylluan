@@ -3,6 +3,8 @@ import type { NexusBridge } from '../lib/nexus-bridge';
 import { homeAttention, type HomeHealth } from '../lib/home';
 import { usePolling } from '../hooks/usePolling';
 import { useT } from '../i18n';
+import { Bosque } from './bosque/Bosque';
+import type { Seccion } from './bosque/secciones';
 
 interface HomeTabProps {
   bridge: NexusBridge | null;
@@ -58,6 +60,16 @@ export function HomeTab({ bridge, online, contradictions, healthDetailed, onOpen
   }, [load]);
   usePolling('home-coloquio', load, { interval: 'medium', enabled: !!bridge });
 
+  const pide = (tab: string) => items.some((a) => a.tab === tab);
+  const raizDe = (tab: string, nombre: string, detalle: string): Seccion => ({ tab, nombre, detalle, aviso: pide(tab) });
+  const secciones: Seccion[] = [
+    raizDe('memory', t('app.tabs.memory'), t('bosque.memoria').replace('{0}', fmt(silva?.nodes, lang))),
+    raizDe('coloquio', t('app.tabs.coloquio'), coloquioError ? t('bosque.sin_dato') : messages[0] ? t('bosque.ultimo').replace('{0}', messages[0].author_id) : '—'),
+    raizDe('approvals', t('app.tabs.approvals'), t('bosque.pendientes').replace('{0}', fmt(approvals ?? undefined, lang))),
+    raizDe('tools', t('app.tabs.tools'), guilds ? t('bosque.herramientas').replace('{0}', fmt(guilds.active, lang)).replace('{1}', fmt(guilds.total, lang)) : '—'),
+    raizDe('settings', t('app.tabs.settings'), !online || !health ? t('bosque.sin_dato') : pide('settings') ? t('bosque.revisar') : t('bosque.en_orden')),
+  ];
+
   const figures: Array<[string, string]> = [
     [fmt(silva?.nodes, lang), t('home.memories')],
     [fmt(silva?.edges, lang), t('home.links')],
@@ -101,6 +113,8 @@ export function HomeTab({ bridge, online, contradictions, healthDetailed, onOpen
           </ul>
         </section>
       )}
+
+      <Bosque etiqueta={t('bosque.titulo')} secciones={secciones} onOpen={(tab) => onOpen(tab)} />
 
       <dl className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
         {figures.map(([value, label]) => (
