@@ -1553,7 +1553,8 @@ async fn main() -> anyhow::Result<()> {
     let doc_token = CancellationToken::new();
     let doc_token_inner = doc_token.clone();
     bg_spawn!(background_tasks, "doc-token-guard", "Coordinacion", tylluan_kernel::runtime::shutdown::WaitPolicy::Wait, async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        // Sin primera pasada inmediata: retenía la base mientras el arranque cargaba las sesiones.
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(60), Duration::from_secs(60));
         tylluan_kernel::runtime::tasks::global().set_interval("doc-token-guard", 60);
         loop {
             tokio::select! {
@@ -2578,7 +2579,8 @@ async fn main() -> anyhow::Result<()> {
     let budget_maint = background_budget.clone();
     let guild_audit_retention_days = config.logging.guild_audit_retention_days;
     bg_spawn!(background_tasks, "maintenance", "Memoria", tylluan_kernel::runtime::shutdown::WaitPolicy::Skip, async move {
-        let mut maint_interval = tokio::time::interval(Duration::from_secs(300));
+        // Primera pasada pasado el arranque, por el mismo motivo que el diagnóstico.
+        let mut maint_interval = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(90), Duration::from_secs(300));
         loop {
             maint_interval.tick().await;
         tylluan_kernel::runtime::tasks::global().set_interval("maintenance", 300);
