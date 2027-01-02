@@ -6882,7 +6882,8 @@ mod tests {
         let src = dir.path().join("identity.key");
         fs::write(&src, b"SECRETO-SINTETICO").unwrap();
         let enc = dir.path().join("identity.key.enc");
-        let key = [7u8; 32];
+        let mut key = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut key);
         encrypt_file(&src, &enc, "identity.key", &key).unwrap();
         let dec = dir.path().join("descifrada.key");
         decrypt_file(&enc, &dec, "identity.key", &key).unwrap();
