@@ -21,10 +21,10 @@ interface Props {
   onSelectNode?: (id: string) => void;
 }
 
-const REFRESCO_METRICAS_MS = 3000;
+const REFRESCO_METRICAS_MS = 10000; // el límite de 300 peticiones/min lo comparte con los agentes locales
 const REFRESCO_GRAFO_MS = 30000;
 const MAX_NODOS = 120;
-const REFRESCO_BUSQUEDAS_MS = 4000;
+const REFRESCO_BUSQUEDAS_MS = 6000;
 const DURACION_VIAJE_S = 3;
 // Tiempo de asentamiento de los niveles (s): el crecimiento depende del reloj, no del numero de cuadros.
 const TAU_NIVELES = 1.1;
@@ -84,7 +84,7 @@ export function RaicesTylluan3D({ bridge, resaltado = null, onSelectNode }: Prop
   }, [grafo.enlaces, nodos]);
   const enlaces = useMemo(() => podar(todos), [todos]);
 
-  // Datos del kernel: métricas cada 3 s y grafo cada 30 s, en pausa con la pestaña oculta.
+  // Datos del kernel: métricas cada 10 s y grafo cada 30 s, en pausa con la pestaña oculta.
   useEffect(() => {
     const ctl = new AbortController();
     const metricas = async () => {
