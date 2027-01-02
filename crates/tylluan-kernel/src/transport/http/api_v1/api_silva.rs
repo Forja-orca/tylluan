@@ -357,13 +357,9 @@ pub async fn silva_node_detail_handler(
                 .clone()
                 .unwrap_or_else(|| principal.canonical_agent_id());
             let node = state.silva.get_node(&id).await.ok().flatten();
-            let sensitive = node.as_ref().is_some_and(|n| {
-                matches!(
-                    n.node_type.as_str(),
-                    "identity" | "agent_identity" | "canvas" | "whiteboard"
-                        | "contract" | "work_contract" | "credential"
-                )
-            });
+            let sensitive = node
+                .as_ref()
+                .is_some_and(|n| crate::transport::http::auth::principal::sensitive_node_type(&n.node_type));
             let visible = crate::transport::http::auth::principal::owner_scope_visible(
                 scope.as_deref(),
                 &principal,

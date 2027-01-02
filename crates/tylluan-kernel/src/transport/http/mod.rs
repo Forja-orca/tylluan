@@ -422,6 +422,11 @@ pub struct SilvaQueryParams {
     pub min_weight: Option<f64>,
     pub node_type: Option<String>,
     pub cluster: Option<bool>,
+    /// Muestra variada por tipo en vez de los de mas peso.
+    pub mix: Option<bool>,
+    /// Solo las recuperaciones recientes (panel de raices).
+    pub recalls: Option<bool>,
+    pub since: Option<i64>,
 }
 
 #[derive(Deserialize, Default)]

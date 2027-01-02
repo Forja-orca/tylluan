@@ -10,6 +10,23 @@ use super::{GraphNode, SilvaStats, DURABLE_SUMMARY_EXCLUSION};
 use crate::transport::http::McpSession;
 
 impl super::SilvaDB {
+    /// Recuerdos devueltos a agentes desde `since_unix`, los mas nuevos primero:
+    /// (nodo, agente, instante). El panel mueve a cada agente hacia el suyo.
+    pub async fn recent_recalls(&self, since_unix: i64, limit: usize) -> Result<Vec<(String, String, i64)>> {
+        tokio::task::block_in_place(|| {
+            let conn = self.conn.blocking_lock();
+            let mut stmt = conn.prepare(
+                "SELECT node_id, agent_id, MAX(touched_at) AS at FROM node_traces INDEXED BY idx_node_traces_time
+                 WHERE touched_at >= ?1 AND trace_type = 'recall'
+                 GROUP BY node_id, agent_id ORDER BY at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![since_unix, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
     /// Who did what since `since_unix`: (agent, trace type, times). Only traces
     /// left by an agent's own actions; never memory content.
     pub async fn recent_agent_activity(&self, since_unix: i64) -> Result<Vec<(String, String, i64)>> {
