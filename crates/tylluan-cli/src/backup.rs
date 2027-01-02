@@ -6882,8 +6882,8 @@ mod tests {
         let src = dir.path().join("identity.key");
         fs::write(&src, b"SECRETO-SINTETICO").unwrap();
         let enc = dir.path().join("identity.key.enc");
-        let mut key = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut key);
+        // Clave de prueba calculada, como el resto de fixtures D6 (CWE-798 de CodeQL).
+        let key: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7));
         encrypt_file(&src, &enc, "identity.key", &key).unwrap();
         let dec = dir.path().join("descifrada.key");
         decrypt_file(&enc, &dec, "identity.key", &key).unwrap();
