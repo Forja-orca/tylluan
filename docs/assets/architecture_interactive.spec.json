@@ -107,7 +107,7 @@
       "sources": [
         {
           "path": "dashboard/src/App.tsx",
-          "line": 52,
+          "line": 54,
           "symbol": "function App",
           "label": "App (React)"
         }

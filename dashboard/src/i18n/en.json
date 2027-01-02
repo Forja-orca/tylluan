@@ -553,5 +553,13 @@
   "home.approvals_unknown.title": "Could not check pending approvals",
   "home.approvals_unknown.why": "An agent may be waiting for your approval.",
   "home.approvals_unknown.action": "Review",
-  "home.coloquio_error": "Coloquio is unavailable right now."
+  "home.coloquio_error": "Coloquio is unavailable right now.",
+  "bosque.titulo": "Tylluan forest: panel sections",
+  "bosque.memoria": "memories: {0}",
+  "bosque.ultimo": "latest: {0}",
+  "bosque.pendientes": "to decide: {0}",
+  "bosque.herramientas": "{0} of {1} awake",
+  "bosque.sin_dato": "no data",
+  "bosque.revisar": "needs review",
+  "bosque.en_orden": "all good"
 }

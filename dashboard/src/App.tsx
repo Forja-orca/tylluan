@@ -25,6 +25,8 @@ import { useHitlGrants } from './hooks/useHitlGrants'
 import { useColoquioMentions } from './hooks/useColoquioMentions'
 import { useSSEBridgeEvents } from './hooks/useSSEBridgeEvents'
 import { HomeTab } from './components/HomeTab'
+import { FondoRaiz } from './components/bosque/FondoRaiz'
+import { COLOR_SECCION } from './components/bosque/secciones'
 import { resolveTab, setSection } from './lib/home'
 import { useAppStore } from './stores/useAppStore'
 import { cn } from './lib/utils'
@@ -594,7 +596,7 @@ function App() {
                   )}
                 >
                   <div className="flex items-center gap-3">
-                    <Icon className={cn("w-4 h-4 transition-colors shrink-0", active ? "text-primary" : "text-muted-foreground group-hover:text-foreground")} aria-hidden="true" />
+                    <span className="flex shrink-0" style={active ? { filter: `drop-shadow(0 0 6px rgba(${COLOR_SECCION[tab.id]},.8))` } : undefined}><Icon className={cn("w-4 h-4 transition-colors shrink-0", active ? "text-primary" : "text-muted-foreground group-hover:text-foreground")} aria-hidden="true" /></span>
                     <span className="hidden md:inline">{tab.name}</span>
                   </div>
                   {tab.badge && (
@@ -623,7 +625,8 @@ function App() {
         </aside>
 
         {/* Main Content Area */}
-        <main className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-slate-950">
+        <main className="relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-slate-950">
+          <div className="absolute inset-0 z-0 pointer-events-none"><FondoRaiz tab={activeTab} /></div>
           {error && (error.toLowerCase().includes('unauthorized') || error.toLowerCase().includes('token')) ? (
             <MissingTokenBanner onOpenAuthModal={() => setAuthModalOpen(true)} />
           ) : (!online || error) ? (
@@ -639,7 +642,7 @@ function App() {
 
           {/* Consolidated View Panels */}
           <Suspense fallback={<div className="flex-1 flex items-center justify-center font-mono text-xs text-slate-400">Cargando vista...</div>}>
-            <div className={cn("flex-1 min-h-0 flex flex-col", (activeTab === 'overview' || activeTab === 'tools' || activeTab === 'approvals' || activeTab === 'audit' || activeTab === 'settings') ? "overflow-y-auto p-3 sm:p-6" : "p-3 sm:p-6")}>
+            <div className={cn("relative flex-1 min-h-0 flex flex-col", (activeTab === 'overview' || activeTab === 'tools' || activeTab === 'approvals' || activeTab === 'audit' || activeTab === 'settings') ? "overflow-y-auto p-3 sm:p-6" : "p-3 sm:p-6")}>
               {/* 1. Inicio */}
               {activeTab === 'overview' && (
                 <ErrorBoundary>

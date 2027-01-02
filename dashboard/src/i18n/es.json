@@ -553,5 +553,13 @@
   "home.approvals_unknown.title": "No se pudieron consultar las aprobaciones",
   "home.approvals_unknown.why": "Puede haber un agente esperando su permiso.",
   "home.approvals_unknown.action": "Revisar",
-  "home.coloquio_error": "El coloquio no está disponible ahora mismo."
+  "home.coloquio_error": "El coloquio no está disponible ahora mismo.",
+  "bosque.titulo": "Bosque de Tylluan: secciones del panel",
+  "bosque.memoria": "recuerdos: {0}",
+  "bosque.ultimo": "último: {0}",
+  "bosque.pendientes": "por decidir: {0}",
+  "bosque.herramientas": "{0} de {1} despiertas",
+  "bosque.sin_dato": "sin dato",
+  "bosque.revisar": "pide revisión",
+  "bosque.en_orden": "en orden"
 }
