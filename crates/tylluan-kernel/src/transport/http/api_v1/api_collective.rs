@@ -63,34 +63,31 @@ pub async fn collective_pulse_handler(
 pub async fn collective_timeline_handler(
     State(state): State<Arc<HttpState>>,
 ) -> impl IntoResponse {
-    let conn_guard = state.silva.conn_lock();
-    let conn = conn_guard.lock().await;
-    
-    let sql = "SELECT node_id, agent_id, touched_at, trace_type FROM node_traces ORDER BY touched_at DESC LIMIT 50";
-    let mut stmt = match conn.prepare(sql) {
-        Ok(s) => s,
+    // Se leen de más y se recorta después de filtrar, para que lo ajeno desplace menos lo propio.
+    let filas: rusqlite::Result<Vec<(String, String, i64, String)>> = {
+        let conn_guard = state.silva.conn_lock();
+        let conn = conn_guard.lock().await;
+        conn.prepare("SELECT node_id, agent_id, touched_at, trace_type FROM node_traces ORDER BY touched_at DESC LIMIT 300")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect()
+            })
+    };
+    let mut filas = match filas {
+        Ok(f) => f,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     };
-    
-    let events: Vec<serde_json::Value> = match stmt.query_map([], |row| {
-        let node_id: String = row.get(0)?;
-        let agent_id: String = row.get(1)?;
-        let ts: i64 = row.get(2)?;
-        let trace_type: String = row.get(3)?;
-        Ok(serde_json::json!({
+    super::trazas_visibles(&state, &mut filas, |f| (&f.0, &f.1)).await;
+    let events: Vec<serde_json::Value> = filas
+        .iter()
+        .take(50)
+        .map(|(node_id, agent_id, ts, trace_type)| serde_json::json!({
             "id": format!("{}_{}", node_id, ts),
             "type": trace_type,
             "content": format!("Agente {} interactuó con {} ({})", agent_id, node_id, trace_type),
             "weight": 1.0,
-            "updated_at": chrono::DateTime::from_timestamp(ts, 0).map(|dt| dt.to_rfc3339()).unwrap_or_default(),
+            "updated_at": chrono::DateTime::from_timestamp(*ts, 0).map(|dt| dt.to_rfc3339()).unwrap_or_default(),
         }))
-    }) {
-        Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
-        Err(e) => {
-            tracing::warn!("collective_timeline_handler query failed: {}", e);
-            vec![]
-        }
-    };
+        .collect();
 
     (StatusCode::OK, Json(serde_json::json!({
         "events": events,

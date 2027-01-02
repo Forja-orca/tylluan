@@ -772,6 +772,13 @@ async fn silva_recent_handler(State(state): State<Arc<HttpState>>, Query(q): Que
                 })
         });
     }
+    // Ni lo propio sale si está en cuarentena o es sensible sin dueño anotado.
+    if !principal.is_operator() {
+        let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let apartados = state.silva.quarantined_subset(&ids).await;
+        nodes.retain(|n| !apartados.contains(&n.id));
+        solo_visibles(&state, &mut nodes).await;
+    }
     Json(nodes)
 }
 
@@ -1268,6 +1275,26 @@ async fn silva_graph_handler(State(state): State<Arc<HttpState>>, Query(p): Quer
     Json(serde_json::json!({ "nodes": node_list, "links": edges })).into_response()
 }
 
+/// Trazas `(nodo, agente)` que esta credencial puede ver: las mismas reglas que las búsquedas
+/// recientes. El operador, todas.
+pub(crate) async fn trazas_visibles<T>(state: &HttpState, traces: &mut Vec<T>, de: impl Fn(&T) -> (&str, &str)) {
+    use crate::transport::http::auth::principal::{can_see_fleet_detail, same_agent_id};
+    let principal = crate::transport::http::auth::Principal::capture();
+    if principal.is_operator() {
+        return;
+    }
+    let fleet = state.config.read().await.security.fleet_visible_to_agents;
+    if !can_see_fleet_detail(&principal, fleet) {
+        let own_id = principal.bound_canonical().unwrap_or_else(|| principal.canonical_agent_id());
+        traces.retain(|t| same_agent_id(de(t).1, &own_id));
+    }
+    let ids: Vec<String> = traces.iter().map(|t| de(t).0.to_string()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let mut found = state.silva.peek_nodes(&ids).await.unwrap_or_default();
+    solo_visibles(state, &mut found).await;
+    let visibles: std::collections::HashSet<&str> = found.iter().map(|n| n.id.as_str()).collect();
+    traces.retain(|t| visibles.contains(de(t).0));
+}
+
 async fn silva_traces_handler(
     State(state): State<Arc<HttpState>>,
     Query(q): Query<TracesQuery>,
@@ -1276,7 +1303,8 @@ async fn silva_traces_handler(
         Some(id) if !id.is_empty() => id.clone(),
         _ => return Json(serde_json::json!({ "traces": [], "node_id": serde_json::Value::Null })),
     };
-    let traces = state.silva.get_node_traces(&node_id, 50).await.unwrap_or_default();
+    let mut traces = state.silva.get_node_traces(&node_id, 50).await.unwrap_or_default();
+    trazas_visibles(&state, &mut traces, |t| (&t.node_id, &t.agent_id)).await;
     let trace_list: Vec<serde_json::Value> = traces.iter().map(|t| {
         serde_json::json!({
             "node_id": t.node_id,
