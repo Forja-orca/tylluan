@@ -10,6 +10,22 @@ use super::{GraphNode, SilvaStats, DURABLE_SUMMARY_EXCLUSION};
 use crate::transport::http::McpSession;
 
 impl super::SilvaDB {
+    /// Who did what since `since_unix`: (agent, trace type, times). Only traces
+    /// left by an agent's own actions; never memory content.
+    pub async fn recent_agent_activity(&self, since_unix: i64) -> Result<Vec<(String, String, i64)>> {
+        tokio::task::block_in_place(|| {
+            let conn = self.conn.blocking_lock();
+            let mut stmt = conn.prepare(
+                "SELECT agent_id, trace_type, COUNT(*) FROM node_traces
+                 WHERE touched_at >= ?1 AND (trace_type = 'recall' OR trace_type LIKE 'tool_call:%')
+                 GROUP BY agent_id, trace_type
+                 ORDER BY MAX(touched_at) DESC LIMIT 50",
+            )?;
+            let rows = stmt.query_map(params![since_unix], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
     pub async fn record_tool_call(
         &self,
         agent_id: &str,
@@ -995,5 +1011,32 @@ mod d5009b_tests {
             Ok(s) => assert!(s.is_empty(), "una base nueva no tiene sesiones"),
             Err(e) => panic!("con la conexión libre no debe fallar: {e}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recent_activity_lists_agent_actions_and_no_internal_traces() {
+        let db = crate::memory::silva::SilvaDB::in_memory().await.unwrap();
+        db.record_tool_call("ana", "git_status", "git", true, 1).await.unwrap();
+        db.conn_lock()
+            .lock()
+            .await
+            .execute(
+                "INSERT INTO node_traces (node_id, agent_id, touched_at, trace_type)
+                 VALUES ('n', 'interno', strftime('%s','now'), 'diffuse_heat'),
+                        ('n', 'viejo', strftime('%s','now') - 10000, 'recall')",
+                [],
+            )
+            .unwrap();
+        // record_tool_call writes on a blocking task and does not wait for it.
+        let since = chrono::Utc::now().timestamp() - 7200;
+        let mut activity = Vec::new();
+        for _ in 0..100 {
+            activity = db.recent_agent_activity(since).await.unwrap();
+            if !activity.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(activity, vec![("ana".to_string(), "tool_call:git_status".to_string(), 1)]);
     }
 }

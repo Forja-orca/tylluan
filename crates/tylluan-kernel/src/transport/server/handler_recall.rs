@@ -500,36 +500,19 @@ async fn handle_tylluan_recall_inner(
         };
 
         if query == "@context" {
-            let conn_guard = server.silva.conn_lock();
-            if let Ok(conn) = conn_guard.try_lock() {
-                use rusqlite::params;
-                let two_hours_ago = chrono::Utc::now() - chrono::Duration::hours(2);
-                let mut stmt = conn.prepare(
-                    "SELECT agent_id, content, created_at FROM nodes WHERE created_at > ?1 AND agent_id IS NOT NULL ORDER BY created_at DESC"
-                ).ok();
-                let mut context_lines: Vec<String> = vec![];
-if let Some(ref mut s) = stmt {
-                    let rows = s.query_map(params![two_hours_ago.to_rfc3339()], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-                    });
-                    if let Ok(rows) = rows {
-                        let mut by_agent: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
-                        for r in rows.flatten() {
-                            let (aid, content, created) = r;
-                            by_agent.entry(aid).or_insert_with(|| (content.chars().take(50).collect(), created));
-                        }
-                        for (aid, (content_snippet, _)) in by_agent {
-                            context_lines.push(format!("- {aid}: {content_snippet}"));
-                        }
-                    }
+            let since = chrono::Utc::now().timestamp() - 2 * 3600;
+            let context_text = match server.silva.recent_agent_activity(since).await {
+                Ok(rows) if rows.is_empty() => "No activity in the last 2 hours.".to_string(),
+                Ok(rows) => {
+                    let lines: Vec<String> = rows
+                        .iter()
+                        .map(|(agent, what, times)| format!("- {agent}: {what} x{times}"))
+                        .collect();
+                    format!("Actividad de agentes (ultimas 2h):\n{}", lines.join("\n"))
                 }
-                let context_text = if context_lines.is_empty() {
-                    "No activity in the last 2 hours.".to_string()
-                } else {
-                    format!("Actividad de agentes (ultimas 2h):\n{}", context_lines.join("\n"))
-                };
-                return Ok(CallToolResult::success(vec![ContentBlock::text(context_text)]));
-            }
+                Err(e) => format!("No se pudo leer la actividad: {e}"),
+            };
+            return Ok(CallToolResult::success(vec![ContentBlock::text(context_text)]));
         }
 
         let conn_guard = server.silva.conn_lock();
